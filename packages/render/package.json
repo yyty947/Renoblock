@@ -1,0 +1,25 @@
+{
+  "name": "@renoblock/render",
+  "version": "0.0.1",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@renoblock/contracts": "0.0.1",
+    "@renoblock/core": "0.0.1",
+    "@renoblock/io": "0.0.1",
+    "deepslate": "^0.27.3",
+    "fast-png": "^8.0.0",
+    "fflate": "^0.8.4",
+    "playwright-core": "^1.52.0",
+    "potpack": "^2.1.0"
+  }
+}

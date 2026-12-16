@@ -16,6 +16,7 @@ This document tracks third-party open-source dependencies, external tools, and r
 | `fflate` | MIT | Pure-JS GZip/Zlib decompression & compression | https://github.com/101arrowz/fflate |
 | `fast-png` | MIT | Pure-TS PNG decoding for resource-pack OKLab color & roughness extraction | https://github.com/image-js/fast-png |
 | `potpack` | ISC | CPU 2D rectangle packing for single `4096×4096` dynamic texture atlas | https://github.com/mapbox/potpack |
+| `playwright-core` | Apache-2.0 | Headless browser WebGL automation reusing local Edge/Chrome (zero bundled browser binary) | https://github.com/microsoft/playwright |
 | `simplex-noise` (v4) | MIT | Deterministic seeded 2D/3D simplex noise for clustering & terrain blending | https://github.com/jwagner/simplex-noise.js |
 | `@earendil-works/pi-ai` / `pi-agent-core` | MIT | Built-in BYOK LLM protocol & agent tool loop | https://github.com/earendil-works/pi |
 | `@modelcontextprotocol/sdk` (`>=1.24.0`) | MIT | Standard MCP server/client protocol layer | https://github.com/modelcontextprotocol/typescript-sdk |

@@ -3,6 +3,7 @@
   "references": [
     { "path": "./packages/contracts" },
     { "path": "./packages/io" },
-    { "path": "./packages/core" }
+    { "path": "./packages/core" },
+    { "path": "./packages/render" }
   ]
 }
