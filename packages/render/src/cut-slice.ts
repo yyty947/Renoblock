@@ -62,8 +62,8 @@ export function renderCutSliceSheet(
     const gridW = p.kind === "plan_y" ? size.x : p.kind === "section_z" ? size.x : size.z;
     const gridH = p.kind === "plan_y" ? size.z : size.y;
     const label = p.label ?? (p.kind === "plan_y" ? `PLAN Y=${p.coord}` : p.kind === "section_x" ? `SEC X=${p.coord}` : `SEC Z=${p.coord}`);
-    const maxCanvas = 320;
-    const cellPx = Math.max(3, Math.min(14, Math.floor(maxCanvas / Math.max(gridW, gridH, 1))));
+    const maxCanvas = 460;
+    const cellPx = Math.max(4, Math.min(18, Math.floor(maxCanvas / Math.max(gridW, gridH, 1))));
     const drawW = gridW * cellPx;
     const drawH = gridH * cellPx;
     const titleW = measureBitmapText(label, 2).width;

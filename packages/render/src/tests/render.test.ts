@@ -213,8 +213,9 @@ test("auto pack comparison excludes fluids & sparse foliage and prioritizes func
   assert.equal(isExcludedFromAutoPackCompare("minecraft:lava"), true);
   assert.equal(isExcludedFromAutoPackCompare("minecraft:short_grass"), true);
   assert.equal(isExcludedFromAutoPackCompare("minecraft:wheat"), true);
+  assert.equal(isExcludedFromAutoPackCompare("minecraft:redstone_wire"), true);
+  assert.equal(isExcludedFromAutoPackCompare("minecraft:black_stained_glass"), true);
   assert.equal(isExcludedFromAutoPackCompare("minecraft:oak_stairs"), false);
-  assert.equal(isExcludedFromAutoPackCompare("minecraft:iron_chain"), false);
   assert.equal(isExcludedFromAutoPackCompare("minecraft:furnace"), false);
 
   assert.ok(packCompareRoleWeight("minecraft:bookshelf") > packCompareRoleWeight("minecraft:quartz_block"));

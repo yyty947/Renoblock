@@ -7,10 +7,12 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { encode as encodePng } from "fast-png";
 import { readLitematic } from "../packages/io/dist/index.js";
 import {
   createResourceStack,
   ensureVanillaAssets,
+  inspectBlockVisualDrift,
   inspectPackBlocks,
   PersistentWebGLRenderer,
   renderCutSliceSheet,
@@ -62,18 +64,31 @@ async function main() {
   const scifiStack = createResourceStack(vanilla.cacheZipPath, [PACK_FOLDER]);
   console.log(`  Loaded 未来概念2 folder pack: format=${scifiStack.customPacks[0].packFormat}, overriddenFiles=${scifiStack.overriddenPaths.size}, iron_chain fallback=${scifiStack.mergedFiles.has("assets/minecraft/textures/block/iron_chain.png")}`);
 
-  // 2. Test on-demand inspect-pack-blocks (nearest-neighbor Vanilla vs 未来概念2)
-  const inspectRes = inspectPackBlocks(scifiStack, [
-    "furnace", "enchanting_table", "cobblestone_stairs", "quartz_block",
-    "black_stained_glass", "bookshelf", "glowstone", "iron_chain",
-    "redstone_lamp", "observer", "dropper", "dispenser",
-  ], { columns: 4, tilePx: 64 });
-  await writeFileSafe(path.join(OUT_DIR, "inspect_pack_blocks_scifi.png"), inspectRes.pngBytes);
-  console.log("  On-demand inspectPackBlocks HIGH drift:", inspectRes.highDriftBlocks);
-
-  // 3. Render 4 full diagnostic bundles reusing 1 persistent Playwright Edge/Chrome renderer
+  // 2. Render 4 full diagnostic bundles + crisp sans-serif inspect-pack-blocks reusing 1 persistent Playwright Edge/Chrome renderer
   const renderer = new PersistentWebGLRenderer();
   try {
+    const inspectIds = [
+      "furnace", "enchanting_table", "cobblestone_stairs", "quartz_block",
+      "bookshelf", "glowstone", "redstone_lamp", "observer",
+      "dropper", "dispenser", "anvil", "crafting_table",
+    ];
+    const inspectRes = inspectPackBlocks(scifiStack, inspectIds, { columns: 4, tilePx: 96 });
+    const inspectComps = inspectIds.map((id) => inspectBlockVisualDrift(scifiStack, id));
+    const inspectCrispPng = await renderer.composePackCompareCrisp({
+      title: `On-Demand Inspect Pack Blocks (${inspectIds.length}) — Nearest-Neighbor`,
+      subtitle: `Left: Vanilla 1.21.11  |  Right: ${scifiStack.customPacks[0].label}`,
+      tilePx: 96,
+      cols: 4,
+      items: inspectComps.map((comp) => ({
+        shortId: comp.blockId.replace(/^minecraft:/, ""),
+        drift: comp.drift.visualDrift,
+        metaStr: `${comp.drift.visualDrift === "HIGH" ? "HIGH DRIFT" : comp.drift.visualDrift === "LOW" ? "LOW DRIFT" : "SAME"}  ΔE=${comp.drift.deltaE.toFixed(2)}`,
+        vanillaB64: comp.vanillaImg ? Buffer.from(encodePng({ width: comp.vanillaImg.width, height: comp.vanillaImg.height, data: comp.vanillaImg.data, channels: 4, depth: 8 })).toString("base64") : null,
+        packB64: comp.packImg ? Buffer.from(encodePng({ width: comp.packImg.width, height: comp.packImg.height, data: comp.packImg.data, channels: 4, depth: 8 })).toString("base64") : null,
+      })),
+    });
+    await writeFileSafe(path.join(OUT_DIR, "inspect_pack_blocks_scifi.png"), inspectCrispPng);
+    console.log("  On-demand inspectPackBlocks HIGH drift:", inspectRes.highDriftBlocks);
     const jobs = [
       { tag: "B1_scifi", file: "建筑1-带内饰和装饰性植被的小型商业街区.litematic", stack: scifiStack, cutY: 10 },
       { tag: "B4_vanilla", file: "建筑4-仓库-带实体-贴墙箱有东西.litematic", stack: vanillaStack, cutY: 4 },

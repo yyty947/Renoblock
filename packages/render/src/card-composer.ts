@@ -4,8 +4,11 @@ import { extractHardFactSkeleton } from "@renoblock/core";
 import { drawBitmapText, drawRect, measureBitmapText } from "./bitmap-font.js";
 import { renderCutSliceSheet, type CutSlicePanelSpec } from "./cut-slice.js";
 import { buildSceneMeshes } from "./mesher.js";
-import { renderBuildPackComparisonSheet, type PackComparisonSheetResult } from "./pack-compare-sheet.js";
-import { formatAsciiPackLabel, type ResolvedResourceStack } from "./resource-pack.js";
+import {
+  selectBlocksForPackComparison,
+  type PackComparisonSheetResult,
+} from "./pack-compare-sheet.js";
+import { type ResolvedResourceStack } from "./resource-pack.js";
 import { PersistentWebGLRenderer, type CameraSpec, type RenderedView } from "./webgl-host.js";
 
 export interface DiagnosticCardBundle {
@@ -102,8 +105,8 @@ export async function renderDiagnosticBundle(
     max: { x: skel.activeBuiltBounds.max.x + 1, y: skel.activeBuiltBounds.max.y + 1, z: skel.activeBuiltBounds.max.z + 1 },
   };
 
-  const pw = options.panelWidth ?? 600;
-  const ph = options.panelHeight ?? 450;
+  const pw = options.panelWidth ?? 960;
+  const ph = options.panelHeight ?? 720;
   const ownedRenderer = !options.renderer;
   const renderer = options.renderer ?? new PersistentWebGLRenderer();
 
@@ -116,7 +119,7 @@ export async function renderDiagnosticBundle(
           : primaryFacade?.facing === "west" ? 270
             : 0;
 
-    // 1. Real-Texture scene (SE, NW, 1.62m Eye-Level Front)
+    // 1. Real-Texture scene (SE, NE orthogonal, 1.62m Eye-Level Front)
     const texScene = buildSceneMeshes(ir, stack, {
       mode: "textured",
       permissionMask: options.permissionMask,
@@ -124,9 +127,9 @@ export async function renderDiagnosticBundle(
     });
     await renderer.loadScene(texScene);
 
-    const camSE: CameraSpec = { label: "1. TEXTURED SE ORBIT", azimuthDeg: 40, elevationDeg: 28 };
-    const camNE: CameraSpec = { label: "2. TEXTURED NE ORBIT", azimuthDeg: 130, elevationDeg: 28 };
-    const camEye: CameraSpec = { label: "3. 1.62M EYE-LEVEL FRONT", azimuthDeg: frontAzimuth, elevationDeg: 6, eyeLevelMeters: 1.62 };
+    const camSE: CameraSpec = { label: "1. Textured SE Orbit", azimuthDeg: 40, elevationDeg: 28 };
+    const camNE: CameraSpec = { label: "2. Textured NE Orbit", azimuthDeg: 130, elevationDeg: 28 };
+    const camEye: CameraSpec = { label: "3. 1.62m Eye-Level Front", azimuthDeg: frontAzimuth, elevationDeg: 6, eyeLevelMeters: 1.62 };
 
     const viewSE = await renderer.renderCamera(activeBounds, camSE, pw, ph, [0.11, 0.14, 0.20]);
     const viewNE = await renderer.renderCamera(activeBounds, camNE, pw, ph, [0.11, 0.14, 0.20]);
@@ -141,13 +144,13 @@ export async function renderDiagnosticBundle(
     await renderer.loadScene(clayScene);
     const viewClay = await renderer.renderCamera(
       activeBounds,
-      { label: "4. SEMANTIC CLAY + LOCKS/ENTITIES", azimuthDeg: (frontAzimuth + 35) % 360, elevationDeg: 32 },
+      { label: "4. Semantic Clay + Locks & Entities", azimuthDeg: (frontAzimuth + 35) % 360, elevationDeg: 32 },
       pw,
       ph,
       [0.09, 0.11, 0.16],
     );
 
-    // 3. 3D cutY Interior Cutaway
+    // 3. Large 3D cutY Interior Cutaway (1280x960 with crisp sans-serif header!)
     const defaultCutY = options.cutY ?? Math.floor(skel.activeBuiltBounds.min.y + (skel.activeBuiltBounds.max.y - skel.activeBuiltBounds.min.y) * 0.45);
     const cutScene = buildSceneMeshes(ir, stack, {
       mode: "textured",
@@ -160,24 +163,37 @@ export async function renderDiagnosticBundle(
       min: activeBounds.min,
       max: { x: activeBounds.max.x, y: Math.min(activeBounds.max.y, defaultCutY + 1), z: activeBounds.max.z },
     };
-    const cutView = await renderer.renderCamera(cutBounds, { label: `3D CUTAWAY Y<=${defaultCutY}`, azimuthDeg: 35, elevationDeg: 46 }, 800, 600, [0.11, 0.14, 0.20]);
+    const cutView = await renderer.renderCamera(cutBounds, { label: `3D Cutaway Y <= ${defaultCutY}`, azimuthDeg: 35, elevationDeg: 46 }, 1280, 960, [0.11, 0.14, 0.20]);
+    const cut3dPng = await renderer.composeLabeledImageCrisp(
+      cutView.pngBytes,
+      `${options.buildName} — 3D Interior Cutaway (Y <= ${defaultCutY})`,
+      `Active Bounds: [${skel.activeBuiltBounds.min.x}..${skel.activeBuiltBounds.max.x}, Y=${skel.activeBuiltBounds.min.y}..${skel.activeBuiltBounds.max.y}, ${skel.activeBuiltBounds.min.z}..${skel.activeBuiltBounds.max.z}]  |  BE=${ir.sidecar.blockEntities.length}  Entities=${ir.sidecar.entities.length}`,
+    );
 
-    // Stamp non-overlapping header on 3D cutaway
-    const cutW = cutView.width;
-    const cutH = cutView.height + 44;
-    const cutRgba = new Uint8Array(cutW * cutH * 4);
-    drawRect(cutRgba, cutW, cutH, 0, 0, cutW, 44, [26, 32, 42, 255]);
-    drawBitmapText(cutRgba, cutW, cutH, `${options.buildName.toUpperCase()} | 3D INTERIOR CUTAWAY (Y <= ${defaultCutY})`, 14, 14, 2, [244, 248, 255, 255]);
-    blitOpaque(cutView.rgba, cutView.width, cutView.height, cutRgba, cutW, 0, 44);
-    const cut3dPng = encodePng({ width: cutW, height: cutH, data: cutRgba, channels: 4, depth: 8 });
-
-    // 4. Pure CPU 2D Nearest-Neighbor Vanilla vs Pack comparison sheet
-    const packComparison = renderBuildPackComparisonSheet(ir, stack, {
-      title: `${options.buildName.toUpperCase()} | VANILLA vs PACK (NEAREST-NEIGHBOR)`,
-      maxBlocks: 20,
-      columns: 4,
-      tilePx: 64,
+    // 4. Crisp Sans-Serif + 96x96 Strict Nearest-Neighbor Vanilla vs Pack Comparison Sheet
+    const packLabelFull = stack.customPacks.length > 0 ? stack.customPacks.map((p) => p.label).join(" + ") : "Vanilla 1.21.11";
+    const selectedEntries = selectBlocksForPackComparison(ir, stack, 16);
+    const packComparePng = await renderer.composePackCompareCrisp({
+      title: `${options.buildName} — Vanilla vs Pack (Nearest-Neighbor, Functional/Building Priority)`,
+      subtitle: `Left: Vanilla 1.21.11  |  Right: ${packLabelFull}  |  Excludes fluids & >35% transparent sprites`,
+      tilePx: 96,
+      cols: Math.min(4, Math.max(1, selectedEntries.length)),
+      items: selectedEntries.map(({ blockId, count, comp }) => ({
+        shortId: blockId.replace(/^minecraft:/, ""),
+        drift: comp.drift.visualDrift,
+        metaStr: `N=${count}  ${comp.drift.visualDrift === "HIGH" ? "HIGH DRIFT" : comp.drift.visualDrift === "LOW" ? "LOW DRIFT" : "SAME"}  ΔE=${comp.drift.deltaE.toFixed(2)}`,
+        vanillaB64: comp.vanillaImg ? Buffer.from(encodePng({ width: comp.vanillaImg.width, height: comp.vanillaImg.height, data: comp.vanillaImg.data, channels: 4, depth: 8 })).toString("base64") : null,
+        packB64: comp.packImg ? Buffer.from(encodePng({ width: comp.packImg.width, height: comp.packImg.height, data: comp.packImg.data, channels: 4, depth: 8 })).toString("base64") : null,
+      })),
     });
+    const drifts = selectedEntries.map((e) => e.comp.drift);
+    const packComparison: PackComparisonSheetResult = {
+      pngBytes: packComparePng,
+      width: 0,
+      height: 0,
+      blocks: drifts,
+      highDriftBlocks: drifts.filter((d) => d.visualDrift === "HIGH").map((d) => d.blockId),
+    };
 
     // 5. Pure CPU 2D cutY Plans & Cross-Sections (strict zero overlap)
     const yLo = skel.activeBuiltBounds.min.y + 1;
@@ -194,10 +210,9 @@ export async function renderDiagnosticBundle(
     ];
     const cutSliceRes = renderCutSliceSheet(ir, stack, slicePanels, `${options.buildName.toUpperCase()} | CUT-Y PLANS & SECTIONS`);
 
-    const packLabel = formatAsciiPackLabel(stack);
-    const headerTitle = `${options.buildName.toUpperCase()} | ${ir.size.x}X${ir.size.y}X${ir.size.z} | DV=${ir.dataVersion}`;
-    const headerSub = `BE=${ir.sidecar.blockEntities.length}  ENT=${ir.sidecar.entities.length}  CLUSTERS=${skel.clusters.length}  HIGH_DRIFT=${packComparison.highDriftBlocks.length}  PACK=${packLabel.slice(0, 38)}`;
-    const diagnosticCardPng = compose2x2Card([viewSE, viewNE, viewEye, viewClay], headerTitle, headerSub);
+    const headerTitle = `${options.buildName}  |  ${ir.size.x}×${ir.size.y}×${ir.size.z}  |  DataVersion ${ir.dataVersion}`;
+    const headerSub = `BlockEntities: ${ir.sidecar.blockEntities.length}   Entities: ${ir.sidecar.entities.length}   Clusters: ${skel.clusters.length}   High-Drift Blocks: ${packComparison.highDriftBlocks.length}   Pack: ${packLabelFull}`;
+    const diagnosticCardPng = await renderer.compose2x2CardCrisp([viewSE, viewNE, viewEye, viewClay], headerTitle, headerSub);
 
     return {
       diagnosticCardPng,

@@ -179,6 +179,14 @@ export function isExcludedFromAutoPackCompare(blockId: string): boolean {
   if (blockId.endsWith("air")) return true;
   if (EXCLUDED_FLUID_OR_SPARSE_FLORA.has(blockId)) return true;
   if (
+    blockId.includes("glass") ||
+    blockId === "minecraft:redstone_wire" ||
+    blockId.endsWith("rail") ||
+    blockId.includes("torch") ||
+    blockId === "minecraft:ladder" ||
+    blockId === "minecraft:lever" ||
+    blockId === "minecraft:iron_bars" ||
+    blockId === "minecraft:iron_chain" ||
     blockId.endsWith("_tulip") ||
     blockId.endsWith("_sapling") ||
     blockId.endsWith("_mushroom") ||
@@ -220,18 +228,20 @@ export function packCompareRoleWeight(blockId: string): number {
   return 2.0;
 }
 
+export const DEFAULT_MIN_OPAQUE_RATIO_FOR_AUTO_COMPARE = 0.65; // Exclude sprites with >35% transparent pixels (glass/wire/grass/bars)
+
 /**
- * Automatically selects the most informative blocks in an IR for the Vanilla-vs-Pack comparison sheet:
- * - Excludes fluids (water/lava) and sparse empty-area foliage (grass/flowers/crops)
+ * Selects and scores blocks for the automatic Vanilla-vs-Pack comparison sheet:
+ * - Excludes fluids (water/lava), glass/redstone wire/sparse foliage, AND any texture with opaqueRatio < 0.65 (>35% transparent)
  * - Prioritizes mechanical/functional blocks (5x), then building blocks (2x), downweights natural terrain (0.35x),
  *   and boosts blocks with HIGH visualDrift in the active resource pack.
  */
-export function renderBuildPackComparisonSheet(
+export function selectBlocksForPackComparison(
   ir: CanonicalVoxelIR,
   stack: ResolvedResourceStack,
-  options: PackComparisonSheetOptions = {},
-): PackComparisonSheetResult {
-  const maxBlocks = options.maxBlocks ?? 20;
+  maxBlocks = 20,
+  minOpaqueRatio = DEFAULT_MIN_OPAQUE_RATIO_FOR_AUTO_COMPARE,
+): Array<{ readonly blockId: string; readonly count: number; readonly comp: BlockTextureComparison }> {
   const counts = new Map<string, number>();
   for (let i = 0; i < ir.presence.length; i++) {
     if (ir.presence[i] !== VoxelPresence.BLOCK) continue;
@@ -240,20 +250,34 @@ export function renderBuildPackComparisonSheet(
     counts.set(id, (counts.get(id) ?? 0) + 1);
   }
 
-  const scored: Array<{ blockId: string; count: number; score: number }> = [];
+  const scored: Array<{ blockId: string; count: number; comp: BlockTextureComparison; score: number }> = [];
   for (const [blockId, count] of counts.entries()) {
     const comp = inspectBlockVisualDrift(stack, blockId);
-    // Filter non-functional/non-architectural sparse organic textures with <25% opaque pixels
+    // Exclude any block whose vanilla OR custom-pack texture is mostly transparent (>35% empty alpha)
+    const vOpaque = comp.vanillaStats?.opaqueRatio ?? 0;
+    const pOpaque = comp.packStats?.opaqueRatio ?? 0;
+    if (vOpaque < minOpaqueRatio || pOpaque < minOpaqueRatio) continue;
     const roleW = packCompareRoleWeight(blockId);
-    if (roleW < 1.0 && comp.vanillaStats && comp.vanillaStats.opaqueRatio < 0.25) continue;
     const driftBoost = comp.drift.visualDrift === "HIGH" ? 1.8 : comp.drift.visualDrift === "LOW" ? 1.15 : 1.0;
     const score = Math.log2(count + 1) * roleW * driftBoost;
-    scored.push({ blockId, count, score });
+    scored.push({ blockId, count, comp, score });
   }
 
   scored.sort((a, b) => b.score - a.score || b.count - a.count || a.blockId.localeCompare(b.blockId));
-  const selected = scored.slice(0, maxBlocks).map(({ blockId, count }) => ({ blockId, count }));
-  return renderPackComparisonSheetForBlocks(stack, selected, options);
+  return scored.slice(0, maxBlocks).map(({ blockId, count, comp }) => ({ blockId, count, comp }));
+}
+
+export function renderBuildPackComparisonSheet(
+  ir: CanonicalVoxelIR,
+  stack: ResolvedResourceStack,
+  options: PackComparisonSheetOptions = {},
+): PackComparisonSheetResult {
+  const selected = selectBlocksForPackComparison(ir, stack, options.maxBlocks ?? 20);
+  return renderPackComparisonSheetForBlocks(
+    stack,
+    selected.map(({ blockId, count }) => ({ blockId, count })),
+    options,
+  );
 }
 
 /**

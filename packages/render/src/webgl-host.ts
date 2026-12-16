@@ -260,6 +260,149 @@ window.__renderShot = (opts) => {
 
   return { dataUrl: canvas.toDataURL('image/png') };
 };
+
+// Crisp vector sans-serif Canvas2D compositor (Segoe UI / Microsoft YaHei, native CJK + LLM-friendly text,
+// while preserving imageSmoothingEnabled = false for pixel-sharp nearest-neighbor Minecraft textures!)
+const c2d = document.createElement('canvas');
+const ctx2d = c2d.getContext('2d');
+const FONT_STACK = '"Segoe UI", "Microsoft YaHei", "PingFang SC", Arial, sans-serif';
+
+async function loadPngImage(b64) {
+  const img = new Image();
+  await new Promise((resolve, reject) => {
+    img.onload = resolve;
+    img.onerror = reject;
+    img.src = 'data:image/png;base64,' + b64;
+  });
+  return img;
+}
+
+window.__compose2x2Card = async (opts) => {
+  const { panels, headerTitle, headerSub } = opts;
+  const imgs = await Promise.all(panels.map(p => loadPngImage(p.pngB64)));
+  const pw = imgs[0].width, ph = imgs[0].height;
+  const pad = 8, gap = 8, headerH = 56, panelTitleH = 34;
+  const cellW = pw, cellH = ph + panelTitleH;
+  const W = pad * 2 + cellW * 2 + gap;
+  const H = pad * 2 + headerH + cellH * 2 + gap;
+  c2d.width = W; c2d.height = H;
+  ctx2d.fillStyle = '#10141b';
+  ctx2d.fillRect(0, 0, W, H);
+  ctx2d.fillStyle = '#1b2230';
+  ctx2d.fillRect(0, 0, W, headerH);
+  ctx2d.textBaseline = 'middle';
+  ctx2d.textAlign = 'left';
+  ctx2d.fillStyle = '#f4f8ff';
+  ctx2d.font = '700 22px ' + FONT_STACK;
+  ctx2d.fillText(headerTitle, 14, 21, W - 28);
+  ctx2d.fillStyle = '#a3b3c9';
+  ctx2d.font = '500 14px ' + FONT_STACK;
+  ctx2d.fillText(headerSub, 14, 43, W - 28);
+
+  for (let i = 0; i < 4; i++) {
+    const col = i % 2, row = Math.floor(i / 2);
+    const cx = pad + col * (cellW + gap);
+    const cy = pad + headerH + row * (cellH + gap);
+    ctx2d.fillStyle = '#232c3b';
+    ctx2d.fillRect(cx, cy, cellW, panelTitleH);
+    ctx2d.fillStyle = '#eef4fc';
+    ctx2d.font = '600 17px ' + FONT_STACK;
+    ctx2d.textAlign = 'center';
+    ctx2d.fillText(panels[i].label, cx + cellW / 2, cy + panelTitleH / 2, cellW - 16);
+    ctx2d.imageSmoothingEnabled = false;
+    ctx2d.drawImage(imgs[i], cx, cy + panelTitleH);
+  }
+  return c2d.toDataURL('image/png');
+};
+
+window.__composeLabeledImage = async (opts) => {
+  const { pngB64, title, subtitle } = opts;
+  const img = await loadPngImage(pngB64);
+  const headerH = subtitle ? 56 : 44;
+  c2d.width = img.width; c2d.height = img.height + headerH;
+  ctx2d.fillStyle = '#1b2230';
+  ctx2d.fillRect(0, 0, c2d.width, headerH);
+  ctx2d.textBaseline = 'middle';
+  ctx2d.textAlign = 'left';
+  ctx2d.fillStyle = '#f4f8ff';
+  ctx2d.font = '700 20px ' + FONT_STACK;
+  ctx2d.fillText(title, 14, subtitle ? 20 : 22, c2d.width - 28);
+  if (subtitle) {
+    ctx2d.fillStyle = '#a3b3c9';
+    ctx2d.font = '500 13px ' + FONT_STACK;
+    ctx2d.fillText(subtitle, 14, 42, c2d.width - 28);
+  }
+  ctx2d.imageSmoothingEnabled = false;
+  ctx2d.drawImage(img, 0, headerH);
+  return c2d.toDataURL('image/png');
+};
+
+window.__composePackCompare = async (opts) => {
+  const { title, subtitle, tilePx, cols, items } = opts;
+  const rows = Math.max(1, Math.ceil(items.length / cols));
+  const pad = 12, headerH = 58, innerGap = 10, gapX = 10, gapY = 10;
+  const cellW = Math.max(tilePx * 2 + innerGap + 24, 248);
+  const cellH = tilePx + 74;
+  const W = pad * 2 + cols * cellW + (cols - 1) * gapX;
+  const H = pad * 2 + headerH + rows * cellH + (rows - 1) * gapY;
+  c2d.width = W; c2d.height = H;
+  ctx2d.fillStyle = '#14181f';
+  ctx2d.fillRect(0, 0, W, H);
+  ctx2d.fillStyle = '#1e242e';
+  ctx2d.fillRect(0, 0, W, headerH);
+  ctx2d.textBaseline = 'middle';
+  ctx2d.textAlign = 'left';
+  ctx2d.fillStyle = '#f1f5f9';
+  ctx2d.font = '700 21px ' + FONT_STACK;
+  ctx2d.fillText(title, pad, 21, W - pad * 2);
+  ctx2d.fillStyle = '#94a3b8';
+  ctx2d.font = '500 13px ' + FONT_STACK;
+  ctx2d.fillText(subtitle, pad, 44, W - pad * 2);
+
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const col = i % cols, row = Math.floor(i / cols);
+    const cx = pad + col * (cellW + gapX);
+    const cy = pad + headerH + row * (cellH + gapY);
+    ctx2d.fillStyle = '#20252f';
+    ctx2d.fillRect(cx, cy, cellW, cellH);
+    const accent = it.drift === 'HIGH' ? '#f59e0b' : it.drift === 'LOW' ? '#38bdf8' : '#64748b';
+    ctx2d.fillStyle = accent;
+    ctx2d.fillRect(cx, cy, cellW, 4);
+
+    const tilesX = cx + Math.floor((cellW - (tilePx * 2 + innerGap)) / 2);
+    const tilesY = cy + 24;
+    ctx2d.font = '600 11px ' + FONT_STACK;
+    ctx2d.textAlign = 'center';
+    ctx2d.fillStyle = '#94a3b8';
+    ctx2d.fillText('Vanilla', tilesX + tilePx / 2, cy + 14);
+    ctx2d.fillStyle = '#e2e8f0';
+    ctx2d.fillText('Pack', tilesX + tilePx + innerGap + tilePx / 2, cy + 14);
+
+    for (const [tx, b64] of [[tilesX, it.vanillaB64], [tilesX + tilePx + innerGap, it.packB64]]) {
+      for (let py = 0; py < tilePx; py += 8) {
+        for (let px = 0; px < tilePx; px += 8) {
+          ctx2d.fillStyle = (((px / 8 + py / 8) & 1) === 0) ? '#444a56' : '#585f6e';
+          ctx2d.fillRect(tx + px, tilesY + py, Math.min(8, tilePx - px), Math.min(8, tilePx - py));
+        }
+      }
+      if (b64) {
+        const im = await loadPngImage(b64);
+        ctx2d.imageSmoothingEnabled = false; // STRICT NEAREST-NEIGHBOR!
+        ctx2d.drawImage(im, tx, tilesY, tilePx, tilePx);
+      }
+    }
+
+    ctx2d.fillStyle = '#f8fafc';
+    ctx2d.font = '700 15px ' + FONT_STACK;
+    ctx2d.textAlign = 'center';
+    ctx2d.fillText(it.shortId, cx + cellW / 2, tilesY + tilePx + 18, cellW - 14);
+    ctx2d.fillStyle = accent;
+    ctx2d.font = '600 12px ' + FONT_STACK;
+    ctx2d.fillText(it.metaStr, cx + cellW / 2, tilesY + tilePx + 38, cellW - 14);
+  }
+  return c2d.toDataURL('image/png');
+};
 </script>
 </body>
 </html>`;
@@ -474,12 +617,12 @@ export class PersistentWebGLRenderer {
       fillRatio = probeRes.fillRatio;
       if (probeRes.nonBg < 10) break;
       if (probeRes.touchesEdge) {
-        dist *= 1.28;
+        dist *= 1.18;
         continue;
       }
-      if (fillRatio >= 0.76 && fillRatio <= 0.89) break;
-      const targetFill = 0.83;
-      const factor = Math.max(0.72, Math.min(1.4, fillRatio / targetFill));
+      if (fillRatio >= 0.87 && fillRatio <= 0.94) break;
+      const targetFill = 0.91;
+      const factor = Math.max(0.70, Math.min(1.35, fillRatio / targetFill));
       dist *= factor;
     }
 
@@ -510,6 +653,53 @@ export class PersistentWebGLRenderer {
 
     const pngBytes = encodePng({ width: ds.width, height: ds.height, data: ds.data, channels: 4, depth: 8 });
     return { label: camera.label, width: ds.width, height: ds.height, rgba: ds.data, pngBytes, fillRatio };
+  }
+
+  async compose2x2CardCrisp(
+    views: readonly [RenderedView, RenderedView, RenderedView, RenderedView],
+    headerTitle: string,
+    headerSub: string,
+  ): Promise<Uint8Array> {
+    await this.init();
+    const dataUrl = (await this.page!.evaluate(
+      (opts) => (globalThis as unknown as { __compose2x2Card(arg: unknown): Promise<string> }).__compose2x2Card(opts),
+      {
+        headerTitle,
+        headerSub,
+        panels: views.map((v) => ({ label: v.label, pngB64: Buffer.from(v.pngBytes).toString("base64") })),
+      },
+    )) as string;
+    return new Uint8Array(Buffer.from(dataUrl.replace(/^data:image\/png;base64,/, ""), "base64"));
+  }
+
+  async composeLabeledImageCrisp(pngBytes: Uint8Array, title: string, subtitle?: string): Promise<Uint8Array> {
+    await this.init();
+    const dataUrl = (await this.page!.evaluate(
+      (opts) => (globalThis as unknown as { __composeLabeledImage(arg: unknown): Promise<string> }).__composeLabeledImage(opts),
+      { pngB64: Buffer.from(pngBytes).toString("base64"), title, subtitle },
+    )) as string;
+    return new Uint8Array(Buffer.from(dataUrl.replace(/^data:image\/png;base64,/, ""), "base64"));
+  }
+
+  async composePackCompareCrisp(opts: {
+    title: string;
+    subtitle: string;
+    tilePx: number;
+    cols: number;
+    items: ReadonlyArray<{
+      shortId: string;
+      drift: "NONE" | "LOW" | "HIGH";
+      metaStr: string;
+      vanillaB64: string | null;
+      packB64: string | null;
+    }>;
+  }): Promise<Uint8Array> {
+    await this.init();
+    const dataUrl = (await this.page!.evaluate(
+      (arg) => (globalThis as unknown as { __composePackCompare(a: unknown): Promise<string> }).__composePackCompare(arg),
+      opts,
+    )) as string;
+    return new Uint8Array(Buffer.from(dataUrl.replace(/^data:image\/png;base64,/, ""), "base64"));
   }
 
   async close(): Promise<void> {
