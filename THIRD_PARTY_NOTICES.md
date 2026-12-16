@@ -22,6 +22,7 @@ This document tracks third-party open-source dependencies, external tools, and r
 | `quickjs-emscripten-core` & `@jitl/quickjs-ng-wasmfile-release-sync` | MIT | Zero-native-compile Wasm JS sandbox for AI renovation scripts (v0.1) | https://github.com/justjake/quickjs-emscripten |
 | `@vscode/ripgrep` | MIT | Precompiled fast search binary for built-in agent tools (v0.1) | https://github.com/microsoft/vscode-ripgrep |
 | `PrismarineJS/minecraft-data` | MIT | Versioned block/item/collision reference metadata | https://github.com/PrismarineJS/minecraft-data |
+| `Minestom/MinestomDataGenerator` (`net.minestom:data`) | MIT | Offline versioned per-state block physics predicates (`redstoneConductor`/`lightEmission`/`occludes`/`flammable`/`collisionShape`) | https://github.com/Minestom/MinestomDataGenerator |
 | `rbush` | MIT | R*-Tree 2D spatial index for mega-city building lookup (v0.2) | https://github.com/mourner/rbush |
 | `BE-Community-Dev/bedrock-leveldb` & `bedrock-world` | MIT / Apache-2.0 | Optional standalone Rust helper for Bedrock `.mcworld`/`.mcstructure` (v0.2+) | https://github.com/BE-Community-Dev/bedrock-world |
 
