@@ -131,7 +131,7 @@ async function buildFixture1() {
   // Entities using 1.21.5+ block_pos (even-width 2x2 painting, item_frame, armor_stand)
   b.entities.push({
     meta: { id: "minecraft:painting", pos: { x: 8.0, y: 3.0, z: 3.03125 }, anchor: { kind: "block_pos", pos: { x: 7, y: 3, z: 3 } }, facing: "south" },
-    rawNbt: { id: "minecraft:painting", Pos: [8.0, 3.0, 3.03125], block_pos: new Int32Array([7, 3, 3]), facing: new NBT.Int8(3), variant: "minecraft:match" },
+    rawNbt: { id: "minecraft:painting", Pos: [8.0, 3.0, 3.03125], block_pos: new Int32Array([7, 3, 3]), facing: new NBT.Int8(0), variant: "minecraft:match" },
   });
   b.entities.push({
     meta: { id: "minecraft:item_frame", pos: { x: 3.03125, y: 2.5, z: 6.5 }, anchor: { kind: "block_pos", pos: { x: 3, y: 2, z: 6 } }, facing: "east" },

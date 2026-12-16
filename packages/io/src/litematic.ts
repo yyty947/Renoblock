@@ -196,7 +196,8 @@ function desensitizeBlockEntity(
   };
 }
 
-const BYTE_FACING_TO_DIR: readonly CardinalDir[] = ["down", "up", "north", "south", "west", "east"];
+const BYTE_FACING_3D: readonly CardinalDir[] = ["down", "up", "north", "south", "west", "east"];
+const BYTE_FACING_2D: readonly CardinalDir[] = ["south", "west", "north", "east"]; // Painting 2D horizontal data value
 
 function parseIntArrayPos(val: unknown): Vec3 | null {
   if (val instanceof Int32Array && val.length >= 3) {
@@ -208,42 +209,59 @@ function parseIntArrayPos(val: unknown): Vec3 | null {
   return null;
 }
 
-function desensitizeEntity(
-  rawEnt: Record<string, unknown>,
+function normalizeEntityFromFirstCorner(
+  clonedEnt: Record<string, unknown>,
   firstCornerOffset: Vec3,
-  absSize: Size3,
 ): DesensitizedEntityMeta {
-  const id = String(rawEnt.id ?? "minecraft:unknown");
-  const rawPosList = Array.isArray(rawEnt.Pos) ? rawEnt.Pos : [0, 0, 0];
-  let px = toNum(rawPosList[0]);
-  let py = toNum(rawPosList[1]);
-  let pz = toNum(rawPosList[2]);
+  const id = String(clonedEnt.id ?? "minecraft:unknown");
+  const dx = firstCornerOffset.x;
+  const dy = firstCornerOffset.y;
+  const dz = firstCornerOffset.z;
 
-  // Normalize negative-size first-corner-relative entity Pos into [0..absSize] min-corner space
-  if (firstCornerOffset.x > 0 && px < 0) px += firstCornerOffset.x;
-  if (firstCornerOffset.y > 0 && py < 0) py += firstCornerOffset.y;
-  if (firstCornerOffset.z > 0 && pz < 0) pz += firstCornerOffset.z;
-  const pos: Vec3 = { x: px, y: py, z: pz };
+  // In Litematica v7, ALL entity coords (Pos, 1.21.5+ block_pos/sleeping_pos/home_pos/bound_pos, TileX/Y/Z)
+  // are stored relative to Region.Position (first corner). Normalize unconditionally into min-corner space!
+  const rawPosList = Array.isArray(clonedEnt.Pos) ? clonedEnt.Pos : [0, 0, 0];
+  const pos: Vec3 = {
+    x: toNum(rawPosList[0]) + dx,
+    y: toNum(rawPosList[1]) + dy,
+    z: toNum(rawPosList[2]) + dz,
+  };
+  if (Array.isArray(clonedEnt.Pos)) {
+    clonedEnt.Pos = [pos.x, pos.y, pos.z];
+  }
 
-  // Dual-version anchor: 1.21.5+ `block_pos` / `sleeping_pos` / `home_pos` / `bound_pos` vs legacy `TileX/Y/Z`
   const extraBlockPositions: Record<string, Vec3> = {};
   for (const key of ["sleeping_pos", "home_pos", "bound_pos"] as const) {
-    const parsed = parseIntArrayPos(rawEnt[key]);
-    if (parsed) extraBlockPositions[key] = parsed;
+    const parsed = parseIntArrayPos(clonedEnt[key]);
+    if (parsed) {
+      const shifted = { x: parsed.x + dx, y: parsed.y + dy, z: parsed.z + dz };
+      extraBlockPositions[key] = shifted;
+      clonedEnt[key] = new Int32Array([shifted.x, shifted.y, shifted.z]);
+    }
   }
 
   let anchor: EntityPosAnchor;
-  const blockPos = parseIntArrayPos(rawEnt.block_pos);
-  if (blockPos) {
+  const rawBlockPos = parseIntArrayPos(clonedEnt.block_pos);
+  if (rawBlockPos) {
+    const shifted = { x: rawBlockPos.x + dx, y: rawBlockPos.y + dy, z: rawBlockPos.z + dz };
+    clonedEnt.block_pos = new Int32Array([shifted.x, shifted.y, shifted.z]);
     anchor = {
       kind: "block_pos",
-      pos: blockPos,
+      pos: shifted,
       ...(Object.keys(extraBlockPositions).length > 0 ? { extraBlockPositions } : {}),
     };
-  } else if (rawEnt.TileX !== undefined && rawEnt.TileY !== undefined && rawEnt.TileZ !== undefined) {
+  } else if (clonedEnt.TileX !== undefined && clonedEnt.TileY !== undefined && clonedEnt.TileZ !== undefined) {
+    const shifted = {
+      x: toNum(clonedEnt.TileX) + dx,
+      y: toNum(clonedEnt.TileY) + dy,
+      z: toNum(clonedEnt.TileZ) + dz,
+    };
+    clonedEnt.TileX = new NBT.Int32(shifted.x);
+    clonedEnt.TileY = new NBT.Int32(shifted.y);
+    clonedEnt.TileZ = new NBT.Int32(shifted.z);
     anchor = {
       kind: "legacy_tile",
-      pos: { x: toNum(rawEnt.TileX), y: toNum(rawEnt.TileY), z: toNum(rawEnt.TileZ) },
+      pos: shifted,
       ...(Object.keys(extraBlockPositions).length > 0 ? { extraBlockPositions } : {}),
     };
   } else {
@@ -255,14 +273,13 @@ function desensitizeEntity(
   }
 
   let facing: CardinalDir | undefined;
-  const rawFacing = rawEnt.facing ?? rawEnt.Facing;
+  const rawFacing = clonedEnt.facing ?? clonedEnt.Facing;
   if (rawFacing !== undefined) {
     const fNum = toNum(rawFacing, -1);
-    if (fNum >= 0 && fNum < BYTE_FACING_TO_DIR.length) facing = BYTE_FACING_TO_DIR[fNum];
+    const table = id === "minecraft:painting" ? BYTE_FACING_2D : BYTE_FACING_3D;
+    if (fNum >= 0 && fNum < table.length) facing = table[fNum];
   }
 
-  // Clamp check only keeps metadata clean; never mutates rawNbt here
-  void absSize;
   return { id, pos, anchor, ...(facing ? { facing } : {}) };
 }
 
@@ -396,11 +413,7 @@ export async function readLitematic(
   const rawEntities = Array.isArray(reg.Entities) ? (reg.Entities as Record<string, unknown>[]) : [];
   const entities = rawEntities.map((ent) => {
     const cloned = deepCloneNbt(ent);
-    const meta = desensitizeEntity(cloned, firstCornerOffset, size);
-    // Keep normalized min-corner entity Pos inside rawNbt when converting from negative-size regions
-    if (Array.isArray(cloned.Pos)) {
-      cloned.Pos = [meta.pos.x, meta.pos.y, meta.pos.z];
-    }
+    const meta = normalizeEntityFromFirstCorner(cloned, firstCornerOffset);
     return { meta, rawNbt: cloned };
   });
 
@@ -701,13 +714,7 @@ export async function writeLitematic(
     Entities: ir.sidecar.entities.map((e) => {
       const cloned = deepCloneNbt(e.rawNbt) as Record<string, unknown>;
       if (exportEntityShift.x !== 0 || exportEntityShift.y !== 0 || exportEntityShift.z !== 0) {
-        if (Array.isArray(cloned.Pos) && cloned.Pos.length >= 3) {
-          cloned.Pos = [
-            toNum(cloned.Pos[0]) + exportEntityShift.x,
-            toNum(cloned.Pos[1]) + exportEntityShift.y,
-            toNum(cloned.Pos[2]) + exportEntityShift.z,
-          ];
-        }
+        shiftEntityInNbt(cloned, exportEntityShift.x, exportEntityShift.y, exportEntityShift.z);
       }
       return cloned;
     }),

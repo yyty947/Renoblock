@@ -154,7 +154,7 @@ test("litematic round-trip preserves 1.21.5+ block_pos entities, desensitizes si
             id: "minecraft:painting",
             Pos: [2.5, 2.5, 1.97],
             block_pos: new Int32Array([2, 2, 1]),
-            facing: new NBT.Int8(2),
+            facing: new NBT.Int8(2), // 2D facing: 2 = north
             variant: "minecraft:kebab",
           },
         },
@@ -229,5 +229,28 @@ test("real local 1.21.11 builds round-trip with 0 voxel diff and exact negativeS
       if (aState !== bState) diffs++;
     }
     assert.equal(diffs, 0, `${file} exact round-trip had ${diffs} voxel diffs`);
+
+    // Verify ALL entity Pos & block_pos are strictly normalized inside [0..size] after import & round-trip!
+    for (const ent of reread.sidecar.entities) {
+      assert.ok(
+        ent.meta.pos.x >= -1 && ent.meta.pos.x <= reread.size.x + 1 &&
+        ent.meta.pos.y >= -1 && ent.meta.pos.y <= reread.size.y + 1 &&
+        ent.meta.pos.z >= -1 && ent.meta.pos.z <= reread.size.z + 1,
+        `${file} entity ${ent.meta.id} pos out of normalized bounds: ${JSON.stringify(ent.meta.pos)} vs size ${JSON.stringify(reread.size)}`,
+      );
+      if (ent.meta.anchor.kind === "block_pos") {
+        const bp = ent.meta.anchor.pos;
+        assert.ok(
+          bp.x >= 0 && bp.x < reread.size.x && bp.y >= 0 && bp.y < reread.size.y && bp.z >= 0 && bp.z < reread.size.z,
+          `${file} entity ${ent.meta.id} block_pos out of normalized bounds: ${JSON.stringify(bp)} vs size ${JSON.stringify(reread.size)}`,
+        );
+      }
+      if (ent.meta.id === "minecraft:painting") {
+        assert.ok(
+          ent.meta.facing === "north" || ent.meta.facing === "south" || ent.meta.facing === "east" || ent.meta.facing === "west",
+          `${file} painting must have horizontal 2D facing, got ${ent.meta.facing}`,
+        );
+      }
+    }
   }
 });
