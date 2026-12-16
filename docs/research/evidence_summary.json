@@ -1,0 +1,25 @@
+{
+  "run_id": "2026-12-13-candidate-f-build-modernizer-g2",
+  "records": 21,
+  "status_counts": {
+    "included": 21
+  },
+  "included_original_records": 21,
+  "included_historical_records": 0,
+  "original_user_records": 18,
+  "user_groups": 18,
+  "source_subject_ids": 14,
+  "unknown_subject_records": 4,
+  "payment_record_counts": {
+    "none": 18,
+    "intent": 1,
+    "listed_price": 2
+  },
+  "original_payment_record_counts": {
+    "none": 18,
+    "intent": 1,
+    "listed_price": 2
+  },
+  "verified_own_product_purchases": 0,
+  "note": "Record counts are not market size, conversion, unique people or profit. Human source verification is still required."
+}

@@ -1,0 +1,20 @@
+# Local scratch, external references & demo videos
+temp/
+runs/
+
+# Secrets & local configs (never commit)
+.env
+.env.*
+*.key
+*.local.txt
+
+# Node / Build / Cache
+node_modules/
+dist/
+.cache/
+.turbo/
+*.log
+
+# OS / Editor noise
+.DS_Store
+Thumbs.db

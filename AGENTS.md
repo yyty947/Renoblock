@@ -1,0 +1,73 @@
+# Renoblock Agent Operating Guide
+
+Renoblock (`renovate + block`, formerly codenamed Renovox; **GPL-3.0**) is a solo-developed, open-source Minecraft workbench for renovating existing modern Java builds (1.14–26.x `.litematic` / `.schem` / `.nbt`) while preserving original silhouette, soul, redstone, entities, and containers.
+
+## 0. Product North Star & Dual-Pillar Differentiation
+
+Every architectural choice, feature, and periodic blind review must strengthen one of two defensible moats (do NOT compete with general builders like Archivox on from-scratch single monuments):
+- **Pillar A (M0 + v0.1 Core Moat — Long-Running Survival Playability)**: Make old survival saves genuinely playable long-term after renovation — red/yellow/green topological physics locks, 100% lossless entities (`1.21.5+` `block_pos` aware) & containers with post-edit survival safety checks, user-toggled survival block obtainability/cost filters, true custom resource-pack rendering (OKLab), per-building/per-group independent revert, and zero-waste survival BOMs.
+- **Pillar B (v0.2 Scale Moat — `2000×2000+` Mega Cities & Multi-Agent Collaboration)**: Multi-core streaming `.mca` → 2D semantic & underground redstone X-Ray tile overview → on-demand `<=192³` 3D renovation, `RBush` irregular building matching, and artery-first freeze + exclusive 3D spatial leases + sparse `.vpatch` + shared blackboard MCP primitives.
+- **Anti-Bloat Discipline**: Keep M0 razor-thin (single-version `.litematic` proof of value), **never** drag v0.1/v0.2 infrastructure into M0 prematurely, and **never** introduce M0 shortcuts that break sparse `IntentPatch` or hierarchical `groupId` needed by Pillar B.
+
+## 1. Context Pointers (Read On Demand)
+
+Read only the file whose trigger matches the current task:
+- **Every session start / before editing**: read `docs/STATUS.md` to check the active phase, next focus, and parallel directory locks.
+- **Step-by-step build order, frozen contracts (`packages/contracts`), and anti-rework milestones**: read `docs/IMPLEMENTATION_PLAN.md`.
+- **Architecture, I/O, rendering, redstone locks, daemon, security**: read `docs/ARCHITECTURE.md`.
+- **Build comprehension, 2×2 diagnostic views, 9 delta primitives, L1/L2/L3 prompt tiers, anti-patterns**: read `docs/RENOVATION_METHODOLOGY.md`.
+- **Evaluation, cost caps, blind selection, Milestone 0 gates**: read `docs/GATE3_COST_AND_EVAL_PLAN.md`.
+- **Questioning a settled choice or avoiding ruled-out dead ends**: read `docs/DECISIONS.md` (`D-01`–`D-14`).
+- **Wiring `@earendil-works/pi-ai` / local model endpoints**: read `docs/research/PI_RUNTIME_SHARING_GUIDE.md`.
+- **Third-party licenses & attribution**: read/update `THIRD_PARTY_NOTICES.md` whenever dependencies or ported references change.
+- **Historical evidence or prior reviews** (read-only archive): `docs/research/` and `docs/ARCHITECTURE_REVIEW_20261213.md`.
+
+## 2. Two-Layer Communication & Solo-Dev Pace
+
+- **To the user**: explain in plain, intuitive Chinese without unexplained 3D/graphics/MC-internals jargon. For any 3D rendering, segmentation, or renovation change, deliver visual proof the user can judge at a glance (e.g., `2×2` diagnostic cards, red/yellow/green lock overlays, before/after or real-MC comparison shots) rather than relying on "tests passed".
+- **Between internal agents** (subagents / swarm workers → coordinator): report full technical precision (exact file paths, symbols, algorithms, timestamps, repros); the coordinator translates for the user.
+- **Keep scope tight**: land small, revertible commits. Record "nice-to-have" refactors in `docs/STATUS.md` parking lot instead of expanding scope mid-task.
+
+## 3. Parallel & Swarm Coordination
+
+- **Claim before writing**: before editing code or docs in parallel sessions/workers, register exclusive directory ownership in `docs/STATUS.md`. Never let two sessions or workers edit the same file concurrently.
+- **Freeze interfaces first**: parallelize only after `packages/contracts` and synthetic fixtures are frozen; parallel workers never edit root `package.json`, `tsconfig.json`, `THIRD_PARTY_NOTICES.md`, or `docs/STATUS.md` (coordinator owns them).
+- **Research & delegation defaults**: prefer `/swarm` for parallel exploration; pin web-research workers to `gemini-4-hydrogen-xhigh` unless the user asks for another model.
+
+## 4. Black-Box Run Bundle & 6-Gate Root-Cause Diagnosis
+
+Every AI renovation test run must write a self-contained bundle under `runs/<timestamp>_<build>/`:
+1. `01_input_truth.json` (source version, locks, owner keep/improve points)
+2. `02_agent_views/` (exact image bytes & auto-derived facts/skeleton JSON sent to the model)
+3. `03_comprehension.json` (pre-edit read-comprehension receipt + auto-grade)
+4. `04_plan_and_script/` (stated intent + renovation script)
+5. `05_verify_report.json` (whitelist, redstone/NBT/entity lock, BFS/physics gates)
+6. `06_after_views/` (post-edit renders, exported blueprint, and real-MC check when applicable)
+
+When a run fails or looks worse, diagnose top-down across the **6 gates** before changing any prompt or code:
+1. **Views vs Truth** (`02` vs `01`/real MC) → renderer, label-layout, or image-delivery bug
+2. **Comprehension** (`03`) → structural representation gap (or model spatial limit)
+3. **Intent** (`04` plan) → style guardrail / prompt gap
+4. **Execution** (`04` script vs `05`/`06`) → delta primitive or API cheatsheet bug
+5. **Preview vs Real MC** (`06` render vs real paste) → exporter / `updateShape` / physics gate bug
+6. **Clean Tech, Weak Aesthetics** (`06` vs original & rule-based retexture) → compare flagship vs fast model on the identical `02` bundle to separate model ceiling from renovation strategy
+
+## 5. Periodic Blind Review
+
+After every small milestone (every 3–5 merged tasks), dispatch a fresh read-only reviewer subagent to audit:
+1. Drift between recent git diffs and `docs/STATUS.md` / `docs/ARCHITECTURE.md` / Dual-Pillar North Star (prune stale lines).
+2. Unnecessary complexity, reinvented wheels, or hidden MC/Windows edge cases.
+3. High-leverage improvements (log non-blocking ideas in `docs/STATUS.md`; refactor immediately only for real bottlenecks or architectural dead ends).
+
+## 6. Hard Guardrails
+
+- **Same-version only**: renovate 1.14–26.x blueprints in their source `DataVersion` locked to `misode/mcmeta` block whitelists; never build an in-house cross-version world/schematic upgrader (guide users to external converters or in-game upgrade).
+- **Zero asset redistribution & clean-room ethics**: never commit Mojang vanilla `.png` textures, `client.jar`, or copyrighted resource packs; fetch official Mojang/BMCLAPI assets on-demand after explicit EULA opt-in (extracting `assets/minecraft/` only and deleting `.jar`) or load user packs at runtime. Never copy code/prompts/assets from `Archivox`, `pixelbuilder-building-design`, or paid/ARR tools (`Amulet` 2026, `Axiom`, `Voxy`).
+- **Non-destructive & secure by default**: copy user blueprints into an isolated workspace and treat originals and `.minecraft/saves` as read-only; never add CLI flags that bypass locks or gates; expose only desensitized metadata (`isNonEmpty`, `hasSignText`) and strip untrusted blueprint text (signs, books, item `CustomName`, pack prose) before sending to models; keep API keys and approval tokens in main-process memory only; never couple to or modify `AIMCTextureGen`.
+
+## 7. Definition of Done (Every Task)
+
+A task is complete only when all apply:
+1. Relevant checks pass and visual/run-bundle proof is attached when behavior is visual or spatial.
+2. `docs/STATUS.md` is updated in place (directory lock released, milestone & next focus refreshed); `docs/ARCHITECTURE.md`, `docs/RENOVATION_METHODOLOGY.md`, `docs/DECISIONS.md`, or `THIRD_PARTY_NOTICES.md` is updated in the same commit if contracts, decisions, or dependencies changed.
+3. Final handoff to the user ends with 3 concise lines: **改了什么 / 怎么验的 / 下一步建议**.
