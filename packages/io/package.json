@@ -1,0 +1,20 @@
+{
+  "name": "@renoblock/io",
+  "version": "0.0.1",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@renoblock/contracts": "0.0.1",
+    "fflate": "^0.8.4",
+    "nbtify": "^2.2.0"
+  }
+}

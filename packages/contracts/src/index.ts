@@ -1,0 +1,250 @@
+// Renoblock Frozen Core Contracts (packages/contracts) — Pure TS, Zero Runtime Deps, <= 250 LOC
+
+export type Edition = "java" | "bedrock";
+export type BuildProfile = "survival_base" | "creative_landmark";
+export type HorizontalDir = "north" | "south" | "east" | "west";
+export type CardinalDir = HorizontalDir | "up" | "down";
+export type WritePolicy = "air_only" | "green_replace" | "replace_matching";
+export type FacadeProminence = "primary" | "secondary" | "back";
+export type SurvivalTier = "early_stone" | "iron_pre_nether" | "post_nether" | "endgame";
+export type PermissionLevel = "RED" | "YELLOW" | "CUSTOM_STATE" | "READONLY" | "GREEN";
+export type SurvivalBlockClass = "A_NORMAL" | "B_EXPENSIVE" | "C_CREATIVE_ONLY" | "D_CONTEXTUAL";
+export type CheckSeverity = "ERROR" | "WARNING" | "INFO";
+export type StageId = "S1_COMPREHENSION" | "S2_BAY_PREVIEW" | "S3_FULL_BUILD" | "S4_VERIFY_DELIVER";
+export type DefectFingerprint = string; // `${ruleId}|${posKey}|${causeSignature}`
+export type ItemCategoryBucket =
+  | "mining_bulk" | "building_mats" | "wood_organic" | "farming_food"
+  | "redstone_tech" | "gear_combat" | "valuables" | "misc";
+
+export interface Vec3 { readonly x: number; readonly y: number; readonly z: number; }
+export type Size3 = Vec3;
+export interface Bounds3 { readonly min: Vec3; readonly max: Vec3; } // inclusive
+export interface TransformD4 { readonly rotY: 0 | 90 | 180 | 270; readonly mirrorX: boolean; }
+
+export const VoxelPresence = { UNSET: 0, AIR: 1, BLOCK: 2, SKIP: 3 } as const;
+export type VoxelPresenceValue = (typeof VoxelPresence)[keyof typeof VoxelPresence];
+export const PermissionCode = { GREEN: 0, READONLY: 1, CUSTOM_STATE: 2, YELLOW: 3, RED: 4 } as const;
+export type PermissionCodeValue = (typeof PermissionCode)[keyof typeof PermissionCode];
+
+/** Canonical YZX voxel index matching Litematica layout: (y * size.z + z) * size.x + x */
+export function voxelIndex(x: number, y: number, z: number, size: Size3): number {
+  if (x < 0 || y < 0 || z < 0 || x >= size.x || y >= size.y || z >= size.z) {
+    throw new RangeError(`Voxel (${x},${y},${z}) out of bounds (${size.x}x${size.y}x${size.z})`);
+  }
+  return (y * size.z + z) * size.x + x;
+}
+
+export function coordsFromIndex(index: number, size: Size3): Vec3 {
+  const layer = size.x * size.z;
+  const y = Math.floor(index / layer);
+  const rem = index - y * layer;
+  const z = Math.floor(rem / size.x);
+  return { x: rem - z * size.x, y, z };
+}
+
+export function posKey(x: number, y: number, z: number): string { return `${x},${y},${z}`; }
+
+/** Iron rule: block-state property keys and values are strictly strings (never boolean/number). */
+export type BlockProperties = Readonly<Record<string, string>>;
+export interface BlockStateSpec {
+  readonly blockId: string;
+  readonly properties: BlockProperties;
+  readonly stateStr: string;
+}
+
+export function formatStateStr(blockId: string, properties: BlockProperties = {}): string {
+  const keys = Object.keys(properties).sort();
+  return keys.length === 0 ? blockId : `${blockId}[${keys.map((k) => `${k}=${String(properties[k])}`).join(",")}]`;
+}
+
+export function makeBlockState(blockId: string, properties: BlockProperties = {}): BlockStateSpec {
+  const clean: Record<string, string> = {};
+  for (const k of Object.keys(properties).sort()) clean[k] = String(properties[k]);
+  return { blockId, properties: clean, stateStr: formatStateStr(blockId, clean) };
+}
+
+export function parseStateStr(stateStr: string): BlockStateSpec {
+  const idx = stateStr.indexOf("[");
+  if (idx === -1) return makeBlockState(stateStr.trim(), {});
+  const blockId = stateStr.slice(0, idx).trim();
+  const body = stateStr.slice(idx + 1, stateStr.endsWith("]") ? -1 : stateStr.length).trim();
+  const props: Record<string, string> = {};
+  if (body.length > 0) {
+    for (const pair of body.split(",")) {
+      const eq = pair.indexOf("=");
+      if (eq !== -1) props[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+    }
+  }
+  return makeBlockState(blockId, props);
+}
+
+// 1. CanonicalVoxelIR & OriginalSchematicFrame
+export interface DesensitizedBlockEntityMeta {
+  readonly id: string; readonly pos: Vec3;
+  readonly isNonEmpty: boolean; readonly filledSlots?: number; readonly hasSignText: boolean;
+  readonly itemCategoryBuckets?: Readonly<Partial<Record<ItemCategoryBucket, number>>>;
+}
+
+export interface EntityPosAnchor {
+  readonly kind: "block_pos" | "legacy_tile" | "double_pos";
+  readonly pos: Vec3;
+  readonly extraBlockPositions?: Readonly<Record<string, Vec3>>; // 1.21.5+ sleeping_pos / home_pos / bound_pos
+}
+
+export interface DesensitizedEntityMeta {
+  readonly id: string; readonly pos: Vec3; readonly anchor: EntityPosAnchor;
+  readonly facing?: CardinalDir; readonly boundingSize?: Vec3;
+}
+
+export interface RawNbtSidecar {
+  readonly blockEntities: ReadonlyArray<{ readonly pos: Vec3; readonly meta: DesensitizedBlockEntityMeta; readonly rawNbt: unknown }>;
+  readonly entities: ReadonlyArray<{ readonly meta: DesensitizedEntityMeta; readonly rawNbt: unknown }>;
+  readonly pendingBlockTicks: ReadonlyArray<unknown>;
+  readonly pendingFluidTicks: ReadonlyArray<unknown>;
+}
+
+export interface OriginalSchematicFrame {
+  readonly format: "litematic" | "schem" | "nbt";
+  readonly sourceDataVersion: number;
+  readonly litematicVersion?: number; readonly litematicSubVersion?: number;
+  readonly regionName: string;
+  readonly originalPosition: Vec3; readonly originalSignedSize: Vec3;
+  readonly negativeShift: Vec3; // Added to Region.Position on outward -X/-Y/-Z expansion for 1:1 alignment
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+export interface CanonicalVoxelIR {
+  readonly edition: Edition; readonly versionId: string; readonly dataVersion: number;
+  readonly size: Size3; readonly palette: readonly BlockStateSpec[];
+  readonly presence: Uint8Array; readonly paletteIndices: Uint16Array;
+  readonly originalFrame: OriginalSchematicFrame; readonly sidecar: RawNbtSidecar;
+}
+
+// 2. BaseAnalysisSnapshot, Physics Predicates & ProjectVersionPair
+export interface PalettePolicy {
+  readonly excludeSurvivalUnobtainable: boolean; readonly softPenalizeExpensive: boolean;
+  readonly survivalTier?: SurvivalTier; readonly recycleFirst: boolean;
+  readonly excludedBlockIds: readonly string[]; readonly preferredBlockIds: readonly string[];
+}
+
+export interface ProjectVersionPair {
+  readonly edition: Edition; readonly versionId: string; readonly targetDataVersion: number;
+  readonly renderAssetSource: {
+    readonly vanillaCacheKey?: string; readonly customPackPaths: readonly string[]; readonly isProceduralFallback: boolean;
+  };
+}
+
+export interface BlockPhysicsPredicate {
+  readonly isAir: boolean; readonly isFluid: boolean; readonly isRedstoneConductor: boolean;
+  readonly isValidSpawn: boolean; readonly isFaceSturdyUp: boolean; readonly isFaceSturdyDown: boolean;
+  readonly isFaceSturdySide: boolean; readonly lightEmission: number; readonly lightBlock: number;
+  readonly occludes: boolean; readonly flammable: boolean; readonly survivalClass: SurvivalBlockClass;
+}
+
+export interface SpatialIntentPin { readonly id: string; readonly pos: Vec3; readonly kind: "keep" | "improve" | "lock"; readonly note: string; }
+
+export interface BaseAnalysisSnapshot {
+  readonly baseVolumeHash: string; readonly versionPair: ProjectVersionPair;
+  readonly buildProfile: BuildProfile; readonly palettePolicy: PalettePolicy;
+  readonly permissionMask: Uint8Array; readonly baseDefectFingerprints: ReadonlySet<DefectFingerprint>;
+  readonly availablePaletteByRole: Readonly<Record<string, readonly string[]>>;
+  readonly pins: readonly SpatialIntentPin[]; readonly skeleton: TopologySkeletonJSON;
+}
+
+// 3. TopologySkeletonJSON (02), Bounded Probes & ComprehensionReceiptJSON (03)
+export interface NeutralCluster {
+  readonly clusterId: string; readonly bounds: Bounds3; readonly voxelCount: number;
+  readonly topBlocks: readonly { readonly blockId: string; readonly count: number }[];
+  readonly doorCount: number; readonly containerCount: number; readonly entityCount: number;
+  readonly isSmallAmbiguous: boolean; // Unfrozen when green; edits isolate to misc/cleanup
+}
+
+export interface UndergroundVoid {
+  readonly voidId: string; readonly bounds: Bounds3; readonly entryAnchors: readonly Vec3[];
+  readonly volumeAir: number; readonly cappedAtNaturalCave: boolean; readonly linkedClusterIds: readonly string[];
+}
+
+export interface FacadePatch {
+  readonly id: string; readonly clusterId: string; readonly facing: HorizontalDir; readonly bounds: Bounds3;
+  readonly innerClearanceMin: number; readonly prominence?: FacadeProminence;
+  readonly blockedOutwardFaces: Readonly<Partial<Record<CardinalDir, boolean>>>;
+  readonly attachedFunctionalCount: number; readonly doorCoords: readonly Vec3[];
+}
+
+export interface TopologyEdge {
+  readonly kind: "BOUNDS" | "HOSTED_ON" | "VERTICAL_LINK" | "ROOF_ENVELOPE" | "GROUND_STEP";
+  readonly fromId: string; readonly toId: string; readonly detail: string;
+}
+
+export interface PackBlockVisualDrift {
+  readonly blockId: string; readonly packOverridden: boolean; readonly deltaE: number;
+  readonly visualDrift: "NONE" | "LOW" | "HIGH";
+  readonly packOklab?: readonly [number, number, number]; readonly roughness?: number;
+}
+
+export interface TopologySkeletonJSON {
+  readonly schemaVer: 1; readonly dataVersion: number;
+  readonly schematicBounds: Bounds3; readonly activeBuiltBounds: Bounds3; readonly size: Size3;
+  readonly verticalTiers: readonly { readonly yMin: number; readonly yMax: number; readonly footprintArea: number }[];
+  readonly clusters: readonly NeutralCluster[]; readonly smallClusters: readonly NeutralCluster[];
+  readonly undergroundVoids: readonly UndergroundVoid[]; readonly facades: readonly FacadePatch[];
+  readonly containerSummaries: readonly DesensitizedBlockEntityMeta[];
+  readonly entitySummaries: readonly DesensitizedEntityMeta[];
+  readonly topologyEdges: readonly TopologyEdge[];
+  readonly packVisualDrifts?: readonly PackBlockVisualDrift[];
+}
+
+export interface ComprehensionReceiptJSON {
+  readonly baseVolumeHash: string; readonly floorsEstimate: number;
+  readonly mainEntranceFacing: HorizontalDir | "unknown";
+  readonly protectedWallAnchors: readonly Vec3[];
+  readonly packVisualSummary?: string; // 1-sentence check when packVisualDrifts has HIGH items
+}
+
+// 4. IntentPatch, Script Context & materialize()
+export interface VoxelEditOp {
+  readonly pos: Vec3; readonly presence: VoxelPresenceValue;
+  readonly state?: BlockStateSpec; readonly writePolicy?: WritePolicy;
+}
+
+export interface IntentPatchGroup {
+  readonly groupId: string; readonly order: number; readonly draftRef?: string; readonly ops: readonly VoxelEditOp[];
+}
+
+export interface TrialRevertResult {
+  readonly removedGroupId: string; readonly impactedRemainingVoxels: number; readonly newRegressions: readonly CheckFinding[];
+}
+
+// 5. RunBundleManifest (00) & VerifyAndDeliveryReport (05)
+export interface StageReceipt {
+  readonly stage: StageId; readonly baseVolumeHash: string; readonly status: "pass" | "fail" | "paused";
+  readonly timestampIso: string; readonly artifactPaths: readonly string[];
+}
+
+export interface RunBundleManifest {
+  readonly schema_ver: string; readonly renderer_hash: string; readonly primitives_ver: string;
+  readonly prompt_hash: string; readonly seed: number; readonly stages: readonly StageReceipt[];
+}
+
+export interface CheckFinding {
+  readonly ruleId: string; readonly severity: CheckSeverity; readonly pos: Vec3;
+  readonly causeSignature: string; readonly fingerprint: DefectFingerprint;
+  readonly message: string; readonly advisoryOnly?: boolean;
+}
+
+export interface DeliveryBom {
+  readonly demolish: readonly { readonly blockId: string; readonly count: number; readonly hazard?: "waterlogged" | "gravity" }[];
+  readonly inPlaceToolConvert: readonly { readonly fromBlockId: string; readonly toBlockId: string; readonly tool: "axe_strip" | "honeycomb_wax" | "shovel_path"; readonly count: number }[];
+  readonly netPlace: readonly { readonly blockId: string; readonly count: number; readonly shulkerBoxes: number }[];
+  readonly recycleSavingsCount: number;
+}
+
+export interface VerifyAndDeliveryReport {
+  readonly buildProfile: BuildProfile;
+  readonly offline_checks: {
+    readonly passed: boolean; readonly new_regressions: readonly CheckFinding[];
+    readonly inherited_warnings: readonly CheckFinding[]; readonly advisories: readonly CheckFinding[];
+  };
+  readonly live_mc_verified?: { readonly passed: boolean; readonly engine: "gametest" | "manual_litematica"; readonly ticksRun: number; readonly notes?: string };
+  readonly bomByGroup: Readonly<Record<string, DeliveryBom>>;
+}

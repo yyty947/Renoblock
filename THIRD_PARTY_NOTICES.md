@@ -25,6 +25,7 @@ This document tracks third-party open-source dependencies, external tools, and r
 | `Minestom/MinestomDataGenerator` (`net.minestom:data`) | MIT | Offline versioned per-state block physics predicates (`redstoneConductor`/`lightEmission`/`occludes`/`flammable`/`collisionShape`) | https://github.com/Minestom/MinestomDataGenerator |
 | `rbush` | MIT | R*-Tree 2D spatial index for mega-city building lookup (v0.2) | https://github.com/mourner/rbush |
 | `BE-Community-Dev/bedrock-leveldb` & `bedrock-world` | MIT / Apache-2.0 | Optional standalone Rust helper for Bedrock `.mcworld`/`.mcstructure` (v0.2+) | https://github.com/BE-Community-Dev/bedrock-world |
+| `TypeScript` (`typescript`) & `@types/node` | Apache-2.0 / MIT | Workspace build-time typechecking & Node.js type definitions (devDependencies) | https://github.com/microsoft/TypeScript |
 
 ---
 

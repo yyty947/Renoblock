@@ -1,0 +1,24 @@
+{
+  "name": "renoblock",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Renoblock (GPL-3.0) — Minecraft modern Java build renovation workbench",
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b --noEmit",
+    "test": "npm run build && node --test packages/contracts/dist/tests/*.test.js packages/io/dist/tests/*.test.js packages/core/dist/tests/*.test.js",
+    "clean": "node -e \"const fs=require('fs'); for (const p of ['packages/contracts/dist','packages/io/dist','packages/core/dist','packages/contracts/tsconfig.tsbuildinfo','packages/io/tsconfig.tsbuildinfo','packages/core/tsconfig.tsbuildinfo']) fs.rmSync(p,{recursive:true,force:true});\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}
