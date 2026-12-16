@@ -162,7 +162,7 @@ function unpackSubByteSamples(data: ArrayLike<number>, width: number, height: nu
  */
 export function decodeTextureRgbaFrame0(pngBytes: Uint8Array, hasMcmeta = false): RgbaImage {
   const decoded = decodePng(pngBytes);
-  const { width, height, channels, depth, data, palette } = decoded;
+  const { width, height, channels, depth, data, palette, transparency } = decoded;
   const rgba = new Uint8Array(width * height * 4);
   const scale = depth === 16 ? 1 / 257 : 1;
 
@@ -184,13 +184,16 @@ export function decodeTextureRgbaFrame0(pngBytes: Uint8Array, hasMcmeta = false)
       for (let i = 0; i < width * height * 4; i++) rgba[i] = Math.round((data[i] ?? 0) * scale);
     }
   } else if (channels === 3) {
+    const hasTrns = transparency && transparency.length >= 3;
     for (let i = 0; i < width * height; i++) {
       const s = i * 3;
       const d = i * 4;
-      rgba[d] = Math.round((data[s] ?? 0) * scale);
-      rgba[d + 1] = Math.round((data[s + 1] ?? 0) * scale);
-      rgba[d + 2] = Math.round((data[s + 2] ?? 0) * scale);
-      rgba[d + 3] = 255;
+      const rv = data[s] ?? 0, gv = data[s + 1] ?? 0, bv = data[s + 2] ?? 0;
+      const isTrans = hasTrns && rv === transparency[0] && gv === transparency[1] && bv === transparency[2];
+      rgba[d] = Math.round(rv * scale);
+      rgba[d + 1] = Math.round(gv * scale);
+      rgba[d + 2] = Math.round(bv * scale);
+      rgba[d + 3] = isTrans ? 0 : 255;
     }
   } else if (channels === 2) {
     for (let i = 0; i < width * height; i++) {
@@ -202,10 +205,13 @@ export function decodeTextureRgbaFrame0(pngBytes: Uint8Array, hasMcmeta = false)
   } else {
     const samples = depth < 8 ? unpackSubByteSamples(data, width, height, depth) : data;
     const maxVal = (1 << depth) - 1;
+    const hasTrns = transparency && transparency.length >= 1;
     for (let i = 0; i < width * height; i++) {
-      const g = depth < 8 ? Math.round(((samples[i] ?? 0) * 255) / maxVal) : Math.round((samples[i] ?? 0) * scale);
+      const raw = samples[i] ?? 0;
+      const isTrans = hasTrns && raw === transparency[0];
+      const g = depth < 8 ? Math.round((raw * 255) / maxVal) : Math.round(raw * scale);
       const d = i * 4;
-      rgba[d] = g; rgba[d + 1] = g; rgba[d + 2] = g; rgba[d + 3] = 255;
+      rgba[d] = g; rgba[d + 1] = g; rgba[d + 2] = g; rgba[d + 3] = isTrans ? 0 : 255;
     }
   }
 

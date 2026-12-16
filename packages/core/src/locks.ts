@@ -1,0 +1,533 @@
+import crypto from "node:crypto";
+import {
+  coordsFromIndex,
+  PermissionCode,
+  posKey,
+  voxelIndex,
+  VoxelPresence,
+  type BaseAnalysisSnapshot,
+  type BuildProfile,
+  type CanonicalVoxelIR,
+  type CardinalDir,
+  type DefectFingerprint,
+  type PalettePolicy,
+  type PermissionCodeValue,
+  type ProjectVersionPair,
+  type SpatialIntentPin,
+  type Vec3,
+} from "@renoblock/contracts";
+import { getBlockPhysics, loadMc12111Snapshot, type McVersionSnapshot } from "@renoblock/io";
+import { extractHardFactSkeleton } from "./skeleton.js";
+
+const DIRS6: readonly [number, number, number][] = [
+  [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
+];
+
+const HORIZ4: readonly [number, number][] = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+
+const DIR_VEC: Readonly<Record<CardinalDir, readonly [number, number, number]>> = {
+  north: [0, 0, -1],
+  south: [0, 0, 1],
+  east: [1, 0, 0],
+  west: [-1, 0, 0],
+  up: [0, 1, 0],
+  down: [0, -1, 0],
+};
+
+export function isRedstoneComponent(blockId: string): boolean {
+  if (!blockId.startsWith("minecraft:")) return false;
+  return (
+    blockId === "minecraft:redstone_wire" ||
+    blockId === "minecraft:repeater" ||
+    blockId === "minecraft:comparator" ||
+    blockId === "minecraft:redstone_torch" ||
+    blockId === "minecraft:redstone_wall_torch" ||
+    blockId === "minecraft:observer" ||
+    blockId === "minecraft:piston" ||
+    blockId === "minecraft:sticky_piston" ||
+    blockId === "minecraft:piston_head" ||
+    blockId === "minecraft:moving_piston" ||
+    blockId === "minecraft:hopper" ||
+    blockId === "minecraft:dispenser" ||
+    blockId === "minecraft:dropper" ||
+    blockId === "minecraft:crafter" ||
+    blockId === "minecraft:redstone_lamp" ||
+    blockId === "minecraft:redstone_block" ||
+    blockId === "minecraft:target" ||
+    blockId === "minecraft:note_block" ||
+    blockId === "minecraft:tnt" ||
+    blockId === "minecraft:daylight_detector" ||
+    blockId === "minecraft:tripwire_hook" ||
+    blockId === "minecraft:tripwire" ||
+    blockId === "minecraft:lever" ||
+    blockId === "minecraft:jukebox" ||
+    blockId === "minecraft:lectern" ||
+    blockId.includes("copper_bulb") ||
+    blockId.includes("sculk_sensor") ||
+    blockId.endsWith("rail") ||
+    blockId.endsWith("_button") ||
+    blockId.endsWith("_pressure_plate")
+  );
+}
+
+export function isProtectedFunctionalBlock(blockId: string): boolean {
+  return (
+    blockId === "minecraft:chest" ||
+    blockId === "minecraft:trapped_chest" ||
+    blockId === "minecraft:ender_chest" ||
+    blockId === "minecraft:barrel" ||
+    blockId === "minecraft:furnace" ||
+    blockId === "minecraft:blast_furnace" ||
+    blockId === "minecraft:smoker" ||
+    blockId === "minecraft:enchanting_table" ||
+    blockId === "minecraft:brewing_stand" ||
+    blockId === "minecraft:anvil" ||
+    blockId === "minecraft:chipped_anvil" ||
+    blockId === "minecraft:damaged_anvil" ||
+    blockId === "minecraft:beacon" ||
+    blockId === "minecraft:respawn_anchor" ||
+    blockId === "minecraft:lodestone" ||
+    blockId === "minecraft:nether_portal" ||
+    blockId === "minecraft:end_portal" ||
+    blockId === "minecraft:end_portal_frame" ||
+    blockId.endsWith("_bed") ||
+    blockId.endsWith("shulker_box") ||
+    blockId.endsWith("_sign")
+  );
+}
+
+function isCropBlock(blockId: string): boolean {
+  return (
+    blockId === "minecraft:wheat" ||
+    blockId === "minecraft:carrots" ||
+    blockId === "minecraft:potatoes" ||
+    blockId === "minecraft:beetroots" ||
+    blockId === "minecraft:nether_wart" ||
+    blockId === "minecraft:melon_stem" ||
+    blockId === "minecraft:pumpkin_stem" ||
+    blockId === "minecraft:attached_melon_stem" ||
+    blockId === "minecraft:attached_pumpkin_stem" ||
+    blockId === "minecraft:torchflower_crop" ||
+    blockId === "minecraft:pitcher_crop" ||
+    blockId === "minecraft:sweet_berry_bush"
+  );
+}
+
+function isAntiStickBlock(blockId: string): boolean {
+  return (
+    blockId === "minecraft:obsidian" ||
+    blockId === "minecraft:crying_obsidian" ||
+    blockId === "minecraft:bedrock" ||
+    blockId.endsWith("_glazed_terracotta") ||
+    isProtectedFunctionalBlock(blockId)
+  );
+}
+
+export interface LockComputationResult {
+  readonly permissionMask: Uint8Array;
+  readonly lockReasons: ReadonlyMap<number, string>;
+  readonly observerWatchedIndices: ReadonlySet<number>;
+  readonly stats: { readonly red: number; readonly yellow: number; readonly customState: number; readonly green: number };
+}
+
+/**
+ * Computes deterministic Red / Yellow / CustomState / Green topological protection mask (D-05, D-13, D-15):
+ * - RED: Redstone/mechanical core + support/attachment + conductive neighbors + QC zones + piston 12-block chains
+ *   + slime/honey domains + observer watch/output + note_block base/air + containers/BEs/enchanting/farmland+crops
+ *   + entity attachment walls & occupied spaces + non-minecraft:* mod blocks + ice/water-elevator stop signs.
+ * - YELLOW: Anti-stick slime buffers + diagonal climbing-wire cutoff air + fluid-retaining walls + chest/shulker lid
+ *   clearance + sculk wool buffers + 1-block mod/entity buffer.
+ * - CUSTOM_STATE: Preserves intentional special states (waterlogged, persistent leaves) against updateShape clobbering.
+ */
+export function computeTopologicalPermissionMask(
+  ir: CanonicalVoxelIR,
+  snapshot: McVersionSnapshot = loadMc12111Snapshot(),
+): LockComputationResult {
+  const { size, presence, palette, paletteIndices } = ir;
+  const vol = size.x * size.y * size.z;
+  const mask = new Uint8Array(vol); // defaults to PermissionCode.GREEN (0)
+  const reasons = new Map<number, string>();
+  const observerWatchedIndices = new Set<number>();
+
+  const inBounds = (x: number, y: number, z: number) =>
+    x >= 0 && y >= 0 && z >= 0 && x < size.x && y < size.y && z < size.z;
+
+  const setPerm = (x: number, y: number, z: number, level: PermissionCodeValue, reason: string) => {
+    if (!inBounds(x, y, z)) return;
+    const idx = voxelIndex(x, y, z, size);
+    if (level > mask[idx]!) {
+      mask[idx] = level;
+      reasons.set(idx, reason);
+    }
+  };
+
+  const blockAt = (x: number, y: number, z: number) => {
+    if (!inBounds(x, y, z)) return null;
+    const idx = voxelIndex(x, y, z, size);
+    if (presence[idx] !== VoxelPresence.BLOCK) return null;
+    return palette[paletteIndices[idx]!]!;
+  };
+
+  // Mark BlockEntity positions RED unconditionally
+  for (const be of ir.sidecar.blockEntities) {
+    setPerm(be.pos.x, be.pos.y, be.pos.z, PermissionCode.RED, `block_entity:${be.meta.id}`);
+  }
+
+  // Complete 1.21.11 vanilla painting variant dimensions [width, height] (all 48 variants)
+  const paintingDims: Readonly<Record<string, readonly [number, number]>> = {
+    kebab: [1, 1], aztec: [1, 1], alban: [1, 1], aztec2: [1, 1], bomb: [1, 1], plant: [1, 1], wasteland: [1, 1], meditative: [1, 1],
+    pool: [2, 1], courbet: [2, 1], sea: [2, 1], sunset: [2, 1], creebet: [2, 1],
+    wanderer: [1, 2], graham: [1, 2], prairie_ride: [1, 2],
+    match: [2, 2], bust: [2, 2], stage: [2, 2], void: [2, 2], skull_and_roses: [2, 2], wither: [2, 2],
+    baroque: [2, 2], humble: [2, 2], earth: [2, 2], wind: [2, 2], water: [2, 2], fire: [2, 2],
+    bouquet: [3, 3], cavebird: [3, 3], cotan: [3, 3], endboss: [3, 3], fern: [3, 3], owlemons: [3, 3],
+    sunflowers: [3, 3], tides: [3, 3], backyard: [3, 4], pond: [3, 4],
+    fighters: [4, 2], changing: [4, 2], finding: [4, 2], lowmist: [4, 2], passage: [4, 2],
+    skeleton: [4, 3], donkey_kong: [4, 3], pointer: [4, 4], pigscene: [4, 4], burning_skull: [4, 4], orb: [4, 4], unpacked: [4, 4],
+  };
+
+  for (const ent of ir.sidecar.entities) {
+    const ap = ent.meta.anchor.pos;
+    const id = ent.meta.id;
+    setPerm(ap.x, ap.y, ap.z, PermissionCode.RED, `entity:${id}`);
+
+    if ((id === "minecraft:painting" || id === "minecraft:item_frame" || id === "minecraft:glow_item_frame") && ent.meta.facing) {
+      const fVec = DIR_VEC[ent.meta.facing];
+      // Wall block directly behind hanging entity = anchor - facing
+      if (id === "minecraft:painting") {
+        const variant = String((ent.rawNbt as Record<string, unknown>).variant ?? "kebab").replace(/^minecraft:/, "");
+        const [pw, ph] = paintingDims[variant] ?? [1, 1];
+        const ccw: readonly [number, number] =
+          ent.meta.facing === "north" ? [-1, 0] : ent.meta.facing === "east" ? [0, -1] : ent.meta.facing === "south" ? [1, 0] : [0, 1];
+        const startW = -Math.floor((pw - 1) / 2);
+        const startH = -Math.floor((ph - 1) / 2);
+        for (let dw = 0; dw < pw; dw++) {
+          for (let dh = 0; dh < ph; dh++) {
+            const ox = ap.x + ccw[0] * (startW + dw);
+            const oy = ap.y + startH + dh;
+            const oz = ap.z + ccw[1] * (startW + dw);
+            setPerm(ox, oy, oz, PermissionCode.RED, "painting_occupied_air");
+            setPerm(ox - fVec[0], oy - fVec[1], oz - fVec[2], PermissionCode.RED, "painting_support_wall");
+          }
+        }
+      } else {
+        setPerm(ap.x - fVec[0], ap.y - fVec[1], ap.z - fVec[2], PermissionCode.RED, "item_frame_support_wall");
+      }
+    } else if (id === "minecraft:armor_stand") {
+      setPerm(ap.x, ap.y + 1, ap.z, PermissionCode.RED, "armor_stand_upper");
+      setPerm(ap.x, ap.y - 1, ap.z, PermissionCode.YELLOW, "armor_stand_floor");
+    } else {
+      // Live mobs (cow/panda/llama/villager): protect 2-tall occupied column + standing floor + 1-block enclosure buffer
+      setPerm(ap.x, ap.y + 1, ap.z, PermissionCode.RED, `mob_upper:${id}`);
+      setPerm(ap.x, ap.y - 1, ap.z, PermissionCode.YELLOW, `mob_floor:${id}`);
+      for (const [dx, dz] of HORIZ4) {
+        setPerm(ap.x + dx, ap.y, ap.z + dz, PermissionCode.YELLOW, `mob_buffer:${id}`);
+      }
+    }
+  }
+
+  // Main voxel topological scan
+  for (let i = 0; i < vol; i++) {
+    if (presence[i] !== VoxelPresence.BLOCK) continue;
+    const spec = palette[paletteIndices[i]!]!;
+    const id = spec.blockId;
+    const { x, y, z } = coordsFromIndex(i, size);
+
+    // 1. Mod Firewall (D-13): ALL non-minecraft:* blocks RED + 1-block YELLOW buffer
+    if (!id.startsWith("minecraft:")) {
+      setPerm(x, y, z, PermissionCode.RED, `mod_block:${id}`);
+      for (const [dx, dy, dz] of DIRS6) setPerm(x + dx, y + dy, z + dz, PermissionCode.YELLOW, "mod_buffer");
+      continue;
+    }
+
+    // 2. Functional blocks, containers, beds, signs, portals
+    if (isProtectedFunctionalBlock(id)) {
+      setPerm(x, y, z, PermissionCode.RED, `functional:${id}`);
+      if (id === "minecraft:chest" || id === "minecraft:trapped_chest" || id === "minecraft:ender_chest") {
+        setPerm(x, y + 1, z, PermissionCode.YELLOW, "chest_lid_clearance");
+      }
+      if (id.endsWith("shulker_box")) {
+        const f = (spec.properties.facing as CardinalDir | undefined) ?? "up";
+        const [dx, dy, dz] = DIR_VEC[f];
+        setPerm(x + dx, y + dy, z + dz, PermissionCode.YELLOW, "shulker_open_clearance");
+      }
+      if (id === "minecraft:enchanting_table") {
+        // Protect active bookshelves in the 5x5x2 ring (dx,dz in {-2,2}, dy in {0,1}) + air transmitter ring
+        for (let dy = 0; dy <= 1; dy++) {
+          for (let dz = -2; dz <= 2; dz++) {
+            for (let dx = -2; dx <= 2; dx++) {
+              if (Math.max(Math.abs(dx), Math.abs(dz)) === 2) {
+                const b = blockAt(x + dx, y + dy, z + dz);
+                if (b?.blockId === "minecraft:bookshelf") {
+                  setPerm(x + dx, y + dy, z + dz, PermissionCode.RED, "enchanting_bookshelf");
+                }
+              }
+            }
+          }
+        }
+      }
+      if (id === "minecraft:nether_portal") {
+        for (const [dx, dy, dz] of DIRS6) {
+          if (blockAt(x + dx, y + dy, z + dz)?.blockId === "minecraft:obsidian") {
+            setPerm(x + dx, y + dy, z + dz, PermissionCode.RED, "nether_portal_frame");
+          }
+        }
+      }
+      // Lock sign attachment wall or standing floor so signs never pop off
+      if (id.endsWith("_wall_sign") && spec.properties.facing) {
+        const [dx, dy, dz] = DIR_VEC[spec.properties.facing as CardinalDir];
+        setPerm(x - dx, y - dy, z - dz, PermissionCode.RED, "wall_sign_support");
+      } else if (id.endsWith("_sign") && !id.includes("hanging")) {
+        setPerm(x, y - 1, z, PermissionCode.RED, "standing_sign_support");
+      }
+    }
+
+    // 3. Farmland & crops + hydrating water protection (D-15)
+    if (id === "minecraft:farmland" || isCropBlock(id)) {
+      setPerm(x, y, z, PermissionCode.RED, "farmland_crop");
+      if (id === "minecraft:farmland") {
+        setPerm(x, y + 1, z, PermissionCode.YELLOW, "farmland_headroom");
+      }
+    }
+
+    // 4. Fluids (water/lava/waterlogged): retaining walls YELLOW; water-elevator stop signs/buttons/gates RED
+    if (id === "minecraft:water" || id === "minecraft:lava" || id === "minecraft:bubble_column" || spec.properties.waterlogged === "true") {
+      setPerm(x, y, z, PermissionCode.YELLOW, `fluid:${id}`);
+      setPerm(x, y - 1, z, PermissionCode.YELLOW, "fluid_floor");
+      for (const [dx, dz] of HORIZ4) {
+        const nb = blockAt(x + dx, y, z + dz);
+        if (nb) {
+          if (nb.blockId.endsWith("_sign") || nb.blockId.endsWith("_button") || nb.blockId.endsWith("_fence_gate")) {
+            setPerm(x + dx, y, z + dz, PermissionCode.RED, "water_stop_fixture");
+          } else {
+            setPerm(x + dx, y, z + dz, PermissionCode.YELLOW, "fluid_retaining_wall");
+          }
+        }
+      }
+    }
+
+    // 5. Ice boatway (D-15): packed_ice/blue_ice with 2-tall air above
+    if (id === "minecraft:packed_ice" || id === "minecraft:blue_ice") {
+      if (!blockAt(x, y + 1, z) && !blockAt(x, y + 2, z)) {
+        setPerm(x, y, z, PermissionCode.YELLOW, "ice_boatway_surface");
+      }
+    }
+
+    // 6. Redstone & Mechanical Topological Locks (D-05)
+    if (isRedstoneComponent(id)) {
+      setPerm(x, y, z, PermissionCode.RED, `redstone:${id}`);
+
+      // Floor support under dust, rails, repeaters, comparators, plates, standing redstone torch
+      if (
+        id === "minecraft:redstone_wire" || id === "minecraft:repeater" || id === "minecraft:comparator" ||
+        id === "minecraft:redstone_torch" || id.endsWith("rail") || id.endsWith("_pressure_plate") ||
+        id === "minecraft:lever" || id.endsWith("_button")
+      ) {
+        setPerm(x, y - 1, z, PermissionCode.RED, "redstone_support_floor");
+      }
+
+      // Ceiling & wall attachment for redstone_wall_torch / lever / button / tripwire_hook
+      if ((id === "minecraft:lever" || id.endsWith("_button")) && spec.properties.face === "ceiling") {
+        setPerm(x, y + 1, z, PermissionCode.RED, "redstone_ceiling_anchor");
+      } else if (
+        (id === "minecraft:redstone_wall_torch" || id === "minecraft:tripwire_hook" ||
+          ((id === "minecraft:lever" || id.endsWith("_button")) && spec.properties.face === "wall")) &&
+        spec.properties.facing
+      ) {
+        const [dx, dy, dz] = DIR_VEC[spec.properties.facing as CardinalDir];
+        setPerm(x - dx, y - dy, z - dz, PermissionCode.RED, "redstone_wall_anchor");
+      }
+
+      // Conductive neighbors around dust/repeaters/comparators/torches
+      if (
+        id === "minecraft:redstone_wire" || id === "minecraft:repeater" || id === "minecraft:comparator" ||
+        id === "minecraft:redstone_torch" || id === "minecraft:redstone_wall_torch"
+      ) {
+        for (const [dx, dy, dz] of DIRS6) {
+          const nb = blockAt(x + dx, y + dy, z + dz);
+          if (nb && getBlockPhysics(snapshot, nb).isRedstoneConductor) {
+            setPerm(x + dx, y + dy, z + dz, PermissionCode.RED, "redstone_conductive_neighbor");
+          }
+        }
+      }
+
+      // Climbing redstone wire diagonal cutoff air protection (YELLOW)
+      if (id === "minecraft:redstone_wire") {
+        for (const [dx, dz] of HORIZ4) {
+          if (blockAt(x + dx, y + 1, z + dz)?.blockId === "minecraft:redstone_wire") {
+            setPerm(x, y + 1, z, PermissionCode.YELLOW, "climbing_wire_cutoff_air");
+          }
+        }
+      }
+
+      // Comparator reading container through solid block
+      if (id === "minecraft:comparator" && spec.properties.facing) {
+        const [dx, dy, dz] = DIR_VEC[spec.properties.facing as CardinalDir];
+        // Facing points toward input (in MC comparator facing points opposite output, i.e., toward rear input)
+        setPerm(x + dx, y + dy, z + dz, PermissionCode.RED, "comparator_input_block");
+        setPerm(x + dx * 2, y + dy * 2, z + dz * 2, PermissionCode.RED, "comparator_behind_wall_source");
+      }
+
+      // Observer: watched front block + output rear block (NEVER touched by updateShape!)
+      if (id === "minecraft:observer" && spec.properties.facing) {
+        const [dx, dy, dz] = DIR_VEC[spec.properties.facing as CardinalDir];
+        if (inBounds(x + dx, y + dy, z + dz)) {
+          observerWatchedIndices.add(voxelIndex(x + dx, y + dy, z + dz, size));
+          setPerm(x + dx, y + dy, z + dz, PermissionCode.RED, "observer_watched_face");
+        }
+        setPerm(x - dx, y - dy, z - dz, PermissionCode.RED, "observer_output_face");
+      }
+
+      // Note block: instrument base (y-1) + top air (y+1)
+      if (id === "minecraft:note_block") {
+        setPerm(x, y - 1, z, PermissionCode.RED, "noteblock_instrument_base");
+        setPerm(x, y + 1, z, PermissionCode.RED, "noteblock_top_air");
+      }
+
+      // QC (Quasi-Connectivity) zone for pistons, dispensers, droppers: y+1 & 6 neighbors + piston push chain (<=12)
+      if (id === "minecraft:piston" || id === "minecraft:sticky_piston" || id === "minecraft:dispenser" || id === "minecraft:dropper") {
+        setPerm(x, y + 1, z, PermissionCode.RED, "qc_zone");
+        for (const [dx, dy, dz] of DIRS6) {
+          setPerm(x + dx, y + dy, z + dz, PermissionCode.RED, "qc_neighbor");
+          setPerm(x + dx, y + 1 + dy, z + dz, PermissionCode.YELLOW, "qc_upper_buffer");
+        }
+        if ((id === "minecraft:piston" || id === "minecraft:sticky_piston") && spec.properties.facing) {
+          const [dx, dy, dz] = DIR_VEC[spec.properties.facing as CardinalDir];
+          for (let step = 1; step <= 12; step++) {
+            const px = x + dx * step, py = y + dy * step, pz = z + dz * step;
+            if (!inBounds(px, py, pz)) break;
+            const pb = blockAt(px, py, pz);
+            if (!pb) {
+              setPerm(px, py, pz, PermissionCode.YELLOW, "piston_extension_clearance");
+              break;
+            }
+            if (isAntiStickBlock(pb.blockId)) {
+              setPerm(px, py, pz, PermissionCode.YELLOW, "piston_immovable_stop");
+              break;
+            }
+            setPerm(px, py, pz, PermissionCode.RED, "piston_push_chain");
+          }
+        }
+      }
+
+      // Sculk sensor wool occlusion protection
+      if (id.includes("sculk_sensor")) {
+        for (let dy = -2; dy <= 2; dy++) {
+          for (let dz = -3; dz <= 3; dz++) {
+            for (let dx = -3; dx <= 3; dx++) {
+              if (blockAt(x + dx, y + dy, z + dz)?.blockId.endsWith("_wool")) {
+                setPerm(x + dx, y + dy, z + dz, PermissionCode.YELLOW, "sculk_wool_occlusion");
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 7. Slime / Honey block sticky domain + anti-stick YELLOW buffers
+    if (id === "minecraft:slime_block" || id === "minecraft:honey_block") {
+      setPerm(x, y, z, PermissionCode.RED, `sticky_block:${id}`);
+      for (const [dx, dy, dz] of DIRS6) {
+        const nb = blockAt(x + dx, y + dy, z + dz);
+        if (nb && isAntiStickBlock(nb.blockId)) {
+          setPerm(x + dx, y + dy, z + dz, PermissionCode.YELLOW, "slime_anti_stick_stop");
+        } else {
+          setPerm(x + dx, y + dy, z + dz, PermissionCode.YELLOW, "slime_adjacent_buffer");
+        }
+      }
+    }
+
+    // 8. Custom intentional states (preserve original waterlogged / persistent decorative leaves from updateShape clobber)
+    if (
+      mask[i] === PermissionCode.GREEN &&
+      (spec.properties.waterlogged === "true" || (id.endsWith("_leaves") && spec.properties.persistent === "true"))
+    ) {
+      setPerm(x, y, z, PermissionCode.CUSTOM_STATE, "custom_intentional_state");
+    }
+  }
+
+  let red = 0, yellow = 0, customState = 0, green = 0;
+  for (let i = 0; i < vol; i++) {
+    const p = mask[i]!;
+    if (p === PermissionCode.RED) red++;
+    else if (p === PermissionCode.YELLOW) yellow++;
+    else if (p === PermissionCode.CUSTOM_STATE) customState++;
+    else green++;
+  }
+
+  return { permissionMask: mask, lockReasons: reasons, observerWatchedIndices, stats: { red, yellow, customState, green } };
+}
+
+export function computeBaseVolumeHash(ir: CanonicalVoxelIR): string {
+  const h = crypto.createHash("sha256");
+  h.update(`${ir.edition}|${ir.dataVersion}|${ir.size.x}x${ir.size.y}x${ir.size.z}|`);
+  h.update(ir.palette.map((p) => p.stateStr).join(";"));
+  h.update(Buffer.from(ir.presence.buffer, ir.presence.byteOffset, ir.presence.byteLength));
+  h.update(Buffer.from(ir.paletteIndices.buffer, ir.paletteIndices.byteOffset, ir.paletteIndices.byteLength));
+  return h.digest("hex").slice(0, 16);
+}
+
+export interface BuildSnapshotOptions {
+  readonly buildProfile?: BuildProfile;
+  readonly palettePolicy?: Partial<PalettePolicy>;
+  readonly pins?: readonly SpatialIntentPin[];
+  readonly baseDefectFingerprints?: ReadonlySet<DefectFingerprint>;
+  readonly snapshot?: McVersionSnapshot;
+}
+
+export function createBaseAnalysisSnapshot(
+  ir: CanonicalVoxelIR,
+  options: BuildSnapshotOptions = {},
+): { readonly snapshot: BaseAnalysisSnapshot; readonly lockResult: LockComputationResult } {
+  const mcSnap = options.snapshot ?? loadMc12111Snapshot();
+  const lockResult = computeTopologicalPermissionMask(ir, mcSnap);
+  const skeleton = extractHardFactSkeleton(ir, mcSnap);
+  const buildProfile: BuildProfile = options.buildProfile ?? "survival_base";
+  const palettePolicy: PalettePolicy = {
+    excludeSurvivalUnobtainable: options.palettePolicy?.excludeSurvivalUnobtainable ?? (buildProfile === "survival_base"),
+    softPenalizeExpensive: options.palettePolicy?.softPenalizeExpensive ?? (buildProfile === "survival_base"),
+    survivalTier: options.palettePolicy?.survivalTier,
+    recycleFirst: options.palettePolicy?.recycleFirst ?? (buildProfile === "survival_base"),
+    excludedBlockIds: options.palettePolicy?.excludedBlockIds ?? [],
+    preferredBlockIds: options.palettePolicy?.preferredBlockIds ?? [],
+  };
+
+  const versionPair: ProjectVersionPair = {
+    edition: ir.edition,
+    versionId: ir.versionId,
+    targetDataVersion: ir.dataVersion,
+    renderAssetSource: { customPackPaths: [], isProceduralFallback: false },
+  };
+
+  // Pre-screen available vanilla blocks by role (never creative-only when survival filter active)
+  const excludedSet = new Set(palettePolicy.excludedBlockIds);
+  const availableWall: string[] = [];
+  const availableRoof: string[] = [];
+  const availableTrim: string[] = [];
+  for (const id of Object.keys(mcSnap.blocks)) {
+    if (excludedSet.has(id)) continue;
+    const phys = getBlockPhysics(mcSnap, { blockId: id, properties: {}, stateStr: id });
+    if (palettePolicy.excludeSurvivalUnobtainable && phys.survivalClass === "C_CREATIVE_ONLY") continue;
+    if (id.endsWith("_planks") || id.endsWith("_bricks") || id.endsWith("_concrete") || id.endsWith("_terracotta")) {
+      availableWall.push(id);
+    } else if (id.endsWith("_stairs") || id.endsWith("_slab")) {
+      availableRoof.push(id);
+    } else if (id.endsWith("_log") || id.endsWith("_wall") || id.endsWith("_fence")) {
+      availableTrim.push(id);
+    }
+  }
+
+  const baseSnapshot: BaseAnalysisSnapshot = {
+    baseVolumeHash: computeBaseVolumeHash(ir),
+    versionPair,
+    buildProfile,
+    palettePolicy,
+    permissionMask: lockResult.permissionMask,
+    baseDefectFingerprints: options.baseDefectFingerprints ?? new Set<DefectFingerprint>(),
+    availablePaletteByRole: { wall: availableWall, roof: availableRoof, trim: availableTrim },
+    pins: options.pins ?? [],
+    skeleton,
+  };
+
+  return { snapshot: baseSnapshot, lockResult };
+}

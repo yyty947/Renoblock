@@ -204,7 +204,7 @@ export interface ComprehensionReceiptJSON {
 // 4. IntentPatch, Script Context & materialize()
 export interface VoxelEditOp {
   readonly pos: Vec3; readonly presence: VoxelPresenceValue;
-  readonly state?: BlockStateSpec; readonly writePolicy?: WritePolicy;
+  readonly state?: BlockStateSpec; readonly writePolicy?: WritePolicy; readonly expectedBlockId?: string;
 }
 
 export interface IntentPatchGroup {
