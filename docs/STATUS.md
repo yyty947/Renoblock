@@ -1,6 +1,6 @@
 # Renoblock 实时项目看板（唯一活状态 · 严控 <= 80 行）
 
-- **当前阶段**：**Step 3 已完成并通过首次里程碑只读盲审 + 视觉质检**，**下一步启动 Step 4（`pi-ai` 视觉预检、读图闸门、`runs/` 黑匣子、双面盲选与真机 GameTest 闭环）**
+- **当前阶段**：**Step 3 与 `D-16` 亲眼看图复盘定稿完成**，进入 **Step 3.5 工具与锁实测校准（Phase A 独立盲测诊断 → Phase B 升级锁与两翼工具）**，通关后无缝接 **Step 4**
 - **代码与协议状态**：**`GPL-3.0`**；`packages/contracts`（250 行冻结）、`packages/io`、`packages/core`（三色锁+2-hop `updateShape`+4 项生存检+5 层原语+黄金脚本）、`packages/render` 四包全绿，**`24/24` 单测通过**
 - **最后更新**：2026-12-17
 
@@ -20,14 +20,14 @@
 
 ## 当前唯一焦点与无缝开工指引
 
-- **待你顺手验货**：① Step 3 视觉对比图与三色锁图见 `step3_visual_proof.md`（原图与 `B4/B6` 1:1 导出投影在 `temp/step3_verify_exports/`）；② 建议开 Step 4 前先运行 `/compact` 清爽上下文（全部核心状态已同步至持久锚点）。
-- **下一步焦点（执行 [docs/IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) Step 4 · 2 天）**：
-  1. 在 `packages/runner` 跑通 `pi-ai` 随机色块短码视觉预检（验明真看到完整图片字节）；
-  2. 接通 `03` 读图闸门（绑 `baseVolumeHash` 永久缓存，含资源包 `HIGH` 偏移 1 句识包确认）→ 轻探针按需钻取（`probeRegion`/`traceNetwork`/`inspectPackBlocks`）→ 首开间试改 → 2 轮盲审整份重编译完整 `runs/` 黑匣子 + `renoblock replay --from=03|04|05`；
-  3. M0 本地脚本走 Node 子进程，严守 **1 栋 1 请求 + `max_output_tokens >= 32000`** 与 L1/L2/L3 分级（对齐 `deterministicNoise3D` 与实际 `ctx` 签名）；跑资源包换色反转、Java 21 无头 GameTest / 真机 200-tick 验收，以及向用户索取外部封存的 `建筑5` 完成最终双面盲选。
+- **下一步焦点（先实测诊断、再升级工具与锁、再进 Step 4）**：
+  1. **Phase A（两项独立盲测诊断，严防多变量混淆）**：搭带 `diag_trace.jsonl` 自动埋点的轻量沙盒执行器；① **诊断 B**（`B4`×2 + `B8`×1 `hydrogen-xhigh` 纯盲做 → 拆盲盒访谈，抓红锁斑点与漏变体/穿顶）；② **诊断 A**（待用户提供粗糙问题老房，强/弱模型各 2 遍走“零工具污染写预想给用户审 → 造初版 → 愿景对照成品落差反馈”）；
+  2. **Phase B（按实测证据升级 `packages/core`）**：落 🟠 `RESKIN_SOLID_ONLY` 四档锁 + 选区配色翼（`pat.family` / `mask.colorNear` + `jitter` / `connectedFrom` / `belowRoof`）+ 空间改建塑形翼（`ctx.expandBounds` / `move,stack,clone` / 外凸柱框·门廊·屋顶塑形·开窗 + 15 行 `bezier3D`/`catenary` 坐标采样器），用粗糙房与 `B4`/`B8` 复测过关；
+  3. **Phase C（正式进入 Step 4）**：`packages/runner`（`pi-ai` 短码预检 / `03` 读图闸门 / `runs/` 黑匣子与 `replay`）+ Java 21 无头 GameTest 200-tick 仿真 + 索取外部封存 `建筑5` 完成防白卷双面盲选。
 
 ## 非紧急优化备忘（Parking Lot · 不打断当前主线）
 
+- **v0.1a 3D 交互台新增小巧思（`D-16` · 绝不提前拖入 M0）**：统一 **`ZoneIntentRule[]`**（3D/2D 框选区域或点选聚簇一键贴预设：**3 档翻新强度 `reskin / light_remodel / deep_rebuild`**、**保护现实地标 `strict / tweakable`** [默认软提示、仅显式标注后走硬锁、与 `allowMove`/`allowTerrainEdit` 冲突自动降级为 `tweakable` 并提醒、免责注明依赖模型能力、零侵入现有探索管线]、可选 `allowMove` / `allowTerrainEdit`）。
 - **首次盲审留存的轻量加固（v0.1a 顺手补齐）**：`resource-pack.ts` `.zip` 64 MiB 熔断 + 顶层目录剥离 + 大小写无关 `assets/`；`vanilla-assets.ts` Windows 防毒重试改名；`webgl-host.ts` 补探 `%ProgramFiles%`/`%LOCALAPPDATA%` Chrome；`computeBlockLight3D` 15→1 桶队列；`locks.ts` 补村民交易格 `y+1` 活板门/工作站锁；`script-ctx.ts` 补 `withWallFrame`、`draftRef?` 及外扩后 BOM 坐标对齐。
 - **v0.1a/v0.1b 独占小功能**：3D 夜景暖光 + MiniHUD 暗点红框、自动楼层切片/揭屋顶、`gl.SCISSOR_TEST` 拉帘对比、零拆毁 15 分钟快捷包、`RenovationSwatch` 吸管。
 - **v0.2（Pillar B & 跨端扩展）**：多核流式 `.mca`/`.mcc`（相对地表 `DTM` 多高度层扫描）+ 2D 语义/红石 X-Ray + `RBush` + 保魂双轨大城美学闭环 + 多 Agent 4 原语 + Rust 基岩外包 CLI + 外部 Showcase。
