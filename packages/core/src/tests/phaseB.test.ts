@@ -14,6 +14,7 @@ import {
   canReskinLockedVoxel,
   collectBaseDefectFingerprints,
   computeDeliveryBom,
+  computePaletteMetrics,
   computeTopologicalPermissionMask,
   createBaseAnalysisSnapshot,
   extractHardFactSkeleton,
@@ -225,4 +226,110 @@ test("Phase B skeleton detects open-air shelter stories, threshold doors, and sl
   assert.ok(sl.locksAscii?.includes("z=  1"));
   const fl = findLocks(ir, locks);
   assert.equal(fl.counts.RED, 0);
+});
+
+test("Phase B+ locks: movable piston push chain, solid vs air climbing-wire cutoff, 1:1 stairs & fluid wooden doors", () => {
+  const mcSnap = loadMc12111Snapshot();
+  const { ir, set } = makeTinyIr({ x: 10, y: 6, z: 10 });
+  for (let z = 0; z < 10; z++) for (let x = 0; x < 10; x++) set(x, 0, z, "stone");
+
+  // Sticky piston at (2,1,2) facing east -> pushes quartz_block at (3,1,2) & quartz_stairs at (4,1,2)
+  set(2, 1, 2, "sticky_piston", { facing: "east", extended: "false" });
+  set(3, 1, 2, "quartz_block");
+  set(4, 1, 2, "quartz_stairs", { facing: "north", half: "bottom", shape: "straight", waterlogged: "false" });
+
+  // Climbing redstone wire: (2,1,6) -> (3,2,6). (2,2,6) is AIR (must stay strictly locked YELLOW!)
+  set(2, 1, 6, "redstone_wire");
+  set(3, 1, 6, "stone");
+  set(3, 2, 6, "redstone_wire");
+  // Second pair: (6,1,6) -> (7,2,6), where (6,2,6) is ALREADY solid quartz_block -> ORANGE_RESKIN (stays solid!)
+  set(6, 1, 6, "redstone_wire");
+  set(7, 1, 6, "stone");
+  set(7, 2, 6, "redstone_wire");
+  set(6, 2, 6, "quartz_block");
+
+  // Water at (7,1,2) retained by birch_door at (8,1,2) -> YELLOW fluid_wooden_door
+  set(7, 1, 2, "water", { level: "0" });
+  set(8, 1, 2, "birch_door", { facing: "west", half: "lower", hinge: "left", open: "false", powered: "false" });
+
+  const { snapshot, lockResult } = createBaseAnalysisSnapshot(ir, { snapshot: mcSnap });
+  assert.equal(lockResult.permissionMask[voxelIndex(3, 1, 2, ir.size)], PermissionCode.ORANGE_RESKIN);
+  assert.equal(lockResult.lockReasons.get(voxelIndex(3, 1, 2, ir.size)), "piston_push_chain_movable");
+  assert.equal(lockResult.permissionMask[voxelIndex(4, 1, 2, ir.size)], PermissionCode.YELLOW);
+  assert.equal(lockResult.lockReasons.get(voxelIndex(4, 1, 2, ir.size)), "piston_push_chain_stair");
+  assert.equal(lockResult.permissionMask[voxelIndex(2, 2, 6, ir.size)], PermissionCode.YELLOW);
+  assert.equal(lockResult.permissionMask[voxelIndex(6, 2, 6, ir.size)], PermissionCode.ORANGE_RESKIN);
+  assert.equal(lockResult.lockReasons.get(voxelIndex(8, 1, 2, ir.size)), "fluid_wooden_door");
+
+  const ctx = new RenoblockScriptContext(ir, snapshot, 7, mcSnap, lockResult);
+  ctx.inGroup("c1/piston_reskin", () => {
+    assert.equal(ctx.isReskinnable(3, 1, 2), true);
+    assert.equal(ctx.isReskinnable(4, 1, 2), true);
+    assert.equal(ctx.isReskinnable(8, 1, 2), true);
+    // Movable piston block rejects DESTROY/BLOCK blocks (pumpkin, obsidian) & air, accepts polished_deepslate!
+    assert.equal(ctx.set(3, 1, 2, "pumpkin"), false);
+    assert.equal(ctx.set(3, 1, 2, "obsidian"), false);
+    assert.equal(ctx.clear(3, 1, 2), false);
+    assert.equal(ctx.set(3, 1, 2, "polished_deepslate"), true);
+    // Piston stair requires exact state match
+    assert.equal(ctx.set(4, 1, 2, "deepslate_tile_stairs", { facing: "south", half: "bottom", shape: "straight", waterlogged: "false" }), false);
+    assert.equal(ctx.swap(4, 1, 2, "deepslate_tile_stairs"), true);
+    // Climbing wire: AIR cell stays blocked; already-solid cell reskins to inert solid only
+    assert.equal(ctx.set(2, 2, 6, "stone"), false);
+    assert.equal(ctx.clear(6, 2, 6), false);
+    assert.equal(ctx.set(6, 2, 6, "deepslate_bricks"), true);
+    // Fluid wooden door: allows spruce_door with exact states, blocks iron_door & clear
+    assert.equal(ctx.swap(8, 1, 2, "iron_door"), false);
+    assert.equal(ctx.clear(8, 1, 2), false);
+    assert.equal(ctx.swap(8, 1, 2, "spruce_door"), true);
+  });
+  const mat = ctx.compile(lockResult);
+  assert.equal(mat.ir.palette[mat.ir.paletteIndices[voxelIndex(3, 1, 2, mat.ir.size)]!]!.blockId, "minecraft:polished_deepslate");
+  assert.equal(mat.ir.palette[mat.ir.paletteIndices[voxelIndex(4, 1, 2, mat.ir.size)]!]!.blockId, "minecraft:deepslate_tile_stairs");
+  assert.equal(mat.ir.palette[mat.ir.paletteIndices[voxelIndex(8, 1, 2, mat.ir.size)]!]!.blockId, "minecraft:spruce_door");
+});
+
+test("Phase B+ audit & styleDna: hanging lantern support, base-anchored coords, paletteMetrics & survival-only recycleStock", () => {
+  const mcSnap = loadMc12111Snapshot();
+  const { ir, set } = makeTinyIr({ x: 8, y: 7, z: 8 });
+  for (let z = 1; z <= 6; z++) for (let x = 1; x <= 6; x++) {
+    set(x, 0, z, "white_concrete");
+    set(x, 5, z, "white_concrete");
+  }
+  for (let y = 1; y <= 4; y++) {
+    set(1, y, 1, "white_concrete"); set(6, y, 1, "white_concrete");
+    set(1, y, 6, "white_concrete"); set(6, y, 6, "white_concrete");
+    set(2, y, 1, "light_blue_stained_glass");
+  }
+  set(3, 5, 3, "sea_lantern");
+
+  // Survival profile emits recycleStock; creative_landmark strictly omits recycleStock!
+  const surv = createBaseAnalysisSnapshot(ir, { buildProfile: "survival_base", snapshot: mcSnap });
+  const crea = createBaseAnalysisSnapshot(ir, { buildProfile: "creative_landmark", snapshot: mcSnap });
+  assert.equal(surv.snapshot.skeleton.styleDna?.albedoOklab.polarity, "light");
+  assert.equal(surv.snapshot.skeleton.styleDna?.roofPitchedRatio, 0);
+  assert.equal(surv.snapshot.skeleton.styleDna?.lightingSignature.architecturalClean.sea_lantern, 1);
+  assert.equal(surv.snapshot.skeleton.styleDna?.post114Share, 0);
+  assert.ok((surv.snapshot.skeleton.styleDna?.recycleStock?.length ?? 0) >= 1);
+  assert.equal(crea.snapshot.skeleton.styleDna?.recycleStock, undefined);
+
+  // Place hanging lantern at expanded base coord (-1, 3, 1) adjacent to wall (0/1) with AIR at (-1, 4, 1)!
+  const ctx = new RenoblockScriptContext(ir, surv.snapshot, 9, mcSnap, surv.lockResult);
+  ctx.expandBounds({ negX: 2 });
+  ctx.inGroup("c1/bad_lantern", () => {
+    ctx.set(0, 3, 1, "polished_deepslate");
+    ctx.set(-1, 3, 1, "lantern", { hanging: "true" });
+  });
+  const mat = ctx.compile(surv.lockResult);
+  assert.equal(mat.baseOffset.x, 1); // auto-trimmed!
+  const audit = auditSurvival(ir, mat.ir, surv.snapshot, mat.editedIndices, mcSnap, { baseOffset: mat.baseOffset });
+  assert.equal(audit.offline_checks.passed, false);
+  const att = audit.offline_checks.new_regressions.find((r) => r.ruleId === "UNSUPPORTED_ATTACHMENT");
+  assert.ok(att, "Hanging lantern below air must trigger UNSUPPORTED_ATTACHMENT even when touching a wall laterally");
+  assert.equal(att!.pos.x, -1, "Audit finding pos must be reported in script base-anchored coordinates");
+
+  const pm = computePaletteMetrics(ir, mat.ir, mat.baseOffset);
+  assert.equal(pm.newlyPlacedTotal, 2);
+  assert.equal(pm.post114Count, 2);
+  assert.equal(pm.lanternFroglightShare, 1);
 });

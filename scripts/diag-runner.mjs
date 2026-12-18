@@ -26,6 +26,7 @@ import {
   canReskinLockedVoxel,
   collectBaseDefectFingerprints,
   computeDeliveryBom,
+  computePaletteMetrics,
   createBaseAnalysisSnapshot,
   findLocks,
   formatCompactAgentSkeleton,
@@ -132,20 +133,20 @@ function summarizeLocksInBounds(ir, lockResult, bounds) {
 
 function buildApiCheatsheet(workdir) {
   const scriptDest = path.join(workdir, "renovate.mjs");
-  return `# Renoblock Renovation Script API (Phase B L1 Cheatsheet)
+  return `# Renoblock Renovation Script API (Phase B+ L1 Cheatsheet)
 
 Export an ES module \`renovate.mjs\` in your workdir:
 \`\`\`js
 export default function renovate(ctx, { makeBlockState }) {
   // Always group logical parts so players can toggle/revert each independently:
   ctx.inGroup("c1/walls", () => { ... });
-  // Put outward-expanded additions (porticos/balconies/plinths) in their own group (e.g. "c1/ext_portico")!
+  // Put outward-expanded additions (porticos/balconies/plinths/fins) in their own group (e.g. "c1/ext_portico")!
 }
 \`\`\`
 
 ## 1. CLI Inspection & Execution Commands (run from repo root)
-- **Ruled ASCII Slice (<50ms, <=48x48, shows block legend + R/O/Y/G lock map)**:
-  \`node scripts/diag-runner.mjs slice --workdir "${workdir}" --axis y --coord 12 [--min x1,y1,z1 --max x2,y2,z2] [--mode both|blocks|locks]\`
+- **Ruled ASCII Slice (<50ms, <=48x48, shows block legend + R/O/Y/G lock map; supports post-edit \`--iter N\`!)**:
+  \`node scripts/diag-runner.mjs slice --workdir "${workdir}" --axis y --coord 12 [--iter 1] [--min x1,y1,z1 --max x2,y2,z2] [--mode both|blocks|locks]\`
 - **Exact Lock Coordinates (grouped by reason)**:
   \`node scripts/diag-runner.mjs locks --workdir "${workdir}" [--min x1,y1,z1 --max x2,y2,z2]\`
 - **Probe Sub-Region Summary**:
@@ -157,26 +158,43 @@ export default function renovate(ctx, { makeBlockState }) {
   \`node scripts/diag-runner.mjs run --workdir "${workdir}" --script "${scriptDest}" --note "short change note"\`
 
 ## 2. Coordinate System, 4-Tier Locks & Safety Rules
-- Original coordinates: \`0 <= x < ctx.base.size.x\`, \`0 <= y < ctx.base.size.y\`, \`0 <= z < ctx.base.size.z\` (\`+Y\` up, \`-Z\` north, \`+Z\` south, \`+X\` east, \`-X\` west).
-- **Outward Expansion (\`ctx.expandBounds(pad)\`)**: Script coordinates STAY anchored to original \`0..size-1\`! After calling \`ctx.expandBounds({ negX: 2, posX: 2, posY: 6, negZ: 2, posZ: 2 })\`, write directly to negative/outer coords (e.g. \`x = -2\`, \`y = 38\`). Default horizontal soft cap is \`<= 3\` per side; export auto-trims unused all-air outer slices!
+- Original coordinates: \`0 <= x < ctx.base.size.x\`, \`0 <= y < ctx.base.size.y\`, \`0 <= z < ctx.base.size.z\` (\`+Y\` up, \`-Z\` north, \`+Z\` south, \`+X\` east, \`-X\` west). All audit finding coordinates are also returned in these **original base-anchored coordinates**.
+- **Null-safety note**: \`ctx.baseAt(x, y, z)\` and \`ctx.currentAt(x, y, z)\` return \`BlockStateSpec | null\` (\`null\` for air or out-of-bounds — always guard with \`cell?.blockId\`). \`ctx.pick(...)\` returns \`{ blockId, props? }\`.
+- **Outward Expansion (\`ctx.expandBounds(pad, opts?)\`)**: Script coordinates STAY anchored to original \`0..size-1\`! After calling \`ctx.expandBounds({ negX: 2, posX: 2, posY: 6, negZ: 2, posZ: 2 })\`, write directly to negative/outer coords (e.g. \`x = -2\`, \`y = 38\`). Default horizontal soft cap is \`<= 3\` per side (pass \`{ allowLargeExpand: true }\` if bold cantilevers/annexes need >3); export auto-trims unused all-air outer slices!
 - **No \`Math.random()\`** — use \`ctx.rng(salt)\` or \`ctx.noise3D(x, y, z, scale)\`.
 - **4-Tier Lock System (zero Dalmatian spots, 100% mechanism safety)**:
   - **GREEN / CUSTOM_STATE**: Freely editable.
-  - **ORANGE_RESKIN (🟠)**: Inert solid wall blocks behind paintings/signs/redstone/QC/fluids (and full glass behind paintings/fluids). **Allows in-place reskinning to any inert full solid opaque conductor** (or glass -> stained glass), forbids clearing to air or swapping to slabs/stairs/functional blocks!
-  - **YELLOW (🟡)**: Animal pen \`mob_buffer\` / \`mob_floor\` allows **1:1 collision-equivalent swap** (e.g. \`spruce_fence -> dark_oak_fence\`, \`coarse_dirt -> packed_mud\`). All other YELLOW locks (chest lid air, fluids, QC air) stay strictly protected.
-  - **RED (🔴)**: Strictly immutable (redstone, chests/BEs, entities, observer watched face, noteblock base, piston push chains, crops).
-- **Minecraft 1.21.11 Practical Gotchas**:
+  - **ORANGE_RESKIN (🟠)**: Inert solid walls behind paintings/signs/redstone/QC/fluids/climbing-wire cutoffs, movable inert solid blocks in \`piston_push_chain_movable\`, and full glass behind paintings/fluids. **Allows in-place reskinning to any inert full solid opaque conductor** (movable non-destroy solids on piston chains; glass -> stained glass), forbids clearing to air or swapping to slabs/stairs/functional blocks!
+  - **YELLOW (🟡)**: Allows strict **1:1 collision- & state-equivalent swaps** on: (a) animal pen \`mob_buffer\`/\`mob_floor\`/\`armor_stand_floor\` (e.g. \`oak_fence -> birch_fence\` or \`spruce_fence -> dark_oak_fence\`), (b) inert stairs in \`piston_push_chain_stair\`/\`qc_stair_reskin\` (exact same \`facing/half/shape/waterlogged\`), and (c) \`fluid_wooden_door\` (wooden door <-> wooden door, exact same states). All other YELLOW locks (chest lid air, fluids, climbing-wire air, QC air) stay strictly protected.
+  - **RED (🔴)**: Strictly immutable (redstone, chests/BEs, entities, observer watched face, noteblock base, non-inert piston targets, crops).
+- **Style Lineage, Era Diversity & MC 1.21.11 Practical Gotchas**:
+  - **Respect original genre unless asked to re-theme**: Inspect \`styleDna\` in \`input_skeleton.json\`. Unless the player asks to re-theme, elevate the build *within its original architectural genre and lighting family* (e.g. keep clean modern/futuristic builds sleek using architectural emitters like \`sea_lantern\`/\`end_rod\`/lit \`redstone_lamp\` or concealed lighting under carpets/slabs/trapdoors, rather than reflexively defaulting to deepslate roofs + spruce + hanging lanterns).
+  - **Vanilla shape-companion note**: \`*_concrete\` and \`*_terracotta\` have no stairs/slabs/walls, and \`iron_trapdoor\` needs power to stand vertically — pair modern/classic builds with \`smooth_quartz\`, \`smooth_stone_slab\`, \`polished_andesite\`/\`polished_diorite\`, \`cut_sandstone\`, \`prismarine_brick\`, \`iron_bars\`, \`birch_trapdoor\`, or glass-pane fins instead of sliding into \`deepslate\` stairs.
   - **Never replace 45° diagonal corners with thin \`*_glass_pane\` / \`iron_bars\`** (panes cannot connect diagonally — use full glass blocks or corner posts; audit flags \`UNSEALED_PANE_DIAGONAL_GAP\`).
-  - **Trapdoor shutters**: \`open: "true"\` lies flush against the wall when \`facing\` points OUTWARD from the wall.
-  - **Grounding**: avoid placing \`lightning_rod\` or standing \`lantern\` directly on a \`type: "bottom"\` slab (visually floats 0.5 blocks).
-  - **Always inspect interiors & all 4 sides** before declaring done (use the multi-story \`cut3d\` card + \`view\` / \`slice\`).
-  - **Standalone schematic boundary context**: When \`boundaryContext\` shows cropped edges touching natural terrain or exterior doors starting above \`Y=0\`, check whether lower solid rock-bordered tiers are buried basements or ground-flush terrain before punching exterior windows — while boldly remodeling confirmed above-ground walls and keeping basement-to-ground transitions cohesive.
+  - **Flush vertical trapdoor panels/louvers**: \`open: "true"\` lies flush against a wall when \`facing\` points OUTWARD from the wall.
+  - **Attachment grounding**: \`hanging: "true"\` lanterns MUST have a solid block directly at \`y+1\`, standing fixtures MUST have support at \`y-1\` (avoid placing \`end_rod\`/\`lantern\`/\`lightning_rod\` atop a \`type: "bottom"\` slab; audit checks \`UNSUPPORTED_ATTACHMENT\`).
+  - **Always inspect interiors & all 4 sides** before declaring done (use the multi-story \`cut3d\` card + \`view\` + \`slice --iter N\`).
+  - **Standalone schematic boundary context**: When \`boundaryContext\` shows cropped edges touching natural terrain or exterior doors starting above \`Y=0\`, check whether lower rock-bordered tiers are buried basements or ground-flush terrain before punching exterior windows.
 
 ## 3. \`ctx\` Methods (Composable Light Primitives — Free Loops Always Welcome!)
 
+### Quick Idiomatic Snippets (Copy-Ready Conventions)
+\`\`\`js
+// 1. Even-width symmetry (e.g. z in 0..23 -> pivot z: 11.5; auto-flips facing/hinge/axis/shape & respects ORANGE locks):
+ctx.withSymmetry({ z: 11.5 }, { mirrorZ: true }, (symSet) => {
+  symSet(2, 12, 3, "minecraft:smooth_quartz_stairs", { facing: "north", half: "top" });
+});
+// 2. Facade local frame (u=left->right looking at wall, v=0 at bounds.min.y upward, d=+1 OUTWARD / d=-1 INWARD):
+ctx.onFacade({ min: { x: 0, y: 11, z: 0 }, max: { x: 0, y: 19, z: 23 } }, "west", (f) => {
+  f.set(2, 3, 1, "minecraft:polished_andesite_slab", { type: "top" }); // protrudes 1 block west
+});
+// 3. Bulk lock-safe swap across GREEN + ORANGE_RESKIN in 1 line:
+ctx.preserveReplace(bounds, ["minecraft:quartz_block"], ctx.pat.solid("minecraft:smooth_quartz"), { includeReskinnable: true });
+\`\`\`
+
 ### Layer 0 — Queries, Expansion & Geometry Samplers
 - \`ctx.base.size\`, \`ctx.getBounds()\`, \`ctx.expandBounds({ negX?, posX?, negY?, posY?, negZ?, posZ? }, { allowLargeExpand? }?)\`
-- \`ctx.inBounds(x, y, z)\`, \`ctx.baseAt(x, y, z)\`, \`ctx.currentAt(x, y, z)\`, \`ctx.isAir(x, y, z)\`
+- \`ctx.inBounds(x, y, z)\`, \`ctx.baseAt(x, y, z)\` (-> \`Spec | null\`), \`ctx.currentAt(x, y, z)\` (-> \`Spec | null\`), \`ctx.isAir(x, y, z)\`
 - \`ctx.isGreen(x, y, z)\`, \`ctx.isReskinnable(x, y, z)\`, \`ctx.lockAt(x, y, z)\`, \`ctx.hasLockedNeighbor(x, y, z, rx?, ry?, rz?)\`
 - \`ctx.exposedFaces(x, y, z)\`, \`ctx.surfaceY(x, z)\`, \`ctx.findBlocks(bounds, maskFn, limit?)\`
 - \`ctx.rng(salt)\`, \`ctx.noise3D(x, y, z, scale = 0.25)\`
@@ -186,10 +204,10 @@ export default function renovate(ctx, { makeBlockState }) {
 - \`ctx.inGroup(groupId, () => { ... })\`
 - \`ctx.set(x, y, z, blockIdOrSpec, props?, writePolicy?, expectedBlockId?)\` (auto-sets \`persistent: "true"\` on new \`*_leaves\`!)
 - \`ctx.swap(x, y, z, targetOrWeightedList, extraProps?, writePolicy?, scale?)\` — single-cell schema-safe swap preserving compatible states & safely dropping unsupported props!
-- \`ctx.pick(x, y, z, [{ blockId, weight, props? }, ...], scale?)\` — deterministic clustered picker for custom loops
+- \`ctx.pick(x, y, z, [{ blockId, weight, props? }, ...], scale?)\` -> \`{ blockId, props? }\` deterministic clustered picker
 - \`ctx.clear(x, y, z)\`, \`ctx.setDoor(x, y, z, id, facing, hinge?, open?)\`, \`ctx.setBed(x, y, z, id, facing)\`
 - \`ctx.fill(bounds, patternOrId, maskFn?, writePolicy?)\`
-- \`ctx.withSymmetry({ x?, z? }, { mirrorX?, mirrorZ? }, (symSet, symClear) => { ... })\` — auto-mirrors coords & flips \`facing\`/\`hinge\`/\`axis\`/\`shape\`!
+- \`ctx.withSymmetry({ x?, z? }, { mirrorX?, mirrorZ? }, (symSet, symClear) => { ... })\`
 - \`ctx.onFacade(bounds, facing, (f) => { /* f.width, f.height, f.set(u,v,d, id, { facing: "out"|"in"|"left"|"right" }), f.swap, f.at, f.dir */ })\`
 - \`ctx.cloneRegion(srcBounds, dstMin, d4?, { skipAir?, writePolicy?, maskFn? }?)\`
 - \`ctx.stackRegion(srcBounds, stepVec, count, opts?)\`, \`ctx.moveRegion(srcBounds, deltaVec, opts?)\`
@@ -204,7 +222,7 @@ export default function renovate(ctx, { makeBlockState }) {
 - \`ctx.planarFrameAndBand(bounds, { pillarBlock?, bandYLevels?, bandBlock?, exclude? })\`
 - \`ctx.recessedOpening(openingBounds, facing, { glassBlock?, sillStairBlock?, lintelSlabBlock? })\`
 - \`ctx.distanceFieldRoof(footprintBounds, baseY, { stairBlock, backingBlock, ridgeSlabBlock?, maxHeight? })\`
-- \`ctx.autoSpawnProofLight(bounds, { maxLanterns?, lanternBlock? }?)\` (inspect \`ctx.lastLightDiag\` if 0 placed!)
+- \`ctx.autoSpawnProofLight(bounds, { maxLanterns?, lanternBlock? }?)\` (pass \`lanternBlock: "minecraft:sea_lantern"\` / \`"minecraft:end_rod"\` / \`"minecraft:lantern"\` to match build style; inspect \`ctx.lastLightDiag\` if 0 placed!)
 `;
 }
 
@@ -271,6 +289,7 @@ async function cmdInit(flags) {
     baseVolumeHash: snapshot.baseVolumeHash,
     lockSummary: lockSummary.counts,
     storiesCount: snapshot.skeleton.stories?.length ?? 0,
+    primaryFrontFacing: bundle.primaryFrontFacing,
     hasXray: Boolean(bundle.xrayPng),
     createdAt: new Date().toISOString(),
   };
@@ -331,7 +350,7 @@ async function cmdSlice(flags) {
   const { baseIr, lockResult } = await loadWorkdirState(workdir, iterNum);
   const res = sliceRegion(baseIr, lockResult, { axis, coord, bbox, mode });
   appendTrace(workdir, { event: "slice", axis, coord, mode, iter: iterNum ?? 0, clamped: res.clamped });
-  console.log(`=== SLICE ${axis.toUpperCase()}=${res.coord} (${res.uAxis}:${res.uRange[0]}..${res.uRange[1]}, ${res.vAxis}:${res.vRange[0]}..${res.vRange[1]}${res.clamped ? " [CLAMPED<=48]" : ""}) ===`);
+  console.log(`=== SLICE ${axis.toUpperCase()}=${res.coord} [iter=${iterNum ?? 0}, size=${baseIr.size.x}x${baseIr.size.y}x${baseIr.size.z}] (${res.uAxis}:${res.uRange[0]}..${res.uRange[1]}, ${res.vAxis}:${res.vRange[0]}..${res.vRange[1]}${res.clamped ? " [CLAMPED<=48]" : ""}) ===`);
   console.log("Legend:", JSON.stringify(res.legend));
   if (res.blocksAscii) console.log("\n[BLOCKS]\n" + res.blocksAscii);
   if (res.locksAscii) console.log("\n[LOCKS: R=RED O=ORANGE_RESKIN Y=YELLOW .=GREEN]\n" + res.locksAscii);
@@ -580,6 +599,7 @@ async function cmdRun(flags) {
   const mat = materialize(snapshot, baseIr, groups, undefined, lockResult, mcSnap);
   const audit = auditSurvival(baseIr, mat.ir, snapshot, mat.editedIndices, mcSnap, { baseOffset: mat.baseOffset });
   const bom = computeDeliveryBom(baseIr, mat.ir, snapshot.palettePolicy.recycleFirst, mat.baseOffset);
+  const paletteMetrics = computePaletteMetrics(baseIr, mat.ir, mat.baseOffset);
 
   const litematicOut = path.join(workdir, `${iterTag}.litematic`);
   await writeFileSafe(litematicOut, await writeLitematic(mat.ir));
@@ -590,6 +610,7 @@ async function cmdRun(flags) {
     buildName: `${meta.buildName} [${iterTag}]`,
     ...(cutY !== undefined ? { cutY } : {}),
     ...(groundY !== undefined ? { groundY: groundY + mat.baseOffset.y } : {}),
+    ...(meta.primaryFrontFacing ? { forcedFrontFacing: meta.primaryFrontFacing } : {}),
   });
 
   const cardOut = path.join(workdir, `${iterTag}_card.png`);
@@ -632,6 +653,7 @@ async function cmdRun(flags) {
       sampleAdvisories: audit.offline_checks.advisories.slice(0, 12),
     },
     bom: bomSummary,
+    paletteMetrics,
     renders: { card: cardOut, cut3d: cut3dOut },
   };
   appendTrace(workdir, traceEntry);
@@ -660,6 +682,7 @@ async function cmdRun(flags) {
         ...(telemetry.primitiveCalls.autoSpawnProofLight ? { lightDiag: ctx.lastLightDiag } : {}),
         audit: traceEntry.audit,
         bom: bomSummary,
+        paletteMetrics,
         renders: { card: cardOut, cut3d: cut3dOut },
         exportLitematic: litematicOut,
       },

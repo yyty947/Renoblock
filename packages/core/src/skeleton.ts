@@ -12,12 +12,15 @@ import {
   type HabitableStory,
   type HorizontalDir,
   type NeutralCluster,
+  type StyleDnaSummary,
   type TopologyEdge,
   type TopologySkeletonJSON,
   type UndergroundVoid,
   type Vec3,
 } from "@renoblock/contracts";
 import { getBlockPhysics, loadMc12111Snapshot, type McVersionSnapshot } from "@renoblock/io";
+import { getBlockApproxOklab } from "./palette-families.js";
+import { isPost114BlockId } from "./audit.js";
 
 const NATURAL_TERRAIN = new Set([
   "minecraft:grass_block", "minecraft:dirt", "minecraft:coarse_dirt", "minecraft:rooted_dirt",
@@ -262,6 +265,148 @@ const HORIZ_DIRS: readonly { dir: HorizontalDir; dx: number; dz: number }[] = [
  */
 export interface ExtractSkeletonOptions {
   readonly subBounds?: Bounds3; // v0.2 forward hook for lease-scoped extraction
+  /** Emits recycleStock in styleDna ONLY for survival builds (recycleFirst=true); omitted for creative builds! */
+  readonly includeRecycleStock?: boolean;
+  /** Optional custom-resource-pack OKLab lookup so pack textures override vanilla color assumptions. */
+  readonly packOklabLookup?: (blockId: string) => readonly [number, number, number] | null;
+  /** Share (0..1) of build textures overridden by custom resource packs (>0.25 suppresses vanilla name-based shellMix). */
+  readonly packOverriddenRatio?: number;
+}
+
+function classifyShellCategory(blockId: string): "smoothSynthetic" | "glazing" | "cutMasonry" | "roughStone" | "timber" | "foliage" | null {
+  const n = blockId.replace(/^minecraft:/, "");
+  if (n.includes("glass")) return "glazing";
+  if (n.endsWith("_concrete") || n.includes("quartz") || n.includes("terracotta") || n.endsWith("_wool") || n.endsWith("_carpet") || n.includes("iron_block") || n.includes("copper") || n === "snow_block" || n === "calcite" || n === "smooth_stone" || n === "smooth_stone_slab") {
+    return "smoothSynthetic";
+  }
+  if (n.includes("planks") || n.endsWith("_log") || n.endsWith("_wood") || n.endsWith("_stem") || n.endsWith("_hyphae") || n.endsWith("_fence") || n.endsWith("_fence_gate") || n.endsWith("_door") || n.endsWith("_trapdoor") || n.includes("bamboo")) {
+    return "timber";
+  }
+  if (n.includes("leaves") || n.includes("moss") || n.includes("azalea") || n.includes("vine")) return "foliage";
+  if (n.includes("brick") || n.includes("tile") || n.includes("polished_") || n.includes("cut_") || n.includes("chiseled_") || n.includes("prismarine") || n.includes("sandstone")) {
+    return "cutMasonry";
+  }
+  if (n.includes("cobblestone") || n === "stone" || n === "deepslate" || n === "cobbled_deepslate" || n === "tuff" || n === "andesite" || n === "diorite" || n === "granite" || n === "basalt" || n === "blackstone" || n.includes("mud")) {
+    return "roughStone";
+  }
+  return null;
+}
+
+function computeStyleDna(
+  ir: CanonicalVoxelIR,
+  natMasks: NaturalVoxelMasks,
+  opts: ExtractSkeletonOptions,
+): StyleDnaSummary {
+  const { size, presence, palette, paletteIndices } = ir;
+  const vol = size.x * size.y * size.z;
+  const catCounts = { smoothSynthetic: 0, glazing: 0, cutMasonry: 0, roughStone: 0, timber: 0, foliage: 0 };
+  let catTotal = 0;
+  let archTotal = 0;
+  let post114Count = 0;
+  const lSamples: number[] = [];
+  const cSamples: number[] = [];
+  let usedPackOklab = false;
+  const cleanLights: Record<string, number> = {};
+  const rusticLights: Record<string, number> = {};
+  const archBlockCounts = new Map<string, number>();
+
+  let roofTotal = 0;
+  let roofPitched = 0;
+  const maxYCol = new Int16Array(size.x * size.z).fill(-1);
+
+  for (let i = 0; i < vol; i++) {
+    if (presence[i] !== VoxelPresence.BLOCK) continue;
+    if (natMasks.isTerrainMask[i] === 1 || natMasks.isNatLeafMask[i] === 1 || natMasks.isNaturalTreeTrunk[i] === 1 || natMasks.isFloraMask[i] === 1 || natMasks.isSurfaceGroundTorch[i] === 1) {
+      continue;
+    }
+    const bid = palette[paletteIndices[i]!]!.blockId;
+    const n = bid.replace(/^minecraft:/, "");
+    if (n === "water" || n === "lava" || n === "bubble_column" || n === "redstone_wire" || n === "repeater" || n === "comparator" || n.includes("piston") || n.endsWith("rail")) {
+      continue;
+    }
+
+    archTotal++;
+    if (isPost114BlockId(bid)) post114Count++;
+    archBlockCounts.set(bid, (archBlockCounts.get(bid) ?? 0) + 1);
+
+    const { x, y, z } = coordsFromIndex(i, size);
+    const colIdx = z * size.x + x;
+    if (y > maxYCol[colIdx]!) maxYCol[colIdx] = y;
+
+    if (n === "sea_lantern" || n === "end_rod" || n === "redstone_lamp" || n === "glowstone" || n.includes("froglight") || n === "shroomlight") {
+      cleanLights[n] = (cleanLights[n] ?? 0) + 1;
+    } else if (n === "lantern" || n === "soul_lantern" || n === "torch" || n === "wall_torch" || n === "soul_torch" || n === "soul_wall_torch" || n === "campfire" || n === "soul_campfire" || n.endsWith("_candle")) {
+      rusticLights[n] = (rusticLights[n] ?? 0) + 1;
+    }
+
+    const cat = classifyShellCategory(bid);
+    if (cat) {
+      catCounts[cat]++;
+      catTotal++;
+    }
+    if (cat !== "glazing") {
+      const packLab = opts.packOklabLookup?.(bid) ?? null;
+      const lab = packLab ?? getBlockApproxOklab(bid);
+      if (packLab) usedPackOklab = true;
+      if (lab) {
+        lSamples.push(lab[0]);
+        cSamples.push(Math.hypot(lab[1], lab[2]));
+      }
+    }
+  }
+
+  for (let z = 0; z < size.z; z++) {
+    for (let x = 0; x < size.x; x++) {
+      const topY = maxYCol[z * size.x + x]!;
+      if (topY < 0) continue;
+      const topId = palette[paletteIndices[voxelIndex(x, topY, z, size)]!]!.blockId;
+      roofTotal++;
+      if (topId.endsWith("_stairs")) roofPitched++;
+    }
+  }
+
+  lSamples.sort((a, b) => a - b);
+  cSamples.sort((a, b) => a - b);
+  const medianL = lSamples.length > 0 ? Number(lSamples[Math.floor(lSamples.length / 2)]!.toFixed(2)) : 0.55;
+  const medianChroma = cSamples.length > 0 ? Number(cSamples[Math.floor(cSamples.length / 2)]!.toFixed(3)) : 0.02;
+  const polarity: "light" | "mid" | "dark" = medianL >= 0.70 ? "light" : medianL <= 0.42 ? "dark" : "mid";
+  const suppressVanillaNames = (opts.packOverriddenRatio ?? 0) > 0.25;
+
+  const recycleStock = opts.includeRecycleStock
+    ? [...archBlockCounts.entries()]
+        .filter(([id]) => !isFunctionalBlock(id) && !id.endsWith("_door") && !id.endsWith("_bed") && !id.endsWith("_sign"))
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 6)
+        .map(([id, c]) => `${id.replace(/^minecraft:/, "")}:${c}`)
+    : undefined;
+
+  return {
+    ...(!suppressVanillaNames && catTotal > 0
+      ? {
+          shellMix: {
+            smoothSynthetic: Number((catCounts.smoothSynthetic / catTotal).toFixed(2)),
+            glazing: Number((catCounts.glazing / catTotal).toFixed(2)),
+            cutMasonry: Number((catCounts.cutMasonry / catTotal).toFixed(2)),
+            roughStone: Number((catCounts.roughStone / catTotal).toFixed(2)),
+            timber: Number((catCounts.timber / catTotal).toFixed(2)),
+            foliage: Number((catCounts.foliage / catTotal).toFixed(2)),
+          },
+        }
+      : {}),
+    albedoOklab: {
+      medianL,
+      medianChroma,
+      polarity,
+      source: usedPackOklab ? "resource_pack" : "vanilla_approx",
+    },
+    roofPitchedRatio: Number((roofPitched / Math.max(1, roofTotal)).toFixed(2)),
+    lightingSignature: {
+      architecturalClean: cleanLights,
+      flameRustic: rusticLights,
+    },
+    post114Share: Number((post114Count / Math.max(1, archTotal)).toFixed(3)),
+    ...(recycleStock && recycleStock.length > 0 ? { recycleStock } : {}),
+  };
 }
 
 export function extractHardFactSkeleton(
@@ -850,9 +995,9 @@ export function extractHardFactSkeleton(
     const prevArea = prevBin ? prevBin.enclosedCount + prevBin.semiOpenCount : 0;
     const nextArea = nextBin ? nextBin.enclosedCount + nextBin.semiOpenCount : 0;
     if (prevArea > area || nextArea >= area && nextArea > 0 && nextArea > area) continue;
-    // Avoid duplicate adjacent stories separated by <= 1 block
+    // Avoid duplicate adjacent stories separated by <= 1 block (or tiny balcony/portico ledges within 2 blocks of a dominant story!)
     const last = stories[stories.length - 1];
-    if (last && sb.yFloor - last.yFloor <= 1) {
+    if (last && (sb.yFloor - last.yFloor <= 1 || (sb.yFloor - last.yFloor <= 2 && area < last.area * 0.45 && sb.functionalCount === 0))) {
       if (area > last.area) {
         stories[stories.length - 1] = {
           storyId: last.storyId,
@@ -1188,6 +1333,7 @@ export function extractHardFactSkeleton(
 
   const truncatedClusters = Math.max(0, clusters.length - 12);
   const naturalRatio = Number((natMasks.naturalBlockCount / Math.max(1, natMasks.totalNonAirCount)).toFixed(3));
+  const styleDna = computeStyleDna(ir, natMasks, options);
 
   return {
     schemaVer: 1,
@@ -1202,6 +1348,7 @@ export function extractHardFactSkeleton(
     facades,
     stories,
     boundaryContext,
+    styleDna,
     ...(truncatedClusters > 0 ? { truncatedClusters } : {}),
     naturalRatio,
     containerSummaries: ir.sidecar.blockEntities.map((be) => be.meta),
@@ -1265,6 +1412,7 @@ export function formatCompactAgentSkeleton(skel: TopologySkeletonJSON): string {
         }
       : {}),
     ...(skel.boundaryContext ? { boundaryContext: skel.boundaryContext } : {}),
+    ...(skel.styleDna ? { styleDna: skel.styleDna } : {}),
     ...(skel.truncatedClusters ? { truncatedClusters: skel.truncatedClusters } : {}),
     ...(skel.naturalRatio !== undefined ? { naturalRatio: skel.naturalRatio } : {}),
     clusters: skel.clusters.map((c) => ({

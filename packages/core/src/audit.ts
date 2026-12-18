@@ -1,5 +1,6 @@
 import {
   coordsFromIndex,
+  PermissionCode,
   posKey,
   voxelIndex,
   VoxelPresence,
@@ -9,10 +10,12 @@ import {
   type CheckFinding,
   type DefectFingerprint,
   type DeliveryBom,
+  type PaletteMetricsSummary,
   type Vec3,
   type VerifyAndDeliveryReport,
 } from "@renoblock/contracts";
 import { getBlockPhysics, loadMc12111Snapshot, type McVersionSnapshot } from "@renoblock/io";
+import { isProtectedFunctionalBlock, isRedstoneComponent } from "./locks.js";
 
 const DIRS6: readonly [number, number, number][] = [
   [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
@@ -215,19 +218,33 @@ export function auditSurvival(
   const inheritedWarnings: CheckFinding[] = [];
   const advisories: CheckFinding[] = [];
 
+  const toBase = (p: Vec3): Vec3 => ({ x: p.x - ox, y: p.y - oy, z: p.z - oz });
+
+  const normalizeToBaseFinding = (f: CheckFinding): CheckFinding => {
+    if (ox === 0 && oy === 0 && oz === 0) return f;
+    const bp = toBase(f.pos);
+    const oldCoordStr = `(${f.pos.x},${f.pos.y},${f.pos.z})`;
+    const newCoordStr = `(${bp.x},${bp.y},${bp.z})`;
+    return {
+      ...f,
+      pos: bp,
+      fingerprint: makeFingerprint(f.ruleId, bp, f.causeSignature),
+      message: f.message.includes(oldCoordStr) ? f.message.replace(oldCoordStr, newCoordStr) : f.message,
+    };
+  };
+
   const isInheritedBaseDefect = (f: CheckFinding): boolean => {
     if (baseFps.has(f.fingerprint)) return true;
-    if (ox !== 0 || oy !== 0 || oz !== 0) {
-      const basePos = { x: f.pos.x - ox, y: f.pos.y - oy, z: f.pos.z - oz };
-      if (baseFps.has(makeFingerprint(f.ruleId, basePos, f.causeSignature))) return true;
-    }
+    const bp = toBase(f.pos);
+    if (baseFps.has(makeFingerprint(f.ruleId, bp, f.causeSignature))) return true;
     return false;
   };
 
-  const pushFinding = (f: CheckFinding) => {
+  const pushFinding = (raw: CheckFinding) => {
+    const f = normalizeToBaseFinding(raw);
     if (f.advisoryOnly) {
       advisories.push(f);
-    } else if (isInheritedBaseDefect(f)) {
+    } else if (isInheritedBaseDefect(raw) || baseFps.has(f.fingerprint)) {
       inheritedWarnings.push({ ...f, severity: "WARNING" });
     } else if (f.severity === "ERROR") {
       newRegressions.push(f);
@@ -404,6 +421,43 @@ export function auditSurvival(
     }
   }
 
+  // --- CHECK 3b: Strict Vertical Attachment Support for Lanterns & Standing Torches (catches diagonal-wall floating!) ---
+  for (let i = 0; i < vol; i++) {
+    if (presence[i] !== VoxelPresence.BLOCK) continue;
+    const spec = palette[paletteIndices[i]!]!;
+    const id = spec.blockId;
+    const isLantern = id === "minecraft:lantern" || id === "minecraft:soul_lantern";
+    const isStandingTorch = id === "minecraft:torch" || id === "minecraft:soul_torch" || id === "minecraft:redstone_torch";
+    if (!isLantern && !isStandingTorch) continue;
+    const { x, y, z } = coordsFromIndex(i, size);
+    const pos = { x, y, z };
+    if (isLantern && spec.properties.hanging === "true") {
+      const hasCeiling = y + 1 < size.y && presence[voxelIndex(x, y + 1, z, size)] === VoxelPresence.BLOCK;
+      if (!hasCeiling) {
+        pushFinding({
+          ruleId: "UNSUPPORTED_ATTACHMENT",
+          severity: "ERROR",
+          pos,
+          causeSignature: `${id}:hanging`,
+          fingerprint: makeFingerprint("UNSUPPORTED_ATTACHMENT", pos, `${id}:hanging`),
+          message: `Hanging ${id} at (${x},${y},${z}) has empty air directly above it (must attach to a ceiling block at y+1)`,
+        });
+      }
+    } else {
+      const hasFloor = y === 0 || presence[voxelIndex(x, y - 1, z, size)] === VoxelPresence.BLOCK;
+      if (!hasFloor) {
+        pushFinding({
+          ruleId: "UNSUPPORTED_ATTACHMENT",
+          severity: "ERROR",
+          pos,
+          causeSignature: `${id}:standing`,
+          fingerprint: makeFingerprint("UNSUPPORTED_ATTACHMENT", pos, `${id}:standing`),
+          message: `Standing ${id} at (${x},${y},${z}) has empty air directly below it (must rest on a support block at y-1)`,
+        });
+      }
+    }
+  }
+
   // --- CHECK 4: 3D BFS `blockLight` Spawn-Proof Audit (1.18+ threshold: blockLight >= 1) ---
   const blockLight = computeBlockLight3D(editedIr, snapshot);
   const spawnThreshold = editedIr.dataVersion >= 2860 ? 1 : 8; // >=1.18 uses 1, <=1.17 uses 8
@@ -491,13 +545,15 @@ export function auditSurvival(
           seenPairs.add(a);
           gapCount++;
           const pos = { x, y, z };
+          const bp1 = toBase(pos);
+          const bp2 = toBase({ x: nx, y, z: nz });
           pushFinding({
             ruleId: "UNSEALED_PANE_DIAGONAL_GAP",
             severity: "WARNING",
             pos,
             causeSignature: id,
             fingerprint: makeFingerprint("UNSEALED_PANE_DIAGONAL_GAP", pos, id),
-            message: `Unsealed 45° diagonal gap at (${x},${y},${z})<->(${nx},${y},${nz}): ${id} cannot connect diagonally; use full glass or add a corner post`,
+            message: `Unsealed 45° diagonal gap at (${bp1.x},${bp1.y},${bp1.z})<->(${bp2.x},${bp2.y},${bp2.z}): ${id} cannot connect diagonally; use full glass or add a corner post`,
             advisoryOnly: true,
           });
           if (gapCount >= 24) break;
@@ -507,8 +563,22 @@ export function auditSurvival(
   }
 
   // --- CHECK 7: Deterministic Construction Defect — Isolated Unskinned Exterior Patch inside Renovated Wall ---
+  // Filters out immutable RED/YELLOW locked voxels, redstone/functional blocks, and natural terrain so advisories stay 100% actionable!
   if (editedIndices.size >= 50) {
     let patchCount = 0;
+    const NATURAL_TERRAIN_SKIP = new Set<string>([
+      "minecraft:grass_block", "minecraft:dirt", "minecraft:coarse_dirt", "minecraft:podzol",
+      "minecraft:mycelium", "minecraft:rooted_dirt", "minecraft:mud", "minecraft:sand",
+      "minecraft:red_sand", "minecraft:gravel", "minecraft:clay", "minecraft:snow_block",
+      "minecraft:stone", "minecraft:deepslate", "minecraft:tuff", "minecraft:granite",
+      "minecraft:diorite", "minecraft:andesite", "minecraft:water", "minecraft:lava",
+    ]);
+    const isImmutableBaseLock = (x: number, y: number, z: number): boolean => {
+      const bx = x - ox, by = y - oy, bz = z - oz;
+      if (bx < 0 || by < 0 || bz < 0 || bx >= baseIr.size.x || by >= baseIr.size.y || bz >= baseIr.size.z) return false;
+      const perm = baseSnapshot.permissionMask[voxelIndex(bx, by, bz, baseIr.size)]!;
+      return perm === PermissionCode.RED || perm === PermissionCode.YELLOW || perm === PermissionCode.READONLY;
+    };
     const isSolidAt = (x: number, y: number, z: number): boolean => {
       if (x < 0 || y < 0 || z < 0 || x >= size.x || y >= size.y || z >= size.z) return false;
       const idx = voxelIndex(x, y, z, size);
@@ -518,8 +588,11 @@ export function auditSurvival(
     for (let i = 0; i < vol && patchCount < 12; i++) {
       if (editedIndices.has(i) || presence[i] !== VoxelPresence.BLOCK) continue;
       const spec = palette[paletteIndices[i]!]!;
+      if (NATURAL_TERRAIN_SKIP.has(spec.blockId) || spec.blockId.endsWith("_ore") || spec.blockId.endsWith("_leaves")) continue;
+      if (isRedstoneComponent(spec.blockId) || isProtectedFunctionalBlock(spec.blockId)) continue;
       if (!getBlockPhysics(snapshot, spec).occludes) continue;
       const { x, y, z } = coordsFromIndex(i, size);
+      if (isImmutableBaseLock(x, y, z)) continue;
       let exposedHoriz = false;
       for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
         const ax = x + dx, az = z + dz;
@@ -728,5 +801,103 @@ export function computeDeliveryBom(
     inPlaceToolConvert: [...toolMap.values()].sort((a, b) => b.count - a.count),
     netPlace,
     recycleSavingsCount,
+  };
+}
+
+const EXACT_114_BLOCKS = new Set<string>([
+  "lantern", "barrel", "bell", "blast_furnace", "campfire", "cartography_table",
+  "composter", "fletching_table", "grindstone", "lectern", "loom", "smithing_table",
+  "smoker", "stonecutter", "scaffolding", "bamboo", "cornflower", "lily_of_the_valley",
+  "wither_rose", "sweet_berry_bush", "jigsaw",
+  "granite_stairs", "polished_granite_stairs", "diorite_stairs", "polished_diorite_stairs",
+  "andesite_stairs", "polished_andesite_stairs", "stone_stairs", "mossy_stone_brick_stairs",
+  "mossy_cobblestone_stairs", "smooth_sandstone_stairs", "smooth_red_sandstone_stairs",
+  "smooth_quartz_stairs", "red_nether_brick_stairs", "end_stone_brick_stairs",
+  "granite_slab", "polished_granite_slab", "diorite_slab", "polished_diorite_slab",
+  "andesite_slab", "polished_andesite_slab", "mossy_stone_brick_slab", "mossy_cobblestone_slab",
+  "smooth_sandstone_slab", "smooth_red_sandstone_slab", "smooth_quartz_slab", "smooth_stone_slab",
+  "red_nether_brick_slab", "end_stone_brick_slab", "cut_sandstone_slab", "cut_red_sandstone_slab",
+  "brick_wall", "prismarine_wall", "red_sandstone_wall", "mossy_stone_brick_wall",
+  "granite_wall", "stone_brick_wall", "nether_brick_wall", "andesite_wall",
+  "red_nether_brick_wall", "sandstone_wall", "end_stone_brick_wall", "diorite_wall",
+]);
+
+/** Objective MC Java edition version check: true iff block was introduced in 1.14+ (Village & Pillage or later). */
+export function isPost114BlockId(blockId: string): boolean {
+  const n = blockId.replace(/^minecraft:/, "");
+  if (EXACT_114_BLOCKS.has(n)) return true;
+  if (/_sign$|_wall_sign$/.test(n) && !/^oak_/.test(n)) return true;
+  if (/^(bee_nest|beehive|honey_block|honeycomb_block)$/.test(n)) return true;
+  if (/(blackstone|basalt|crimson|warped|soul_lantern|soul_torch|soul_campfire|soul_soil|soul_fire|netherite|crying_obsidian|respawn_anchor|lodestone|target|shroomlight|quartz_bricks|cracked_nether_bricks|chiseled_nether_bricks|gilded_blackstone|chain|iron_chain|ancient_debris|weeping_vines|twisting_vines|nether_sprouts|nether_gold_ore)/.test(n)) return true;
+  if (/(deepslate|tuff|copper|calcite|amethyst|azalea|moss_|glow_lichen|spore_blossom|hanging_roots|rooted_dirt|dripstone|lightning_rod|tinted_glass|candle|powder_snow|sculk|raw_iron|raw_gold|raw_copper|flowering_azalea|small_dripleaf|big_dripleaf)/.test(n)) return true;
+  if (/(mangrove|mud|froglight|reinforced_deepslate|frogspawn)/.test(n)) return true;
+  if (/(cherry_|bamboo_|hanging_sign|chiseled_bookshelf|decorated_pot|calibrated_sculk|pink_petals|pitcher_|torchflower|sniffer_egg|suspicious_)/.test(n)) return true;
+  if (/(crafter|heavy_core|trial_spawner|vault|pale_oak|pale_moss|pale_hanging|creaking|resin|eyeblossom|firefly|leaf_litter|wildflowers|cactus_flower|dry_grass)/.test(n)) return true;
+  return false;
+}
+
+const LIGHT_EMITTER_SHORT_IDS = new Set<string>([
+  "torch", "wall_torch", "soul_torch", "soul_wall_torch", "glowstone", "sea_lantern",
+  "redstone_lamp", "lantern", "soul_lantern", "shroomlight", "ochre_froglight",
+  "verdant_froglight", "pearlescent_froglight", "end_rod", "jack_o_lantern",
+  "campfire", "soul_campfire", "candle",
+]);
+
+/** Pure non-blocking M5 palette & homogenization telemetry (zero gating rules). */
+export function computePaletteMetrics(
+  baseIr: CanonicalVoxelIR,
+  editedIr: CanonicalVoxelIR,
+  baseOffset: Vec3 = { x: 0, y: 0, z: 0 },
+): PaletteMetricsSummary {
+  const ox = baseOffset.x, oy = baseOffset.y, oz = baseOffset.z;
+  const baseBlockSet = new Set<string>();
+  for (let i = 0; i < baseIr.presence.length; i++) {
+    if (baseIr.presence[i] === VoxelPresence.BLOCK) {
+      baseBlockSet.add(baseIr.palette[baseIr.paletteIndices[i]!]!.blockId);
+    }
+  }
+  let newlyPlacedTotal = 0;
+  let post114Count = 0;
+  let dtsCount = 0;
+  let lightingTotal = 0;
+  let lanternFroglightCount = 0;
+  let reusedFromBaseCount = 0;
+
+  const { size, presence, palette, paletteIndices } = editedIr;
+  for (let y = 0; y < size.y; y++) {
+    for (let z = 0; z < size.z; z++) {
+      for (let x = 0; x < size.x; x++) {
+        const ai = voxelIndex(x, y, z, size);
+        if (presence[ai] !== VoxelPresence.BLOCK) continue;
+        const aId = palette[paletteIndices[ai]!]!.blockId;
+        const bx = x - ox, by = y - oy, bz = z - oz;
+        let bId = "minecraft:air";
+        if (bx >= 0 && by >= 0 && bz >= 0 && bx < baseIr.size.x && by < baseIr.size.y && bz < baseIr.size.z) {
+          const bi = voxelIndex(bx, by, bz, baseIr.size);
+          if (baseIr.presence[bi] === VoxelPresence.BLOCK) bId = baseIr.palette[baseIr.paletteIndices[bi]!]!.blockId;
+        }
+        if (aId === bId) continue;
+
+        newlyPlacedTotal++;
+        if (isPost114BlockId(aId)) post114Count++;
+        const n = aId.replace(/^minecraft:/, "");
+        if (n.includes("deepslate") || n.includes("tuff") || n.includes("spruce")) dtsCount++;
+        if (baseBlockSet.has(aId)) reusedFromBaseCount++;
+        if (LIGHT_EMITTER_SHORT_IDS.has(n) || n.endsWith("_candle")) {
+          lightingTotal++;
+          if (n === "lantern" || n === "soul_lantern" || n.includes("froglight")) lanternFroglightCount++;
+        }
+      }
+    }
+  }
+
+  return {
+    newlyPlacedTotal,
+    post114Count,
+    post114Share: Number((post114Count / Math.max(1, newlyPlacedTotal)).toFixed(3)),
+    deepslateTuffSpruceShare: Number((dtsCount / Math.max(1, newlyPlacedTotal)).toFixed(3)),
+    lightingTotal,
+    lanternFroglightShare: Number((lanternFroglightCount / Math.max(1, lightingTotal)).toFixed(3)),
+    recycleReuseRate: Number((reusedFromBaseCount / Math.max(1, newlyPlacedTotal)).toFixed(3)),
   };
 }

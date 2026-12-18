@@ -199,6 +199,46 @@ export interface BoundaryContextSummary {
   readonly boundaryCutInterfaces: readonly { readonly edge: HorizontalDir; readonly kind: "rail" | "water" | "cavity" | "manmade"; readonly yRange: readonly [number, number]; readonly count: number }[];
 }
 
+export interface StyleDnaSummary {
+  /** Objective material-category shares over man-made shell voxels (omitted when custom pack overrides >25% textures). */
+  readonly shellMix?: {
+    readonly smoothSynthetic: number;
+    readonly glazing: number;
+    readonly cutMasonry: number;
+    readonly roughStone: number;
+    readonly timber: number;
+    readonly foliage: number;
+  };
+  /** Objective median OKLab lightness/chroma over man-made shell (uses active resource pack OKLab when loaded). */
+  readonly albedoOklab: {
+    readonly medianL: number;
+    readonly medianChroma: number;
+    readonly polarity: "light" | "mid" | "dark";
+    readonly source: "resource_pack" | "vanilla_approx";
+  };
+  /** Share of upper roof-envelope voxels that are pitched stairs vs flat blocks (0 = flat roof, 1 = fully pitched). */
+  readonly roofPitchedRatio: number;
+  /** Non-terrain interior/architectural lighting signature (excludes outdoor surface grass torches). */
+  readonly lightingSignature: {
+    readonly architecturalClean: Readonly<Record<string, number>>;
+    readonly flameRustic: Readonly<Record<string, number>>;
+  };
+  /** Objective share (0..1) of man-made base blocks introduced in MC 1.14+. */
+  readonly post114Share: number;
+  /** Emitted ONLY when buildProfile is survival_base (recycleFirst=true): top recyclable man-made blocks on site. */
+  readonly recycleStock?: readonly string[];
+}
+
+export interface PaletteMetricsSummary {
+  readonly newlyPlacedTotal: number;
+  readonly post114Count: number;
+  readonly post114Share: number;
+  readonly deepslateTuffSpruceShare: number;
+  readonly lightingTotal: number;
+  readonly lanternFroglightShare: number;
+  readonly recycleReuseRate: number;
+}
+
 export interface TopologySkeletonJSON {
   readonly schemaVer: 1; readonly dataVersion: number;
   readonly schematicBounds: Bounds3; readonly activeBuiltBounds: Bounds3; readonly size: Size3;
@@ -211,6 +251,7 @@ export interface TopologySkeletonJSON {
   readonly undergroundVoids: readonly UndergroundVoid[]; readonly facades: readonly FacadePatch[];
   readonly stories?: readonly HabitableStory[];
   readonly boundaryContext?: BoundaryContextSummary;
+  readonly styleDna?: StyleDnaSummary;
   readonly truncatedClusters?: number;
   readonly naturalRatio?: number;
   readonly containerSummaries: readonly DesensitizedBlockEntityMeta[];

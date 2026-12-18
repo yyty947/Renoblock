@@ -493,7 +493,14 @@ export class RenoblockScriptContext {
     if (code === PermissionCode.GREEN || code === PermissionCode.CUSTOM_STATE) return true;
     if (code === PermissionCode.ORANGE_RESKIN) return true;
     if (code === PermissionCode.YELLOW && reason !== undefined) {
-      return reason.startsWith("mob_buffer:") || reason.startsWith("mob_floor:") || reason === "armor_stand_floor";
+      return (
+        reason.startsWith("mob_buffer:") ||
+        reason.startsWith("mob_floor:") ||
+        reason === "armor_stand_floor" ||
+        reason === "piston_push_chain_stair" ||
+        reason === "qc_stair_reskin" ||
+        reason === "fluid_wooden_door"
+      );
     }
     return false;
   }

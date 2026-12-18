@@ -148,8 +148,65 @@ function isGravityOrHazardBlock(blockId: string): boolean {
   );
 }
 
+const NON_MOVABLE_OR_DESTROY_ON_PUSH = new Set<string>([
+  "minecraft:pumpkin",
+  "minecraft:carved_pumpkin",
+  "minecraft:jack_o_lantern",
+  "minecraft:melon",
+  "minecraft:spawner",
+  "minecraft:budding_amethyst",
+  "minecraft:barrier",
+  "minecraft:light",
+  "minecraft:structure_block",
+  "minecraft:command_block",
+  "minecraft:chain_command_block",
+  "minecraft:repeating_command_block",
+  "minecraft:jigsaw",
+  "minecraft:end_portal_frame",
+  "minecraft:trial_spawner",
+  "minecraft:vault",
+  "minecraft:reinforced_deepslate",
+  "minecraft:obsidian",
+  "minecraft:crying_obsidian",
+  "minecraft:bedrock",
+  "minecraft:lodestone",
+  "minecraft:respawn_anchor",
+  "minecraft:beehive",
+  "minecraft:bee_nest",
+  "minecraft:crafter",
+  "minecraft:heavy_core",
+]);
+
 export function isFullGlassBlock(blockId: string): boolean {
   return blockId === "minecraft:glass" || blockId.endsWith("_stained_glass");
+}
+
+export function isInertStairBlock(blockId: string): boolean {
+  return blockId.startsWith("minecraft:") && blockId.endsWith("_stairs");
+}
+
+export function isWoodenDoorBlock(blockId: string): boolean {
+  return (
+    blockId.startsWith("minecraft:") &&
+    blockId.endsWith("_door") &&
+    blockId !== "minecraft:iron_door" &&
+    !blockId.includes("copper_door")
+  );
+}
+
+/**
+ * Strict movable inert solid cube predicate for piston push chains (D-16 Phase B+):
+ * Every INERT_SOLID_CONDUCTOR cube whose MC 1.21.11 piston push reaction is strictly NORMAL
+ * (excludes DESTROY blocks like pumpkin/melon, BLOCK/immovable blocks, PUSH_ONLY glazed terracotta,
+ * sticky/slime/honey, gravity blocks, block entities, and redstone components).
+ */
+export function isMovableInertSolidConductor(
+  spec: { readonly blockId: string; readonly properties: Readonly<Record<string, string>>; readonly stateStr: string } | null,
+  snapshot: McVersionSnapshot = loadMc12111Snapshot(),
+): boolean {
+  if (!spec) return false;
+  if (NON_MOVABLE_OR_DESTROY_ON_PUSH.has(spec.blockId)) return false;
+  return isInertSolidConductor(spec, snapshot);
 }
 
 /**
@@ -203,12 +260,34 @@ export function canReskinLockedVoxel(
   if (!oldSpec || !newSpec) return false;
 
   if (perm === PermissionCode.ORANGE_RESKIN) {
+    if (reason === "piston_push_chain_movable") {
+      return isMovableInertSolidConductor(oldSpec, snapshot) && isMovableInertSolidConductor(newSpec, snapshot);
+    }
     if (isInertSolidConductor(oldSpec, snapshot) && isInertSolidConductor(newSpec, snapshot)) return true;
     if (isFullGlassBlock(oldSpec.blockId) && isFullGlassBlock(newSpec.blockId)) return true;
     return false;
   }
 
   if (perm === PermissionCode.YELLOW) {
+    if (reason === "piston_push_chain_stair" || reason === "qc_stair_reskin") {
+      if (!isInertStairBlock(oldSpec.blockId) || !isInertStairBlock(newSpec.blockId)) return false;
+      return (
+        (oldSpec.properties.facing ?? "north") === (newSpec.properties.facing ?? "north") &&
+        (oldSpec.properties.half ?? "bottom") === (newSpec.properties.half ?? "bottom") &&
+        (oldSpec.properties.shape ?? "straight") === (newSpec.properties.shape ?? "straight") &&
+        (oldSpec.properties.waterlogged ?? "false") === (newSpec.properties.waterlogged ?? "false")
+      );
+    }
+    if (reason === "fluid_wooden_door") {
+      if (!isWoodenDoorBlock(oldSpec.blockId) || !isWoodenDoorBlock(newSpec.blockId)) return false;
+      return (
+        (oldSpec.properties.facing ?? "north") === (newSpec.properties.facing ?? "north") &&
+        (oldSpec.properties.half ?? "lower") === (newSpec.properties.half ?? "lower") &&
+        (oldSpec.properties.hinge ?? "left") === (newSpec.properties.hinge ?? "left") &&
+        (oldSpec.properties.open ?? "false") === (newSpec.properties.open ?? "false") &&
+        (oldSpec.properties.powered ?? "false") === (newSpec.properties.powered ?? "false")
+      );
+    }
     const isMobOrStandEnclosure =
       reason !== undefined &&
       (reason.startsWith("mob_buffer:") || reason.startsWith("mob_floor:") || reason === "armor_stand_floor");
@@ -265,7 +344,10 @@ export function computeTopologicalPermissionMask(
   const setPerm = (x: number, y: number, z: number, level: PermissionCodeValue, reason: string) => {
     if (!inBounds(x, y, z)) return;
     const idx = voxelIndex(x, y, z, size);
-    if (level > mask[idx]!) {
+    if (
+      level > mask[idx]! ||
+      (level === PermissionCode.ORANGE_RESKIN && mask[idx] === PermissionCode.ORANGE_RESKIN && reason === "piston_push_chain_movable")
+    ) {
       mask[idx] = level;
       reasons.set(idx, reason);
     }
@@ -425,6 +507,8 @@ export function computeTopologicalPermissionMask(
         if (nb) {
           if (nb.blockId.endsWith("_sign") || nb.blockId.endsWith("_button") || nb.blockId.endsWith("_fence_gate")) {
             setPerm(x + dx, y, z + dz, PermissionCode.RED, "water_stop_fixture");
+          } else if (isWoodenDoorBlock(nb.blockId)) {
+            setPerm(x + dx, y, z + dz, PermissionCode.YELLOW, "fluid_wooden_door");
           } else {
             setReskinOrStrict(x + dx, y, z + dz, PermissionCode.YELLOW, "fluid_retaining_wall", true);
           }
@@ -477,11 +561,11 @@ export function computeTopologicalPermissionMask(
         }
       }
 
-      // Climbing redstone wire diagonal cutoff air protection (YELLOW)
+      // Climbing redstone wire diagonal cutoff protection: AIR stays strict YELLOW; existing solid inert cube may reskin in place (still cuts off identically!)
       if (id === "minecraft:redstone_wire") {
         for (const [dx, dz] of HORIZ4) {
           if (blockAt(x + dx, y + 1, z + dz)?.blockId === "minecraft:redstone_wire") {
-            setPerm(x, y + 1, z, PermissionCode.YELLOW, "climbing_wire_cutoff_air");
+            setReskinOrStrict(x, y + 1, z, PermissionCode.YELLOW, "climbing_wire_cutoff_air", false);
           }
         }
       }
@@ -510,12 +594,22 @@ export function computeTopologicalPermissionMask(
         setPerm(x, y + 1, z, PermissionCode.RED, "noteblock_top_air");
       }
 
-      // QC (Quasi-Connectivity) zone for pistons, dispensers, droppers: inert solid shell may reskin; air stays strictly locked!
+      // QC (Quasi-Connectivity) zone for pistons, dispensers, droppers: inert solid shell may reskin; inert stairs 1:1 shape-reskin; air stays strictly locked!
       if (id === "minecraft:piston" || id === "minecraft:sticky_piston" || id === "minecraft:dispenser" || id === "minecraft:dropper") {
-        setReskinOrStrict(x, y + 1, z, PermissionCode.RED, "qc_zone", false);
+        const setQcCell = (qx: number, qy: number, qz: number, fallback: PermissionCodeValue, reason: string) => {
+          const qb = blockAt(qx, qy, qz);
+          if (qb && isInertSolidConductor(qb, snapshot)) {
+            setPerm(qx, qy, qz, PermissionCode.ORANGE_RESKIN, reason);
+          } else if (qb && isInertStairBlock(qb.blockId)) {
+            setPerm(qx, qy, qz, PermissionCode.YELLOW, "qc_stair_reskin");
+          } else {
+            setPerm(qx, qy, qz, fallback, reason);
+          }
+        };
+        setQcCell(x, y + 1, z, PermissionCode.RED, "qc_zone");
         for (const [dx, dy, dz] of DIRS6) {
-          setReskinOrStrict(x + dx, y + dy, z + dz, PermissionCode.RED, "qc_neighbor", false);
-          setReskinOrStrict(x + dx, y + 1 + dy, z + dz, PermissionCode.YELLOW, "qc_upper_buffer", false);
+          setQcCell(x + dx, y + dy, z + dz, PermissionCode.RED, "qc_neighbor");
+          setQcCell(x + dx, y + 1 + dy, z + dz, PermissionCode.YELLOW, "qc_upper_buffer");
         }
         if ((id === "minecraft:piston" || id === "minecraft:sticky_piston") && spec.properties.facing) {
           const [dx, dy, dz] = DIR_VEC[spec.properties.facing as CardinalDir];
@@ -531,7 +625,13 @@ export function computeTopologicalPermissionMask(
               setPerm(px, py, pz, PermissionCode.YELLOW, "piston_immovable_stop");
               break;
             }
-            setPerm(px, py, pz, PermissionCode.RED, "piston_push_chain");
+            if (isMovableInertSolidConductor(pb, snapshot)) {
+              setPerm(px, py, pz, PermissionCode.ORANGE_RESKIN, "piston_push_chain_movable");
+            } else if (isInertStairBlock(pb.blockId)) {
+              setPerm(px, py, pz, PermissionCode.YELLOW, "piston_push_chain_stair");
+            } else {
+              setPerm(px, py, pz, PermissionCode.RED, "piston_push_chain");
+            }
           }
         }
       }
@@ -607,8 +707,6 @@ export function createBaseAnalysisSnapshot(
   options: BuildSnapshotOptions = {},
 ): { readonly snapshot: BaseAnalysisSnapshot; readonly lockResult: LockComputationResult } {
   const mcSnap = options.snapshot ?? loadMc12111Snapshot();
-  const lockResult = computeTopologicalPermissionMask(ir, mcSnap);
-  const skeleton = extractHardFactSkeleton(ir, mcSnap);
   const buildProfile: BuildProfile = options.buildProfile ?? "survival_base";
   const palettePolicy: PalettePolicy = {
     excludeSurvivalUnobtainable: options.palettePolicy?.excludeSurvivalUnobtainable ?? (buildProfile === "survival_base"),
@@ -618,6 +716,10 @@ export function createBaseAnalysisSnapshot(
     excludedBlockIds: options.palettePolicy?.excludedBlockIds ?? [],
     preferredBlockIds: options.palettePolicy?.preferredBlockIds ?? [],
   };
+  const lockResult = computeTopologicalPermissionMask(ir, mcSnap);
+  const skeleton = extractHardFactSkeleton(ir, mcSnap, {
+    includeRecycleStock: buildProfile === "survival_base" && palettePolicy.recycleFirst,
+  });
 
   const versionPair: ProjectVersionPair = {
     edition: ir.edition,

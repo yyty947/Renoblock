@@ -676,6 +676,45 @@ export function buildSceneMeshes(
           continue;
         }
 
+        // High-frequency proxy #3b: Banners & Wall Banners (16 dye colors, lightweight non-cluttering BE proxy!)
+        if (blockId.endsWith("_banner")) {
+          const BANNER_RGB: Readonly<Record<string, readonly [number, number, number, number]>> = {
+            white: [0.95, 0.95, 0.95, 1], orange: [0.92, 0.50, 0.14, 1], magenta: [0.78, 0.30, 0.74, 1],
+            light_blue: [0.28, 0.68, 0.88, 1], yellow: [0.96, 0.84, 0.20, 1], lime: [0.48, 0.80, 0.18, 1],
+            pink: [0.94, 0.55, 0.68, 1], gray: [0.30, 0.32, 0.34, 1], light_gray: [0.64, 0.64, 0.62, 1],
+            cyan: [0.14, 0.56, 0.62, 1], purple: [0.52, 0.20, 0.72, 1], blue: [0.22, 0.32, 0.68, 1],
+            brown: [0.48, 0.32, 0.20, 1], green: [0.34, 0.48, 0.16, 1], red: [0.72, 0.18, 0.18, 1],
+            black: [0.14, 0.15, 0.18, 1],
+          };
+          const shortB = stripNs(blockId);
+          const isWall = shortB.endsWith("_wall_banner");
+          const colorKey = shortB.replace(/_wall_banner$/, "").replace(/_banner$/, "");
+          const clothTint = options.mode === "semantic_clay" ? ([1, 1, 1, 1] as const) : (BANNER_RGB[colorKey] ?? ([0.85, 0.85, 0.85, 1] as const));
+          const clothUv = options.mode === "semantic_clay" ? atlas.getUvByKey("__clay_functional__") : atlas.getUvByKey("minecraft:block/white_wool");
+          const barUv = atlas.getUvByKey("minecraft:block/oak_planks");
+          if (isWall) {
+            const f = spec.properties.facing;
+            // Wall banner hangs downward from upper bar at y+0.78 down to y-0.95 (clamped nicely inside its voxel & below)
+            if (f === "north") {
+              opaqueAcc.pushBox(x + 0.08, y + 0.74, z + 0.86, x + 0.92, y + 0.84, z + 0.98, barUv, [0.85, 0.72, 0.52, 1]);
+              opaqueAcc.pushBox(x + 0.10, y - 0.65, z + 0.89, x + 0.90, y + 0.76, z + 0.95, clothUv, clothTint);
+            } else if (f === "south") {
+              opaqueAcc.pushBox(x + 0.08, y + 0.74, z + 0.02, x + 0.92, y + 0.84, z + 0.14, barUv, [0.85, 0.72, 0.52, 1]);
+              opaqueAcc.pushBox(x + 0.10, y - 0.65, z + 0.05, x + 0.90, y + 0.76, z + 0.11, clothUv, clothTint);
+            } else if (f === "west") {
+              opaqueAcc.pushBox(x + 0.86, y + 0.74, z + 0.08, x + 0.98, y + 0.84, z + 0.92, barUv, [0.85, 0.72, 0.52, 1]);
+              opaqueAcc.pushBox(x + 0.89, y - 0.65, z + 0.10, x + 0.95, y + 0.76, z + 0.90, clothUv, clothTint);
+            } else {
+              opaqueAcc.pushBox(x + 0.02, y + 0.74, z + 0.08, x + 0.14, y + 0.84, z + 0.92, barUv, [0.85, 0.72, 0.52, 1]);
+              opaqueAcc.pushBox(x + 0.05, y - 0.65, z + 0.10, x + 0.11, y + 0.76, z + 0.90, clothUv, clothTint);
+            }
+          } else {
+            opaqueAcc.pushBox(x + 0.45, y, z + 0.45, x + 0.55, y + 1.85, z + 0.55, barUv, [0.82, 0.70, 0.50, 1]);
+            opaqueAcc.pushBox(x + 0.10, y + 0.35, z + 0.42, x + 0.90, y + 1.80, z + 0.50, clothUv, clothTint);
+          }
+          continue;
+        }
+
         // Shulker box translucent open-clearance proxy (D-15)
         if (blockId.endsWith("shulker_box")) {
           opaqueAcc.pushBox(x, y, z, x + 1, y + 1, z + 1, whiteUv, [0.62, 0.42, 0.78, 1]);

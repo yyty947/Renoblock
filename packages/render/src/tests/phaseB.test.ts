@@ -72,4 +72,18 @@ test("Phase B mesher regression: full cube adjacent to bottom slab / stair / fen
   assert.ok(xray.pngBytes.length > 500);
   assert.equal(xray.pngBytes[0], 0x89);
   assert.equal(xray.pngBytes[1], 0x50);
+
+  // Banner BE proxy emits visible cloth + bar geometry (fixes B10 doorway wall banners!)
+  const bannerIr: CanonicalVoxelIR = {
+    ...ir,
+    size: { x: 3, y: 3, z: 3 },
+    palette: [
+      makeBlockState("minecraft:air"),
+      makeBlockState("minecraft:black_wall_banner", { facing: "west" }),
+    ],
+    presence: (() => { const p = new Uint8Array(27); p[voxelIndex(1, 1, 1, { x: 3, y: 3, z: 3 })] = VoxelPresence.BLOCK; return p; })(),
+    paletteIndices: (() => { const pi = new Uint16Array(27); pi[voxelIndex(1, 1, 1, { x: 3, y: 3, z: 3 })] = 1; return pi; })(),
+  };
+  const bannerScene = buildSceneMeshes(bannerIr, stack, { mode: "textured" });
+  assert.ok(bannerScene.opaque.quadCount >= 12, `Expected >=12 quads for wall banner proxy, got ${bannerScene.opaque.quadCount}`);
 });

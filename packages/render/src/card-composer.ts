@@ -1,5 +1,5 @@
 import { encode as encodePng } from "fast-png";
-import type { Bounds3, CanonicalVoxelIR } from "@renoblock/contracts";
+import type { Bounds3, CanonicalVoxelIR, HorizontalDir } from "@renoblock/contracts";
 import { extractHardFactSkeleton } from "@renoblock/core";
 import { drawBitmapText, drawRect, measureBitmapText } from "./bitmap-font.js";
 import { renderCutSliceSheet, renderFullDepthXRay, type CutSlicePanelSpec } from "./cut-slice.js";
@@ -18,6 +18,7 @@ export interface DiagnosticCardBundle {
   readonly xrayPng?: Uint8Array;
   readonly packComparison: PackComparisonSheetResult;
   readonly activeBounds: Bounds3;
+  readonly primaryFrontFacing: HorizontalDir;
 }
 
 export interface RenderDiagnosticOptions {
@@ -25,6 +26,8 @@ export interface RenderDiagnosticOptions {
   readonly cutY?: number;
   /** Optional explicit ground plane Y (never guessed if omitted!). */
   readonly groundY?: number;
+  /** Optional pinned front elevation facing (keeps before/after Panel 3 locked to the same front face!). */
+  readonly forcedFrontFacing?: HorizontalDir;
   readonly permissionMask?: Uint8Array;
   readonly panelWidth?: number;
   readonly panelHeight?: number;
@@ -127,14 +130,16 @@ export async function renderDiagnosticBundle(
   const renderer = options.renderer ?? new PersistentWebGLRenderer();
 
   try {
-    // Determine primary entrance facing sorted by door count DESC (fixes B10 West-4-door vs North-1-door & B12 E/W doors!)
-    const primaryFacade = [...skel.facades]
+    // Determine primary entrance facing sorted by door count DESC (or pinned to input front facing so after-cards never flip!)
+    const autoPrimaryFacade = [...skel.facades]
       .filter((f) => f.prominence === "primary")
       .sort((a, b) => b.doorCoords.length - a.doorCoords.length)[0] ?? skel.facades[0];
+    const chosenFrontFacing: HorizontalDir = options.forcedFrontFacing ?? autoPrimaryFacade?.facing ?? "south";
+    const primaryFacade = skel.facades.find((f) => f.facing === chosenFrontFacing) ?? autoPrimaryFacade;
     const frontAzimuth =
-      primaryFacade?.facing === "north" ? 180
-        : primaryFacade?.facing === "east" ? 90
-          : primaryFacade?.facing === "west" ? 270
+      chosenFrontFacing === "north" ? 180
+        : chosenFrontFacing === "east" ? 90
+          : chosenFrontFacing === "west" ? 270
             : 0;
     const primaryDoorMinY = primaryFacade && primaryFacade.doorCoords.length > 0
       ? Math.min(...primaryFacade.doorCoords.map((d) => d.y))
@@ -142,8 +147,8 @@ export async function renderDiagnosticBundle(
     const hasReliableEyeAnchor = options.groundY !== undefined || primaryDoorMinY !== undefined;
     const eyeAnchorY = options.groundY ?? primaryDoorMinY ?? activeBounds.min.y;
     const frontLabel = hasReliableEyeAnchor
-      ? `3. 1.62m Eye-Level Front (${(primaryFacade?.facing ?? "south").toUpperCase()})`
-      : `3. Low-Angle Front (${(primaryFacade?.facing ?? "south").toUpperCase()})`;
+      ? `3. 1.62m Eye-Level Front (${chosenFrontFacing.toUpperCase()})`
+      : `3. Low-Angle Front (${chosenFrontFacing.toUpperCase()})`;
 
     // 1. Real-Texture scene: SE (35°) + NW (235°) = 200° apart -> covers ALL 4 SIDES at Turn 0 with ZERO 180° duplicate on B1!
     const texScene = buildSceneMeshes(ir, stack, {
@@ -188,22 +193,26 @@ export async function renderDiagnosticBundle(
     let cut3dPng: Uint8Array;
 
     if (options.cutY === undefined && stories.length >= 2) {
-      // Select up to 4 evenly spread representative stories (always includes lowest/basement + highest!)
-      const picked = stories.length <= 4
-        ? stories
-        : [
-            stories[0]!,
-            stories[Math.floor(stories.length / 3)]!,
-            stories[Math.floor((stories.length * 2) / 3)]!,
-            stories[stories.length - 1]!,
-          ];
+      // Select up to 4 representative stories: always keep lowest + highest, plus the 2 largest-area middle floors (prevents tiny balcony ledges from dropping main halls!)
+      let picked = stories;
+      if (stories.length > 4) {
+        const first = stories[0]!;
+        const last = stories[stories.length - 1]!;
+        const middleByArea = stories
+          .slice(1, -1)
+          .sort((a, b) => b.area - a.area)
+          .slice(0, 2)
+          .sort((a, b) => a.yFloor - b.yFloor);
+        picked = [first, ...middleByArea, last];
+      }
       const storyViews: RenderedView[] = [];
       for (let si = 0; si < picked.length; si++) {
         const st = picked[si]!;
         const nextSt = picked[si + 1];
         const yLoCut = Math.max(0, st.yFloor - 1);
         const upperLimit = nextSt ? Math.min(nextSt.yFloor - 1, st.ceilingY - 1) : st.ceilingY - 1;
-        const yHiCut = Math.max(yLoCut + 1, Math.min(ir.size.y - 1, upperLimit, st.yFloor + 4));
+        // Cap at yFloor + 3 so floor + 3-tall walls/doors/furniture show crisply without capturing upper roof eaves!
+        const yHiCut = Math.max(yLoCut + 1, Math.min(ir.size.y - 1, upperLimit, st.yFloor + 3));
         const stScene = buildSceneMeshes(ir, stack, {
           mode: "textured",
           cutYMin: yLoCut,
@@ -313,6 +322,7 @@ export async function renderDiagnosticBundle(
       ...(xrayRes ? { xrayPng: xrayRes.pngBytes } : {}),
       packComparison,
       activeBounds,
+      primaryFrontFacing: chosenFrontFacing,
     };
   } finally {
     if (ownedRenderer) await renderer.close();
