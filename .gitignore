@@ -16,6 +16,10 @@ dist/
 .turbo/
 *.log
 
+# Local dev-only 3D preview WebUI & launcher (not part of final product repo)
+scripts/dev-viewer.mjs
+start-dev-viewer.bat
+
 # OS / Editor noise
 .DS_Store
 Thumbs.db
