@@ -1,8 +1,8 @@
 # Renoblock 实时项目看板（唯一活状态 · 严控 <= 80 行）
 
-- **当前阶段**：**Step 4（Phase C）全套流水线、200-tick 官方无头 GameTest、资源包反事实、跨模型 CoT 诊断与 `建筑5` 匿名双面盲选池已全部落地（`35/35` 单测全绿）**，待用户完成 `建筑5` 盲选拍板后正式收官 Milestone 0 并进入 **v0.1a**
-- **代码与协议状态**：**`GPL-3.0`**；`packages/{contracts,io,core,render,runner}` 五包全绿，**`35/35` 单测通过（1.03s）**
-- **最后更新**：2026-12-18
+- **当前阶段**：**Step 4（Phase C）全套流水线、200-tick 官方无头 GameTest、资源包反事实、跨模型 CoT 诊断与 `建筑5` 5/5 匿名盲选揭晓完成（`35/35` 单测全绿）**；待用户拍板“是否用新 `deepseek-flash max` 64K 补跑 2–3 场定点摸底 vs 直接宣告 Milestone 0 收官进 **v0.1a**”
+- **代码与协议状态**：**`GPL-3.0`**；`packages/{contracts,io,core,render,runner}` 五包全绿，**`35/35` 单测通过（0.99s）**
+- **最后更新**：2026-12-19
 
 ## 并行目录占用锁（动手前先登记，完工必释放）
 
@@ -20,9 +20,9 @@
 
 ## 当前唯一焦点与无缝开工指引
 
-- **下一步焦点（完成 `建筑5` 盲选揭晓 → 正式 Milestone 0 收官 → 启动 v0.1a）**：
-  1. 等用户审阅 **`step4_b5_blind_selection.md`**（乱序匿名 Option A–E 双面盲选卡）并给出主观排序/采纳判定后，揭晓底牌计算真实 **`Cost per Accepted Delivery`**，并释放仍待命的 `b10-arm1-neon` 与 `reno-holdout-n1`；
-  2. 若盲选达标（AI 稳定击败原样与 `$0` 规则换材、单退一组仍成立），即正式宣布 **Milestone 0 通关**，按 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) 启动 **Step 5a（v0.1a：无头 MCP + 极薄 Web 3D 审阅/涂锁/框选/导出工作台，优先服务原生订阅强模型与 BYOK 玩家）**。
+- **下一步焦点（`/compact` 恢复后待用户拍板 2 项裁决 → 正式收官 Milestone 0 → 启动 v0.1a）**：
+  1. **用户待裁决项**：① 确认 `建筑5` 盲选结果（用户 5/5 全中：E=原房、D=`$0`换材、A=DeepSeek、B=Neon 完整版、C=Neon 单退 `c1/chimney_sculpt` 烟囱）中 **Option B/C** 是否达到 M0 生存采纳过线标准；② 决定走 **方案 A（10 分钟定点补测：修坑+`max` 64K 的 DeepSeek 跑 `B10`+`B5` + 1 场中档模型跑 `B5` 摸清能力阶梯）** 还是 **方案 B（直接 M0 收官进 v0.1a）**；确认后释放待命的 `b10-arm1-neon` 与 `reno-holdout-n1`；
+  2. **Step 5a（v0.1a 启动）**：按 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) 与 `D-16`/`D-17` 落地无头 MCP + 极薄 Web 3D 审阅/涂锁/框选/导出工作台（顺手把速查表 3 段语法示例配平为木构/砖石/现代各占一条）。
 
 ## 非紧急优化备忘（Parking Lot · 不打断当前主线）
 
