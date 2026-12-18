@@ -4,6 +4,7 @@
     { "path": "./packages/contracts" },
     { "path": "./packages/io" },
     { "path": "./packages/core" },
-    { "path": "./packages/render" }
+    { "path": "./packages/render" },
+    { "path": "./packages/runner" }
   ]
 }

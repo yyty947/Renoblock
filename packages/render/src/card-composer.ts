@@ -237,9 +237,9 @@ export async function renderDiagnosticBundle(
       // If 2 or 3 stories, fill slot 4 with Top-Down Roof overview (zero wasted blank slot!)
       while (storyViews.length < 4) {
         await renderer.loadScene(texScene);
-        const topLabel = storyViews.length === 3 ? "Top-Down Roof & Exterior Plan" : "NW Rear Elevated Check";
+        const topLabel = storyViews.length === 3 ? "Top-Down Roof Plan (North=Up, East=Right)" : "NW Rear Elevated Check";
         const topCam: CameraSpec = storyViews.length === 3
-          ? { label: topLabel, azimuthDeg: 90, elevationDeg: 78 }
+          ? { label: topLabel, azimuthDeg: 0, elevationDeg: 78 }
           : { label: topLabel, azimuthDeg: 315, elevationDeg: 32 };
         storyViews.push(await renderer.renderCamera(activeBounds, topCam, pw, ph, [0.11, 0.14, 0.20]));
       }

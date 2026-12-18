@@ -1,7 +1,7 @@
 # Renoblock 实时项目看板（唯一活状态 · 严控 <= 80 行）
 
-- **当前阶段**：**Phase B 留活复验与收尾升级 + 开发用 3D 交互剖面工作台全绿通关（`31/31` 单测通过）**，准备无缝进入 **Step 4（Phase C）**
-- **代码与协议状态**：**`GPL-3.0`**；`packages/{contracts,io,core,render}` 四包全绿，**`31/31` 单测通过（0.65s）**
+- **当前阶段**：**Step 4（Phase C）全套流水线、200-tick 官方无头 GameTest、资源包反事实、跨模型 CoT 诊断与 `建筑5` 匿名双面盲选池已全部落地（`35/35` 单测全绿）**，待用户完成 `建筑5` 盲选拍板后正式收官 Milestone 0 并进入 **v0.1a**
+- **代码与协议状态**：**`GPL-3.0`**；`packages/{contracts,io,core,render,runner}` 五包全绿，**`35/35` 单测通过（1.03s）**
 - **最后更新**：2026-12-18
 
 ## 并行目录占用锁（动手前先登记，完工必释放）
@@ -12,19 +12,17 @@
 
 ## 最近 5 项已完成里程碑
 
-1. **[2026-12-18] Phase B 留活盲测复验、活塞链/审计/渲染精准收尾与开发用 3D 剖面工作台落地**：完成 `B8`（403 格橙锁换皮 0 撞锁）+ `B10`（209/209 橙锁、0 玻璃漏缝、0 回归）`neon-xhigh` 二轮坦诚复盘 + `Carbon (High)` 第 4/5 点深度调研与独立审查；落地可推动活塞链实心块 `piston_push_chain_movable`、实心爬线阻断块、`qc_stair_reskin`/`piston_push_chain_stair` 与 `fluid_wooden_door` 1:1 换皮；补吊灯垂直依附刚性检 `UNSUPPORTED_ATTACHMENT`、审计基坐标对齐、残块去噪、纯客观 `styleDna`（`recycleStock` 仅生存生效，无火柴盒猜判）、M5 调色板遥测、M1 速查表去偏置与 2 行原语示例、`slice --iter N`、16 色旗帜轻量代理、`cut3d` 挑高/屋檐与前视锁定；零新依赖落地 `scripts/dev-viewer.mjs`（60fps GPU 实时 X/Y/Z 剖面滑块 + 原位对齐前后对比）。
-2. **[2026-12-18] Phase B 四档锁、安全外扩、两翼轻积木、开放式室内识别与渲染/X 光升级通关**：落地 🟠 `ORANGE_RESKIN` 与 🟡 动物围栏换皮、稀疏原坐标锚定 `ctx.expandBounds` + `trimAirBounds`、`baseOffset` 全对齐与两翼轻积木、开放式 `stories[]`、修半砖邻面误剔除、`stripNatural` 与纯 CPU 全深度 X 光（`29/29` 全绿，9 组实拍图二次视觉复核全通）。
-3. **[2026-12-18] Phase A 全量盲测诊断与跨尺度评估收官**：完成检查 1（`B4`×2 + `B8`×1 `hydrogen`）、检查 2（`B10`/`B12` `neon-xhigh`）、跨尺度评估（`scale-auditor`）及方案 B（`B3` 零预设自由摸底）。
-4. **[2026-12-17] Step 3 核心大脑、Layer 0.5 黄金脚本与首次里程碑只读盲审通关**：落地 `packages/core` 三色锁、2-hop `updateShape`、4 项生存检、5 层原语与 `B4`/`B6` 黄金脚本，首次盲审 10 项 Bug 当场修清。
-5. **[2026-12-16] Step 2 渲染管线、原版现下抽壳、高清无衬线布局与 `tRNS` 修复通关**：实现 `packages/render`（Mojang/BMCLAPI 现下抽壳缓存立删 Jar、`tRNS` 修复、`96×96` 最近邻对照图与 `1944×1548` 诊断卡）。
+1. **[2026-12-18] Step 4 `packages/runner`、200-tick 官方无头 GameTest、跨模型 CoT 诊断与 `建筑5` 盲选池全通**：离线装入 `@earendil-works/pi-ai@1.3.0`，落地随机色块短码视觉预检（`deepseek-flash` 1.2s / `$0.000175` 通过）、6 阶段黑匣子（`00`–`06`）+ 集合判卷缓存 `03` + M3 4 字段设计单 + Node 子进程执行 + `$0` 纯规则换材基线 + `replay --from=03|04|05` + 完整原始思考链 `thinking_transcript.jsonl`；跑通 **Java 21 + MC `1.21.11` 官方无头 GameTest 200-tick 真机仿真**（`B8` 全橙锁+活塞链 356 块 PASS、`B13` 35 挂画 PASS、`B8` 拆画墙埋雷坏例 tick 202 如期 FAIL；`B5` 3 候选 3/3 PASS）；跑通 `未来概念2` + 互换贴图包反事实试验（100% 精准翻转选材，`$0.00036`）；完成 `B10`+`B4` 跨模型对比（`Neon Arm 1` 在 `B10` 将 `1.14+` 由 51% 降至 20.3%、深板岩/灯笼双归 0%；`Hydrogen XHigh` 解剖 DeepSeek 原始 CoT 揪出 4 项文档/配置小坑并确认无需 M4 静态色卡）；生成 **`建筑5`** 5 选 1 乱序匿名双面盲选池。
+2. **[2026-12-18] Phase B 留活盲测复验、活塞链/审计/渲染精准收尾与开发用 3D 剖面工作台落地**：放行可推动活塞链实心块/实心爬线块/楼梯与挡水木门 1:1 换皮；补吊灯垂直依附检、基坐标对齐、纯客观 `styleDna`（`recycleStock` 仅生存生效）、16 色旗帜代理、`cut3d` 修复与零新依赖本地 3D 剖面工作台 `scripts/dev-viewer.mjs`。
+3. **[2026-12-18] Phase B 四档锁、安全外扩、两翼轻积木、开放式室内识别与渲染/X 光升级通关**：落地 🟠 `ORANGE_RESKIN`、`ctx.expandBounds` + `trimAirBounds`、两翼轻积木、开放式 `stories[]`、修半砖邻面误剔除、`stripNatural` 与纯 CPU X 光。
+4. **[2026-12-18] Phase A 全量盲测诊断与跨尺度评估收官**：完成检查 1、检查 2、跨尺度评估与方案 B 自由摸底。
+5. **[2026-12-17] Step 1–3 冻结契约、I/O、渲染与核心引擎全线通关**：`contracts`/`io`/`render`/`core` 四包及首次里程碑只读盲审全清。
 
 ## 当前唯一焦点与无缝开工指引
 
-- **下一步焦点（正式进入 Step 4 · Phase C，完成 Milestone 0 闭环）**：
-  1. 落地 `packages/runner`（`@earendil-works/pi-ai` 接入 + 短码视觉预检 + `03` 读图与 M3 4 字段设计单 `preserve_lineage`/`retheme` + `runs/` 完整 6 阶段黑匣子与 `replay`）；
-  2. 在 `B10` + `B4` 上跑极简 **DeepSeek vs Neon 跨模型风格/1.14+ 占比对照微实验**（实测 M1+M2+M3 效果，再凭数据决定弱模型是否需要 M4 色卡绑定）；
-  3. 落地 **Java 21 + MC `1.21.11` 官方无头 GameTest 200-tick 真机仿真**（真机验 `ORANGE_RESKIN` + 新放宽的活塞门/楼梯/木门在 `B8`/`B13` 上 0 损坏）；
-  4. 向用户索取外部封存 **`建筑5`** 完成防白卷双面盲选与成本评估，正式收官 M0。
+- **下一步焦点（完成 `建筑5` 盲选揭晓 → 正式 Milestone 0 收官 → 启动 v0.1a）**：
+  1. 等用户审阅 **`step4_b5_blind_selection.md`**（乱序匿名 Option A–E 双面盲选卡）并给出主观排序/采纳判定后，揭晓底牌计算真实 **`Cost per Accepted Delivery`**，并释放仍待命的 `b10-arm1-neon` 与 `reno-holdout-n1`；
+  2. 若盲选达标（AI 稳定击败原样与 `$0` 规则换材、单退一组仍成立），即正式宣布 **Milestone 0 通关**，按 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) 启动 **Step 5a（v0.1a：无头 MCP + 极薄 Web 3D 审阅/涂锁/框选/导出工作台，优先服务原生订阅强模型与 BYOK 玩家）**。
 
 ## 非紧急优化备忘（Parking Lot · 不打断当前主线）
 
