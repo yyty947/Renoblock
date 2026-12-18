@@ -7,8 +7,8 @@ export interface RunnerModelProfile {
   readonly keyEnv: string;
   readonly keyFileEnv?: string;
   readonly currency: "USD" | "CNY";
-  readonly reasoningEffort?: "low" | "medium" | "high" | "xhigh";
-  /** Minimum output tokens requested per call (enforces >=32000 for DeepSeek per D-14/Step 4). */
+  readonly reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+  /** Minimum output tokens requested per call (allow weak/fast models to trade thinking time for quality without artificial truncation!). */
   readonly minMaxOutputTokens: number;
   readonly timeoutMs: number;
 }
@@ -19,9 +19,9 @@ export const BUILTIN_PROFILES: Readonly<Record<string, RunnerModelProfile>> = {
     keyEnv: "DEEPSEEK_API_KEY",
     keyFileEnv: "DEEPSEEK_API_KEY_FILE",
     currency: "USD",
-    reasoningEffort: "medium",
-    minMaxOutputTokens: 32_768,
-    timeoutMs: 180_000,
+    reasoningEffort: "max",
+    minMaxOutputTokens: 65_536,
+    timeoutMs: 600_000,
     model: {
       id: "deepseek-flash",
       name: "DeepSeek Flash (V4.1-Flash)",
@@ -31,7 +31,7 @@ export const BUILTIN_PROFILES: Readonly<Record<string, RunnerModelProfile>> = {
       reasoning: true,
       input: ["text", "image"],
       contextWindow: 384_000,
-      maxTokens: 32_768,
+      maxTokens: 65_536,
       cost: {
         input: 0.30,
         output: 1.20,
