@@ -5,7 +5,7 @@ Renoblock (`renovate + block`, formerly codenamed Renovox; **GPL-3.0**) is a sol
 ## 0. Product North Star & Dual-Pillar Differentiation
 
 Every architectural choice, feature, and periodic blind review must strengthen one of two defensible moats (do NOT compete with general builders like Archivox on from-scratch single monuments):
-- **Pillar A (M0 + v0.1 Core Moat — Long-Running Survival Playability)**: Make old survival saves genuinely playable long-term after renovation — red/yellow/green topological physics locks, 100% lossless entities (`1.21.5+` `block_pos` aware) & containers with post-edit survival safety checks, user-toggled survival block obtainability/cost filters, true custom resource-pack rendering (OKLab), per-building/per-group independent revert, and zero-waste survival BOMs.
+- **Pillar A (M0 + v0.1 Core Moat — Long-Running Survival Playability)**: Make old survival saves genuinely playable long-term after renovation — 4-tier red/orange/yellow/green topological physics locks (`ORANGE_RESKIN` inert-solid swaps + `YELLOW` mob-enclosure collision-equivalent swaps), 100% lossless entities (`1.21.5+` `block_pos` aware) & containers with post-edit survival safety checks, user-toggled survival block obtainability/cost filters, true custom resource-pack rendering (OKLab), per-building/per-group independent revert, and zero-waste survival BOMs.
 - **Pillar B (v0.2 Scale Moat — `2000×2000+` Mega Cities & Multi-Agent Collaboration)**: Multi-core streaming `.mca` → 2D semantic & underground redstone X-Ray tile overview → on-demand `<=192³` 3D renovation, `RBush` irregular building matching, and artery-first freeze + exclusive 3D spatial leases + sparse `.vpatch` + shared blackboard MCP primitives.
 - **Anti-Bloat Discipline**: Keep M0 razor-thin (single-version `.litematic` proof of value), **never** drag v0.1/v0.2 infrastructure into M0 prematurely, and **never** introduce M0 shortcuts that break sparse `IntentPatch` or hierarchical `groupId` needed by Pillar B.
 
@@ -17,22 +17,23 @@ Read only the file whose trigger matches the current task:
 - **Architecture, I/O, rendering, redstone locks, daemon, security**: read `docs/ARCHITECTURE.md`.
 - **Build comprehension, 2×2 diagnostic views, 9 delta primitives, L1/L2/L3 prompt tiers, anti-patterns**: read `docs/RENOVATION_METHODOLOGY.md`.
 - **Evaluation, cost caps, blind selection, Milestone 0 gates**: read `docs/GATE3_COST_AND_EVAL_PLAN.md`.
-- **Questioning a settled choice or avoiding ruled-out dead ends**: read `docs/DECISIONS.md` (`D-01`–`D-14`).
+- **Questioning a settled choice or avoiding ruled-out dead ends**: read `docs/DECISIONS.md` (`D-01`–`D-16`).
 - **Wiring `@earendil-works/pi-ai` / local model endpoints**: read `docs/research/PI_RUNTIME_SHARING_GUIDE.md`.
 - **Third-party licenses & attribution**: read/update `THIRD_PARTY_NOTICES.md` whenever dependencies or ported references change.
 - **Historical evidence or prior reviews** (read-only archive): `docs/research/` and `docs/ARCHITECTURE_REVIEW_20261213.md`.
 
 ## 2. Two-Layer Communication & Solo-Dev Pace
 
-- **To the user**: explain in plain, intuitive Chinese without unexplained 3D/graphics/MC-internals jargon. For any 3D rendering, segmentation, or renovation change, deliver visual proof the user can judge at a glance (e.g., `2×2` diagnostic cards, red/yellow/green lock overlays, before/after or real-MC comparison shots) rather than relying on "tests passed".
+- **To the user**: explain in plain, structured, intuitive Chinese without unexplained 3D/graphics/MC-internals jargon (clearly separate confirmed expectations vs unexpected discoveries). For any 3D rendering, segmentation, or renovation change, run a read-only visual QA pass first (catching missing textures, label glitches, face-culling bugs, or duplicated panels) and then deliver visual proof the user can judge at a glance rather than relying on "tests passed".
 - **Between internal agents** (subagents / swarm workers → coordinator): report full technical precision (exact file paths, symbols, algorithms, timestamps, repros); the coordinator translates for the user.
-- **Keep scope tight**: land small, revertible commits. Record "nice-to-have" refactors in `docs/STATUS.md` parking lot instead of expanding scope mid-task.
+- **Keep scope tight**: land small, revertible commits and avoid endless diagnostic loops without shipping code. Record "nice-to-have" refactors in `docs/STATUS.md` parking lot instead of expanding scope mid-task.
 
 ## 3. Parallel & Swarm Coordination
 
 - **Claim before writing**: before editing code or docs in parallel sessions/workers, register exclusive directory ownership in `docs/STATUS.md`. Never let two sessions or workers edit the same file concurrently.
 - **Freeze interfaces first**: parallelize only after `packages/contracts` and synthetic fixtures are frozen; parallel workers never edit root `package.json`, `tsconfig.json`, `THIRD_PARTY_NOTICES.md`, or `docs/STATUS.md` (coordinator owns them).
 - **Research & delegation defaults**: prefer `/swarm` for parallel exploration; pin web-research workers to `gemini-4-hydrogen-xhigh` unless the user asks for another model.
+- **Blind test isolation**: never run blind evaluations via `invoke_subagent` (its `SessionStart` hook auto-injects workspace Context Anchors); always use `/swarm` or an external runner with neutral titles/anonymized filenames (`build.litematic`), and keep blind evaluation workers parked (`waiting`, zero token cost) until the user finishes visual pick-apart & debrief before calling `kill`.
 
 ## 4. Black-Box Run Bundle & 6-Gate Root-Cause Diagnosis
 
@@ -64,6 +65,12 @@ After every small milestone (every 3–5 merged tasks), dispatch a fresh read-on
 - **Same-version only**: renovate 1.14–26.x blueprints in their source `DataVersion` locked to `misode/mcmeta` block whitelists; never build an in-house cross-version world/schematic upgrader (guide users to external converters or in-game upgrade).
 - **Zero asset redistribution & clean-room ethics**: never commit Mojang vanilla `.png` textures, `client.jar`, or copyrighted resource packs; fetch official Mojang/BMCLAPI assets on-demand after explicit EULA opt-in (extracting `assets/minecraft/` only and deleting `.jar`) or load user packs at runtime. Never copy code/prompts/assets from `Archivox`, `pixelbuilder-building-design`, or paid/ARR tools (`Amulet` 2026, `Axiom`, `Voxy`).
 - **Non-destructive & secure by default**: copy user blueprints into an isolated workspace and treat originals and `.minecraft/saves` as read-only; never add CLI flags that bypass locks or gates; expose only desensitized metadata (`isNonEmpty`, `hasSignText`) and strip untrusted blueprint text (signs, books, item `CustomName`, pack prose) before sending to models; keep API keys and approval tokens in main-process memory only; never couple to or modify `AIMCTextureGen`.
+- **Learned MC / render / Windows invariants**:
+  - *Full-cube-only culling*: face culling & AO must require `occludes && lightBlock === 15 && isFaceSturdyUp/Down/Side && !semiTransparent` (slabs/stairs/fences/walls also report `occludes=true`).
+  - *Zero `groundY` guessing*: never infer global `groundY` from `Y=63`, wooden doors, or monotonic `max(terrainY)` (breaks on archways & rooftop planters); emit only objective `boundaryContext` facts and omit `"1.62m Eye-Level"` labels without an explicit/verified anchor.
+  - *Base-anchored sparse expansion*: keep script coords anchored to `0..baseIr.size-1` (negative coords allowed), thread `baseOffset` through `auditSurvival`/`computeDeliveryBom`/`trialRevertGroup`, and auto `trimAirBounds` unused air planes on export.
+  - *Deterministic geometry & ore hygiene*: keep `UNSEALED_PANE_DIAGONAL_GAP` active (never rely on zoomed-out renders to spot 45° `glass_pane` corner slits); exclude `*_ore` before matching `redstone` in X-Ray/analyzers; avoid `;` in bitmap-font labels.
+  - *Windows PowerShell 5.1 hygiene*: write a scratch `.mjs` file instead of passing multi-line backtick/`$` JS inside `node -e "..."`; use retry `writeFileSafe` for PNG overwrites.
 
 ## 7. Definition of Done (Every Task)
 
