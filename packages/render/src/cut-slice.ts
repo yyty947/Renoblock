@@ -1,5 +1,6 @@
 import { encode as encodePng } from "fast-png";
 import { voxelIndex, VoxelPresence, type CanonicalVoxelIR } from "@renoblock/contracts";
+import { computeNaturalMasks } from "@renoblock/core";
 import { drawBitmapText, drawRect, measureBitmapText } from "./bitmap-font.js";
 import { inspectBlockVisualDrift, type ResolvedResourceStack } from "./resource-pack.js";
 
@@ -180,6 +181,209 @@ export function renderCutSliceSheet(
     drawRect(rgba, imgW, imgH, lx, legY, 12, 12, li.color);
     drawBitmapText(rgba, imgW, imgH, li.label, lx + 16, legY + 3, 1, [215, 224, 238, 255]);
     lx += 16 + measureBitmapText(li.label, 1).width + 18;
+  }
+
+  return {
+    pngBytes: encodePng({ width: imgW, height: imgH, data: rgba, channels: 4, depth: 8 }),
+    width: imgW,
+    height: imgH,
+  };
+}
+
+/**
+ * Pure-CPU Full-Depth Volume X-Ray (Top-Down + Side X-Y + Side Z-Y, <30ms, zero WebGL):
+ * Priority-projects every depth column (`redstone/rail > ladder > underground_torch > functional > manmade > lava > water > rock`)
+ * while hiding sky-exposed grass-torch confetti so off-axis shafts, mine stairs under lakes, and underground chambers pop instantly!
+ */
+export function renderFullDepthXRay(
+  ir: CanonicalVoxelIR,
+  title = "FULL-DEPTH TOP & SIDE X-RAY",
+): CutSliceSheetResult {
+  const { size, presence, palette, paletteIndices } = ir;
+  const nat = computeNaturalMasks(ir);
+
+  // Classify every voxel into X-Ray priority tier (0 = air/ignored, higher = drawn on top!)
+  const prioOf = (idx: number): { prio: number; color: readonly [number, number, number, number] } => {
+    if (presence[idx] !== VoxelPresence.BLOCK) return { prio: 0, color: [14, 18, 25, 255] };
+    if (nat.isSurfaceGroundTorch[idx] === 1) return { prio: 0, color: [14, 18, 25, 255] }; // suppress surface grass-torch confetti!
+    const id = palette[paletteIndices[idx]!]!.blockId;
+    if (id === "minecraft:air" || id === "minecraft:cave_air" || id === "minecraft:void_air") return { prio: 0, color: [14, 18, 25, 255] };
+    if (!id.endsWith("_ore") && /(powered_rail|detector_rail|activator_rail|redstone|repeater|comparator|piston|observer|hopper)/.test(id)) {
+      return { prio: 9, color: [244, 63, 94, 255] }; // bright red: redstone / rails (excludes natural redstone_ore!)
+    }
+    if (id === "minecraft:rail") return { prio: 8, color: [251, 146, 60, 255] }; // amber: regular rail
+    if (id === "minecraft:ladder") return { prio: 8, color: [232, 121, 249, 255] }; // magenta: ladders / shafts
+    if (id === "minecraft:torch" || id === "minecraft:wall_torch" || id === "minecraft:soul_torch" || id === "minecraft:lantern") {
+      return { prio: 7, color: [250, 204, 21, 255] }; // bright yellow: UNDERGROUND & building torches/lanterns!
+    }
+    if (/(chest|furnace|anvil|bed|enchanting_table|crafting_table|barrel|shulker_box|sign|beacon|conduit|end_gateway)/.test(id)) {
+      return { prio: 6, color: [52, 211, 153, 255] }; // emerald: containers & functional blocks
+    }
+    if (id === "minecraft:lava") return { prio: 5, color: [249, 115, 22, 255] }; // orange: lava
+    if (id === "minecraft:water" || id === "minecraft:bubble_column") return { prio: 4, color: [56, 189, 248, 255] }; // cyan: water/bubble
+    if (nat.isTerrainMask[idx] === 0 && nat.isNatLeafMask[idx] === 0 && nat.isNaturalTreeTrunk[idx] === 0 && nat.isFloraMask[idx] === 0) {
+      return { prio: 5, color: [203, 213, 225, 255] }; // crisp silver-white: man-made structure
+    }
+    if (nat.isNatLeafMask[idx] === 1 || nat.isNaturalTreeTrunk[idx] === 1) {
+      return { prio: 1, color: [30, 48, 42, 255] }; // dimmed foliage
+    }
+    return { prio: 2, color: [42, 49, 62, 255] }; // dimmed natural rock/soil
+  };
+
+  // Compute trimmed vertical active Y span (drops dead top air above highest block!)
+  let maxBlockY = 0;
+  for (let y = size.y - 1; y >= 0; y--) {
+    let found = false;
+    for (let z = 0; z < size.z && !found; z++) {
+      for (let x = 0; x < size.x; x++) {
+        if (presence[voxelIndex(x, y, z, size)] === VoxelPresence.BLOCK) { found = true; break; }
+      }
+    }
+    if (found) { maxBlockY = y; break; }
+  }
+  const effH = Math.max(1, maxBlockY + 1);
+
+  const panels: Array<{
+    label: string;
+    gridW: number;
+    gridH: number;
+    axisHint: string;
+    uMax: number;
+    vMax: number;
+    vInverted: boolean;
+    sample: (gx: number, gy: number) => readonly [number, number, number, number];
+  }> = [
+    {
+      label: "TOP-DOWN X-RAY (ALL Y)",
+      gridW: size.x,
+      gridH: size.z,
+      axisHint: `X:0..${size.x - 1}  Z:0..${size.z - 1}`,
+      uMax: size.x - 1,
+      vMax: size.z - 1,
+      vInverted: false,
+      sample: (gx, gy) => {
+        let bestP = 0;
+        let bestCol: readonly [number, number, number, number] = [14, 18, 25, 255];
+        for (let y = 0; y < effH; y++) {
+          const r = prioOf(voxelIndex(gx, y, gy, size));
+          if (r.prio >= bestP && r.prio > 0) { bestP = r.prio; bestCol = r.color; }
+        }
+        return bestCol;
+      },
+    },
+    {
+      label: "SIDE X-Y X-RAY (ALL Z)",
+      gridW: size.x,
+      gridH: effH,
+      axisHint: `X:0..${size.x - 1}  Y:0..${effH - 1}`,
+      uMax: size.x - 1,
+      vMax: effH - 1,
+      vInverted: true,
+      sample: (gx, gy) => {
+        const y = effH - 1 - gy;
+        let bestP = 0;
+        let bestCol: readonly [number, number, number, number] = [14, 18, 25, 255];
+        for (let z = 0; z < size.z; z++) {
+          const r = prioOf(voxelIndex(gx, y, z, size));
+          if (r.prio > bestP) { bestP = r.prio; bestCol = r.color; }
+        }
+        return bestCol;
+      },
+    },
+    {
+      label: "SIDE Z-Y X-RAY (ALL X)",
+      gridW: size.z,
+      gridH: effH,
+      axisHint: `Z:0..${size.z - 1}  Y:0..${effH - 1}`,
+      uMax: size.z - 1,
+      vMax: effH - 1,
+      vInverted: true,
+      sample: (gx, gy) => {
+        const y = effH - 1 - gy;
+        let bestP = 0;
+        let bestCol: readonly [number, number, number, number] = [14, 18, 25, 255];
+        for (let x = 0; x < size.x; x++) {
+          const r = prioOf(voxelIndex(x, y, gx, size));
+          if (r.prio > bestP) { bestP = r.prio; bestCol = r.color; }
+        }
+        return bestCol;
+      },
+    },
+  ];
+
+  const pad = 18, gap = 16, headerH = 54, legendH = 36, rulerLeft = 30, rulerBottom = 22;
+  const prep = panels.map((p) => {
+    const cellPx = Math.max(3, Math.min(10, Math.floor(420 / Math.max(p.gridW, p.gridH, 1))));
+    const drawW = p.gridW * cellPx;
+    const drawH = p.gridH * cellPx;
+    const titleW = measureBitmapText(p.label, 2).width;
+    const boxW = Math.max(drawW + rulerLeft + 24, titleW + 24, 240);
+    const boxH = drawH + 50 + rulerBottom;
+    return { ...p, cellPx, drawW, drawH, boxW, boxH };
+  });
+
+  const contentW = prep.reduce((s, p) => s + p.boxW, 0) + (prep.length - 1) * gap;
+  const contentH = Math.max(...prep.map((p) => p.boxH));
+  const imgW = Math.max(contentW + pad * 2, measureBitmapText(title, 2).width + pad * 2, 860);
+  const imgH = headerH + contentH + legendH + pad * 2;
+  const rgba = new Uint8Array(imgW * imgH * 4);
+
+  drawRect(rgba, imgW, imgH, 0, 0, imgW, imgH, [16, 20, 27, 255]);
+  drawRect(rgba, imgW, imgH, 0, 0, imgW, headerH, [26, 32, 42, 255]);
+  drawBitmapText(rgba, imgW, imgH, title, pad, 12, 2, [242, 246, 252, 255]);
+  drawBitmapText(rgba, imgW, imgH, `SIZE=${size.x}X${size.y}X${size.z}  ACTIVE_Y=0..${effH - 1}  (SURFACE GRASS TORCHES HIDDEN - UNDERGROUND SHAFTS HIGHLIGHTED)`, pad, 36, 1, [156, 170, 190, 255]);
+
+  let curX = pad;
+  const topY = headerH + pad;
+  for (const p of prep) {
+    drawRect(rgba, imgW, imgH, curX, topY, p.boxW, contentH, [26, 31, 41, 255]);
+    const tw = measureBitmapText(p.label, 2).width;
+    drawBitmapText(rgba, imgW, imgH, p.label, curX + Math.floor((p.boxW - tw) / 2), topY + 10, 2, [240, 245, 252, 255]);
+
+    const ox = curX + rulerLeft + Math.floor((p.boxW - rulerLeft - 12 - p.drawW) / 2);
+    const oy = topY + 34;
+    drawRect(rgba, imgW, imgH, ox - 1, oy - 1, p.drawW + 2, p.drawH + 2, [64, 74, 92, 255]);
+
+    for (let gy = 0; gy < p.gridH; gy++) {
+      for (let gx = 0; gx < p.gridW; gx++) {
+        const col = p.sample(gx, gy);
+        drawRect(rgba, imgW, imgH, ox + gx * p.cellPx, oy + gy * p.cellPx, p.cellPx, p.cellPx, col);
+      }
+    }
+
+    // 10-block coordinate gridlines & ticks
+    const step = p.gridW > 80 || p.gridH > 80 ? 20 : 10;
+    for (let u = 0; u <= p.uMax; u += step) {
+      const px = ox + u * p.cellPx;
+      drawRect(rgba, imgW, imgH, px, oy, 1, p.drawH, [70, 82, 102, 140]);
+      drawBitmapText(rgba, imgW, imgH, String(u), Math.max(curX + 2, px - 4), oy + p.drawH + 4, 1, [148, 163, 184, 255]);
+    }
+    for (let v = 0; v <= p.vMax; v += step) {
+      const gy = p.vInverted ? p.vMax - v : v;
+      const py = oy + gy * p.cellPx;
+      drawRect(rgba, imgW, imgH, ox, py, p.drawW, 1, [70, 82, 102, 140]);
+      drawBitmapText(rgba, imgW, imgH, String(v), curX + 4, Math.max(oy, py - 3), 1, [148, 163, 184, 255]);
+    }
+    drawBitmapText(rgba, imgW, imgH, p.axisHint, ox, oy + p.drawH + 14, 1, [120, 136, 160, 255]);
+
+    curX += p.boxW + gap;
+  }
+
+  const legY = imgH - legendH + 10;
+  const legItems: Array<{ label: string; color: readonly [number, number, number, number] }> = [
+    { label: "REDSTONE/RAIL", color: [244, 63, 94, 255] },
+    { label: "LADDER", color: [232, 121, 249, 255] },
+    { label: "UG TORCH/LIGHT", color: [250, 204, 21, 255] },
+    { label: "FUNCTIONAL", color: [52, 211, 153, 255] },
+    { label: "MANMADE", color: [203, 213, 225, 255] },
+    { label: "LAVA", color: [249, 115, 22, 255] },
+    { label: "WATER", color: [56, 189, 248, 255] },
+  ];
+  let lx = pad;
+  for (const li of legItems) {
+    drawRect(rgba, imgW, imgH, lx, legY, 12, 12, li.color);
+    drawBitmapText(rgba, imgW, imgH, li.label, lx + 16, legY + 3, 1, [215, 224, 238, 255]);
+    lx += 16 + measureBitmapText(li.label, 1).width + 14;
   }
 
   return {

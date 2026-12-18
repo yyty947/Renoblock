@@ -112,9 +112,9 @@ export function postEditSnap2Hop(
           if (!inBounds(nx, ny, nz)) continue;
           const ni = voxelIndex(nx, ny, nz, size);
           if (presence[ni] !== VoxelPresence.BLOCK) continue;
-          // HARD CLAMP: never touch RED, YELLOW, CUSTOM_STATE, or observer-watched voxels!
+          // HARD CLAMP: never touch RED, YELLOW, ORANGE_RESKIN, CUSTOM_STATE, or observer-watched voxels!
           const perm = permissionMask[ni]!;
-          if (perm === PermissionCode.RED || perm === PermissionCode.YELLOW || perm === PermissionCode.CUSTOM_STATE) continue;
+          if (perm === PermissionCode.RED || perm === PermissionCode.YELLOW || perm === PermissionCode.ORANGE_RESKIN || perm === PermissionCode.CUSTOM_STATE) continue;
           if (observerWatchedIndices.has(ni)) continue;
           dirty.add(ni);
         }

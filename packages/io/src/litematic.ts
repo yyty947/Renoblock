@@ -576,6 +576,132 @@ export function expandVolumeBounds(
 }
 
 /**
+ * Tight-trims unused all-air outer slices (typically leftover corners from expandVolumeBounds)
+ * while NEVER shrinking below `preserveBounds` (original base footprint) and updating `negativeShift`
+ * so Litematica never renders air-demolition red boxes on untouched surrounding terrain/neighbors.
+ */
+export function trimAirBounds(
+  ir: CanonicalVoxelIR,
+  preserveBounds?: { readonly min: Vec3; readonly max: Vec3 },
+): { readonly ir: CanonicalVoxelIR; readonly trimmedNeg: Vec3 } {
+  let minX = preserveBounds ? Math.max(0, preserveBounds.min.x) : ir.size.x;
+  let minY = preserveBounds ? Math.max(0, preserveBounds.min.y) : ir.size.y;
+  let minZ = preserveBounds ? Math.max(0, preserveBounds.min.z) : ir.size.z;
+  let maxX = preserveBounds ? Math.min(ir.size.x - 1, preserveBounds.max.x) : -1;
+  let maxY = preserveBounds ? Math.min(ir.size.y - 1, preserveBounds.max.y) : -1;
+  let maxZ = preserveBounds ? Math.min(ir.size.z - 1, preserveBounds.max.z) : -1;
+
+  for (let y = 0; y < ir.size.y; y++) {
+    for (let z = 0; z < ir.size.z; z++) {
+      for (let x = 0; x < ir.size.x; x++) {
+        const idx = voxelIndex(x, y, z, ir.size);
+        if (ir.presence[idx] !== VoxelPresence.BLOCK) continue;
+        const bid = ir.palette[ir.paletteIndices[idx]!]?.blockId;
+        if (bid === "minecraft:air" || bid === "minecraft:cave_air" || bid === "minecraft:void_air") continue;
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+      }
+    }
+  }
+  for (const be of ir.sidecar.blockEntities) {
+    if (be.pos.x < minX) minX = be.pos.x; if (be.pos.x > maxX) maxX = be.pos.x;
+    if (be.pos.y < minY) minY = be.pos.y; if (be.pos.y > maxY) maxY = be.pos.y;
+    if (be.pos.z < minZ) minZ = be.pos.z; if (be.pos.z > maxZ) maxZ = be.pos.z;
+  }
+  for (const ent of ir.sidecar.entities) {
+    const ap = ent.meta.anchor.pos;
+    if (ap.x < minX) minX = ap.x; if (ap.x > maxX) maxX = ap.x;
+    if (ap.y < minY) minY = ap.y; if (ap.y > maxY) maxY = ap.y;
+    if (ap.z < minZ) minZ = ap.z; if (ap.z > maxZ) maxZ = ap.z;
+  }
+
+  minX = Math.max(0, minX); minY = Math.max(0, minY); minZ = Math.max(0, minZ);
+  maxX = Math.min(ir.size.x - 1, maxX); maxY = Math.min(ir.size.y - 1, maxY); maxZ = Math.min(ir.size.z - 1, maxZ);
+
+  if (maxX < minX || maxY < minY || maxZ < minZ) return { ir, trimmedNeg: { x: 0, y: 0, z: 0 } };
+  if (minX === 0 && minY === 0 && minZ === 0 && maxX === ir.size.x - 1 && maxY === ir.size.y - 1 && maxZ === ir.size.z - 1) {
+    return { ir, trimmedNeg: { x: 0, y: 0, z: 0 } };
+  }
+
+  const newSize: Size3 = { x: maxX - minX + 1, y: maxY - minY + 1, z: maxZ - minZ + 1 };
+  const newVol = newSize.x * newSize.y * newSize.z;
+  const presence = new Uint8Array(newVol);
+  const paletteIndices = new Uint16Array(newVol);
+
+  for (let y = 0; y < newSize.y; y++) {
+    for (let z = 0; z < newSize.z; z++) {
+      for (let x = 0; x < newSize.x; x++) {
+        const oldIdx = voxelIndex(x + minX, y + minY, z + minZ, ir.size);
+        const newIdx = voxelIndex(x, y, z, newSize);
+        presence[newIdx] = ir.presence[oldIdx]!;
+        paletteIndices[newIdx] = ir.paletteIndices[oldIdx]!;
+      }
+    }
+  }
+
+  const dx = -minX, dy = -minY, dz = -minZ;
+  const blockEntities = ir.sidecar.blockEntities.map((be) => {
+    const raw = deepCloneNbt(be.rawNbt) as Record<string, unknown>;
+    shiftIntPosInNbt(raw, dx, dy, dz);
+    const pos = { x: be.pos.x + dx, y: be.pos.y + dy, z: be.pos.z + dz };
+    return { pos, meta: { ...be.meta, pos }, rawNbt: raw };
+  });
+  const entities = ir.sidecar.entities.map((ent) => {
+    const raw = deepCloneNbt(ent.rawNbt) as Record<string, unknown>;
+    shiftEntityInNbt(raw, dx, dy, dz);
+    const pos = { x: ent.meta.pos.x + dx, y: ent.meta.pos.y + dy, z: ent.meta.pos.z + dz };
+    const anchorPos = { x: ent.meta.anchor.pos.x + dx, y: ent.meta.anchor.pos.y + dy, z: ent.meta.anchor.pos.z + dz };
+    const extraBlockPositions = ent.meta.anchor.extraBlockPositions
+      ? Object.fromEntries(
+          Object.entries(ent.meta.anchor.extraBlockPositions).map(([k, v]) => [
+            k,
+            { x: v.x + dx, y: v.y + dy, z: v.z + dz },
+          ]),
+        )
+      : undefined;
+    return {
+      meta: {
+        ...ent.meta,
+        pos,
+        anchor: { ...ent.meta.anchor, pos: anchorPos, ...(extraBlockPositions ? { extraBlockPositions } : {}) },
+      },
+      rawNbt: raw,
+    };
+  });
+  const shiftTicks = (ticks: readonly unknown[]) =>
+    ticks.map((t) => {
+      const cloned = deepCloneNbt(t) as Record<string, unknown>;
+      shiftIntPosInNbt(cloned, dx, dy, dz);
+      return cloned;
+    });
+
+  return {
+    ir: {
+      ...ir,
+      size: newSize,
+      presence,
+      paletteIndices,
+      originalFrame: {
+        ...ir.originalFrame,
+        negativeShift: {
+          x: ir.originalFrame.negativeShift.x + minX,
+          y: ir.originalFrame.negativeShift.y + minY,
+          z: ir.originalFrame.negativeShift.z + minZ,
+        },
+      },
+      sidecar: {
+        blockEntities,
+        entities,
+        pendingBlockTicks: shiftTicks(ir.sidecar.pendingBlockTicks),
+        pendingFluidTicks: shiftTicks(ir.sidecar.pendingFluidTicks),
+      },
+    },
+    trimmedNeg: { x: minX, y: minY, z: minZ },
+  };
+}
+
+/**
  * Normalizes transient block states on EDITED voxels only to avoid Litematica orange `Wrong State` false-missing spam:
  * - Newly placed leaves force `persistent="true"` and valid `distance="7"` if absent
  * - Newly edited doors/trapdoors/fence_gates clear accidental `powered="true"`

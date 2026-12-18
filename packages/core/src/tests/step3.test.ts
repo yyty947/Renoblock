@@ -87,8 +87,8 @@ test("3-color topological locks protect redstone, QC, observer watch face, paint
   assert.equal(locks.permissionMask[voxelIndex(7, 1, 3, ir.size)], PermissionCode.RED);
   assert.equal(locks.permissionMask[voxelIndex(7, 2, 3, ir.size)], PermissionCode.YELLOW);
 
-  // Painting at (7,3,3) facing south -> support wall at (7,3,2) is RED!
-  assert.equal(locks.permissionMask[voxelIndex(7, 3, 2, ir.size)], PermissionCode.RED);
+  // Painting at (7,3,3) facing south -> inert solid support wall at (7,3,2) is ORANGE_RESKIN (allows solid reskin, blocks air/slab!)
+  assert.equal(locks.permissionMask[voxelIndex(7, 3, 2, ir.size)], PermissionCode.ORANGE_RESKIN);
 
   // Mod firewall (D-13): non-minecraft:* block RED + 1-block YELLOW buffer
   const { ir: modIr, set } = makeTinyIr({ x: 6, y: 6, z: 6 });

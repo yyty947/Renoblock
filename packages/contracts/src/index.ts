@@ -7,7 +7,7 @@ export type CardinalDir = HorizontalDir | "up" | "down";
 export type WritePolicy = "air_only" | "green_replace" | "replace_matching";
 export type FacadeProminence = "primary" | "secondary" | "back";
 export type SurvivalTier = "early_stone" | "iron_pre_nether" | "post_nether" | "endgame";
-export type PermissionLevel = "RED" | "YELLOW" | "CUSTOM_STATE" | "READONLY" | "GREEN";
+export type PermissionLevel = "RED" | "YELLOW" | "ORANGE_RESKIN" | "CUSTOM_STATE" | "READONLY" | "GREEN";
 export type SurvivalBlockClass = "A_NORMAL" | "B_EXPENSIVE" | "C_CREATIVE_ONLY" | "D_CONTEXTUAL";
 export type CheckSeverity = "ERROR" | "WARNING" | "INFO";
 export type StageId = "S1_COMPREHENSION" | "S2_BAY_PREVIEW" | "S3_FULL_BUILD" | "S4_VERIFY_DELIVER";
@@ -21,9 +21,14 @@ export type Size3 = Vec3;
 export interface Bounds3 { readonly min: Vec3; readonly max: Vec3; } // inclusive
 export interface TransformD4 { readonly rotY: 0 | 90 | 180 | 270; readonly mirrorX: boolean; }
 
+export interface BoundsPad {
+  readonly negX?: number; readonly posX?: number;
+  readonly negY?: number; readonly posY?: number;
+  readonly negZ?: number; readonly posZ?: number;
+}
 export const VoxelPresence = { UNSET: 0, AIR: 1, BLOCK: 2, SKIP: 3 } as const;
 export type VoxelPresenceValue = (typeof VoxelPresence)[keyof typeof VoxelPresence];
-export const PermissionCode = { GREEN: 0, READONLY: 1, CUSTOM_STATE: 2, YELLOW: 3, RED: 4 } as const;
+export const PermissionCode = { GREEN: 0, READONLY: 1, CUSTOM_STATE: 2, ORANGE_RESKIN: 3, YELLOW: 4, RED: 5 } as const;
 export type PermissionCodeValue = (typeof PermissionCode)[keyof typeof PermissionCode];
 
 /** Canonical YZX voxel index matching Litematica layout: (y * size.z + z) * size.x + x */
@@ -182,12 +187,32 @@ export interface PackBlockVisualDrift {
   readonly packOklab?: readonly [number, number, number]; readonly roughness?: number;
 }
 
+export interface HabitableStory {
+  readonly storyId: string; readonly yFloor: number; readonly ceilingY: number; readonly headroomMin: number;
+  readonly bounds: Bounds3; readonly area: number; readonly enclosure: "enclosed" | "semi_open"; readonly functionalCount: number;
+}
+
+export interface BoundaryContextSummary {
+  readonly croppedEdges: readonly HorizontalDir[];
+  readonly boundaryNaturalTerrain?: { readonly yRange: readonly [number, number]; readonly count: number; readonly edges: readonly HorizontalDir[] };
+  readonly doorElevations: readonly { readonly y: number; readonly count: number; readonly facings: readonly HorizontalDir[] }[];
+  readonly boundaryCutInterfaces: readonly { readonly edge: HorizontalDir; readonly kind: "rail" | "water" | "cavity" | "manmade"; readonly yRange: readonly [number, number]; readonly count: number }[];
+}
+
 export interface TopologySkeletonJSON {
   readonly schemaVer: 1; readonly dataVersion: number;
   readonly schematicBounds: Bounds3; readonly activeBuiltBounds: Bounds3; readonly size: Size3;
-  readonly verticalTiers: readonly { readonly yMin: number; readonly yMax: number; readonly footprintArea: number }[];
+  readonly verticalTiers: readonly {
+    readonly yMin: number; readonly yMax: number; readonly footprintArea: number;
+    readonly bounds?: { readonly minX: number; readonly maxX: number; readonly minZ: number; readonly maxZ: number };
+    readonly dominantBlock?: string;
+  }[];
   readonly clusters: readonly NeutralCluster[]; readonly smallClusters: readonly NeutralCluster[];
   readonly undergroundVoids: readonly UndergroundVoid[]; readonly facades: readonly FacadePatch[];
+  readonly stories?: readonly HabitableStory[];
+  readonly boundaryContext?: BoundaryContextSummary;
+  readonly truncatedClusters?: number;
+  readonly naturalRatio?: number;
   readonly containerSummaries: readonly DesensitizedBlockEntityMeta[];
   readonly entitySummaries: readonly DesensitizedEntityMeta[];
   readonly topologyEdges: readonly TopologyEdge[];

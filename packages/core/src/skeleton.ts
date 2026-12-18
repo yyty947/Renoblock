@@ -3,11 +3,13 @@ import {
   posKey,
   voxelIndex,
   VoxelPresence,
+  type BoundaryContextSummary,
   type Bounds3,
   type CanonicalVoxelIR,
   type CardinalDir,
   type FacadePatch,
   type FacadeProminence,
+  type HabitableStory,
   type HorizontalDir,
   type NeutralCluster,
   type TopologyEdge,
@@ -79,6 +81,153 @@ function isCorridorGuideBlock(blockId: string): boolean {
   );
 }
 
+function isPassableCavityBlock(blockId: string): boolean {
+  return (
+    blockId === "minecraft:air" || blockId === "minecraft:cave_air" || blockId === "minecraft:void_air" ||
+    blockId === "minecraft:torch" || blockId === "minecraft:wall_torch" ||
+    blockId === "minecraft:soul_torch" || blockId === "minecraft:soul_wall_torch" ||
+    blockId === "minecraft:redstone_torch" || blockId === "minecraft:redstone_wall_torch" ||
+    blockId === "minecraft:ladder" || blockId.endsWith("_rail") || blockId === "minecraft:rail" ||
+    blockId.endsWith("_sign") || blockId.endsWith("_carpet") || blockId.endsWith("_pressure_plate") ||
+    blockId === "minecraft:vine" || blockId === "minecraft:redstone_wire" || blockId.endsWith("_button")
+  );
+}
+
+function isOverheadShelterBlock(blockId: string, props: Readonly<Record<string, string>>, phys: { occludes: boolean; isAir: boolean; isFluid: boolean }): boolean {
+  if (phys.isAir || phys.isFluid) return false;
+  if (isNaturalLeaf(blockId, props) || isFloraOrPath(blockId) || isPassableCavityBlock(blockId)) return false;
+  if (blockId.endsWith("_pane") || blockId === "minecraft:iron_bars" || blockId.includes("chain") || blockId.includes("lantern") || blockId === "minecraft:end_rod" || blockId === "minecraft:lightning_rod") {
+    return false;
+  }
+  if (blockId.endsWith("_trapdoor")) return props.open !== "true";
+  return phys.occludes || blockId.includes("glass") || blockId.endsWith("_slab") || blockId.endsWith("_stairs") || blockId.endsWith("_grate");
+}
+
+function isWalkthroughThreshold(blockId: string): boolean {
+  return (
+    isPassableCavityBlock(blockId) || isFloraOrPath(blockId) ||
+    blockId.endsWith("_stairs") || blockId.endsWith("_slab") ||
+    blockId === "minecraft:snow" || blockId.endsWith("_trapdoor")
+  );
+}
+
+export interface NaturalVoxelMasks {
+  readonly isTerrainMask: Uint8Array;
+  readonly isNatLeafMask: Uint8Array;
+  readonly isNaturalTreeTrunk: Uint8Array;
+  readonly isFloraMask: Uint8Array;
+  readonly isSurfaceGroundTorch: Uint8Array;
+  readonly naturalBlockCount: number;
+  readonly totalNonAirCount: number;
+}
+
+/**
+ * Shared deterministic classifier for natural terrain, persistent=false leaves, tree trunks,
+ * wild flora/grass/vines, and sky-exposed outdoor ground torches seated on natural terrain.
+ */
+export function computeNaturalMasks(ir: CanonicalVoxelIR): NaturalVoxelMasks {
+  const { size, presence, palette, paletteIndices } = ir;
+  const vol = size.x * size.y * size.z;
+  const isNatLeafMask = new Uint8Array(vol);
+  const isTerrainMask = new Uint8Array(vol);
+  const isFloraMask = new Uint8Array(vol);
+  let totalNonAirCount = 0;
+
+  for (let i = 0; i < vol; i++) {
+    if (presence[i] !== VoxelPresence.BLOCK) continue;
+    const spec = palette[paletteIndices[i]!]!;
+    if (spec.blockId === "minecraft:air" || spec.blockId === "minecraft:cave_air" || spec.blockId === "minecraft:void_air") continue;
+    totalNonAirCount++;
+    if (isNaturalLeaf(spec.blockId, spec.properties)) {
+      isNatLeafMask[i] = 1;
+    } else if (isNaturalTerrainOrOre(spec.blockId)) {
+      isTerrainMask[i] = 1;
+    } else if (isFloraOrPath(spec.blockId) && spec.blockId !== "minecraft:farmland" && spec.blockId !== "minecraft:torch" && spec.blockId !== "minecraft:soul_torch") {
+      isFloraMask[i] = 1;
+    }
+  }
+
+  const isNaturalTreeTrunk = new Uint8Array(vol);
+  for (let z = 0; z < size.z; z++) {
+    for (let x = 0; x < size.x; x++) {
+      let y = 0;
+      while (y < size.y) {
+        const idx = voxelIndex(x, y, z, size);
+        const spec = presence[idx] === VoxelPresence.BLOCK ? palette[paletteIndices[idx]!]! : null;
+        if (!spec || !spec.blockId.endsWith("_log") || (spec.properties.axis && spec.properties.axis !== "y")) {
+          y++;
+          continue;
+        }
+        const yStart = y;
+        while (y < size.y) {
+          const i2 = voxelIndex(x, y, z, size);
+          const s2 = presence[i2] === VoxelPresence.BLOCK ? palette[paletteIndices[i2]!]! : null;
+          if (!s2 || !s2.blockId.endsWith("_log")) break;
+          y++;
+        }
+        const yEnd = y - 1;
+        const belowTerrain = yStart > 0 && isTerrainMask[voxelIndex(x, yStart - 1, z, size)] === 1;
+        let touchesNaturalLeaves = false;
+        let touchesBuiltBlock = false;
+        for (let ty = yStart; ty <= Math.min(size.y - 1, yEnd + 2); ty++) {
+          for (let dz = -1; dz <= 1; dz++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              const nx = x + dx, nz = z + dz;
+              if (nx < 0 || nz < 0 || nx >= size.x || nz >= size.z) continue;
+              const ni = voxelIndex(nx, ty, nz, size);
+              if (isNatLeafMask[ni] === 1) touchesNaturalLeaves = true;
+              else if (presence[ni] === VoxelPresence.BLOCK && isTerrainMask[ni] === 0) {
+                const ns = palette[paletteIndices[ni]!]!;
+                if (!ns.blockId.endsWith("_log") && !isFloraOrPath(ns.blockId)) touchesBuiltBlock = true;
+              }
+            }
+          }
+        }
+        if (belowTerrain && touchesNaturalLeaves && !touchesBuiltBlock) {
+          for (let ty = yStart; ty <= yEnd; ty++) isNaturalTreeTrunk[voxelIndex(x, ty, z, size)] = 1;
+        }
+      }
+    }
+  }
+
+  // Sky-exposed outdoor torches seated on natural terrain (stripped in stripNatural & X-Ray surface clutter, NEVER underground!)
+  const isSurfaceGroundTorch = new Uint8Array(vol);
+  for (let i = 0; i < vol; i++) {
+    if (presence[i] !== VoxelPresence.BLOCK) continue;
+    const spec = palette[paletteIndices[i]!]!;
+    if (spec.blockId !== "minecraft:torch" && spec.blockId !== "minecraft:wall_torch") continue;
+    const { x, y, z } = coordsFromIndex(i, size);
+    let supportedByNatural = false;
+    if (spec.blockId === "minecraft:torch" && y > 0) {
+      supportedByNatural = isTerrainMask[voxelIndex(x, y - 1, z, size)] === 1;
+    } else if (spec.blockId === "minecraft:wall_torch") {
+      const f = spec.properties.facing;
+      const sx = f === "east" ? x - 1 : f === "west" ? x + 1 : x;
+      const sz = f === "south" ? z - 1 : f === "north" ? z + 1 : z;
+      if (sx >= 0 && sx < size.x && sz >= 0 && sz < size.z) {
+        supportedByNatural = isTerrainMask[voxelIndex(sx, y, sz, size)] === 1;
+      }
+    }
+    if (!supportedByNatural) continue;
+    // Require clear sky above (ignore natural leaves) so underground mine/shaft torches are NEVER marked!
+    let hasOverheadCover = false;
+    for (let ny = y + 1; ny < size.y; ny++) {
+      const ni = voxelIndex(x, ny, z, size);
+      if (presence[ni] === VoxelPresence.BLOCK && isNatLeafMask[ni] === 0 && isNaturalTreeTrunk[ni] === 0) {
+        hasOverheadCover = true;
+        break;
+      }
+    }
+    if (!hasOverheadCover) isSurfaceGroundTorch[i] = 1;
+  }
+
+  let naturalBlockCount = 0;
+  for (let i = 0; i < vol; i++) {
+    if (isTerrainMask[i] || isNatLeafMask[i] || isNaturalTreeTrunk[i]) naturalBlockCount++;
+  }
+  return { isTerrainMask, isNatLeafMask, isNaturalTreeTrunk, isFloraMask, isSurfaceGroundTorch, naturalBlockCount, totalNonAirCount };
+}
+
 function updateBounds(b: { minX: number; minY: number; minZ: number; maxX: number; maxY: number; maxZ: number }, x: number, y: number, z: number): void {
   if (x < b.minX) b.minX = x;
   if (y < b.minY) b.minY = y;
@@ -111,75 +260,24 @@ const HORIZ_DIRS: readonly { dir: HorizontalDir; dx: number; dz: number }[] = [
  * - Orthogonal `FacadePatch[]` with `innerClearanceMin`, `prominence`, and `blockedOutwardFaces`
  * - Automatic vertical tiers, stairwell/mine vertical links, and desensitized BE/entity summaries
  */
+export interface ExtractSkeletonOptions {
+  readonly subBounds?: Bounds3; // v0.2 forward hook for lease-scoped extraction
+}
+
 export function extractHardFactSkeleton(
   ir: CanonicalVoxelIR,
   snapshot: McVersionSnapshot = loadMc12111Snapshot(),
+  options: ExtractSkeletonOptions = {},
 ): TopologySkeletonJSON {
   const { size, presence, palette, paletteIndices } = ir;
   const vol = size.x * size.y * size.z;
+  const sub = options.subBounds;
+  const inSub = (x: number, y: number, z: number) =>
+    !sub || (x >= sub.min.x && x <= sub.max.x && y >= sub.min.y && y <= sub.max.y && z >= sub.min.z && z <= sub.max.z);
 
-  // Step A: Compute per-column terrain surface DTM(x,z) (highest natural terrain block)
-  const dtm = new Int16Array(size.x * size.z).fill(-1);
-  const isNatLeafMask = new Uint8Array(vol);
-  const isTerrainMask = new Uint8Array(vol);
-
-  for (let i = 0; i < vol; i++) {
-    if (presence[i] !== VoxelPresence.BLOCK) continue;
-    const spec = palette[paletteIndices[i]!]!;
-    if (isNaturalLeaf(spec.blockId, spec.properties)) {
-      isNatLeafMask[i] = 1;
-    } else if (isNaturalTerrainOrOre(spec.blockId)) {
-      isTerrainMask[i] = 1;
-      const { x, y, z } = coordsFromIndex(i, size);
-      const col = z * size.x + x;
-      if (y > dtm[col]!) dtm[col] = y;
-    }
-  }
-
-  // Step B: Identify natural tree trunks (vertical *_log columns touching natural leaves & standing on terrain/log)
-  const isNaturalTreeTrunk = new Uint8Array(vol);
-  for (let z = 0; z < size.z; z++) {
-    for (let x = 0; x < size.x; x++) {
-      let y = 0;
-      while (y < size.y) {
-        const idx = voxelIndex(x, y, z, size);
-        const spec = presence[idx] === VoxelPresence.BLOCK ? palette[paletteIndices[idx]!]! : null;
-        if (!spec || !spec.blockId.endsWith("_log") || (spec.properties.axis && spec.properties.axis !== "y")) {
-          y++;
-          continue;
-        }
-        const yStart = y;
-        while (y < size.y) {
-          const i2 = voxelIndex(x, y, z, size);
-          const s2 = presence[i2] === VoxelPresence.BLOCK ? palette[paletteIndices[i2]!]! : null;
-          if (!s2 || !s2.blockId.endsWith("_log")) break;
-          y++;
-        }
-        const yEnd = y - 1;
-        // Check if base rests on dirt/grass/podzol/mud and top touches persistent=false leaves
-        const belowTerrain = yStart > 0 && isTerrainMask[voxelIndex(x, yStart - 1, z, size)] === 1;
-        let touchesNaturalLeaves = false;
-        let touchesBuiltBlock = false;
-        for (let ty = yStart; ty <= Math.min(size.y - 1, yEnd + 2); ty++) {
-          for (let dz = -1; dz <= 1; dz++) {
-            for (let dx = -1; dx <= 1; dx++) {
-              const nx = x + dx, nz = z + dz;
-              if (nx < 0 || nz < 0 || nx >= size.x || nz >= size.z) continue;
-              const ni = voxelIndex(nx, ty, nz, size);
-              if (isNatLeafMask[ni] === 1) touchesNaturalLeaves = true;
-              else if (presence[ni] === VoxelPresence.BLOCK && isTerrainMask[ni] === 0) {
-                const ns = palette[paletteIndices[ni]!]!;
-                if (!ns.blockId.endsWith("_log") && !isFloraOrPath(ns.blockId)) touchesBuiltBlock = true;
-              }
-            }
-          }
-        }
-        if (belowTerrain && touchesNaturalLeaves && !touchesBuiltBlock) {
-          for (let ty = yStart; ty <= yEnd; ty++) isNaturalTreeTrunk[voxelIndex(x, ty, z, size)] = 1;
-        }
-      }
-    }
-  }
+  // Step A & B: Shared natural terrain/foliage/tree/ground-torch classifier
+  const natMasks = computeNaturalMasks(ir);
+  const { isNatLeafMask, isTerrainMask, isNaturalTreeTrunk } = natMasks;
 
   // Step C: Build architectural mask (excluding natural terrain, natural leaves, natural tree trunks, flora/paths)
   const isArchMask = new Uint8Array(vol);
@@ -188,7 +286,32 @@ export function extractHardFactSkeleton(
     if (isTerrainMask[i] || isNatLeafMask[i] || isNaturalTreeTrunk[i]) continue;
     const spec = palette[paletteIndices[i]!]!;
     if (isFloraOrPath(spec.blockId)) continue;
+    if (sub) {
+      const { x, y, z } = coordsFromIndex(i, size);
+      if (!inSub(x, y, z)) continue;
+    }
     isArchMask[i] = 1;
+  }
+
+  // Ground-connected DTM(x,z): scan upward from y=0 through terrain/caves, stopping before architectural roof planters!
+  // Prevents rooftop gardens (e.g. B10 Y=21 or v0.2 sky-parks) from hijacking DTM & marking floors below as underground.
+  const dtm = new Int16Array(size.x * size.z).fill(-1);
+  for (let z = 0; z < size.z; z++) {
+    for (let x = 0; x < size.x; x++) {
+      let highestGround = -1;
+      let hitArchCount = 0;
+      for (let y = 0; y < size.y; y++) {
+        const idx = voxelIndex(x, y, z, size);
+        if (isArchMask[idx] === 1) {
+          const bid = palette[paletteIndices[idx]!]!.blockId;
+          if (!isPassableCavityBlock(bid)) hitArchCount++;
+        } else if (isTerrainMask[idx] === 1) {
+          // Only update ground DTM if we haven't already passed through a full above-ground structure roof/floor stack
+          if (hitArchCount <= 1) highestGround = y;
+        }
+      }
+      dtm[z * size.x + x] = highestGround;
+    }
   }
 
   // Step D: 6-adjacency neutral flood-fill clustering
@@ -354,12 +477,13 @@ export function extractHardFactSkeleton(
           }
         }
       }
-      // Seed adjacent underground air
+      // Seed adjacent underground air/passable cavity (tolerates wall_torches & ladders inside 1x1 shafts!)
       for (const [dx, dy, dz] of DIRS6) {
         const nx = x + dx, ny = y + dy, nz = z + dz;
         if (nx < 0 || ny < 0 || nz < 0 || nx >= size.x || ny >= size.y || nz >= size.z) continue;
         const ni = voxelIndex(nx, ny, nz, size);
-        if (presence[ni] === VoxelPresence.AIR) undergroundSeeds.push(ni);
+        const ns = presence[ni] === VoxelPresence.BLOCK ? palette[paletteIndices[ni]!]! : null;
+        if (!ns || isPassableCavityBlock(ns.blockId)) undergroundSeeds.push(ni);
       }
     }
   }
@@ -390,15 +514,17 @@ export function extractHardFactSkeleton(
         const nx = x + dx, ny = y + dy, nz = z + dz;
         if (nx < 0 || ny < 0 || nz < 0 || nx >= size.x || ny >= size.y || nz >= size.z) continue;
         const ni = voxelIndex(nx, ny, nz, size);
-        if (presence[ni] === VoxelPresence.BLOCK) {
+        const nSpec = presence[ni] === VoxelPresence.BLOCK ? palette[paletteIndices[ni]!]! : null;
+        const passable = !nSpec || isPassableCavityBlock(nSpec.blockId);
+        if (nSpec) {
           const cid = clusterOfVoxel[ni]!;
           if (cid !== -1) {
             const fid = rawToFinalId.get(cid);
             if (fid) linked.add(fid);
           }
-          continue;
+          if (!passable) continue;
         }
-        if (presence[ni] === VoxelPresence.AIR && visitedAir[ni] === 0) {
+        if (passable && visitedAir[ni] === 0) {
           if (nearCorridorGuide[ni] === 1) {
             visitedAir[ni] = 1;
             queue[qt++] = ni;
@@ -410,7 +536,7 @@ export function extractHardFactSkeleton(
       }
     }
 
-    if (volumeAir >= 12 && linked.size > 0) {
+    if (volumeAir >= 12 && (linked.size > 0 || b.maxY - b.minY >= 12)) {
       if (entries.length === 0) entries.push({ x: b.minX, y: b.maxY, z: b.minZ });
       undergroundVoids.push({
         voidId: `uv${undergroundVoids.length + 1}`,
@@ -445,10 +571,14 @@ export function extractHardFactSkeleton(
 
   const areaByY = new Int32Array(size.y);
   const footBoundsByY: Array<{ minX: number; maxX: number; minZ: number; maxZ: number } | null> = new Array(size.y).fill(null);
+  const blockCountsByY: Array<Map<string, number>> = Array.from({ length: size.y }, () => new Map<string, number>());
   for (let i = 0; i < vol; i++) {
     if (isArchMask[i] === 1) {
       const { x, y, z } = coordsFromIndex(i, size);
       areaByY[y] = (areaByY[y] ?? 0) + 1;
+      const bid = palette[paletteIndices[i]!]!.blockId;
+      const cm = blockCountsByY[y]!;
+      cm.set(bid, (cm.get(bid) ?? 0) + 1);
       const fb = footBoundsByY[y];
       if (!fb) footBoundsByY[y] = { minX: x, maxX: x, minZ: z, maxZ: z };
       else {
@@ -457,24 +587,359 @@ export function extractHardFactSkeleton(
       }
     }
   }
-  // Group consecutive Y slices by bounding footprint area (robust to periodic floor-slab spikes like B2's 23 floors!)
-  const verticalTiers: Array<{ yMin: number; yMax: number; footprintArea: number }> = [];
+  // Architectural Y-Banding: merge consecutive Y slices only when footprint AND dominant block signature match!
+  const verticalTiers: Array<{
+    yMin: number; yMax: number; footprintArea: number;
+    bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
+    dominantBlock: string;
+  }> = [];
   for (let y = activeB.minY; y <= activeB.maxY; y++) {
     const fb = footBoundsByY[y];
     if (!fb) continue;
     const bboxArea = (fb.maxX - fb.minX + 1) * (fb.maxZ - fb.minZ + 1);
+    let domBlock = "";
+    let domCount = -1;
+    for (const [bid, cnt] of blockCountsByY[y]!.entries()) {
+      if (cnt > domCount || (cnt === domCount && bid < domBlock)) { domBlock = bid; domCount = cnt; }
+    }
     const prev = verticalTiers[verticalTiers.length - 1];
-    if (prev && y === prev.yMax + 1 && Math.abs(bboxArea - prev.footprintArea) <= Math.max(25, prev.footprintArea * 0.2)) {
+    const sameFoot =
+      prev !== undefined &&
+      y === prev.yMax + 1 &&
+      Math.abs(bboxArea - prev.footprintArea) <= Math.max(25, prev.footprintArea * 0.2) &&
+      Math.abs(fb.minX - prev.bounds.minX) <= 2 && Math.abs(fb.maxX - prev.bounds.maxX) <= 2 &&
+      Math.abs(fb.minZ - prev.bounds.minZ) <= 2 && Math.abs(fb.maxZ - prev.bounds.maxZ) <= 2;
+    if (prev && sameFoot && prev.dominantBlock === domBlock) {
       prev.yMax = y;
       prev.footprintArea = Math.round((prev.footprintArea + bboxArea) / 2);
+      prev.bounds.minX = Math.min(prev.bounds.minX, fb.minX);
+      prev.bounds.maxX = Math.max(prev.bounds.maxX, fb.maxX);
+      prev.bounds.minZ = Math.min(prev.bounds.minZ, fb.minZ);
+      prev.bounds.maxZ = Math.max(prev.bounds.maxZ, fb.maxZ);
     } else {
-      verticalTiers.push({ yMin: y, yMax: y, footprintArea: bboxArea });
+      verticalTiers.push({
+        yMin: y,
+        yMax: y,
+        footprintArea: bboxArea,
+        bounds: { ...fb },
+        dominantBlock: domBlock,
+      });
     }
   }
 
-  // Step G: Orthogonal FacadePatch[] for top major clusters (with innerClearanceMin, prominence, blockedOutwardFaces)
+  // Step F2: 3-Signal Habitable Story Detection + Leak-Proof `trueExteriorAir`
+  // Signal 1: Walkable passable cells with overhead architectural/glass/slab shelter (2 <= headroom <= 24)
+  const shelterHeadroom = new Uint8Array(vol); // 0 = unsheltered, 2..24 = headroom height
+  for (let y = 1; y < size.y - 1; y++) {
+    for (let z = 0; z < size.z; z++) {
+      for (let x = 0; x < size.x; x++) {
+        const idx = voxelIndex(x, y, z, size);
+        const curSpec = presence[idx] === VoxelPresence.BLOCK ? palette[paletteIndices[idx]!]! : null;
+        if (curSpec && !isPassableCavityBlock(curSpec.blockId) && !isDoor(curSpec.blockId)) continue;
+        // Head cell at y+1 must also be passable
+        const headIdx = voxelIndex(x, y + 1, z, size);
+        const headSpec = presence[headIdx] === VoxelPresence.BLOCK ? palette[paletteIndices[headIdx]!]! : null;
+        if (headSpec && !isPassableCavityBlock(headSpec.blockId) && !isDoor(headSpec.blockId)) continue;
+        // Walkable support at y-1
+        const flIdx = voxelIndex(x, y - 1, z, size);
+        if (presence[flIdx] !== VoxelPresence.BLOCK) continue;
+        const flSpec = palette[paletteIndices[flIdx]!]!;
+        const flPhys = getBlockPhysics(snapshot, flSpec);
+        const walkable = flPhys.isFaceSturdyUp || flSpec.blockId.endsWith("_slab") || isStairs(flSpec.blockId);
+        if (!walkable || flPhys.isFluid) continue;
+        const floorIsArch = isArchMask[flIdx] === 1;
+
+        // Scan upward for overhead shelter (includes glass/slabs/stairs, excludes natural leaves!)
+        let ceilingDy = 0;
+        let ceilIsArch = false;
+        const maxScan = Math.min(24, size.y - 1 - y);
+        for (let dy = 2; dy <= maxScan; dy++) {
+          const ci = voxelIndex(x, y + dy, z, size);
+          if (presence[ci] !== VoxelPresence.BLOCK) continue;
+          const cs = palette[paletteIndices[ci]!]!;
+          const cp = getBlockPhysics(snapshot, cs);
+          if (isOverheadShelterBlock(cs.blockId, cs.properties, cp)) {
+            ceilingDy = dy;
+            ceilIsArch = isArchMask[ci] === 1;
+            break;
+          }
+        }
+        if (ceilingDy >= 2 && (floorIsArch || ceilIsArch)) {
+          shelterHeadroom[idx] = ceilingDy;
+        }
+      }
+    }
+  }
+
+  // Signal 2: Per-Y radius-1 2D morphological wall closing (bridges 1-2 block doors without collapsing alleys) + eave filter
+  const interiorClass = new Uint8Array(vol); // 0=none, 1=SEMI_OPEN_SHELTER, 2=ENCLOSED_INTERIOR
+  const sliceArea = size.x * size.z;
+  const wall2d = new Uint8Array(sliceArea);
+  const dil2d = new Uint8Array(sliceArea);
+  const closed2d = new Uint8Array(sliceArea);
+  const vis2d = new Uint8Array(sliceArea);
+  const q2d = new Int32Array(sliceArea);
+
+  interface StoryBin {
+    yFloor: number;
+    enclosedCount: number;
+    semiOpenCount: number;
+    minHeadroom: number;
+    maxCeilY: number;
+    functionalCount: number;
+    b: { minX: number; minY: number; minZ: number; maxX: number; maxY: number; maxZ: number };
+  }
+  const storyBins: StoryBin[] = [];
+
+  for (let y = 1; y < size.y - 2; y++) {
+    let shelteredCount = 0;
+    for (let z = 0; z < size.z; z++) {
+      for (let x = 0; x < size.x; x++) {
+        if (shelterHeadroom[voxelIndex(x, y, z, size)]! > 0) shelteredCount++;
+      }
+    }
+    if (shelteredCount < 4) continue;
+
+    // Build 2D wall mask at eye height y+1
+    wall2d.fill(0);
+    for (let z = 0; z < size.z; z++) {
+      for (let x = 0; x < size.x; x++) {
+        const ei = voxelIndex(x, y + 1, z, size);
+        if (presence[ei] === VoxelPresence.BLOCK) {
+          const es = palette[paletteIndices[ei]!]!;
+          if (!isPassableCavityBlock(es.blockId) && isNatLeafMask[ei] === 0) {
+            wall2d[z * size.x + x] = 1;
+          }
+        }
+      }
+    }
+    // Radius-1 closing: dilate 1 then erode 1 (bridges 1-2 block open doorways!)
+    dil2d.fill(0);
+    for (let z = 0; z < size.z; z++) {
+      for (let x = 0; x < size.x; x++) {
+        if (wall2d[z * size.x + x] === 0) continue;
+        for (let dz = -1; dz <= 1; dz++) {
+          const nz = z + dz;
+          if (nz < 0 || nz >= size.z) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = x + dx;
+            if (nx < 0 || nx >= size.x) continue;
+            dil2d[nz * size.x + nx] = 1;
+          }
+        }
+      }
+    }
+    closed2d.fill(0);
+    for (let z = 0; z < size.z; z++) {
+      for (let x = 0; x < size.x; x++) {
+        let allOne = true;
+        for (let dz = -1; dz <= 1 && allOne; dz++) {
+          const nz = z + dz;
+          for (let dx = -1; dx <= 1 && allOne; dx++) {
+            const nx = x + dx;
+            if (nx < 0 || nx >= size.x || nz < 0 || nz >= size.z || dil2d[nz * size.x + nx] === 0) {
+              allOne = false;
+            }
+          }
+        }
+        closed2d[z * size.x + x] = allOne ? 1 : 0;
+      }
+    }
+
+    // 2D exterior flood-fill from perimeter cells not blocked by closed wall
+    vis2d.fill(0);
+    let qh2 = 0, qt2 = 0;
+    for (let z = 0; z < size.z; z++) {
+      for (let x = 0; x < size.x; x++) {
+        if (x !== 0 && x !== size.x - 1 && z !== 0 && z !== size.z - 1) continue;
+        const c2 = z * size.x + x;
+        if (closed2d[c2] === 0 && wall2d[c2] === 0) {
+          vis2d[c2] = 1;
+          q2d[qt2++] = c2;
+        }
+      }
+    }
+    while (qh2 < qt2) {
+      const cur = q2d[qh2++]!;
+      const cx = cur % size.x;
+      const cz = (cur - cx) / size.x;
+      for (const { dx, dz } of HORIZ_DIRS) {
+        const nx = cx + dx, nz = cz + dz;
+        if (nx < 0 || nx >= size.x || nz < 0 || nz >= size.z) continue;
+        const n2 = nz * size.x + nx;
+        if (vis2d[n2] === 0 && closed2d[n2] === 0 && wall2d[n2] === 0) {
+          vis2d[n2] = 1;
+          q2d[qt2++] = n2;
+        }
+      }
+    }
+
+    const bin: StoryBin = {
+      yFloor: y,
+      enclosedCount: 0,
+      semiOpenCount: 0,
+      minHeadroom: 99,
+      maxCeilY: y + 2,
+      functionalCount: 0,
+      b: { minX: 1e9, minY: y, minZ: 1e9, maxX: -1e9, maxY: y + 2, maxZ: -1e9 },
+    };
+
+    for (let z = 0; z < size.z; z++) {
+      for (let x = 0; x < size.x; x++) {
+        const idx = voxelIndex(x, y, z, size);
+        const h = shelterHeadroom[idx]!;
+        if (h === 0) continue;
+        const c2 = z * size.x + x;
+        const curSpec = presence[idx] === VoxelPresence.BLOCK ? palette[paletteIndices[idx]!]! : null;
+        const hasFuncHere =
+          (curSpec !== null && (isFunctionalBlock(curSpec.blockId) || isRail(curSpec.blockId) || isDoor(curSpec.blockId))) ||
+          beByPos.has(posKey(x, y, z));
+
+        if (vis2d[c2] === 0) {
+          interiorClass[idx] = 2; // ENCLOSED_INTERIOR
+          bin.enclosedCount++;
+        } else {
+          // Eave shadow filter: check if 1 block from unsheltered sky AND <= 1 cardinal wall hit within 16 blocks
+          let adjacentUnsheltered = false;
+          for (const { dx, dz } of HORIZ_DIRS) {
+            const nx = x + dx, nz = z + dz;
+            if (nx < 0 || nx >= size.x || nz < 0 || nz >= size.z || shelterHeadroom[voxelIndex(nx, y, nz, size)]! === 0) {
+              adjacentUnsheltered = true;
+              break;
+            }
+          }
+          let wallHits = 0;
+          for (const { dx, dz } of HORIZ_DIRS) {
+            for (let s = 1; s <= 16; s++) {
+              const rx = x + dx * s, rz = z + dz * s;
+              if (rx < 0 || rx >= size.x || rz < 0 || rz >= size.z) break;
+              if (wall2d[rz * size.x + rx] === 1) { wallHits++; break; }
+            }
+          }
+          if (adjacentUnsheltered && wallHits <= 1 && !hasFuncHere) continue; // exterior roof-eave shadow
+          interiorClass[idx] = 1; // SEMI_OPEN_SHELTER (open-air station B11, colonnade, covered deck)
+          bin.semiOpenCount++;
+        }
+
+        if (h < bin.minHeadroom) bin.minHeadroom = h;
+        if (y + h > bin.maxCeilY) bin.maxCeilY = y + h;
+        if (hasFuncHere) bin.functionalCount++;
+        updateBounds(bin.b, x, y, z);
+        updateBounds(bin.b, x, Math.min(size.y - 1, y + h), z);
+      }
+    }
+
+    const totalHere = bin.enclosedCount + bin.semiOpenCount;
+    if (totalHere >= 6) storyBins.push(bin);
+  }
+
+  // Signal 3: Pick story local peaks (suppressing step-noise within 1 block of a larger floor) -> stories[]
+  const mainFootprint = clusters[0]
+    ? (clusters[0].bounds.max.x - clusters[0].bounds.min.x + 1) * (clusters[0].bounds.max.z - clusters[0].bounds.min.z + 1)
+    : 64;
+  const minStoryArea = Math.max(6, Math.min(24, Math.floor(mainFootprint * 0.06)));
+  const binByY = new Map<number, StoryBin>();
+  for (const sb of storyBins) binByY.set(sb.yFloor, sb);
+
+  const stories: HabitableStory[] = [];
+  for (const sb of storyBins) {
+    const area = sb.enclosedCount + sb.semiOpenCount;
+    if (area < minStoryArea && sb.functionalCount === 0) continue;
+    const prevBin = binByY.get(sb.yFloor - 1);
+    const nextBin = binByY.get(sb.yFloor + 1);
+    const prevArea = prevBin ? prevBin.enclosedCount + prevBin.semiOpenCount : 0;
+    const nextArea = nextBin ? nextBin.enclosedCount + nextBin.semiOpenCount : 0;
+    if (prevArea > area || nextArea >= area && nextArea > 0 && nextArea > area) continue;
+    // Avoid duplicate adjacent stories separated by <= 1 block
+    const last = stories[stories.length - 1];
+    if (last && sb.yFloor - last.yFloor <= 1) {
+      if (area > last.area) {
+        stories[stories.length - 1] = {
+          storyId: last.storyId,
+          yFloor: sb.yFloor,
+          ceilingY: sb.maxCeilY,
+          headroomMin: sb.minHeadroom === 99 ? 2 : sb.minHeadroom,
+          bounds: toBounds(sb.b),
+          area,
+          enclosure: sb.enclosedCount >= sb.semiOpenCount ? "enclosed" : "semi_open",
+          functionalCount: sb.functionalCount,
+        };
+      }
+      continue;
+    }
+    stories.push({
+      storyId: `s${stories.length + 1}`,
+      yFloor: sb.yFloor,
+      ceilingY: sb.maxCeilY,
+      headroomMin: sb.minHeadroom === 99 ? 2 : sb.minHeadroom,
+      bounds: toBounds(sb.b),
+      area,
+      enclosure: sb.enclosedCount >= sb.semiOpenCount ? "enclosed" : "semi_open",
+      functionalCount: sb.functionalCount,
+    });
+  }
+
+  // Build leak-proof `trueExteriorAir`: 3D BFS from all 6 schematic outer faces, blocked by
+  // solid/glass/door walls AND enclosed interior columns (prevents interior air from polluting facades!)
+  const enclosedAirBlock = new Uint8Array(vol);
+  for (let i = 0; i < vol; i++) {
+    if (interiorClass[i] !== 2) continue;
+    const h = shelterHeadroom[i]!;
+    const { x, y, z } = coordsFromIndex(i, size);
+    for (let dy = 0; dy < h && y + dy < size.y; dy++) {
+      enclosedAirBlock[voxelIndex(x, y + dy, z, size)] = 1;
+    }
+  }
+  const trueExteriorAir = new Uint8Array(vol);
+  {
+    let qhExt = 0, qtExt = 0;
+    const isExtPassable = (idx: number): boolean => {
+      if (enclosedAirBlock[idx] === 1) return false;
+      if (presence[idx] !== VoxelPresence.BLOCK) return true;
+      const spec = palette[paletteIndices[idx]!]!;
+      if (isDoor(spec.blockId) || spec.blockId.includes("glass")) return false;
+      if (isWalkthroughThreshold(spec.blockId) || isNatLeafMask[idx] === 1) return true;
+      const phys = getBlockPhysics(snapshot, spec);
+      return !phys.occludes && !phys.isFaceSturdySide;
+    };
+    for (let y = 0; y < size.y; y++) {
+      for (let z = 0; z < size.z; z++) {
+        for (let x = 0; x < size.x; x++) {
+          if (x !== 0 && x !== size.x - 1 && y !== 0 && y !== size.y - 1 && z !== 0 && z !== size.z - 1) continue;
+          const idx = voxelIndex(x, y, z, size);
+          if (trueExteriorAir[idx] === 0 && isExtPassable(idx)) {
+            trueExteriorAir[idx] = 1;
+            queue[qtExt++] = idx;
+          }
+        }
+      }
+    }
+    while (qhExt < qtExt) {
+      const cur = queue[qhExt++]!;
+      const { x, y, z } = coordsFromIndex(cur, size);
+      for (const [dx, dy, dz] of DIRS6) {
+        const nx = x + dx, ny = y + dy, nz = z + dz;
+        if (nx < 0 || ny < 0 || nz < 0 || nx >= size.x || ny >= size.y || nz >= size.z) continue;
+        const ni = voxelIndex(nx, ny, nz, size);
+        if (trueExteriorAir[ni] === 0 && isExtPassable(ni)) {
+          trueExteriorAir[ni] = 1;
+          queue[qtExt++] = ni;
+        }
+      }
+    }
+  }
+
+  // Step G: Orthogonal FacadePatch[] for top major clusters (strictly against trueExteriorAir!)
   const facades: FacadePatch[] = [];
   const topologyEdges: TopologyEdge[] = [];
+  const doorElevMap = new Map<number, { count: number; facings: Set<HorizontalDir> }>();
+
+  const recordDoorElev = (y: number, dir?: HorizontalDir) => {
+    const cur = doorElevMap.get(y) ?? { count: 0, facings: new Set<HorizontalDir>() };
+    cur.count++;
+    if (dir) cur.facings.add(dir);
+    doorElevMap.set(y, cur);
+  };
 
   for (const c of clusters.slice(0, 12)) {
     const cMin = c.bounds.min;
@@ -499,26 +964,48 @@ export function extractHardFactSkeleton(
       let blockedSamples = 0;
       const doorCoords: Vec3[] = [];
       const seenFunc = new Set<string>();
+      const seenDoorKeys = new Set<string>();
 
       for (let y = cMin.y; y <= cMax.y; y++) {
         for (let z = cMin.z; z <= cMax.z; z++) {
           for (let x = cMin.x; x <= cMax.x; x++) {
             const idx = voxelIndex(x, y, z, size);
             if (clusterOfVoxel[idx] !== clusterRawIdx) continue;
-            // Exterior face condition: 1 block outward is NOT this cluster
-            const ox = x + dx, oz = z + dz;
-            const outInBounds = ox >= 0 && ox < size.x && oz >= 0 && oz < size.z;
-            if (outInBounds && clusterOfVoxel[voxelIndex(ox, y, oz, size)] === clusterRawIdx) continue;
-
             const spec = palette[paletteIndices[idx]!]!;
             const phys = getBlockPhysics(snapshot, spec);
-            if (!phys.occludes && !spec.blockId.includes("glass") && !isDoor(spec.blockId)) continue;
+            const isDoorBlock = isDoor(spec.blockId);
+            if (!phys.occludes && !spec.blockId.includes("glass") && !isDoorBlock) continue;
 
-            wallVoxels++;
-            updateBounds(fb, x, y, z);
-            if (isDoor(spec.blockId) && spec.properties.half !== "upper") {
-              doorCoords.push({ x, y, z });
-              doorDirs.add(dir);
+            // Leak-proof exterior check: outward cell (or y+1 above threshold stair for doors) must be OOB or trueExteriorAir!
+            const ox = x + dx, oz = z + dz;
+            const outInBounds = ox >= 0 && ox < size.x && oz >= 0 && oz < size.z;
+            const outIsExterior = !outInBounds || trueExteriorAir[voxelIndex(ox, y, oz, size)] === 1;
+            const outUpperIsExterior =
+              isDoorBlock &&
+              y + 1 < size.y &&
+              (!outInBounds || trueExteriorAir[voxelIndex(ox, y + 1, oz, size)] === 1);
+            if (!outIsExterior && !outUpperIsExterior) continue;
+
+            // For doors, ensure the door belongs to the outward axis perpendicular to its leaf (avoids cross-axis pollution!)
+            if (isDoorBlock && spec.properties.half !== "upper") {
+              const df = spec.properties.facing as HorizontalDir | undefined;
+              const opp: Record<HorizontalDir, HorizontalDir> = { north: "south", south: "north", east: "west", west: "east" };
+              const matchesAxis = !df || df === dir || opp[df] === dir;
+              if (matchesAxis) {
+                const dk = posKey(x, y, z);
+                if (!seenDoorKeys.has(dk)) {
+                  seenDoorKeys.add(dk);
+                  doorCoords.push({ x, y, z });
+                  doorDirs.add(dir);
+                  recordDoorElev(y, dir);
+                }
+              }
+            }
+
+            // Exclude stairs/slabs from inflating facade wall bounds if not full wall/glass/door
+            if (phys.isFaceSturdySide || spec.blockId.includes("glass") || isDoorBlock) {
+              wallVoxels++;
+              updateBounds(fb, x, y, z);
             }
 
             // Outward 1..2 block obstacle check (hillside / adjacent building)
@@ -526,21 +1013,21 @@ export function extractHardFactSkeleton(
               const bx = x + dx * step, bz = z + dz * step;
               if (bx >= 0 && bx < size.x && bz >= 0 && bz < size.z) {
                 const bi = voxelIndex(bx, y, bz, size);
-                if (presence[bi] === VoxelPresence.BLOCK && clusterOfVoxel[bi] !== clusterRawIdx && isNatLeafMask[bi] === 0) {
+                if (presence[bi] === VoxelPresence.BLOCK && clusterOfVoxel[bi] !== clusterRawIdx && isNatLeafMask[bi] === 0 && !isWalkthroughThreshold(palette[paletteIndices[bi]!]!.blockId)) {
                   blockedSamples++;
                   break;
                 }
               }
             }
 
-            // Inward 1..2 block clearance & functional attachment check
+            // Inward 1..2 block clearance & TRUE functional attachment check (excludes roof stairs!)
             for (const depth of [1, 2]) {
               const ix = x - dx * depth, iz = z - dz * depth;
               if (ix < 0 || ix >= size.x || iz < 0 || iz >= size.z) continue;
               const ii = voxelIndex(ix, y, iz, size);
               if (presence[ii] !== VoxelPresence.BLOCK) continue;
               const ispec = palette[paletteIndices[ii]!]!;
-              if (isFunctionalBlock(ispec.blockId) || isStairs(ispec.blockId)) {
+              if (isFunctionalBlock(ispec.blockId)) {
                 const k = posKey(ix, y, iz);
                 if (!seenFunc.has(k)) {
                   seenFunc.add(k);
@@ -597,7 +1084,7 @@ export function extractHardFactSkeleton(
           kind: "HOSTED_ON",
           fromId: fid,
           toId: c.clusterId,
-          detail: `${fc.attachedFunctionalCount} functional/stair blocks directly behind ${fc.facing} facade (innerClearance=0)`,
+          detail: `${fc.attachedFunctionalCount} functional blocks directly behind ${fc.facing} facade (innerClearance=0)`,
         });
       }
     }
@@ -633,6 +1120,75 @@ export function extractHardFactSkeleton(
     });
   }
 
+  // Step H: Pure Objective BoundaryContextSummary (ZERO groundY guessing!)
+  const croppedEdges: HorizontalDir[] = [];
+  if (activeB.minZ === 0) croppedEdges.push("north");
+  if (activeB.maxZ === size.z - 1) croppedEdges.push("south");
+  if (activeB.maxX === size.x - 1) croppedEdges.push("east");
+  if (activeB.minX === 0) croppedEdges.push("west");
+
+  let natTerrMinY = 1e9, natTerrMaxY = -1e9, natTerrCount = 0;
+  const natTerrEdges = new Set<HorizontalDir>();
+  const cutMap = new Map<string, { edge: HorizontalDir; kind: "rail" | "water" | "cavity" | "manmade"; minY: number; maxY: number; count: number }>();
+  const addCut = (edge: HorizontalDir, kind: "rail" | "water" | "cavity" | "manmade", y: number) => {
+    const k = `${edge}:${kind}`;
+    const cur = cutMap.get(k) ?? { edge, kind, minY: y, maxY: y, count: 0 };
+    if (y < cur.minY) cur.minY = y;
+    if (y > cur.maxY) cur.maxY = y;
+    cur.count++;
+    cutMap.set(k, cur);
+  };
+
+  for (let y = 0; y < size.y; y++) {
+    for (let z = 0; z < size.z; z++) {
+      for (let x = 0; x < size.x; x++) {
+        const onN = z === 0, onS = z === size.z - 1, onW = x === 0, onE = x === size.x - 1, onB = y === 0;
+        if (!onN && !onS && !onW && !onE && !onB) continue;
+        const idx = voxelIndex(x, y, z, size);
+        if (isTerrainMask[idx] === 1) {
+          natTerrCount++;
+          if (y < natTerrMinY) natTerrMinY = y;
+          if (y > natTerrMaxY) natTerrMaxY = y;
+          if (onN) natTerrEdges.add("north");
+          if (onS) natTerrEdges.add("south");
+          if (onE) natTerrEdges.add("east");
+          if (onW) natTerrEdges.add("west");
+        }
+        const edgesHere: HorizontalDir[] = [];
+        if (onN) edgesHere.push("north");
+        if (onS) edgesHere.push("south");
+        if (onE) edgesHere.push("east");
+        if (onW) edgesHere.push("west");
+        if (edgesHere.length === 0) continue;
+
+        if (presence[idx] === VoxelPresence.BLOCK) {
+          const bid = palette[paletteIndices[idx]!]!.blockId;
+          if (isRail(bid)) { for (const e of edgesHere) addCut(e, "rail", y); }
+          else if (bid === "minecraft:water" || bid === "minecraft:lava") { for (const e of edgesHere) addCut(e, "water", y); }
+          else if (isArchMask[idx] === 1 && !isPassableCavityBlock(bid)) { for (const e of edgesHere) addCut(e, "manmade", y); }
+        } else if (interiorClass[idx]! > 0 || visitedAir[idx] === 1) {
+          for (const e of edgesHere) addCut(e, "cavity", y);
+        }
+      }
+    }
+  }
+
+  const boundaryContext: BoundaryContextSummary = {
+    croppedEdges,
+    ...(natTerrCount > 0 ? { boundaryNaturalTerrain: { yRange: [natTerrMinY, natTerrMaxY] as const, count: natTerrCount, edges: [...natTerrEdges] } } : {}),
+    doorElevations: [...doorElevMap.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([y, v]) => ({ y, count: v.count, facings: [...v.facings] })),
+    boundaryCutInterfaces: [...cutMap.values()]
+      .filter((c) => c.kind === "rail" || c.count >= 4)
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 12)
+      .map((c) => ({ edge: c.edge, kind: c.kind, yRange: [c.minY, c.maxY] as const, count: c.count })),
+  };
+
+  const truncatedClusters = Math.max(0, clusters.length - 12);
+  const naturalRatio = Number((natMasks.naturalBlockCount / Math.max(1, natMasks.totalNonAirCount)).toFixed(3));
+
   return {
     schemaVer: 1,
     dataVersion: ir.dataVersion,
@@ -644,6 +1200,10 @@ export function extractHardFactSkeleton(
     smallClusters,
     undergroundVoids: topUndergroundVoids,
     facades,
+    stories,
+    boundaryContext,
+    ...(truncatedClusters > 0 ? { truncatedClusters } : {}),
+    naturalRatio,
     containerSummaries: ir.sidecar.blockEntities.map((be) => be.meta),
     entitySummaries: ir.sidecar.entities.map((e) => e.meta),
     topologyEdges,
@@ -685,7 +1245,28 @@ export function formatCompactAgentSkeleton(skel: TopologySkeletonJSON): string {
     size: `${skel.size.x}x${skel.size.y}x${skel.size.z}`,
     schematicBounds: shortB(skel.schematicBounds),
     activeBuiltBounds: shortB(skel.activeBuiltBounds),
-    verticalTiers: skel.verticalTiers.slice(0, 12).map((t) => `Y${t.yMin}-${t.yMax}(area~${t.footprintArea})`),
+    verticalTiers: skel.verticalTiers.slice(0, 16).map((t) =>
+      t.bounds
+        ? `Y${t.yMin}-${t.yMax}(X:${t.bounds.minX}..${t.bounds.maxX},Z:${t.bounds.minZ}..${t.bounds.maxZ},dom:${(t.dominantBlock ?? "").replace(/^minecraft:/, "")})`
+        : `Y${t.yMin}-${t.yMax}(area~${t.footprintArea})`,
+    ),
+    ...(skel.stories && skel.stories.length > 0
+      ? {
+          stories: skel.stories.map((s) => ({
+            id: s.storyId,
+            yFloor: s.yFloor,
+            ceilY: s.ceilingY,
+            headroom: s.headroomMin,
+            area: s.area,
+            enclosure: s.enclosure,
+            bbox: shortB(s.bounds),
+            ...(s.functionalCount > 0 ? { func: s.functionalCount } : {}),
+          })),
+        }
+      : {}),
+    ...(skel.boundaryContext ? { boundaryContext: skel.boundaryContext } : {}),
+    ...(skel.truncatedClusters ? { truncatedClusters: skel.truncatedClusters } : {}),
+    ...(skel.naturalRatio !== undefined ? { naturalRatio: skel.naturalRatio } : {}),
     clusters: skel.clusters.map((c) => ({
       id: c.clusterId,
       vox: c.voxelCount,
@@ -727,7 +1308,7 @@ export function formatCompactAgentSkeleton(skel: TopologySkeletonJSON): string {
     })),
     entityCount: skel.entitySummaries.length,
     topologyEdges: skel.topologyEdges.slice(0, 20).map((e) => `[${e.kind}] ${e.fromId}->${e.toId}: ${e.detail}`),
-    probeHint: "Use probeRegion(bbox) or traceNetwork(pos) to drill into any cluster or underground shaft on demand.",
+    probeHint: "Use probeRegion(bbox), sliceRegion(axis, coord, bbox), findLocks(bbox), or traceNetwork(pos) to inspect exact coordinates & locks.",
   };
   return JSON.stringify(compact, null, 2);
 }

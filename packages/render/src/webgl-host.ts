@@ -8,7 +8,8 @@ export interface CameraSpec {
   readonly label: string;
   readonly azimuthDeg: number; // 0 = +Z (south), 90 = +X (east), 180 = -Z (north), 270 = -X (west)
   readonly elevationDeg: number; // degrees above horizontal
-  readonly eyeLevelMeters?: number; // When set (e.g. 1.62), anchors eye height to activeBounds.min.y + eyeLevelMeters
+  readonly eyeLevelMeters?: number; // When set (e.g. 1.62), anchors eye height to (eyeAnchorY ?? activeBounds.min.y) + eyeLevelMeters
+  readonly eyeAnchorY?: number;
   readonly fovDeg?: number;
 }
 
@@ -283,8 +284,10 @@ window.__compose2x2Card = async (opts) => {
   const pw = imgs[0].width, ph = imgs[0].height;
   const pad = 8, gap = 8, headerH = 56, panelTitleH = 34;
   const cellW = pw, cellH = ph + panelTitleH;
-  const W = pad * 2 + cellW * 2 + gap;
-  const H = pad * 2 + headerH + cellH * 2 + gap;
+  const cols = panels.length === 1 ? 1 : 2;
+  const rows = Math.ceil(panels.length / cols);
+  const W = pad * 2 + cellW * cols + (cols - 1) * gap;
+  const H = pad * 2 + headerH + cellH * rows + (rows - 1) * gap;
   c2d.width = W; c2d.height = H;
   ctx2d.fillStyle = '#10141b';
   ctx2d.fillRect(0, 0, W, H);
@@ -299,8 +302,8 @@ window.__compose2x2Card = async (opts) => {
   ctx2d.font = '500 14px ' + FONT_STACK;
   ctx2d.fillText(headerSub, 14, 43, W - 28);
 
-  for (let i = 0; i < 4; i++) {
-    const col = i % 2, row = Math.floor(i / 2);
+  for (let i = 0; i < panels.length; i++) {
+    const col = i % cols, row = Math.floor(i / cols);
     const cx = pad + col * (cellW + gap);
     const cy = pad + headerH + row * (cellH + gap);
     ctx2d.fillStyle = '#232c3b';
@@ -590,7 +593,7 @@ export class PersistentWebGLRenderer {
         camera.eyeLevelMeters !== undefined
           ? {
               x: center.x + Math.sin(azRad) * dist,
-              y: bounds.min.y + camera.eyeLevelMeters + Math.max(0, (bounds.max.y - bounds.min.y - 12) * 0.08),
+              y: (camera.eyeAnchorY ?? bounds.min.y) + camera.eyeLevelMeters + Math.max(0, (bounds.max.y - (camera.eyeAnchorY ?? bounds.min.y) - 12) * 0.08),
               z: center.z + Math.cos(azRad) * dist,
             }
           : {
@@ -656,7 +659,7 @@ export class PersistentWebGLRenderer {
   }
 
   async compose2x2CardCrisp(
-    views: readonly [RenderedView, RenderedView, RenderedView, RenderedView],
+    views: readonly RenderedView[],
     headerTitle: string,
     headerSub: string,
   ): Promise<Uint8Array> {

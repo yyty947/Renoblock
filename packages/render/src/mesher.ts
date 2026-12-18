@@ -16,10 +16,12 @@ import {
   PermissionCode,
   voxelIndex,
   VoxelPresence,
+  type Bounds3,
   type CanonicalVoxelIR,
   type CardinalDir,
   type Vec3,
 } from "@renoblock/contracts";
+import { computeNaturalMasks } from "@renoblock/core";
 import { getBlockPhysics, loadMc12111Snapshot, type McVersionSnapshot } from "@renoblock/io";
 import { decodeTextureRgbaFrame0, type ResolvedResourceStack, type RgbaImage } from "./resource-pack.js";
 
@@ -45,7 +47,11 @@ export interface BuiltSceneMeshes {
 
 export interface BuildSceneMeshOptions {
   readonly mode: "textured" | "semantic_clay";
+  readonly cutYMin?: number;
   readonly cutYMax?: number;
+  readonly clipBounds?: Bounds3;
+  /** Strips natural terrain, persistent=false leaves, tree trunks, and sky-exposed grass torches (keeps building & underground torches!). */
+  readonly stripNatural?: boolean;
   readonly permissionMask?: Uint8Array;
   readonly showEntityOverlays?: boolean;
   readonly snapshot?: McVersionSnapshot;
@@ -335,12 +341,18 @@ function directionalShade(n: Vec3): number {
   return 0.74;
 }
 
-function createResourceProviders(stack: ResolvedResourceStack): {
+type ResourceProviderBundle = {
   definitions: Map<string, BlockDefinition>;
   models: Map<string, BlockModel>;
   modelProvider: BlockModelProvider;
   collectTextureIds: (modelId: string, out: Set<string>) => void;
-} {
+};
+
+const resourceProviderCache = new WeakMap<ResolvedResourceStack, ResourceProviderBundle>();
+
+function createResourceProviders(stack: ResolvedResourceStack): ResourceProviderBundle {
+  const cached = resourceProviderCache.get(stack);
+  if (cached) return cached;
   const definitions = new Map<string, BlockDefinition>();
   const models = new Map<string, BlockModel>();
   const rawModelJson = new Map<string, Record<string, unknown>>();
@@ -391,7 +403,9 @@ function createResourceProviders(stack: ResolvedResourceStack): {
     if (typeof json.parent === "string") collectTextureIds(json.parent, out, depth + 1);
   };
 
-  return { definitions, models, modelProvider, collectTextureIds };
+  const result = { definitions, models, modelProvider, collectTextureIds };
+  resourceProviderCache.set(stack, result);
+  return result;
 }
 
 function resolveFacingOffsets(facing: CardinalDir | undefined): { dx: number; dz: number } {
@@ -412,7 +426,21 @@ export function buildSceneMeshes(
 ): BuiltSceneMeshes {
   const snapshot = options.snapshot ?? loadMc12111Snapshot();
   const { size, presence, palette, paletteIndices } = ir;
-  const maxY = options.cutYMax !== undefined ? Math.min(size.y - 1, options.cutYMax) : size.y - 1;
+  const clip = options.clipBounds;
+  const minXClip = clip ? Math.max(0, clip.min.x) : 0;
+  const maxXClip = clip ? Math.min(size.x - 1, clip.max.x) : size.x - 1;
+  const minZClip = clip ? Math.max(0, clip.min.z) : 0;
+  const maxZClip = clip ? Math.min(size.z - 1, clip.max.z) : size.z - 1;
+  const minYClip = Math.max(0, options.cutYMin ?? 0, clip ? clip.min.y : 0);
+  const maxY = Math.min(size.y - 1, options.cutYMax ?? size.y - 1, clip ? clip.max.y : size.y - 1);
+  const natMasks = options.stripNatural ? computeNaturalMasks(ir) : null;
+  const isSkippedNatural = (idx: number): boolean =>
+    natMasks !== null &&
+    (natMasks.isTerrainMask[idx] === 1 ||
+      natMasks.isNatLeafMask[idx] === 1 ||
+      natMasks.isNaturalTreeTrunk[idx] === 1 ||
+      natMasks.isFloraMask[idx] === 1 ||
+      natMasks.isSurfaceGroundTorch[idx] === 1);
   const { definitions, modelProvider, collectTextureIds } = createResourceProviders(stack);
 
   // Collect ONLY textures actually needed for this build (keeps single potpack atlas tiny & crisp!)
@@ -474,28 +502,37 @@ export function buildSceneMeshes(
   const transAcc = new MeshAccumulator();
   const overlayAcc = new MeshAccumulator();
 
-  // Fast opaque lookup array for culling & 4-neighbor AO
+  // Fast FULL-CUBE opaque lookup array for face culling & 4-neighbor AO (fixes slab/stair/wall neighbor face-culling bug!)
   const opaqueGrid = new Uint8Array(size.x * size.y * size.z);
-  for (let y = 0; y <= maxY; y++) {
-    for (let z = 0; z < size.z; z++) {
-      for (let x = 0; x < size.x; x++) {
+  for (let y = minYClip; y <= maxY; y++) {
+    for (let z = minZClip; z <= maxZClip; z++) {
+      for (let x = minXClip; x <= maxXClip; x++) {
         const i = voxelIndex(x, y, z, size);
-        if (presence[i] !== VoxelPresence.BLOCK) continue;
+        if (presence[i] !== VoxelPresence.BLOCK || isSkippedNatural(i)) continue;
         const spec = palette[paletteIndices[i]!]!;
         const phys = getBlockPhysics(snapshot, spec);
-        if (phys.occludes && !isSemiTransparentBlock(spec.blockId)) {
+        // Strictly require full 1x1x1 solid opaque cube (lightBlock === 15 + sturdy all faces) — NEVER let slabs/stairs/fences/walls cull adjacent full faces!
+        if (
+          phys.occludes &&
+          phys.lightBlock === 15 &&
+          phys.isFaceSturdyUp &&
+          phys.isFaceSturdyDown &&
+          phys.isFaceSturdySide &&
+          !isSemiTransparentBlock(spec.blockId)
+        ) {
           opaqueGrid[i] = 1;
         }
       }
     }
   }
   const isOpaqueAt = (x: number, y: number, z: number): boolean => {
-    if (x < 0 || y < 0 || z < 0 || x >= size.x || y > maxY || z >= size.z) return false;
+    if (x < minXClip || y < minYClip || z < minZClip || x > maxXClip || y > maxY || z > maxZClip) return false;
     return opaqueGrid[voxelIndex(x, y, z, size)] === 1;
   };
   const sameSelfCull = (x: number, y: number, z: number, blockId: string): boolean => {
-    if (x < 0 || y < 0 || z < 0 || x >= size.x || y > maxY || z >= size.z) return false;
+    if (x < minXClip || y < minYClip || z < minZClip || x > maxXClip || y > maxY || z > maxZClip) return false;
     const i = voxelIndex(x, y, z, size);
+    if (isSkippedNatural(i)) return false;
     return presence[i] === VoxelPresence.BLOCK && palette[paletteIndices[i]!]!.blockId === blockId;
   };
 
@@ -562,11 +599,11 @@ export function buildSceneMeshes(
   }
 
   // Main block meshing loop
-  for (let y = 0; y <= maxY; y++) {
-    for (let z = 0; z < size.z; z++) {
-      for (let x = 0; x < size.x; x++) {
+  for (let y = minYClip; y <= maxY; y++) {
+    for (let z = minZClip; z <= maxZClip; z++) {
+      for (let x = minXClip; x <= maxXClip; x++) {
         const i = voxelIndex(x, y, z, size);
-        if (presence[i] !== VoxelPresence.BLOCK) continue;
+        if (presence[i] !== VoxelPresence.BLOCK || isSkippedNatural(i)) continue;
         const spec = palette[paletteIndices[i]!]!;
         const blockId = spec.blockId;
         if (blockId === "minecraft:air" || blockId === "minecraft:cave_air" || blockId === "minecraft:void_air") continue;
@@ -575,13 +612,15 @@ export function buildSceneMeshes(
         const isSemi = isSemiTransparentBlock(blockId);
         const target = isSemi ? transAcc : opaqueAcc;
 
-        // Permission lock overlay (depthMask(false) pass)
+        // Permission lock overlay (depthMask(false) pass — 4-tier: RED / ORANGE_RESKIN / YELLOW)
         if (options.permissionMask) {
           const perm = options.permissionMask[i]!;
           if (perm === PermissionCode.RED) {
             overlayAcc.pushBox(x - 0.015, y - 0.015, z - 0.015, x + 1.015, y + 1.015, z + 1.015, whiteUv, [0.95, 0.2, 0.2, 0.34]);
+          } else if (perm === PermissionCode.ORANGE_RESKIN) {
+            overlayAcc.pushBox(x - 0.015, y - 0.015, z - 0.015, x + 1.015, y + 1.015, z + 1.015, whiteUv, [1.0, 0.44, 0.04, 0.44]);
           } else if (perm === PermissionCode.YELLOW) {
-            overlayAcc.pushBox(x - 0.015, y - 0.015, z - 0.015, x + 1.015, y + 1.015, z + 1.015, whiteUv, [0.96, 0.72, 0.12, 0.28]);
+            overlayAcc.pushBox(x - 0.015, y - 0.015, z - 0.015, x + 1.015, y + 1.015, z + 1.015, whiteUv, [0.96, 0.78, 0.14, 0.28]);
           }
         }
 
@@ -706,7 +745,7 @@ export function buildSceneMeshes(
     for (const ent of ir.sidecar.entities) {
       const id = ent.meta.id;
       const p = ent.meta.pos;
-      if (p.y > maxY + 1) continue;
+      if (p.y < minYClip - 1 || p.y > maxY + 1 || p.x < minXClip - 1 || p.x > maxXClip + 1 || p.z < minZClip - 1 || p.z > maxZClip + 1) continue;
 
       if (id === "minecraft:painting") {
         const variant = stripNs(String((ent.rawNbt as Record<string, unknown>).variant ?? "kebab"));

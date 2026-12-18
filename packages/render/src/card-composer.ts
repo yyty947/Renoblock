@@ -2,7 +2,7 @@ import { encode as encodePng } from "fast-png";
 import type { Bounds3, CanonicalVoxelIR } from "@renoblock/contracts";
 import { extractHardFactSkeleton } from "@renoblock/core";
 import { drawBitmapText, drawRect, measureBitmapText } from "./bitmap-font.js";
-import { renderCutSliceSheet, type CutSlicePanelSpec } from "./cut-slice.js";
+import { renderCutSliceSheet, renderFullDepthXRay, type CutSlicePanelSpec } from "./cut-slice.js";
 import { buildSceneMeshes } from "./mesher.js";
 import {
   selectBlocksForPackComparison,
@@ -15,6 +15,7 @@ export interface DiagnosticCardBundle {
   readonly diagnosticCardPng: Uint8Array;
   readonly cutSlicePng: Uint8Array;
   readonly cut3dPng: Uint8Array;
+  readonly xrayPng?: Uint8Array;
   readonly packComparison: PackComparisonSheetResult;
   readonly activeBounds: Bounds3;
 }
@@ -22,10 +23,25 @@ export interface DiagnosticCardBundle {
 export interface RenderDiagnosticOptions {
   readonly buildName: string;
   readonly cutY?: number;
+  /** Optional explicit ground plane Y (never guessed if omitted!). */
+  readonly groundY?: number;
   readonly permissionMask?: Uint8Array;
   readonly panelWidth?: number;
   readonly panelHeight?: number;
   readonly renderer?: PersistentWebGLRenderer;
+}
+
+export type SemanticViewAngle = "N" | "S" | "E" | "W" | "NE" | "NW" | "SE" | "SW" | "top";
+export type SemanticViewPitch = "eye" | "iso" | "high";
+export type SemanticViewMode = "textured" | "locks" | "clay" | "manmade";
+
+export interface CustomViewRequest {
+  readonly label?: string;
+  readonly target?: "full" | Bounds3;
+  readonly angle: SemanticViewAngle;
+  readonly pitch?: SemanticViewPitch;
+  readonly cutY?: { readonly min?: number; readonly max?: number };
+  readonly mode?: SemanticViewMode;
 }
 
 function blitOpaque(
@@ -111,15 +127,25 @@ export async function renderDiagnosticBundle(
   const renderer = options.renderer ?? new PersistentWebGLRenderer();
 
   try {
-    // Determine primary entrance facing for 1.62m eye-level camera
-    const primaryFacade = skel.facades.find((f) => f.prominence === "primary");
+    // Determine primary entrance facing sorted by door count DESC (fixes B10 West-4-door vs North-1-door & B12 E/W doors!)
+    const primaryFacade = [...skel.facades]
+      .filter((f) => f.prominence === "primary")
+      .sort((a, b) => b.doorCoords.length - a.doorCoords.length)[0] ?? skel.facades[0];
     const frontAzimuth =
       primaryFacade?.facing === "north" ? 180
         : primaryFacade?.facing === "east" ? 90
           : primaryFacade?.facing === "west" ? 270
             : 0;
+    const primaryDoorMinY = primaryFacade && primaryFacade.doorCoords.length > 0
+      ? Math.min(...primaryFacade.doorCoords.map((d) => d.y))
+      : undefined;
+    const hasReliableEyeAnchor = options.groundY !== undefined || primaryDoorMinY !== undefined;
+    const eyeAnchorY = options.groundY ?? primaryDoorMinY ?? activeBounds.min.y;
+    const frontLabel = hasReliableEyeAnchor
+      ? `3. 1.62m Eye-Level Front (${(primaryFacade?.facing ?? "south").toUpperCase()})`
+      : `3. Low-Angle Front (${(primaryFacade?.facing ?? "south").toUpperCase()})`;
 
-    // 1. Real-Texture scene (SE, NE orthogonal, 1.62m Eye-Level Front)
+    // 1. Real-Texture scene: SE (35°) + NW (235°) = 200° apart -> covers ALL 4 SIDES at Turn 0 with ZERO 180° duplicate on B1!
     const texScene = buildSceneMeshes(ir, stack, {
       mode: "textured",
       permissionMask: options.permissionMask,
@@ -127,48 +153,111 @@ export async function renderDiagnosticBundle(
     });
     await renderer.loadScene(texScene);
 
-    const camSE: CameraSpec = { label: "1. Textured SE Orbit", azimuthDeg: 40, elevationDeg: 28 };
-    const camNE: CameraSpec = { label: "2. Textured NE Orbit", azimuthDeg: 130, elevationDeg: 28 };
-    const camEye: CameraSpec = { label: "3. 1.62m Eye-Level Front", azimuthDeg: frontAzimuth, elevationDeg: 6, eyeLevelMeters: 1.62 };
+    const camSE: CameraSpec = { label: "1. Textured SE Orbit (S+E)", azimuthDeg: 35, elevationDeg: 28 };
+    const camNW: CameraSpec = { label: "2. Textured NW Orbit (N+W)", azimuthDeg: 235, elevationDeg: 28 };
+    const camEye: CameraSpec = { label: frontLabel, azimuthDeg: frontAzimuth, elevationDeg: 6, eyeLevelMeters: 1.62, eyeAnchorY };
 
     const viewSE = await renderer.renderCamera(activeBounds, camSE, pw, ph, [0.11, 0.14, 0.20]);
-    const viewNE = await renderer.renderCamera(activeBounds, camNE, pw, ph, [0.11, 0.14, 0.20]);
+    const viewNW = await renderer.renderCamera(activeBounds, camNW, pw, ph, [0.11, 0.14, 0.20]);
     const viewEye = await renderer.renderCamera(activeBounds, camEye, pw, ph, [0.11, 0.14, 0.20]);
 
-    // 2. Semantic Clay + Lock/Entity Overlay scene (angled toward primary entrance so front chests/doors/entities show!)
-    const clayScene = buildSceneMeshes(ir, stack, {
-      mode: "semantic_clay",
+    // 2. Semantic Clay + Lock/Entity Overlay scene (or Man-Made Terrain-Stripped view when naturalRatio > 0.40!)
+    const showManmadeInPanel4 = (skel.naturalRatio ?? 0) > 0.40 && !options.permissionMask;
+    const panel4Scene = buildSceneMeshes(ir, stack, {
+      mode: showManmadeInPanel4 ? "textured" : "semantic_clay",
+      stripNatural: showManmadeInPanel4,
       permissionMask: options.permissionMask,
       showEntityOverlays: true,
     });
-    await renderer.loadScene(clayScene);
+    await renderer.loadScene(panel4Scene);
     const viewClay = await renderer.renderCamera(
       activeBounds,
-      { label: "4. Semantic Clay + Locks & Entities", azimuthDeg: (frontAzimuth + 35) % 360, elevationDeg: 32 },
+      {
+        label: showManmadeInPanel4 ? "4. Man-Made Only (Terrain Stripped)" : "4. Semantic Clay + Locks & Entities",
+        azimuthDeg: (frontAzimuth + 35) % 360,
+        elevationDeg: 32,
+      },
       pw,
       ph,
       [0.09, 0.11, 0.16],
     );
 
-    // 3. Large 3D cutY Interior Cutaway (1280x960 with crisp sans-serif header!)
+    // 3. Multi-Story 3D Interior Cutaway Card (when >=2 stories & no explicit cutY -> 1 PNG shows up to 4 representative stories, zero basement/F4 blind spots!)
     const defaultCutY = options.cutY ?? Math.floor(skel.activeBuiltBounds.min.y + (skel.activeBuiltBounds.max.y - skel.activeBuiltBounds.min.y) * 0.45);
-    const cutScene = buildSceneMeshes(ir, stack, {
-      mode: "textured",
-      cutYMax: defaultCutY,
-      permissionMask: options.permissionMask,
-      showEntityOverlays: true,
-    });
-    await renderer.loadScene(cutScene);
-    const cutBounds: Bounds3 = {
-      min: activeBounds.min,
-      max: { x: activeBounds.max.x, y: Math.min(activeBounds.max.y, defaultCutY + 1), z: activeBounds.max.z },
-    };
-    const cutView = await renderer.renderCamera(cutBounds, { label: `3D Cutaway Y <= ${defaultCutY}`, azimuthDeg: 35, elevationDeg: 46 }, 1280, 960, [0.11, 0.14, 0.20]);
-    const cut3dPng = await renderer.composeLabeledImageCrisp(
-      cutView.pngBytes,
-      `${options.buildName} — 3D Interior Cutaway (Y <= ${defaultCutY})`,
-      `Active Bounds: [${skel.activeBuiltBounds.min.x}..${skel.activeBuiltBounds.max.x}, Y=${skel.activeBuiltBounds.min.y}..${skel.activeBuiltBounds.max.y}, ${skel.activeBuiltBounds.min.z}..${skel.activeBuiltBounds.max.z}]  |  BE=${ir.sidecar.blockEntities.length}  Entities=${ir.sidecar.entities.length}`,
-    );
+    const stories = skel.stories ?? [];
+    let cut3dPng: Uint8Array;
+
+    if (options.cutY === undefined && stories.length >= 2) {
+      // Select up to 4 evenly spread representative stories (always includes lowest/basement + highest!)
+      const picked = stories.length <= 4
+        ? stories
+        : [
+            stories[0]!,
+            stories[Math.floor(stories.length / 3)]!,
+            stories[Math.floor((stories.length * 2) / 3)]!,
+            stories[stories.length - 1]!,
+          ];
+      const storyViews: RenderedView[] = [];
+      for (let si = 0; si < picked.length; si++) {
+        const st = picked[si]!;
+        const nextSt = picked[si + 1];
+        const yLoCut = Math.max(0, st.yFloor - 1);
+        const upperLimit = nextSt ? Math.min(nextSt.yFloor - 1, st.ceilingY - 1) : st.ceilingY - 1;
+        const yHiCut = Math.max(yLoCut + 1, Math.min(ir.size.y - 1, upperLimit, st.yFloor + 4));
+        const stScene = buildSceneMeshes(ir, stack, {
+          mode: "textured",
+          cutYMin: yLoCut,
+          cutYMax: yHiCut,
+          permissionMask: options.permissionMask,
+          showEntityOverlays: true,
+        });
+        await renderer.loadScene(stScene);
+        const stBounds: Bounds3 = {
+          min: { x: Math.min(activeBounds.min.x, st.bounds.min.x), y: yLoCut, z: Math.min(activeBounds.min.z, st.bounds.min.z) },
+          max: { x: Math.max(activeBounds.max.x, st.bounds.max.x + 1), y: yHiCut + 1, z: Math.max(activeBounds.max.z, st.bounds.max.z + 1) },
+        };
+        const sv = await renderer.renderCamera(
+          stBounds,
+          { label: `${st.storyId.toUpperCase()} Interior Y=${yLoCut}..${yHiCut} (${st.enclosure}, floor=${st.yFloor})`, azimuthDeg: 35, elevationDeg: 48 },
+          pw,
+          ph,
+          [0.11, 0.14, 0.20],
+        );
+        storyViews.push(sv);
+      }
+      // If 2 or 3 stories, fill slot 4 with Top-Down Roof overview (zero wasted blank slot!)
+      while (storyViews.length < 4) {
+        await renderer.loadScene(texScene);
+        const topLabel = storyViews.length === 3 ? "Top-Down Roof & Exterior Plan" : "NW Rear Elevated Check";
+        const topCam: CameraSpec = storyViews.length === 3
+          ? { label: topLabel, azimuthDeg: 90, elevationDeg: 78 }
+          : { label: topLabel, azimuthDeg: 315, elevationDeg: 32 };
+        storyViews.push(await renderer.renderCamera(activeBounds, topCam, pw, ph, [0.11, 0.14, 0.20]));
+      }
+      cut3dPng = await renderer.compose2x2CardCrisp(
+        [storyViews[0]!, storyViews[1]!, storyViews[2]!, storyViews[3]!],
+        `${options.buildName} — Multi-Story Interior Cutaways (${stories.length} detected stories)`,
+        `Active Bounds: [${skel.activeBuiltBounds.min.x}..${skel.activeBuiltBounds.max.x}, Y=${skel.activeBuiltBounds.min.y}..${skel.activeBuiltBounds.max.y}, ${skel.activeBuiltBounds.min.z}..${skel.activeBuiltBounds.max.z}]  |  BE=${ir.sidecar.blockEntities.length}  Entities=${ir.sidecar.entities.length}`,
+      );
+    } else {
+      const cutScene = buildSceneMeshes(ir, stack, {
+        mode: "textured",
+        cutYMax: defaultCutY,
+        permissionMask: options.permissionMask,
+        showEntityOverlays: true,
+      });
+      await renderer.loadScene(cutScene);
+      const cutBounds: Bounds3 = {
+        min: activeBounds.min,
+        max: { x: activeBounds.max.x, y: Math.min(activeBounds.max.y, defaultCutY + 1), z: activeBounds.max.z },
+      };
+      const cutView = await renderer.renderCamera(cutBounds, { label: `3D Cutaway Y <= ${defaultCutY}`, azimuthDeg: 35, elevationDeg: 46 }, 1280, 960, [0.11, 0.14, 0.20]);
+      cut3dPng = await renderer.composeLabeledImageCrisp(
+        cutView.pngBytes,
+        `${options.buildName} — 3D Interior Cutaway (Y <= ${defaultCutY})`,
+        `Active Bounds: [${skel.activeBuiltBounds.min.x}..${skel.activeBuiltBounds.max.x}, Y=${skel.activeBuiltBounds.min.y}..${skel.activeBuiltBounds.max.y}, ${skel.activeBuiltBounds.min.z}..${skel.activeBuiltBounds.max.z}]  |  BE=${ir.sidecar.blockEntities.length}  Entities=${ir.sidecar.entities.length}`,
+      );
+    }
 
     // 4. Crisp Sans-Serif + 96x96 Strict Nearest-Neighbor Vanilla vs Pack Comparison Sheet
     const packLabelFull = stack.customPacks.length > 0 ? stack.customPacks.map((p) => p.label).join(" + ") : "Vanilla 1.21.11";
@@ -209,18 +298,112 @@ export async function renderDiagnosticBundle(
       { kind: "section_z", coord: midZ, label: `SEC Z=${midZ}` },
     ];
     const cutSliceRes = renderCutSliceSheet(ir, stack, slicePanels, `${options.buildName.toUpperCase()} | CUT-Y PLANS & SECTIONS`);
+    const xrayRes = (skel.naturalRatio ?? 0) > 0.30 || skel.undergroundVoids.length > 0
+      ? renderFullDepthXRay(ir, `${options.buildName.toUpperCase()} | FULL-DEPTH X-RAY`)
+      : undefined;
 
     const headerTitle = `${options.buildName}  |  ${ir.size.x}×${ir.size.y}×${ir.size.z}  |  DataVersion ${ir.dataVersion}`;
-    const headerSub = `BlockEntities: ${ir.sidecar.blockEntities.length}   Entities: ${ir.sidecar.entities.length}   Clusters: ${skel.clusters.length}   High-Drift Blocks: ${packComparison.highDriftBlocks.length}   Pack: ${packLabelFull}`;
-    const diagnosticCardPng = await renderer.compose2x2CardCrisp([viewSE, viewNE, viewEye, viewClay], headerTitle, headerSub);
+    const headerSub = `BlockEntities: ${ir.sidecar.blockEntities.length}   Entities: ${ir.sidecar.entities.length}   Clusters: ${skel.clusters.length}   Stories: ${stories.length}   High-Drift: ${packComparison.highDriftBlocks.length}   Pack: ${packLabelFull}`;
+    const diagnosticCardPng = await renderer.compose2x2CardCrisp([viewSE, viewNW, viewEye, viewClay], headerTitle, headerSub);
 
     return {
       diagnosticCardPng,
       cutSlicePng: cutSliceRes.pngBytes,
       cut3dPng,
+      ...(xrayRes ? { xrayPng: xrayRes.pngBytes } : {}),
       packComparison,
       activeBounds,
     };
+  } finally {
+    if (ownedRenderer) await renderer.close();
+  }
+}
+
+const ANGLE_AZIMUTH: Readonly<Record<SemanticViewAngle, number>> = {
+  S: 0, SE: 40, E: 90, NE: 135, N: 180, NW: 225, W: 270, SW: 315, top: 90,
+};
+
+/**
+ * On-demand batched semantic camera/slab-cutaway tool (`inspect_view`, D-16):
+ * Accepts 1..4 semantic requests and composes them into ONE crisp PNG (zero raw 3D camera hallucination, zero image spam!).
+ */
+export async function renderCustomViews(
+  ir: CanonicalVoxelIR,
+  stack: ResolvedResourceStack,
+  requests: readonly CustomViewRequest[],
+  options: { readonly buildName: string; readonly permissionMask?: Uint8Array; readonly renderer?: PersistentWebGLRenderer },
+): Promise<Uint8Array> {
+  const capped = requests.slice(0, 4);
+  if (capped.length === 0) throw new Error("renderCustomViews requires 1..4 view requests");
+  const skel = extractHardFactSkeleton(ir);
+  const fullBounds: Bounds3 = {
+    min: skel.activeBuiltBounds.min,
+    max: { x: skel.activeBuiltBounds.max.x + 1, y: skel.activeBuiltBounds.max.y + 1, z: skel.activeBuiltBounds.max.z + 1 },
+  };
+  const ownedRenderer = !options.renderer;
+  const renderer = options.renderer ?? new PersistentWebGLRenderer();
+
+  try {
+    const rendered: RenderedView[] = [];
+    const pw = capped.length === 1 ? 1280 : 960;
+    const ph = capped.length === 1 ? 960 : 720;
+
+    for (let i = 0; i < capped.length; i++) {
+      const req = capped[i]!;
+      const mode = req.mode ?? "textured";
+      const targetBounds: Bounds3 =
+        req.target && req.target !== "full"
+          ? {
+              min: { x: Math.max(0, req.target.min.x), y: Math.max(0, req.target.min.y), z: Math.max(0, req.target.min.z) },
+              max: { x: Math.min(ir.size.x, req.target.max.x + 1), y: Math.min(ir.size.y, req.target.max.y + 1), z: Math.min(ir.size.z, req.target.max.z + 1) },
+            }
+          : fullBounds;
+
+      const clipB: Bounds3 | undefined = req.target && req.target !== "full" ? req.target : undefined;
+      const cutMin = req.cutY?.min;
+      const cutMax = req.cutY?.max;
+      const scene = buildSceneMeshes(ir, stack, {
+        mode: mode === "clay" ? "semantic_clay" : "textured",
+        stripNatural: mode === "manmade",
+        ...(cutMin !== undefined ? { cutYMin: cutMin } : {}),
+        ...(cutMax !== undefined ? { cutYMax: cutMax } : {}),
+        ...(clipB ? { clipBounds: clipB } : {}),
+        ...(mode === "locks" && options.permissionMask ? { permissionMask: options.permissionMask } : {}),
+        showEntityOverlays: true,
+      });
+      await renderer.loadScene(scene);
+
+      const frameBounds: Bounds3 = {
+        min: { x: targetBounds.min.x, y: cutMin !== undefined ? Math.max(targetBounds.min.y, cutMin) : targetBounds.min.y, z: targetBounds.min.z },
+        max: { x: targetBounds.max.x, y: cutMax !== undefined ? Math.min(targetBounds.max.y, cutMax + 1) : targetBounds.max.y, z: targetBounds.max.z },
+      };
+      const az = ANGLE_AZIMUTH[req.angle];
+      const elev = req.angle === "top" ? 80 : req.pitch === "eye" ? 7 : req.pitch === "high" ? 50 : 28;
+      const label =
+        req.label ??
+        `${i + 1}. ${req.angle} ${req.pitch ?? "iso"} [${mode}]${cutMin !== undefined || cutMax !== undefined ? ` Y=${cutMin ?? 0}..${cutMax ?? ir.size.y - 1}` : ""}`;
+      const view = await renderer.renderCamera(
+        frameBounds,
+        { label, azimuthDeg: az, elevationDeg: elev, ...(req.pitch === "eye" ? { eyeLevelMeters: 1.62 } : {}) },
+        pw,
+        ph,
+        mode === "clay" ? [0.09, 0.11, 0.16] : [0.11, 0.14, 0.20],
+      );
+      rendered.push(view);
+    }
+
+    if (rendered.length === 1) {
+      return await renderer.composeLabeledImageCrisp(
+        rendered[0]!.pngBytes,
+        `${options.buildName} — ${rendered[0]!.label}`,
+        `Size: ${ir.size.x}×${ir.size.y}×${ir.size.z}  |  On-Demand Inspect View`,
+      );
+    }
+    return await renderer.compose2x2CardCrisp(
+      rendered,
+      `${options.buildName} — On-Demand Multi-View (${capped.length} requested)`,
+      `Size: ${ir.size.x}×${ir.size.y}×${ir.size.z}  |  Semantic Preset Camera Batch`,
+    );
   } finally {
     if (ownedRenderer) await renderer.close();
   }

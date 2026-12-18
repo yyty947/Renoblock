@@ -1,5 +1,6 @@
 import {
   coordsFromIndex,
+  PermissionCode,
   voxelIndex,
   VoxelPresence,
   type Bounds3,
@@ -8,6 +9,7 @@ import {
   type DesensitizedEntityMeta,
   type Vec3,
 } from "@renoblock/contracts";
+import type { LockComputationResult } from "./locks.js";
 
 export interface ProbeRegionResult {
   readonly bounds: Bounds3;
@@ -198,5 +200,236 @@ export function traceNetwork(
     bounds: { min: { x: minX, y: minY, z: minZ }, max: { x: maxX, y: maxY, z: maxZ } },
     endpoints,
     waypoints,
+  };
+}
+
+export interface SliceRegionOptions {
+  readonly axis: "y" | "x" | "z";
+  readonly coord: number;
+  readonly bbox?: Bounds3;
+  readonly mode?: "blocks" | "locks" | "both";
+  readonly maxSpan?: number; // hard-capped <= 48 to protect agent context
+}
+
+export interface SliceRegionResult {
+  readonly axis: "y" | "x" | "z";
+  readonly coord: number;
+  readonly uAxis: "x" | "z";
+  readonly vAxis: "y" | "z";
+  readonly uRange: readonly [number, number];
+  readonly vRange: readonly [number, number];
+  readonly clamped: boolean;
+  readonly legend: Readonly<Record<string, string>>;
+  readonly blocksAscii?: string;
+  readonly locksAscii?: string;
+}
+
+const SLICE_SYMBOLS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789@#$%&*+=-?";
+
+function lockChar(code: number): string {
+  if (code === PermissionCode.RED) return "R";
+  if (code === PermissionCode.YELLOW) return "Y";
+  if (code === PermissionCode.ORANGE_RESKIN) return "O";
+  if (code === PermissionCode.READONLY) return "X";
+  if (code === PermissionCode.CUSTOM_STATE) return "C";
+  return ".";
+}
+
+function buildRuledHeader(uMin: number, uMax: number): string[] {
+  const width = uMax - uMin + 1;
+  let tens = "       ";
+  let ticks = "       ";
+  for (let i = 0; i < width; i++) {
+    const u = uMin + i;
+    if (u % 5 === 0) {
+      const s = String(u);
+      tens += s[0]!;
+      ticks += s.length > 1 ? s[1]! : "|";
+    } else {
+      tens += " ";
+      ticks += ".";
+    }
+  }
+  return [tens, ticks];
+}
+
+/**
+ * Bounded ruled ASCII slice (<=48x48) with 5-block coordinate rulers & R/O/Y/G lock overlay.
+ * Eliminates ad-hoc console.log X-ray scanners in agent renovation scripts.
+ */
+export function sliceRegion(
+  ir: CanonicalVoxelIR,
+  lockResult: LockComputationResult | undefined,
+  opts: SliceRegionOptions,
+): SliceRegionResult {
+  const { size, presence, palette, paletteIndices } = ir;
+  const mode = opts.mode ?? "both";
+  const maxSpan = Math.min(48, Math.max(8, opts.maxSpan ?? 48));
+  const axis = opts.axis;
+  const maxCoord = axis === "y" ? size.y - 1 : axis === "x" ? size.x - 1 : size.z - 1;
+  const coord = Math.max(0, Math.min(maxCoord, Math.trunc(opts.coord)));
+
+  const uAxis: "x" | "z" = axis === "x" ? "z" : "x";
+  const vAxis: "y" | "z" = axis === "y" ? "z" : "y";
+  const uMaxDim = uAxis === "x" ? size.x - 1 : size.z - 1;
+  const vMaxDim = vAxis === "y" ? size.y - 1 : size.z - 1;
+
+  let uMin = opts.bbox ? Math.max(0, uAxis === "x" ? opts.bbox.min.x : opts.bbox.min.z) : 0;
+  let uMax = opts.bbox ? Math.min(uMaxDim, uAxis === "x" ? opts.bbox.max.x : opts.bbox.max.z) : uMaxDim;
+  let vMin = opts.bbox ? Math.max(0, vAxis === "y" ? opts.bbox.min.y : opts.bbox.min.z) : 0;
+  let vMax = opts.bbox ? Math.min(vMaxDim, vAxis === "y" ? opts.bbox.max.y : opts.bbox.max.z) : vMaxDim;
+
+  let clamped = false;
+  if (uMax - uMin + 1 > maxSpan) { uMax = uMin + maxSpan - 1; clamped = true; }
+  if (vMax - vMin + 1 > maxSpan) { vMax = vMin + maxSpan - 1; clamped = true; }
+
+  // Rank blocks inside slice by frequency so top blocks get clean A..Z letters
+  const freq = new Map<string, number>();
+  const getCoords = (u: number, v: number): [number, number, number] =>
+    axis === "y" ? [u, coord, v] : axis === "x" ? [coord, v, u] : [u, v, coord];
+
+  for (let v = vMin; v <= vMax; v++) {
+    for (let u = uMin; u <= uMax; u++) {
+      const [x, y, z] = getCoords(u, v);
+      const idx = voxelIndex(x, y, z, size);
+      if (presence[idx] !== VoxelPresence.BLOCK) continue;
+      const bid = palette[paletteIndices[idx]!]!.blockId.replace(/^minecraft:/, "");
+      if (bid === "air" || bid === "cave_air" || bid === "void_air") continue;
+      freq.set(bid, (freq.get(bid) ?? 0) + 1);
+    }
+  }
+  const sortedBlocks = [...freq.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const symOf = new Map<string, string>();
+  const legend: Record<string, string> = {};
+  sortedBlocks.forEach(([bid, cnt], i) => {
+    const ch = SLICE_SYMBOLS[i % SLICE_SYMBOLS.length]!;
+    symOf.set(bid, ch);
+    legend[ch] = `${bid}(${cnt})`;
+  });
+
+  const vIter: number[] = [];
+  if (vAxis === "y") {
+    for (let v = vMax; v >= vMin; v--) vIter.push(v); // Top-down Y for intuitive elevations!
+  } else {
+    for (let v = vMin; v <= vMax; v++) vIter.push(v);
+  }
+
+  const header = buildRuledHeader(uMin, uMax);
+  let blocksAscii: string | undefined;
+  let locksAscii: string | undefined;
+
+  if (mode === "blocks" || mode === "both") {
+    const lines = [...header];
+    for (const v of vIter) {
+      let row = "";
+      for (let u = uMin; u <= uMax; u++) {
+        const [x, y, z] = getCoords(u, v);
+        const idx = voxelIndex(x, y, z, size);
+        if (presence[idx] !== VoxelPresence.BLOCK) { row += "."; continue; }
+        const bid = palette[paletteIndices[idx]!]!.blockId.replace(/^minecraft:/, "");
+        row += symOf.get(bid) ?? ".";
+      }
+      lines.push(`${vAxis}=${String(v).padStart(3, " ")} |${row}`);
+    }
+    blocksAscii = lines.join("\n");
+  }
+
+  if ((mode === "locks" || mode === "both") && lockResult) {
+    const lines = [...header];
+    for (const v of vIter) {
+      let row = "";
+      for (let u = uMin; u <= uMax; u++) {
+        const [x, y, z] = getCoords(u, v);
+        const idx = voxelIndex(x, y, z, size);
+        row += lockChar(lockResult.permissionMask[idx]!);
+      }
+      lines.push(`${vAxis}=${String(v).padStart(3, " ")} |${row}`);
+    }
+    locksAscii = lines.join("\n");
+  }
+
+  return {
+    axis,
+    coord,
+    uAxis,
+    vAxis,
+    uRange: [uMin, uMax],
+    vRange: [vMin, vMax],
+    clamped,
+    legend,
+    ...(blocksAscii ? { blocksAscii } : {}),
+    ...(locksAscii ? { locksAscii } : {}),
+  };
+}
+
+export interface FindLocksResult {
+  readonly bounds: Bounds3;
+  readonly counts: Readonly<{ RED: number; YELLOW: number; ORANGE_RESKIN: number; READONLY: number; CUSTOM_STATE: number; GREEN: number }>;
+  readonly byReason: Readonly<Record<string, { readonly level: string; readonly count: number; readonly bbox: Bounds3; readonly sampleCoords: readonly Vec3[] }>>;
+}
+
+/**
+ * Exact coordinate-level lock inspector grouped by reason (bounds + sample coordinates).
+ */
+export function findLocks(
+  ir: CanonicalVoxelIR,
+  lockResult: LockComputationResult,
+  bbox?: Bounds3,
+  maxSamplesPerReason = 12,
+): FindLocksResult {
+  const { size } = ir;
+  const minX = bbox ? Math.max(0, bbox.min.x) : 0;
+  const minY = bbox ? Math.max(0, bbox.min.y) : 0;
+  const minZ = bbox ? Math.max(0, bbox.min.z) : 0;
+  const maxX = bbox ? Math.min(size.x - 1, bbox.max.x) : size.x - 1;
+  const maxY = bbox ? Math.min(size.y - 1, bbox.max.y) : size.y - 1;
+  const maxZ = bbox ? Math.min(size.z - 1, bbox.max.z) : size.z - 1;
+
+  const counts = { RED: 0, YELLOW: 0, ORANGE_RESKIN: 0, READONLY: 0, CUSTOM_STATE: 0, GREEN: 0 };
+  const groups = new Map<string, { level: string; count: number; minX: number; minY: number; minZ: number; maxX: number; maxY: number; maxZ: number; samples: Vec3[] }>();
+
+  for (let y = minY; y <= maxY; y++) {
+    for (let z = minZ; z <= maxZ; z++) {
+      for (let x = minX; x <= maxX; x++) {
+        const idx = voxelIndex(x, y, z, size);
+        const code = lockResult.permissionMask[idx]!;
+        if (code === PermissionCode.RED) counts.RED++;
+        else if (code === PermissionCode.YELLOW) counts.YELLOW++;
+        else if (code === PermissionCode.ORANGE_RESKIN) counts.ORANGE_RESKIN++;
+        else if (code === PermissionCode.READONLY) counts.READONLY++;
+        else if (code === PermissionCode.CUSTOM_STATE) counts.CUSTOM_STATE++;
+        else { counts.GREEN++; continue; }
+
+        const level =
+          code === PermissionCode.RED ? "RED"
+            : code === PermissionCode.YELLOW ? "YELLOW"
+              : code === PermissionCode.ORANGE_RESKIN ? "ORANGE_RESKIN"
+                : code === PermissionCode.READONLY ? "READONLY" : "CUSTOM_STATE";
+        const reason = lockResult.lockReasons.get(idx) ?? level;
+        const g = groups.get(reason) ?? { level, count: 0, minX: x, minY: y, minZ: z, maxX: x, maxY: y, maxZ: z, samples: [] };
+        g.count++;
+        if (x < g.minX) g.minX = x; if (x > g.maxX) g.maxX = x;
+        if (y < g.minY) g.minY = y; if (y > g.maxY) g.maxY = y;
+        if (z < g.minZ) g.minZ = z; if (z > g.maxZ) g.maxZ = z;
+        if (g.samples.length < maxSamplesPerReason) g.samples.push({ x, y, z });
+        groups.set(reason, g);
+      }
+    }
+  }
+
+  const byReason: Record<string, { level: string; count: number; bbox: Bounds3; sampleCoords: Vec3[] }> = {};
+  for (const [reason, g] of [...groups.entries()].sort((a, b) => b[1].count - a[1].count)) {
+    byReason[reason] = {
+      level: g.level,
+      count: g.count,
+      bbox: { min: { x: g.minX, y: g.minY, z: g.minZ }, max: { x: g.maxX, y: g.maxY, z: g.maxZ } },
+      sampleCoords: g.samples,
+    };
+  }
+
+  return {
+    bounds: { min: { x: minX, y: minY, z: minZ }, max: { x: maxX, y: maxY, z: maxZ } },
+    counts,
+    byReason,
   };
 }

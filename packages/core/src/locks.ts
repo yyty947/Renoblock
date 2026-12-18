@@ -118,16 +118,126 @@ function isAntiStickBlock(blockId: string): boolean {
     blockId === "minecraft:obsidian" ||
     blockId === "minecraft:crying_obsidian" ||
     blockId === "minecraft:bedrock" ||
+    blockId === "minecraft:reinforced_deepslate" ||
     blockId.endsWith("_glazed_terracotta") ||
     isProtectedFunctionalBlock(blockId)
   );
+}
+
+function isGravityOrHazardBlock(blockId: string): boolean {
+  return (
+    blockId === "minecraft:sand" ||
+    blockId === "minecraft:red_sand" ||
+    blockId === "minecraft:gravel" ||
+    blockId.endsWith("_concrete_powder") ||
+    blockId === "minecraft:soul_sand" ||
+    blockId === "minecraft:magma_block" ||
+    blockId === "minecraft:tnt" ||
+    blockId === "minecraft:slime_block" ||
+    blockId === "minecraft:honey_block" ||
+    blockId === "minecraft:ice" ||
+    blockId === "minecraft:packed_ice" ||
+    blockId === "minecraft:blue_ice" ||
+    blockId === "minecraft:frosted_ice" ||
+    blockId === "minecraft:powder_snow" ||
+    blockId === "minecraft:sponge" ||
+    blockId === "minecraft:wet_sponge" ||
+    blockId === "minecraft:farmland" ||
+    blockId === "minecraft:dirt_path" ||
+    blockId.includes("sculk")
+  );
+}
+
+export function isFullGlassBlock(blockId: string): boolean {
+  return blockId === "minecraft:glass" || blockId.endsWith("_stained_glass");
+}
+
+/**
+ * Strict INERT_SOLID_CONDUCTOR whitelist predicate (D-16):
+ * Full 1x1x1 opaque solid conductive vanilla cube that is neither functional, redstone,
+ * anti-stick, sticky, gravity-affected, nor bubble-column generator (soul_sand/magma).
+ * Swapping between two INERT_SOLID_CONDUCTOR blocks is 100% electrically & structurally identical in MC 1.21.11!
+ */
+export function isInertSolidConductor(
+  spec: { readonly blockId: string; readonly properties: Readonly<Record<string, string>>; readonly stateStr: string } | null,
+  snapshot: McVersionSnapshot = loadMc12111Snapshot(),
+): boolean {
+  if (!spec) return false;
+  const id = spec.blockId;
+  if (!id.startsWith("minecraft:")) return false;
+  if (isRedstoneComponent(id) || isProtectedFunctionalBlock(id) || isAntiStickBlock(id) || isGravityOrHazardBlock(id)) {
+    return false;
+  }
+  if (id.endsWith("_leaves") || id.endsWith("_slab") || id.endsWith("_stairs") || id.endsWith("_door") || id.endsWith("_trapdoor") || id.endsWith("_fence") || id.endsWith("_fence_gate") || id.endsWith("_wall") || id.endsWith("_pane")) {
+    return false;
+  }
+  const phys = getBlockPhysics(snapshot, spec);
+  return (
+    phys.isRedstoneConductor &&
+    phys.occludes &&
+    phys.lightBlock === 15 &&
+    phys.isFaceSturdyUp &&
+    phys.isFaceSturdyDown &&
+    phys.isFaceSturdySide &&
+    !phys.isAir &&
+    !phys.isFluid
+  );
+}
+
+/**
+ * Evaluates whether a locked cell permits a physics-/collision-equivalent in-place reskin (D-16).
+ * - GREEN / CUSTOM_STATE: freely editable
+ * - ORANGE_RESKIN: strictly in-place inert-solid <-> inert-solid (or full-glass <-> full-glass), NEVER clear to air!
+ * - YELLOW (`mob_buffer` / `mob_floor` / `armor_stand_floor` ONLY): strictly 1:1 collision-equivalent swap (fence<->fence, gate<->gate, wall<->wall, inertSolid<->inertSolid), NEVER clear to air!
+ * - RED / READONLY / all other YELLOW locks: strictly immutable.
+ */
+export function canReskinLockedVoxel(
+  perm: PermissionCodeValue,
+  reason: string | undefined,
+  oldSpec: { readonly blockId: string; readonly properties: Readonly<Record<string, string>>; readonly stateStr: string } | null,
+  newSpec: { readonly blockId: string; readonly properties: Readonly<Record<string, string>>; readonly stateStr: string } | null,
+  snapshot: McVersionSnapshot = loadMc12111Snapshot(),
+): boolean {
+  if (perm === PermissionCode.GREEN || perm === PermissionCode.CUSTOM_STATE) return true;
+  if (perm === PermissionCode.RED || perm === PermissionCode.READONLY) return false;
+  if (!oldSpec || !newSpec) return false;
+
+  if (perm === PermissionCode.ORANGE_RESKIN) {
+    if (isInertSolidConductor(oldSpec, snapshot) && isInertSolidConductor(newSpec, snapshot)) return true;
+    if (isFullGlassBlock(oldSpec.blockId) && isFullGlassBlock(newSpec.blockId)) return true;
+    return false;
+  }
+
+  if (perm === PermissionCode.YELLOW) {
+    const isMobOrStandEnclosure =
+      reason !== undefined &&
+      (reason.startsWith("mob_buffer:") || reason.startsWith("mob_floor:") || reason === "armor_stand_floor");
+    if (!isMobOrStandEnclosure) return false;
+    const o = oldSpec.blockId;
+    const n = newSpec.blockId;
+    if (o.endsWith("_fence") && n.endsWith("_fence")) return true;
+    if (o.endsWith("_fence_gate") && n.endsWith("_fence_gate")) {
+      return (oldSpec.properties.open ?? "false") === (newSpec.properties.open ?? "false");
+    }
+    if (o.endsWith("_wall") && n.endsWith("_wall")) return true;
+    if (isInertSolidConductor(oldSpec, snapshot) && isInertSolidConductor(newSpec, snapshot)) return true;
+    return false;
+  }
+
+  return false;
 }
 
 export interface LockComputationResult {
   readonly permissionMask: Uint8Array;
   readonly lockReasons: ReadonlyMap<number, string>;
   readonly observerWatchedIndices: ReadonlySet<number>;
-  readonly stats: { readonly red: number; readonly yellow: number; readonly customState: number; readonly green: number };
+  readonly stats: {
+    readonly red: number;
+    readonly yellow: number;
+    readonly orangeReskin: number;
+    readonly customState: number;
+    readonly green: number;
+  };
 }
 
 /**
@@ -166,6 +276,22 @@ export function computeTopologicalPermissionMask(
     const idx = voxelIndex(x, y, z, size);
     if (presence[idx] !== VoxelPresence.BLOCK) return null;
     return palette[paletteIndices[idx]!]!;
+  };
+
+  const setReskinOrStrict = (
+    x: number,
+    y: number,
+    z: number,
+    fallbackLevel: PermissionCodeValue,
+    reason: string,
+    allowGlass = false,
+  ) => {
+    const b = blockAt(x, y, z);
+    if (b && (isInertSolidConductor(b, snapshot) || (allowGlass && isFullGlassBlock(b.blockId)))) {
+      setPerm(x, y, z, PermissionCode.ORANGE_RESKIN, reason);
+    } else {
+      setPerm(x, y, z, fallbackLevel, reason);
+    }
   };
 
   // Mark BlockEntity positions RED unconditionally
@@ -207,11 +333,11 @@ export function computeTopologicalPermissionMask(
             const oy = ap.y + startH + dh;
             const oz = ap.z + ccw[1] * (startW + dw);
             setPerm(ox, oy, oz, PermissionCode.RED, "painting_occupied_air");
-            setPerm(ox - fVec[0], oy - fVec[1], oz - fVec[2], PermissionCode.RED, "painting_support_wall");
+            setReskinOrStrict(ox - fVec[0], oy - fVec[1], oz - fVec[2], PermissionCode.RED, "painting_support_wall", true);
           }
         }
       } else {
-        setPerm(ap.x - fVec[0], ap.y - fVec[1], ap.z - fVec[2], PermissionCode.RED, "item_frame_support_wall");
+        setReskinOrStrict(ap.x - fVec[0], ap.y - fVec[1], ap.z - fVec[2], PermissionCode.RED, "item_frame_support_wall", true);
       }
     } else if (id === "minecraft:armor_stand") {
       setPerm(ap.x, ap.y + 1, ap.z, PermissionCode.RED, "armor_stand_upper");
@@ -273,12 +399,12 @@ export function computeTopologicalPermissionMask(
           }
         }
       }
-      // Lock sign attachment wall or standing floor so signs never pop off
+      // Lock sign attachment wall or standing floor so signs never pop off (inert solid wall may reskin in place!)
       if (id.endsWith("_wall_sign") && spec.properties.facing) {
         const [dx, dy, dz] = DIR_VEC[spec.properties.facing as CardinalDir];
-        setPerm(x - dx, y - dy, z - dz, PermissionCode.RED, "wall_sign_support");
+        setReskinOrStrict(x - dx, y - dy, z - dz, PermissionCode.RED, "wall_sign_support", false);
       } else if (id.endsWith("_sign") && !id.includes("hanging")) {
-        setPerm(x, y - 1, z, PermissionCode.RED, "standing_sign_support");
+        setReskinOrStrict(x, y - 1, z, PermissionCode.RED, "standing_sign_support", false);
       }
     }
 
@@ -290,17 +416,17 @@ export function computeTopologicalPermissionMask(
       }
     }
 
-    // 4. Fluids (water/lava/waterlogged): retaining walls YELLOW; water-elevator stop signs/buttons/gates RED
+    // 4. Fluids (water/lava/waterlogged): inert retaining walls ORANGE_RESKIN; soul_sand/magma & water-stop fixtures stay strict!
     if (id === "minecraft:water" || id === "minecraft:lava" || id === "minecraft:bubble_column" || spec.properties.waterlogged === "true") {
       setPerm(x, y, z, PermissionCode.YELLOW, `fluid:${id}`);
-      setPerm(x, y - 1, z, PermissionCode.YELLOW, "fluid_floor");
+      setReskinOrStrict(x, y - 1, z, PermissionCode.YELLOW, "fluid_floor", true);
       for (const [dx, dz] of HORIZ4) {
         const nb = blockAt(x + dx, y, z + dz);
         if (nb) {
           if (nb.blockId.endsWith("_sign") || nb.blockId.endsWith("_button") || nb.blockId.endsWith("_fence_gate")) {
             setPerm(x + dx, y, z + dz, PermissionCode.RED, "water_stop_fixture");
           } else {
-            setPerm(x + dx, y, z + dz, PermissionCode.YELLOW, "fluid_retaining_wall");
+            setReskinOrStrict(x + dx, y, z + dz, PermissionCode.YELLOW, "fluid_retaining_wall", true);
           }
         }
       }
@@ -323,22 +449,22 @@ export function computeTopologicalPermissionMask(
         id === "minecraft:redstone_torch" || id.endsWith("rail") || id.endsWith("_pressure_plate") ||
         id === "minecraft:lever" || id.endsWith("_button")
       ) {
-        setPerm(x, y - 1, z, PermissionCode.RED, "redstone_support_floor");
+        setReskinOrStrict(x, y - 1, z, PermissionCode.RED, "redstone_support_floor", false);
       }
 
       // Ceiling & wall attachment for redstone_wall_torch / lever / button / tripwire_hook
       if ((id === "minecraft:lever" || id.endsWith("_button")) && spec.properties.face === "ceiling") {
-        setPerm(x, y + 1, z, PermissionCode.RED, "redstone_ceiling_anchor");
+        setReskinOrStrict(x, y + 1, z, PermissionCode.RED, "redstone_ceiling_anchor", false);
       } else if (
         (id === "minecraft:redstone_wall_torch" || id === "minecraft:tripwire_hook" ||
           ((id === "minecraft:lever" || id.endsWith("_button")) && spec.properties.face === "wall")) &&
         spec.properties.facing
       ) {
         const [dx, dy, dz] = DIR_VEC[spec.properties.facing as CardinalDir];
-        setPerm(x - dx, y - dy, z - dz, PermissionCode.RED, "redstone_wall_anchor");
+        setReskinOrStrict(x - dx, y - dy, z - dz, PermissionCode.RED, "redstone_wall_anchor", false);
       }
 
-      // Conductive neighbors around dust/repeaters/comparators/torches
+      // Conductive neighbors around dust/repeaters/comparators/torches (inert solid may reskin to another inert solid!)
       if (
         id === "minecraft:redstone_wire" || id === "minecraft:repeater" || id === "minecraft:comparator" ||
         id === "minecraft:redstone_torch" || id === "minecraft:redstone_wall_torch"
@@ -346,7 +472,7 @@ export function computeTopologicalPermissionMask(
         for (const [dx, dy, dz] of DIRS6) {
           const nb = blockAt(x + dx, y + dy, z + dz);
           if (nb && getBlockPhysics(snapshot, nb).isRedstoneConductor) {
-            setPerm(x + dx, y + dy, z + dz, PermissionCode.RED, "redstone_conductive_neighbor");
+            setReskinOrStrict(x + dx, y + dy, z + dz, PermissionCode.RED, "redstone_conductive_neighbor", false);
           }
         }
       }
@@ -384,12 +510,12 @@ export function computeTopologicalPermissionMask(
         setPerm(x, y + 1, z, PermissionCode.RED, "noteblock_top_air");
       }
 
-      // QC (Quasi-Connectivity) zone for pistons, dispensers, droppers: y+1 & 6 neighbors + piston push chain (<=12)
+      // QC (Quasi-Connectivity) zone for pistons, dispensers, droppers: inert solid shell may reskin; air stays strictly locked!
       if (id === "minecraft:piston" || id === "minecraft:sticky_piston" || id === "minecraft:dispenser" || id === "minecraft:dropper") {
-        setPerm(x, y + 1, z, PermissionCode.RED, "qc_zone");
+        setReskinOrStrict(x, y + 1, z, PermissionCode.RED, "qc_zone", false);
         for (const [dx, dy, dz] of DIRS6) {
-          setPerm(x + dx, y + dy, z + dz, PermissionCode.RED, "qc_neighbor");
-          setPerm(x + dx, y + 1 + dy, z + dz, PermissionCode.YELLOW, "qc_upper_buffer");
+          setReskinOrStrict(x + dx, y + dy, z + dz, PermissionCode.RED, "qc_neighbor", false);
+          setReskinOrStrict(x + dx, y + 1 + dy, z + dz, PermissionCode.YELLOW, "qc_upper_buffer", false);
         }
         if ((id === "minecraft:piston" || id === "minecraft:sticky_piston") && spec.properties.facing) {
           const [dx, dy, dz] = DIR_VEC[spec.properties.facing as CardinalDir];
@@ -446,16 +572,17 @@ export function computeTopologicalPermissionMask(
     }
   }
 
-  let red = 0, yellow = 0, customState = 0, green = 0;
+  let red = 0, yellow = 0, orangeReskin = 0, customState = 0, green = 0;
   for (let i = 0; i < vol; i++) {
     const p = mask[i]!;
     if (p === PermissionCode.RED) red++;
     else if (p === PermissionCode.YELLOW) yellow++;
+    else if (p === PermissionCode.ORANGE_RESKIN) orangeReskin++;
     else if (p === PermissionCode.CUSTOM_STATE) customState++;
     else green++;
   }
 
-  return { permissionMask: mask, lockReasons: reasons, observerWatchedIndices, stats: { red, yellow, customState, green } };
+  return { permissionMask: mask, lockReasons: reasons, observerWatchedIndices, stats: { red, yellow, orangeReskin, customState, green } };
 }
 
 export function computeBaseVolumeHash(ir: CanonicalVoxelIR): string {

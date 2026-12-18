@@ -9,9 +9,11 @@ import {
   type BlockProperties,
   type BlockStateSpec,
   type Bounds3,
+  type BoundsPad,
   type CanonicalVoxelIR,
   type HorizontalDir,
   type IntentPatchGroup,
+  type PermissionCodeValue,
   type TransformD4,
   type TrialRevertResult,
   type Vec3,
@@ -19,15 +21,29 @@ import {
   type WritePolicy,
 } from "@renoblock/contracts";
 import {
+  expandVolumeBounds,
   getBlockPhysics,
   loadMc12111Snapshot,
   normalizeTransientStates,
   transformBlockStateD4,
   transformVoxelPos,
+  trimAirBounds,
   type McVersionSnapshot,
 } from "@renoblock/io";
 import { auditSurvival, computeBlockLight3D } from "./audit.js";
-import { computeTopologicalPermissionMask, type LockComputationResult } from "./locks.js";
+import {
+  canReskinLockedVoxel,
+  computeTopologicalPermissionMask,
+  type LockComputationResult,
+} from "./locks.js";
+import {
+  findColorJitterCandidates,
+  geoSamplers,
+  getBlockApproxOklab,
+  isBlockInFamily,
+  mapBlockToFamily,
+  oklabDistance,
+} from "./palette-families.js";
 import { postEditSnap2Hop } from "./update-shape.js";
 
 /** Deterministic Mulberry32 PRNG (ZERO Math.random() anywhere in Renoblock!). */
@@ -67,19 +83,61 @@ export function deterministicNoise3D(x: number, y: number, z: number, scale = 0.
   );
 }
 
+function normId(id: string): string {
+  return id.includes(":") ? id : `minecraft:${id}`;
+}
+
+function normPropsForBlock(
+  blockId: string,
+  props: BlockProperties | undefined,
+  existing: BlockStateSpec | null,
+  preserveExisting: boolean,
+  mcSnap: McVersionSnapshot,
+): BlockProperties {
+  const fullId = normId(blockId);
+  const allowedProps = mcSnap.blocks[fullId]?.properties;
+  const out: Record<string, string> = {};
+  if (preserveExisting && existing) {
+    for (const [k, v] of Object.entries(existing.properties)) {
+      if (!allowedProps || allowedProps[k]?.includes(v)) out[k] = v;
+    }
+  }
+  if (props) {
+    for (const [k, v] of Object.entries(props)) {
+      const sv = String(v);
+      if (!allowedProps || allowedProps[k]?.includes(sv)) out[k] = sv;
+    }
+  }
+  // Safe sugar (D-16): newly placed leaves default to persistent="true" so survival leaves never decay!
+  if (fullId.endsWith("_leaves") && out.persistent === undefined) {
+    out.persistent = "true";
+  }
+  return out;
+}
+
 export type VoxelMask = (x: number, y: number, z: number) => boolean;
 export type BlockPattern = (x: number, y: number, z: number, existing: BlockStateSpec | null) => BlockStateSpec;
+
+export interface WeightedBlockEntry {
+  readonly blockId: string;
+  readonly weight: number;
+  readonly props?: BlockProperties;
+}
 
 export interface MaterializeResult {
   readonly ir: CanonicalVoxelIR;
   readonly editedIndices: ReadonlySet<number>;
   readonly blockedOpsCount: number;
+  /** Exact offset of original baseIr (0,0,0) inside returned ir (after expansion & tight-trim!). */
+  readonly baseOffset: Vec3;
 }
 
 /**
- * Stateless pure materialization: applies enabled IntentPatchGroups in deterministic `order`,
- * enforces RED/YELLOW hard lock firewall + 3-state WritePolicy, runs hard-clamped 2-hop `updateShape`,
- * and normalizes transient states on edited voxels ONLY!
+ * Stateless pure materialization (D-15 / D-16):
+ * - Automatically expands `baseIr` + locks cleanly when ops extend outside `0..baseIr.size-1` (anchor-preserving negative coords!)
+ * - Enforces 4-tier lock firewall (`RED`/`YELLOW`/`ORANGE_RESKIN` via `canReskinLockedVoxel`) + 3-state WritePolicy
+ * - Runs hard-clamped 2-hop `updateShape` & normalizes transient states ONLY on edited voxels
+ * - Auto tight-trims unused all-air expanded outer planes (updating `negativeShift` & `baseOffset`!) so Litematica shows zero air-demolition red boxes.
  */
 export function materialize(
   baseSnapshot: BaseAnalysisSnapshot,
@@ -89,10 +147,58 @@ export function materialize(
   lockResult?: LockComputationResult,
   mcSnapshot: McVersionSnapshot = loadMc12111Snapshot(),
 ): MaterializeResult {
-  const { size } = baseIr;
-  const presence = new Uint8Array(baseIr.presence);
-  const palette = [...baseIr.palette];
-  const paletteIndices = new Uint16Array(baseIr.paletteIndices);
+  const activeGroups = [...groups]
+    .filter((g) => !enabledGroupIds || enabledGroupIds.has(g.groupId))
+    .sort((a, b) => a.order - b.order || a.groupId.localeCompare(b.groupId));
+
+  // Compute needed outward padding from active ops (all ops remain anchored in original baseIr coordinates!)
+  let padNegX = 0, padPosX = 0, padNegY = 0, padPosY = 0, padNegZ = 0, padPosZ = 0;
+  for (const g of activeGroups) {
+    for (const op of g.ops) {
+      if (op.pos.x < 0) padNegX = Math.max(padNegX, -op.pos.x);
+      if (op.pos.x >= baseIr.size.x) padPosX = Math.max(padPosX, op.pos.x - baseIr.size.x + 1);
+      if (op.pos.y < 0) padNegY = Math.max(padNegY, -op.pos.y);
+      if (op.pos.y >= baseIr.size.y) padPosY = Math.max(padPosY, op.pos.y - baseIr.size.y + 1);
+      if (op.pos.z < 0) padNegZ = Math.max(padNegZ, -op.pos.z);
+      if (op.pos.z >= baseIr.size.z) padPosZ = Math.max(padPosZ, op.pos.z - baseIr.size.z + 1);
+    }
+  }
+
+  const expandedBase =
+    padNegX > 0 || padPosX > 0 || padNegY > 0 || padPosY > 0 || padNegZ > 0 || padPosZ > 0
+      ? expandVolumeBounds(baseIr, { negX: padNegX, posX: padPosX, negY: padNegY, posY: padPosY, negZ: padNegZ, posZ: padPosZ })
+      : baseIr;
+  const { size } = expandedBase;
+  const vol = size.x * size.y * size.z;
+
+  // Map base permission mask, lock reasons, and observer-watched indices into expanded space
+  const baseLock = lockResult ?? computeTopologicalPermissionMask(baseIr, mcSnapshot);
+  const expMask = new Uint8Array(vol); // expanded outside space defaults to GREEN (0)
+  const expReasons = new Map<number, string>();
+  const expObsWatched = new Set<number>();
+
+  if (expandedBase === baseIr) {
+    expMask.set(baseSnapshot.permissionMask);
+    for (const [k, v] of baseLock.lockReasons.entries()) expReasons.set(k, v);
+    for (const oi of baseLock.observerWatchedIndices) expObsWatched.add(oi);
+  } else {
+    for (let y = 0; y < baseIr.size.y; y++) {
+      for (let z = 0; z < baseIr.size.z; z++) {
+        for (let x = 0; x < baseIr.size.x; x++) {
+          const bi = voxelIndex(x, y, z, baseIr.size);
+          const ei = voxelIndex(x + padNegX, y + padNegY, z + padNegZ, size);
+          expMask[ei] = baseSnapshot.permissionMask[bi]!;
+          const r = baseLock.lockReasons.get(bi);
+          if (r !== undefined) expReasons.set(ei, r);
+          if (baseLock.observerWatchedIndices.has(bi)) expObsWatched.add(ei);
+        }
+      }
+    }
+  }
+
+  const presence = new Uint8Array(expandedBase.presence);
+  const palette = [...expandedBase.palette];
+  const paletteIndices = new Uint16Array(expandedBase.paletteIndices);
   const paletteMap = new Map<string, number>();
   palette.forEach((p, idx) => paletteMap.set(p.stateStr, idx));
 
@@ -106,37 +212,36 @@ export function materialize(
   };
   const airIdx = intern(makeBlockState("minecraft:air"));
 
-  const mask = baseSnapshot.permissionMask;
-  const activeGroups = [...groups]
-    .filter((g) => !enabledGroupIds || enabledGroupIds.has(g.groupId))
-    .sort((a, b) => a.order - b.order || a.groupId.localeCompare(b.groupId));
-
   const editedIndices = new Set<number>();
   let blockedOpsCount = 0;
 
   for (const g of activeGroups) {
     for (const op of g.ops) {
-      const { x, y, z } = op.pos;
-      if (x < 0 || y < 0 || z < 0 || x >= size.x || y >= size.y || z >= size.z) {
+      const ex = op.pos.x + padNegX;
+      const ey = op.pos.y + padNegY;
+      const ez = op.pos.z + padNegZ;
+      if (ex < 0 || ey < 0 || ez < 0 || ex >= size.x || ey >= size.y || ez >= size.z) {
         blockedOpsCount++;
         continue;
       }
-      const idx = voxelIndex(x, y, z, size);
-      const perm = mask[idx]!;
-      // Hard lock firewall: RED & YELLOW & READONLY cannot be overwritten!
-      if (perm === PermissionCode.RED || perm === PermissionCode.YELLOW || perm === PermissionCode.READONLY) {
+      const idx = voxelIndex(ex, ey, ez, size);
+      const perm = expMask[idx]! as PermissionCodeValue;
+      const curSpec = presence[idx] === VoxelPresence.BLOCK ? palette[paletteIndices[idx]!]! : null;
+      const nextSpec = op.presence === VoxelPresence.BLOCK && op.state ? op.state : null;
+
+      // 4-tier lock firewall (RED immutable; ORANGE_RESKIN & YELLOW mob enclosure checked via strict whitelist!)
+      if (!canReskinLockedVoxel(perm, expReasons.get(idx), curSpec, nextSpec, mcSnapshot)) {
         blockedOpsCount++;
         continue;
       }
 
       const policy: WritePolicy = op.writePolicy ?? "green_replace";
-      if (policy === "air_only" && presence[idx] === VoxelPresence.BLOCK) {
+      if (policy === "air_only" && curSpec !== null) {
         blockedOpsCount++;
         continue;
       }
       if (policy === "replace_matching" && op.expectedBlockId) {
-        const curId = presence[idx] === VoxelPresence.BLOCK ? palette[paletteIndices[idx]!]!.blockId : null;
-        if (curId !== op.expectedBlockId) {
+        if (curSpec?.blockId !== op.expectedBlockId) {
           blockedOpsCount++;
           continue;
         }
@@ -154,17 +259,45 @@ export function materialize(
     }
   }
 
-  let outIr: CanonicalVoxelIR = { ...baseIr, palette, presence, paletteIndices };
-  const obsWatched = lockResult?.observerWatchedIndices ?? new Set<number>();
-  outIr = postEditSnap2Hop(outIr, editedIndices, mask, obsWatched, mcSnapshot);
+  let outIr: CanonicalVoxelIR = { ...expandedBase, palette, presence, paletteIndices };
+  outIr = postEditSnap2Hop(outIr, editedIndices, expMask, expObsWatched, mcSnapshot);
   outIr = normalizeTransientStates(outIr, editedIndices);
 
-  return { ir: outIr, editedIndices, blockedOpsCount };
+  let finalOffset: Vec3 = { x: padNegX, y: padNegY, z: padNegZ };
+  let finalEdited = editedIndices;
+
+  // Auto tight-trim unused all-air outer slices when expanded (never shrinks below original baseIr!)
+  if (expandedBase !== baseIr) {
+    const preserveBounds = {
+      min: { x: padNegX, y: padNegY, z: padNegZ },
+      max: { x: padNegX + baseIr.size.x - 1, y: padNegY + baseIr.size.y - 1, z: padNegZ + baseIr.size.z - 1 },
+    };
+    const { ir: trimmedIr, trimmedNeg } = trimAirBounds(outIr, preserveBounds);
+    if (trimmedIr !== outIr) {
+      const remapped = new Set<number>();
+      for (const ei of editedIndices) {
+        const p = coordsFromIndex(ei, outIr.size);
+        const nx = p.x - trimmedNeg.x, ny = p.y - trimmedNeg.y, nz = p.z - trimmedNeg.z;
+        if (nx >= 0 && ny >= 0 && nz >= 0 && nx < trimmedIr.size.x && ny < trimmedIr.size.y && nz < trimmedIr.size.z) {
+          remapped.add(voxelIndex(nx, ny, nz, trimmedIr.size));
+        }
+      }
+      outIr = trimmedIr;
+      finalEdited = remapped;
+      finalOffset = {
+        x: padNegX - trimmedNeg.x,
+        y: padNegY - trimmedNeg.y,
+        z: padNegZ - trimmedNeg.z,
+      };
+    }
+  }
+
+  return { ir: outIr, editedIndices: finalEdited, blockedOpsCount, baseOffset: finalOffset };
 }
 
 /**
- * Trial-revert verification (D-15): removes `groupIdToRemove`, re-runs `materialize()` on remaining groups,
- * and audits remaining edited zones for support/chest/hanging/lighting regressions!
+ * Trial-revert verification (D-15 / D-16): removes `groupIdToRemove`, re-runs `materialize()` on remaining groups,
+ * and audits remaining edited zones with exact `baseOffset` alignment!
  */
 export function trialRevertGroup(
   baseSnapshot: BaseAnalysisSnapshot,
@@ -178,14 +311,35 @@ export function trialRevertGroup(
   const keepIds = new Set(groups.map((g) => g.groupId).filter((id) => id !== groupIdToRemove));
   const revertedMat = materialize(baseSnapshot, baseIr, groups, keepIds, lockResult, mcSnapshot);
 
+  // Compare in original base-anchored coordinates across union bounds
+  const fOff = fullMat.baseOffset;
+  const rOff = revertedMat.baseOffset;
+  const minX = Math.min(-fOff.x, -rOff.x);
+  const minY = Math.min(-fOff.y, -rOff.y);
+  const minZ = Math.min(-fOff.z, -rOff.z);
+  const maxX = Math.max(fullMat.ir.size.x - 1 - fOff.x, revertedMat.ir.size.x - 1 - rOff.x);
+  const maxY = Math.max(fullMat.ir.size.y - 1 - fOff.y, revertedMat.ir.size.y - 1 - rOff.y);
+  const maxZ = Math.max(fullMat.ir.size.z - 1 - fOff.z, revertedMat.ir.size.z - 1 - rOff.z);
+
+  const stateAt = (ir: CanonicalVoxelIR, off: Vec3, x: number, y: number, z: number): string => {
+    const ix = x + off.x, iy = y + off.y, iz = z + off.z;
+    if (ix < 0 || iy < 0 || iz < 0 || ix >= ir.size.x || iy >= ir.size.y || iz >= ir.size.z) return "AIR";
+    const i = voxelIndex(ix, iy, iz, ir.size);
+    return ir.presence[i] === VoxelPresence.BLOCK ? ir.palette[ir.paletteIndices[i]!]!.stateStr : "AIR";
+  };
+
   let impacted = 0;
-  for (let i = 0; i < fullMat.ir.presence.length; i++) {
-    const a = fullMat.ir.presence[i] === VoxelPresence.BLOCK ? fullMat.ir.palette[fullMat.ir.paletteIndices[i]!]!.stateStr : "AIR";
-    const b = revertedMat.ir.presence[i] === VoxelPresence.BLOCK ? revertedMat.ir.palette[revertedMat.ir.paletteIndices[i]!]!.stateStr : "AIR";
-    if (a !== b) impacted++;
+  for (let y = minY; y <= maxY; y++) {
+    for (let z = minZ; z <= maxZ; z++) {
+      for (let x = minX; x <= maxX; x++) {
+        if (stateAt(fullMat.ir, fOff, x, y, z) !== stateAt(revertedMat.ir, rOff, x, y, z)) impacted++;
+      }
+    }
   }
 
-  const audit = auditSurvival(baseIr, revertedMat.ir, baseSnapshot, revertedMat.editedIndices, mcSnapshot);
+  const audit = auditSurvival(baseIr, revertedMat.ir, baseSnapshot, revertedMat.editedIndices, mcSnapshot, {
+    baseOffset: revertedMat.baseOffset,
+  });
   return {
     removedGroupId: groupIdToRemove,
     impactedRemainingVoxels: impacted,
@@ -193,68 +347,155 @@ export function trialRevertGroup(
   };
 }
 
+export interface AutoLightDiagnostics {
+  readonly placed: number;
+  readonly darkSpotsFound: number;
+  readonly skippedReasons: Readonly<Record<string, number>>;
+}
+
+export interface FacadeLocalApi {
+  readonly width: number;
+  readonly height: number;
+  toWorld(u: number, v: number, d?: number): Vec3;
+  at(u: number, v: number, d?: number): BlockStateSpec | null;
+  baseAt(u: number, v: number, d?: number): BlockStateSpec | null;
+  /** Resolves relative facing `"out"|"in"|"left"|"right"` into world cardinal dir! */
+  dir(rel: "out" | "in" | "left" | "right"): HorizontalDir;
+  set(u: number, v: number, d: number, blockId: string, props?: BlockProperties, policy?: WritePolicy): boolean;
+  swap(u: number, v: number, d: number, targetOrWeighted: string | readonly WeightedBlockEntry[], extraProps?: BlockProperties, policy?: WritePolicy): boolean;
+  clear(u: number, v: number, d?: number): boolean;
+}
+
 /**
- * 5-Layer Programmable Pure-TS Renovation Script Context (`RenoblockScriptContext`, D-11 & D-15).
- * Primitives are optional high-leverage shortcuts — free loops & custom compositions remain 100% open!
+ * 5-Layer Programmable Pure-TS Renovation Script Context (`RenoblockScriptContext`, D-11 / D-15 / D-16).
+ * - Sparse overlay anchored to original `baseIr` coordinates (`expandBounds` unlocks negative & outer coords natively!)
+ * - 4-tier lock-aware (`ORANGE_RESKIN` + `YELLOW` collision-equivalent swaps)
+ * - Selection/Palette Wing (`swap`, `pick`, `family`, `colorNear`, `paletteMatch`, `connectedFrom`, `belowRoof`)
+ * - Spatial Remodeling Wing (`expandBounds`, `withSymmetry`, `cloneRegion`, `stackRegion`, `moveRegion`, `onFacade`, `geo`, `setDoor`, `setBed`)
  */
 export class RenoblockScriptContext {
   readonly base: CanonicalVoxelIR;
   readonly snapshot: BaseAnalysisSnapshot;
   readonly mcSnapshot: McVersionSnapshot;
-  private readonly curPresence: Uint8Array;
-  private readonly curPalette: BlockStateSpec[];
-  private readonly curPaletteMap = new Map<string, number>();
-  private readonly curIndices: Uint16Array;
-  private readonly airIdx: number;
+  private readonly lockReasons: ReadonlyMap<number, string>;
+  private readonly overlay = new Map<string, BlockStateSpec | null>();
   private readonly groups: Array<{ groupId: string; order: number; ops: VoxelEditOp[] }> = [];
   private activeGroup: { groupId: string; order: number; ops: VoxelEditOp[] } | null = null;
   private readonly seed: number;
+  private boundsMin: Vec3;
+  private boundsMax: Vec3;
+  lastLightDiag: AutoLightDiagnostics = { placed: 0, darkSpotsFound: 0, skippedReasons: {} };
 
-  constructor(baseIr: CanonicalVoxelIR, snapshot: BaseAnalysisSnapshot, seed = 42, mcSnapshot: McVersionSnapshot = loadMc12111Snapshot()) {
+  /** Thin ~15-line pure coordinate samplers (`line3D`, `arch3D`, `bezier3D`, `catenary` -> `Vec3[]`). */
+  readonly geo = geoSamplers;
+
+  constructor(
+    baseIr: CanonicalVoxelIR,
+    snapshot: BaseAnalysisSnapshot,
+    seed = 42,
+    mcSnapshot: McVersionSnapshot = loadMc12111Snapshot(),
+    lockResult?: LockComputationResult,
+  ) {
     this.base = baseIr;
     this.snapshot = snapshot;
     this.mcSnapshot = mcSnapshot;
     this.seed = seed;
-    this.curPresence = new Uint8Array(baseIr.presence);
-    this.curPalette = [...baseIr.palette];
-    this.curIndices = new Uint16Array(baseIr.paletteIndices);
-    this.curPalette.forEach((p, idx) => this.curPaletteMap.set(p.stateStr, idx));
-    this.airIdx = this.intern(makeBlockState("minecraft:air"));
+    this.lockReasons = (lockResult ?? computeTopologicalPermissionMask(baseIr, mcSnapshot)).lockReasons;
+    this.boundsMin = { x: 0, y: 0, z: 0 };
+    this.boundsMax = { x: baseIr.size.x - 1, y: baseIr.size.y - 1, z: baseIr.size.z - 1 };
   }
 
-  private intern(spec: BlockStateSpec): number {
-    const e = this.curPaletteMap.get(spec.stateStr);
-    if (e !== undefined) return e;
-    const idx = this.curPalette.length;
-    this.curPalette.push(spec);
-    this.curPaletteMap.set(spec.stateStr, idx);
-    return idx;
+  // --- Layer 0: Deterministic Seed, Noise, Bounds & Read-Only Queries ---
+  rng(salt: number | string): () => number {
+    let s = typeof salt === "number" ? salt : 2166136261;
+    if (typeof salt === "string") {
+      for (let i = 0; i < salt.length; i++) s = Math.imul(s ^ salt.charCodeAt(i), 16777619);
+    }
+    return createSeededRng((this.seed ^ Math.imul(s >>> 0, 2654435761)) >>> 0);
   }
 
-  // --- Layer 0: Deterministic Seed, Noise & Read-Only Queries ---
-  rng(salt: number): () => number { return createSeededRng((this.seed ^ Math.imul(salt, 2654435761)) >>> 0); }
-  noise3D(x: number, y: number, z: number, scale = 0.25): number { return deterministicNoise3D(x, y, z, scale, this.seed); }
+  noise3D(x: number, y: number, z: number, scale = 0.25): number {
+    return deterministicNoise3D(x, y, z, scale, this.seed);
+  }
 
-  inBounds(x: number, y: number, z: number): boolean {
+  /**
+   * Expands writable bounds outward while keeping script coordinates 100% anchored to original `baseIr` (`0..size-1`).
+   * Horizontal expansion defaults to a safe soft cap of <= 3 blocks per side (prevents Litematica air-demolition boxes);
+   * pass `opts.allowLargeExpand = true` to unlock up to 16 blocks horizontally. Upward `+posY` allows up to 64 blocks.
+   */
+  expandBounds(pad: BoundsPad, opts?: { readonly allowLargeExpand?: boolean }): Bounds3 {
+    const hCap = opts?.allowLargeExpand ? 16 : 3;
+    const negX = Math.max(0, Math.min(hCap, Math.trunc(pad.negX ?? 0)));
+    const posX = Math.max(0, Math.min(hCap, Math.trunc(pad.posX ?? 0)));
+    const negZ = Math.max(0, Math.min(hCap, Math.trunc(pad.negZ ?? 0)));
+    const posZ = Math.max(0, Math.min(hCap, Math.trunc(pad.posZ ?? 0)));
+    const negY = Math.max(0, Math.min(hCap, Math.trunc(pad.negY ?? 0)));
+    const posY = Math.max(0, Math.min(64, Math.trunc(pad.posY ?? 0)));
+    this.boundsMin = {
+      x: Math.min(this.boundsMin.x, -negX),
+      y: Math.min(this.boundsMin.y, -negY),
+      z: Math.min(this.boundsMin.z, -negZ),
+    };
+    this.boundsMax = {
+      x: Math.max(this.boundsMax.x, this.base.size.x - 1 + posX),
+      y: Math.max(this.boundsMax.y, this.base.size.y - 1 + posY),
+      z: Math.max(this.boundsMax.z, this.base.size.z - 1 + posZ),
+    };
+    return this.getBounds();
+  }
+
+  getBounds(): Bounds3 {
+    return { min: { ...this.boundsMin }, max: { ...this.boundsMax } };
+  }
+
+  inBaseBounds(x: number, y: number, z: number): boolean {
     return x >= 0 && y >= 0 && z >= 0 && x < this.base.size.x && y < this.base.size.y && z < this.base.size.z;
   }
 
+  inBounds(x: number, y: number, z: number): boolean {
+    return (
+      x >= this.boundsMin.x && y >= this.boundsMin.y && z >= this.boundsMin.z &&
+      x <= this.boundsMax.x && y <= this.boundsMax.y && z <= this.boundsMax.z
+    );
+  }
+
   baseAt(x: number, y: number, z: number): BlockStateSpec | null {
-    if (!this.inBounds(x, y, z)) return null;
+    if (!this.inBaseBounds(x, y, z)) return null;
     const i = voxelIndex(x, y, z, this.base.size);
     return this.base.presence[i] === VoxelPresence.BLOCK ? this.base.palette[this.base.paletteIndices[i]!]! : null;
   }
 
   currentAt(x: number, y: number, z: number): BlockStateSpec | null {
     if (!this.inBounds(x, y, z)) return null;
-    const i = voxelIndex(x, y, z, this.base.size);
-    return this.curPresence[i] === VoxelPresence.BLOCK ? this.curPalette[this.curIndices[i]!]! : null;
+    const k = posKey(x, y, z);
+    if (this.overlay.has(k)) return this.overlay.get(k) ?? null;
+    return this.baseAt(x, y, z);
+  }
+
+  lockAt(x: number, y: number, z: number): { readonly code: PermissionCodeValue; readonly reason?: string } {
+    if (!this.inBaseBounds(x, y, z)) return { code: PermissionCode.GREEN };
+    const idx = voxelIndex(x, y, z, this.base.size);
+    const code = this.snapshot.permissionMask[idx]! as PermissionCodeValue;
+    const reason = this.lockReasons.get(idx);
+    return reason !== undefined ? { code, reason } : { code };
   }
 
   isGreen(x: number, y: number, z: number): boolean {
     if (!this.inBounds(x, y, z)) return false;
-    const perm = this.snapshot.permissionMask[voxelIndex(x, y, z, this.base.size)]!;
-    return perm === PermissionCode.GREEN || perm === PermissionCode.CUSTOM_STATE;
+    const { code } = this.lockAt(x, y, z);
+    return code === PermissionCode.GREEN || code === PermissionCode.CUSTOM_STATE;
+  }
+
+  /** True if cell is freely editable (GREEN/CUSTOM_STATE) OR allows physics-/collision-equivalent in-place reskin! */
+  isReskinnable(x: number, y: number, z: number): boolean {
+    if (!this.inBounds(x, y, z)) return false;
+    const { code, reason } = this.lockAt(x, y, z);
+    if (code === PermissionCode.GREEN || code === PermissionCode.CUSTOM_STATE) return true;
+    if (code === PermissionCode.ORANGE_RESKIN) return true;
+    if (code === PermissionCode.YELLOW && reason !== undefined) {
+      return reason.startsWith("mob_buffer:") || reason.startsWith("mob_floor:") || reason === "armor_stand_floor";
+    }
+    return false;
   }
 
   isAir(x: number, y: number, z: number): boolean { return this.currentAt(x, y, z) === null; }
@@ -267,7 +508,47 @@ export class RenoblockScriptContext {
     return count;
   }
 
-  // --- Layer 1: Grouping, Atomic Erase/Set, 3-State WritePolicy, D4 Local Frame ---
+  /** Highest non-air solid Y at column (x, z), or -1 if empty. */
+  surfaceY(x: number, z: number): number {
+    for (let y = this.boundsMax.y; y >= this.boundsMin.y; y--) {
+      if (!this.isAir(x, y, z)) return y;
+    }
+    return -1;
+  }
+
+  /** Checks if any voxel within (rx, ry, rz) has a strict RED or non-reskinnable YELLOW lock. */
+  hasLockedNeighbor(x: number, y: number, z: number, rx = 1, ry = 1, rz = 1): boolean {
+    for (let dy = -ry; dy <= ry; dy++) {
+      for (let dz = -rz; dz <= rz; dz++) {
+        for (let dx = -rx; dx <= rx; dx++) {
+          if (dx === 0 && dy === 0 && dz === 0) continue;
+          const { code } = this.lockAt(x + dx, y + dy, z + dz);
+          if (code === PermissionCode.RED || code === PermissionCode.YELLOW || code === PermissionCode.READONLY) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  /** Collects matching coordinates inside `bounds` (bounded by `limit`, default 256). */
+  findBlocks(bounds: Bounds3, maskFn: VoxelMask, limit = 256): Vec3[] {
+    const out: Vec3[] = [];
+    for (let y = Math.max(this.boundsMin.y, bounds.min.y); y <= Math.min(this.boundsMax.y, bounds.max.y); y++) {
+      for (let z = Math.max(this.boundsMin.z, bounds.min.z); z <= Math.min(this.boundsMax.z, bounds.max.z); z++) {
+        for (let x = Math.max(this.boundsMin.x, bounds.min.x); x <= Math.min(this.boundsMax.x, bounds.max.x); x++) {
+          if (maskFn(x, y, z)) {
+            out.push({ x, y, z });
+            if (out.length >= limit) return out;
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  // --- Layer 1: Grouping, Atomic Erase/Set/Swap, 3-State WritePolicy, D4 Local Frame ---
   inGroup(groupId: string, fn: () => void): void {
     let g = this.groups.find((item) => item.groupId === groupId);
     if (!g) {
@@ -296,17 +577,23 @@ export class RenoblockScriptContext {
     writePolicy: WritePolicy = "green_replace",
     expectedBlockId?: string,
   ): boolean {
-    if (!this.inBounds(x, y, z) || !this.isGreen(x, y, z)) return false;
-    const idx = voxelIndex(x, y, z, this.base.size);
-    const prevBlockId = this.curPresence[idx] === VoxelPresence.BLOCK ? this.curPalette[this.curIndices[idx]!]!.blockId : undefined;
+    if (!this.inBounds(x, y, z)) return false;
+    const prevSpec = this.currentAt(x, y, z);
+    const prevBlockId = prevSpec?.blockId;
     if (writePolicy === "air_only" && prevBlockId !== undefined) return false;
-    const normExp = expectedBlockId ? (expectedBlockId.includes(":") ? expectedBlockId : `minecraft:${expectedBlockId}`) : (writePolicy === "replace_matching" ? prevBlockId : undefined);
+    const normExp = expectedBlockId ? normId(expectedBlockId) : (writePolicy === "replace_matching" ? prevBlockId : undefined);
     if (writePolicy === "replace_matching" && normExp && prevBlockId !== normExp) return false;
+
     const spec = typeof specOrId === "string"
-      ? makeBlockState(specOrId.includes(":") ? specOrId : `minecraft:${specOrId}`, props ?? {})
-      : specOrId;
-    this.curPresence[idx] = VoxelPresence.BLOCK;
-    this.curIndices[idx] = this.intern(spec);
+      ? makeBlockState(normId(specOrId), normPropsForBlock(specOrId, props, null, false, this.mcSnapshot))
+      : specOrId.blockId.endsWith("_leaves") && specOrId.properties.persistent === undefined
+        ? makeBlockState(specOrId.blockId, { ...specOrId.properties, persistent: "true" })
+        : specOrId;
+
+    const { code, reason } = this.lockAt(x, y, z);
+    if (!canReskinLockedVoxel(code, reason, prevSpec, spec, this.mcSnapshot)) return false;
+
+    this.overlay.set(posKey(x, y, z), spec);
     this.ensureGroup().ops.push({
       pos: { x, y, z }, presence: VoxelPresence.BLOCK, state: spec, writePolicy,
       ...(normExp ? { expectedBlockId: normExp } : {}),
@@ -314,18 +601,70 @@ export class RenoblockScriptContext {
     return true;
   }
 
+  /**
+   * Single-cell schema-safe swap (D-16): preserves compatible existing states (`facing`/`half`/`shape`/`axis`/`type`/`open`/`hinge`/`waterlogged`),
+   * silently drops unsupported properties per chosen block (so `stripped_oak_log { axis:"y" }` mixes cleanly with planks/mud!),
+   * and works seamlessly across GREEN, ORANGE_RESKIN, and collision-equivalent YELLOW mob locks!
+   */
+  swap(
+    x: number, y: number, z: number,
+    targetOrWeighted: string | readonly WeightedBlockEntry[],
+    extraProps?: BlockProperties,
+    writePolicy: WritePolicy = "green_replace",
+    scale = 0.28,
+  ): boolean {
+    const existing = this.currentAt(x, y, z) ?? this.baseAt(x, y, z);
+    const chosen = typeof targetOrWeighted === "string"
+      ? { blockId: targetOrWeighted, props: extraProps }
+      : this.pick(x, y, z, targetOrWeighted, scale);
+    const mergedExtra = extraProps && chosen.props ? { ...chosen.props, ...extraProps } : (extraProps ?? chosen.props);
+    const cleanProps = normPropsForBlock(chosen.blockId, mergedExtra, existing, true, this.mcSnapshot);
+    return this.set(x, y, z, makeBlockState(normId(chosen.blockId), cleanProps), undefined, writePolicy);
+  }
+
+  /** Clustered deterministic noise selector for hand-written loops (supports per-entry default props!). */
+  pick(x: number, y: number, z: number, entries: readonly WeightedBlockEntry[], scale = 0.28): { readonly blockId: string; readonly props?: BlockProperties } {
+    if (entries.length === 0) return { blockId: "minecraft:stone" };
+    const total = entries.reduce((s, e) => s + e.weight, 0) || 1;
+    const n = this.noise3D(x, y, z, scale);
+    let acc = 0;
+    for (const e of entries) {
+      acc += e.weight / total;
+      if (n <= acc) return { blockId: normId(e.blockId), ...(e.props ? { props: e.props } : {}) };
+    }
+    const last = entries[entries.length - 1]!;
+    return { blockId: normId(last.blockId), ...(last.props ? { props: last.props } : {}) };
+  }
+
   clear(x: number, y: number, z: number): boolean {
     if (!this.inBounds(x, y, z) || !this.isGreen(x, y, z)) return false;
-    const idx = voxelIndex(x, y, z, this.base.size);
-    if (this.curPresence[idx] !== VoxelPresence.BLOCK) return false;
-    this.curPresence[idx] = VoxelPresence.AIR;
-    this.curIndices[idx] = this.airIdx;
+    if (this.currentAt(x, y, z) === null) return false;
+    this.overlay.set(posKey(x, y, z), null);
     this.ensureGroup().ops.push({ pos: { x, y, z }, presence: VoxelPresence.AIR, writePolicy: "green_replace" });
     return true;
   }
 
+  /** Safe 2-block door placement helper (places both lower and upper halves cleanly!). */
+  setDoor(x: number, y: number, z: number, blockId: string, facing: HorizontalDir, hinge: "left" | "right" = "left", open = false): boolean {
+    const id = normId(blockId);
+    const baseProps = { facing, hinge, open: open ? "true" : "false", powered: "false" };
+    const lo = this.set(x, y, z, id, { ...baseProps, half: "lower" });
+    const hi = this.set(x, y + 1, z, id, { ...baseProps, half: "upper" });
+    return lo && hi;
+  }
+
+  /** Safe 2-block bed placement helper (foot at x,y,z; head 1 block along `facing`!). */
+  setBed(x: number, y: number, z: number, blockId: string, facing: HorizontalDir): boolean {
+    const id = normId(blockId);
+    const dv: Record<HorizontalDir, readonly [number, number]> = { north: [0, -1], south: [0, 1], east: [1, 0], west: [-1, 0] };
+    const [dx, dz] = dv[facing];
+    const foot = this.set(x, y, z, id, { facing, part: "foot", occupied: "false" });
+    const head = this.set(x + dx, y, z + dz, id, { facing, part: "head", occupied: "false" });
+    return foot && head;
+  }
+
   fill(bounds: Bounds3, pattern: BlockPattern | string, maskFn?: VoxelMask, writePolicy: WritePolicy = "green_replace"): number {
-    const pat: BlockPattern = typeof pattern === "string" ? () => makeBlockState(pattern) : pattern;
+    const pat: BlockPattern = typeof pattern === "string" ? this.pat.solid(pattern) : pattern;
     let changed = 0;
     for (let y = bounds.min.y; y <= bounds.max.y; y++) {
       for (let z = bounds.min.z; z <= bounds.max.z; z++) {
@@ -347,15 +686,318 @@ export class RenoblockScriptContext {
     });
   }
 
+  /**
+   * Automatic Symmetry Mirroring Helper (`D-16` #1 remodeling multiplier):
+   * Writes once and mirrors across `pivot.x` (`mirrorX`) and/or `pivot.z` (`mirrorZ`),
+   * automatically flipping `facing`/`hinge`/`axis`/`shape` via tested D4 transforms!
+   */
+  withSymmetry(
+    pivot: { readonly x?: number; readonly z?: number },
+    opts: { readonly mirrorX?: boolean; readonly mirrorZ?: boolean },
+    fn: (
+      symSet: (x: number, y: number, z: number, specOrId: BlockStateSpec | string, props?: BlockProperties, policy?: WritePolicy) => number,
+      symClear: (x: number, y: number, z: number) => number,
+    ) => void,
+  ): void {
+    const mx = Boolean(opts.mirrorX && pivot.x !== undefined);
+    const mz = Boolean(opts.mirrorZ && pivot.z !== undefined);
+    const px = pivot.x ?? 0;
+    const pz = pivot.z ?? 0;
+
+    const getVariants = (x: number, y: number, z: number): Array<{ x: number; y: number; z: number; d4: TransformD4 }> => {
+      const pts: Array<{ x: number; y: number; z: number; d4: TransformD4 }> = [
+        { x, y, z, d4: { rotY: 0, mirrorX: false } },
+      ];
+      const rx = Math.round(2 * px - x);
+      const rz = Math.round(2 * pz - z);
+      if (mx) pts.push({ x: rx, y, z, d4: { rotY: 0, mirrorX: true } });
+      if (mz) pts.push({ x, y, z: rz, d4: { rotY: 180, mirrorX: true } });
+      if (mx && mz) pts.push({ x: rx, y, z: rz, d4: { rotY: 180, mirrorX: false } });
+      const seen = new Set<string>();
+      return pts.filter((p) => {
+        const k = posKey(p.x, p.y, p.z);
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+    };
+
+    const symSet = (
+      x: number, y: number, z: number,
+      specOrId: BlockStateSpec | string,
+      props?: BlockProperties,
+      policy: WritePolicy = "green_replace",
+    ): number => {
+      const baseSpec = typeof specOrId === "string"
+        ? makeBlockState(normId(specOrId), normPropsForBlock(specOrId, props, null, false, this.mcSnapshot))
+        : specOrId;
+      let count = 0;
+      for (const v of getVariants(x, y, z)) {
+        const ts = v.d4.rotY === 0 && !v.d4.mirrorX ? baseSpec : transformBlockStateD4(baseSpec, v.d4);
+        if (this.set(v.x, v.y, v.z, ts, undefined, policy)) count++;
+      }
+      return count;
+    };
+
+    const symClear = (x: number, y: number, z: number): number => {
+      let count = 0;
+      for (const v of getVariants(x, y, z)) {
+        if (this.clear(v.x, v.y, v.z)) count++;
+      }
+      return count;
+    };
+
+    fn(symSet, symClear);
+  }
+
+  /**
+   * Facade Local UV+Depth Coordinate Frame (`D-16`):
+   * `u`: 0..width-1 left-to-right when facing the wall from outside;
+   * `v`: 0..height-1 upward from `bounds.min.y`;
+   * `d`: 0 = wall plane, `d > 0` = outward into exterior air, `d < 0` = inward recess!
+   * Auto-maps relative directions (`"out"|"in"|"left"|"right"`) to world cardinal directions!
+   */
+  onFacade(bounds: Bounds3, facing: HorizontalDir, fn: (api: FacadeLocalApi) => void): void {
+    const height = bounds.max.y - bounds.min.y + 1;
+    const width = facing === "north" || facing === "south"
+      ? bounds.max.x - bounds.min.x + 1
+      : bounds.max.z - bounds.min.z + 1;
+
+    const dirMap: Readonly<Record<HorizontalDir, { out: HorizontalDir; in: HorizontalDir; left: HorizontalDir; right: HorizontalDir }>> = {
+      north: { out: "north", in: "south", left: "east", right: "west" },
+      south: { out: "south", in: "north", left: "west", right: "east" },
+      east: { out: "east", in: "west", left: "south", right: "north" },
+      west: { out: "west", in: "east", left: "north", right: "south" },
+    };
+
+    const toWorld = (u: number, v: number, d = 0): Vec3 => {
+      const y = bounds.min.y + v;
+      if (facing === "north") return { x: bounds.max.x - u, y, z: bounds.min.z - d };
+      if (facing === "south") return { x: bounds.min.x + u, y, z: bounds.max.z + d };
+      if (facing === "east") return { x: bounds.max.x + d, y, z: bounds.max.z - u };
+      return { x: bounds.min.x - d, y, z: bounds.min.z + u };
+    };
+
+    const resolveProps = (props?: BlockProperties): BlockProperties | undefined => {
+      if (!props) return undefined;
+      const out: Record<string, string> = { ...props };
+      if (out.facing === "out" || out.facing === "in" || out.facing === "left" || out.facing === "right") {
+        out.facing = dirMap[facing][out.facing];
+      }
+      return out;
+    };
+
+    const api: FacadeLocalApi = {
+      width,
+      height,
+      toWorld,
+      at: (u, v, d = 0) => { const p = toWorld(u, v, d); return this.currentAt(p.x, p.y, p.z); },
+      baseAt: (u, v, d = 0) => { const p = toWorld(u, v, d); return this.baseAt(p.x, p.y, p.z); },
+      dir: (rel) => dirMap[facing][rel],
+      set: (u, v, d, blockId, props, policy = "green_replace") => {
+        const p = toWorld(u, v, d);
+        return this.set(p.x, p.y, p.z, blockId, resolveProps(props), policy);
+      },
+      swap: (u, v, d, targetOrWeighted, extraProps, policy = "green_replace") => {
+        const p = toWorld(u, v, d);
+        return this.swap(p.x, p.y, p.z, targetOrWeighted, resolveProps(extraProps), policy);
+      },
+      clear: (u, v, d = 0) => { const p = toWorld(u, v, d); return this.clear(p.x, p.y, p.z); },
+    };
+    fn(api);
+  }
+
+  /** Copies a 3D region to `dstMin` with optional D4 rotation/mirroring (reuses tested `d4.ts`!). */
+  cloneRegion(
+    srcBounds: Bounds3,
+    dstMin: Vec3,
+    d4: TransformD4 = { rotY: 0, mirrorX: false },
+    opts?: { readonly skipAir?: boolean; readonly writePolicy?: WritePolicy; readonly maskFn?: VoxelMask },
+  ): number {
+    const boxSize: Vec3 = {
+      x: srcBounds.max.x - srcBounds.min.x + 1,
+      y: srcBounds.max.y - srcBounds.min.y + 1,
+      z: srcBounds.max.z - srcBounds.min.z + 1,
+    };
+    const skipAir = opts?.skipAir ?? true;
+    const policy = opts?.writePolicy ?? "green_replace";
+    // Snapshot source voxels first so overlapping src/dst clones never corrupt themselves!
+    const snap: Array<{ lx: number; ly: number; lz: number; spec: BlockStateSpec | null }> = [];
+    for (let y = srcBounds.min.y; y <= srcBounds.max.y; y++) {
+      for (let z = srcBounds.min.z; z <= srcBounds.max.z; z++) {
+        for (let x = srcBounds.min.x; x <= srcBounds.max.x; x++) {
+          if (opts?.maskFn && !opts.maskFn(x, y, z)) continue;
+          const spec = this.currentAt(x, y, z);
+          if (skipAir && spec === null) continue;
+          snap.push({ lx: x - srcBounds.min.x, ly: y - srcBounds.min.y, lz: z - srcBounds.min.z, spec });
+        }
+      }
+    }
+    let changed = 0;
+    for (const item of snap) {
+      const tp = transformVoxelPos({ x: item.lx, y: item.ly, z: item.lz }, boxSize, d4);
+      const tx = dstMin.x + tp.x, ty = dstMin.y + tp.y, tz = dstMin.z + tp.z;
+      if (item.spec === null) {
+        if (this.clear(tx, ty, tz)) changed++;
+      } else {
+        const ts = d4.rotY === 0 && !d4.mirrorX ? item.spec : transformBlockStateD4(item.spec, d4);
+        if (this.set(tx, ty, tz, ts, undefined, policy)) changed++;
+      }
+    }
+    return changed;
+  }
+
+  /** Stacks `count` copies of `srcBounds` stepped by `stepVec` (great for repeating tower floors & colonnade bays!). */
+  stackRegion(
+    srcBounds: Bounds3,
+    stepVec: Vec3,
+    count: number,
+    opts?: { readonly skipAir?: boolean; readonly writePolicy?: WritePolicy; readonly maskFn?: VoxelMask },
+  ): number {
+    let total = 0;
+    for (let k = 1; k <= count; k++) {
+      total += this.cloneRegion(
+        srcBounds,
+        {
+          x: srcBounds.min.x + stepVec.x * k,
+          y: srcBounds.min.y + stepVec.y * k,
+          z: srcBounds.min.z + stepVec.z * k,
+        },
+        { rotY: 0, mirrorX: false },
+        opts,
+      );
+    }
+    return total;
+  }
+
+  /** Moves GREEN voxels in `srcBounds` by `deltaVec` (clears GREEN source cells safely; never deletes locked blocks!). */
+  moveRegion(
+    srcBounds: Bounds3,
+    deltaVec: Vec3,
+    opts?: { readonly skipAir?: boolean; readonly writePolicy?: WritePolicy; readonly maskFn?: VoxelMask },
+  ): number {
+    const skipAir = opts?.skipAir ?? true;
+    const policy = opts?.writePolicy ?? "green_replace";
+    const snap: Array<{ x: number; y: number; z: number; spec: BlockStateSpec }> = [];
+    for (let y = srcBounds.min.y; y <= srcBounds.max.y; y++) {
+      for (let z = srcBounds.min.z; z <= srcBounds.max.z; z++) {
+        for (let x = srcBounds.min.x; x <= srcBounds.max.x; x++) {
+          if (!this.isGreen(x, y, z)) continue;
+          if (opts?.maskFn && !opts.maskFn(x, y, z)) continue;
+          const spec = this.currentAt(x, y, z);
+          if (skipAir && !spec) continue;
+          if (spec) snap.push({ x, y, z, spec });
+        }
+      }
+    }
+    for (const s of snap) this.clear(s.x, s.y, s.z);
+    let moved = 0;
+    for (const s of snap) {
+      if (this.set(s.x + deltaVec.x, s.y + deltaVec.y, s.z + deltaVec.z, s.spec, undefined, policy)) moved++;
+    }
+    return moved;
+  }
+
   // --- Layer 2: WorldEdit / Axiom Composable Masks & Patterns ---
   readonly mask = {
     onlyGreen: (): VoxelMask => (x, y, z) => this.isGreen(x, y, z),
+    reskinnable: (): VoxelMask => (x, y, z) => this.isReskinnable(x, y, z),
     block: (...ids: string[]): VoxelMask => {
-      const set = new Set(ids.map((id) => (id.includes(":") ? id : `minecraft:${id}`)));
+      const set = new Set(ids.map((id) => normId(id)));
       return (x, y, z) => {
         const cur = this.currentAt(x, y, z);
         return cur !== null && set.has(cur.blockId);
       };
+    },
+    baseBlock: (...ids: string[]): VoxelMask => {
+      const set = new Set(ids.map((id) => normId(id)));
+      return (x, y, z) => {
+        const b = this.baseAt(x, y, z);
+        return b !== null && set.has(b.blockId);
+      };
+    },
+    /** Matches ALL variants of one or more material families (e.g. "oak", "spruce", "stone_bricks", "deepslate", "quartz"). */
+    family: (...families: string[]): VoxelMask => (x, y, z) => {
+      const cur = this.currentAt(x, y, z);
+      return cur !== null && families.some((fam) => isBlockInFamily(cur.blockId, fam));
+    },
+    /** OKLab neighbor color matching (selects blocks whose representative color is within `maxDeltaE` of `refBlockId`). */
+    colorNear: (refBlockId: string, maxDeltaE = 0.14): VoxelMask => {
+      const refLab = getBlockApproxOklab(refBlockId);
+      return (x, y, z) => {
+        const cur = this.currentAt(x, y, z);
+        if (!cur) return false;
+        if (cur.blockId === normId(refBlockId)) return true;
+        if (!refLab) return false;
+        const cLab = getBlockApproxOklab(cur.blockId);
+        return cLab !== null && oklabDistance(refLab, cLab) <= maxDeltaE;
+      };
+    },
+    /** Magic-wand connected-component mask seeded from `seeds` (isolates chimney from foundation cleanly!). */
+    connectedFrom: (
+      seeds: readonly Vec3[],
+      opts?: { readonly match?: "same_block" | "same_family" | "non_air" | VoxelMask; readonly maxVoxels?: number; readonly bounds?: Bounds3; readonly diagonal?: boolean },
+    ): VoxelMask => {
+      const maxVox = opts?.maxVoxels ?? 4096;
+      const b = opts?.bounds ?? this.getBounds();
+      const visited = new Set<string>();
+      const queue: Vec3[] = [];
+      const firstSeedBlock = seeds.map((s) => this.currentAt(s.x, s.y, s.z)?.blockId).find(Boolean) ?? null;
+
+      const matches = (x: number, y: number, z: number): boolean => {
+        if (x < b.min.x || y < b.min.y || z < b.min.z || x > b.max.x || y > b.max.y || z > b.max.z) return false;
+        const cur = this.currentAt(x, y, z);
+        if (!cur) return false;
+        if (typeof opts?.match === "function") return opts.match(x, y, z);
+        if (opts?.match === "non_air") return true;
+        if (opts?.match === "same_family" && firstSeedBlock) {
+          const baseWord = firstSeedBlock.replace(/^minecraft:/, "").replace(/^(stripped|mossy|cracked|polished|chiseled|cobbled)_/, "").split("_")[0]!;
+          return isBlockInFamily(cur.blockId, baseWord);
+        }
+        return firstSeedBlock !== null && cur.blockId === firstSeedBlock;
+      };
+
+      for (const s of seeds) {
+        if (matches(s.x, s.y, s.z)) {
+          const k = posKey(s.x, s.y, s.z);
+          if (!visited.has(k)) { visited.add(k); queue.push(s); }
+        }
+      }
+      let qh = 0;
+      while (qh < queue.length && visited.size < maxVox) {
+        const p = queue[qh++]!;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dz = -1; dz <= 1; dz++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              if (dx === 0 && dy === 0 && dz === 0) continue;
+              if (!opts?.diagonal && Math.abs(dx) + Math.abs(dy) + Math.abs(dz) !== 1) continue;
+              const nx = p.x + dx, ny = p.y + dy, nz = p.z + dz;
+              const nk = posKey(nx, ny, nz);
+              if (!visited.has(nk) && matches(nx, ny, nz)) {
+                visited.add(nk);
+                queue.push({ x: nx, y: ny, z: nz });
+                if (visited.size >= maxVox) break;
+              }
+            }
+          }
+        }
+      }
+      return (x, y, z) => visited.has(posKey(x, y, z));
+    },
+    /** Anti-roof-piercing guard (D-16): true only when `(x,y,z)` is NOT a sloped roof stair/slab and stays under roof ridge! */
+    belowRoof: (): VoxelMask => (x, y, z) => {
+      const cur = this.baseAt(x, y, z);
+      if (cur && (cur.blockId.endsWith("_stairs") || cur.blockId.endsWith("_slab"))) return false;
+      for (let dy = 1; dy <= 2; dy++) {
+        const up = this.baseAt(x, y + dy, z);
+        if (up && (up.blockId.endsWith("_stairs") || up.blockId.endsWith("_slab"))) return true;
+      }
+      // Also allow lower wall positions if there's a roof stair higher up in the column
+      for (let dy = 3; dy <= 16; dy++) {
+        const up = this.baseAt(x, y + dy, z);
+        if (up && up.blockId.endsWith("_stairs")) return true;
+      }
+      return false;
     },
     exposed: (): VoxelMask => (x, y, z) => this.currentAt(x, y, z) !== null && this.exposedFaces(x, y, z) > 0,
     and: (...masks: VoxelMask[]): VoxelMask => (x, y, z) => masks.every((m) => m(x, y, z)),
@@ -365,28 +1007,26 @@ export class RenoblockScriptContext {
 
   readonly pat = {
     solid: (blockId: string, props: BlockProperties = {}): BlockPattern => () =>
-      makeBlockState(blockId.includes(":") ? blockId : `minecraft:${blockId}`, props),
+      makeBlockState(normId(blockId), normPropsForBlock(blockId, props, null, false, this.mcSnapshot)),
 
     /** Preserves compatible state properties (facing/half/shape/axis/waterlogged/type) when swapping materials! */
-    preserve: (targetBlockId: string): BlockPattern => {
-      const fullId = targetBlockId.includes(":") ? targetBlockId : `minecraft:${targetBlockId}`;
-      const allowedProps = this.mcSnapshot.blocks[fullId]?.properties ?? {};
-      return (_x, _y, _z, existing) => {
-        const kept: Record<string, string> = {};
-        if (existing) {
-          for (const [k, v] of Object.entries(existing.properties)) {
-            if (allowedProps[k]?.includes(v)) kept[k] = v;
-          }
-        }
-        return makeBlockState(fullId, kept);
-      };
+    preserve: (targetBlockId: string, extraProps?: BlockProperties): BlockPattern => {
+      const fullId = normId(targetBlockId);
+      return (_x, _y, _z, existing) =>
+        makeBlockState(fullId, normPropsForBlock(fullId, extraProps, existing, true, this.mcSnapshot));
     },
 
-    /** 3D clustered noise mixing (60/30/10 organic patches, zero noisy block-vomit!) with property preservation. */
-    cluster: (entries: ReadonlyArray<{ readonly blockId: string; readonly weight: number }>, scale = 0.28): BlockPattern => {
+    /** Variant-aware material family swap (e.g. `oak_stairs -> deepslate_tile_stairs`, `oak_slab -> deepslate_tile_slab`!). */
+    familySwap: (targetFamily: string): BlockPattern => (_x, _y, _z, existing) => {
+      const targetId = existing ? mapBlockToFamily(existing.blockId, targetFamily, this.mcSnapshot) : normId(targetFamily);
+      return makeBlockState(targetId, normPropsForBlock(targetId, undefined, existing, true, this.mcSnapshot));
+    },
+
+    /** 3D clustered noise mixing (60/30/10 organic patches, zero noisy block-vomit!) with per-entry props & property preservation. */
+    cluster: (entries: readonly WeightedBlockEntry[], scale = 0.28): BlockPattern => {
       const total = entries.reduce((s, e) => s + e.weight, 0) || 1;
       const cumulative = entries.map((e, i) => ({
-        pat: this.pat.preserve(e.blockId),
+        pat: this.pat.preserve(e.blockId, e.props),
         threshold: entries.slice(0, i + 1).reduce((s, x) => s + x.weight, 0) / total,
       }));
       return (x, y, z, existing) => {
@@ -398,13 +1038,22 @@ export class RenoblockScriptContext {
       };
     },
 
+    /** Explicit model-toggled OKLab palette match with optional organic color jitter (`jitter: 0` = pure solid, `0.04..0.10` = subtle weathering). */
+    paletteMatch: (targetBlockId: string, opts?: { readonly jitter?: number; readonly scale?: number }): BlockPattern => {
+      const jitter = opts?.jitter ?? 0;
+      const scale = opts?.scale ?? 0.3;
+      const cands = findColorJitterCandidates(targetBlockId, jitter, this.mcSnapshot, 4);
+      if (cands.length <= 1) return this.pat.preserve(targetBlockId);
+      const weights = cands.map((id, i) => ({ blockId: id, weight: i === 0 ? 55 : Math.max(10, 30 - i * 8) }));
+      return this.pat.cluster(weights, scale);
+    },
+
     /** Axiom-style AutoShade: maps local vertical height & overhanging shadow smoothly across a dark->light ramp! */
     autoshade: (yMin: number, yMax: number, darkToLightIds: readonly string[], noiseStrength = 0.14): BlockPattern => {
       const pats = darkToLightIds.map((id) => this.pat.preserve(id));
       const span = Math.max(1, yMax - yMin);
       return (x, y, z, existing) => {
         const heightNorm = Math.max(0, Math.min(1, (y - yMin) / span));
-        // Under-eave darkening when a solid block sits directly above at y+1 or y+2
         const eaveShadow = (!this.isAir(x, y + 1, z) || !this.isAir(x, y + 2, z)) ? -0.18 : 0;
         const n = (this.noise3D(x, y, z, 0.3) - 0.5) * 2 * noiseStrength;
         const t = Math.max(0, Math.min(0.999, heightNorm + eaveShadow + n));
@@ -413,19 +1062,27 @@ export class RenoblockScriptContext {
     },
   };
 
-  // --- Layer 3: Calibrated M0 High-Leverage Renovation Primitives ---
+  // --- Layer 3: Calibrated High-Leverage Renovation Primitives (Optional — free loops remain 100% open!) ---
 
-  /** 1. Property-preserving material replacement within bounds (respects locks & writePolicy). */
+  /** 1. Property-preserving material replacement within bounds (supports `exclude`, `matchAgainst: "base"`, and 4-tier reskinning!). */
   preserveReplace(
     bounds: Bounds3,
     fromBlockIds: readonly string[],
     pattern: BlockPattern,
-    opts?: { readonly exposedOnly?: boolean; readonly writePolicy?: WritePolicy },
+    opts?: {
+      readonly exposedOnly?: boolean;
+      readonly writePolicy?: WritePolicy;
+      readonly exclude?: VoxelMask;
+      readonly matchAgainst?: "current" | "base";
+      readonly includeReskinnable?: boolean;
+    },
   ): number {
-    const m = opts?.exposedOnly
-      ? this.mask.and(this.mask.onlyGreen(), this.mask.block(...fromBlockIds), this.mask.exposed())
-      : this.mask.and(this.mask.onlyGreen(), this.mask.block(...fromBlockIds));
-    return this.fill(bounds, pattern, m, opts?.writePolicy ?? "replace_matching");
+    const permMask = (opts?.includeReskinnable ?? true) ? this.mask.reskinnable() : this.mask.onlyGreen();
+    const matchMask = opts?.matchAgainst === "base" ? this.mask.baseBlock(...fromBlockIds) : this.mask.block(...fromBlockIds);
+    const parts: VoxelMask[] = [permMask, matchMask];
+    if (opts?.exposedOnly) parts.push(this.mask.exposed());
+    if (opts?.exclude) parts.push(this.mask.not(opts.exclude));
+    return this.fill(bounds, pattern, this.mask.and(...parts), opts?.writePolicy ?? "replace_matching");
   }
 
   /** 2. Corner pillars + horizontal base plinth / stringcourse / eave band framing. */
@@ -436,6 +1093,7 @@ export class RenoblockScriptContext {
       readonly bandYLevels?: readonly number[];
       readonly bandBlock?: string;
       readonly writePolicy?: WritePolicy;
+      readonly exclude?: VoxelMask;
     },
   ): number {
     let changed = 0;
@@ -448,6 +1106,7 @@ export class RenoblockScriptContext {
       const pPat = this.pat.preserve(opts.pillarBlock);
       for (const [cx, cz] of corners) {
         for (let y = bounds.min.y; y <= bounds.max.y; y++) {
+          if (opts.exclude && opts.exclude(cx, y, cz)) continue;
           const ex = this.currentAt(cx, y, cz);
           if (this.set(cx, y, cz, pPat(cx, y, cz, ex), undefined, policy)) changed++;
         }
@@ -458,12 +1117,14 @@ export class RenoblockScriptContext {
       for (const by of opts.bandYLevels) {
         for (let x = bounds.min.x; x <= bounds.max.x; x++) {
           for (const z of [bounds.min.z, bounds.max.z]) {
+            if (opts.exclude && opts.exclude(x, by, z)) continue;
             const ex = this.currentAt(x, by, z);
             if (ex && this.set(x, by, z, bPat(x, by, z, ex), undefined, policy)) changed++;
           }
         }
         for (let z = bounds.min.z + 1; z < bounds.max.z; z++) {
           for (const x of [bounds.min.x, bounds.max.x]) {
+            if (opts.exclude && opts.exclude(x, by, z)) continue;
             const ex = this.currentAt(x, by, z);
             if (ex && this.set(x, by, z, bPat(x, by, z, ex), undefined, policy)) changed++;
           }
@@ -473,10 +1134,7 @@ export class RenoblockScriptContext {
     return changed;
   }
 
-  /**
-   * 3. Recessed window/door opening with automatic innerClearance check:
-   * if interior clearance < 1 (chest/stairs behind wall), gracefully degrades to outward `air_only` frame + sill/lintel!
-   */
+  /** 3. Recessed window/door opening with automatic innerClearance check & outward fallback. */
   recessedOpening(
     openingBounds: Bounds3,
     facing: HorizontalDir,
@@ -517,7 +1175,6 @@ export class RenoblockScriptContext {
       }
     }
 
-    // Always add outward sill & lintel strictly with `air_only` so nothing existing is ever damaged!
     if (opts.sillStairBlock) {
       const opp: Record<HorizontalDir, HorizontalDir> = { north: "south", south: "north", east: "west", west: "east" };
       for (let z = openingBounds.min.z; z <= openingBounds.max.z; z++) {
@@ -540,13 +1197,7 @@ export class RenoblockScriptContext {
     return { mode: canRecess ? "recessed" : "outward_frame", changed };
   }
 
-  /**
-   * 4. D-15 Star Primitive: `recladAndExtendRoof` — preserves existing roof silhouette!
-   * - Re-clads existing roof stairs/slabs using property-preserving pattern (cluster/trim distinction)
-   * - Optionally highlights gable/eave outer border with `trimStairBlock`
-   * - Optionally extends sloped eaves outward by 1 block along outward stair normal with strict `air_only`
-   * - Places solid backing ONLY under diagonal hip/valley leaks where air exposes sky (NEVER blindly under all stairs!)
-   */
+  /** 4. `recladAndExtendRoof` — preserves roof silhouette, supports `exclude` & `trimPattern`! */
   recladAndExtendRoof(
     roofBounds: Bounds3,
     opts: {
@@ -554,15 +1205,18 @@ export class RenoblockScriptContext {
       readonly bodyPattern: BlockPattern;
       readonly slabPattern?: BlockPattern;
       readonly trimStairBlock?: string;
+      readonly trimPattern?: BlockPattern;
       readonly backingBlock?: string;
       readonly extendEaves?: boolean;
+      readonly exclude?: VoxelMask;
     },
   ): number {
-    const fromSet = new Set(opts.fromRoofBlocks.map((id) => (id.includes(":") ? id : `minecraft:${id}`)));
+    const fromSet = new Set(opts.fromRoofBlocks.map((id) => normId(id)));
     const roofVoxels: Array<{ x: number; y: number; z: number; spec: BlockStateSpec }> = [];
     for (let y = roofBounds.min.y; y <= roofBounds.max.y; y++) {
       for (let z = roofBounds.min.z; z <= roofBounds.max.z; z++) {
         for (let x = roofBounds.min.x; x <= roofBounds.max.x; x++) {
+          if (opts.exclude && opts.exclude(x, y, z)) continue;
           const cur = this.currentAt(x, y, z);
           if (cur && fromSet.has(cur.blockId)) roofVoxels.push({ x, y, z, spec: cur });
         }
@@ -577,7 +1231,7 @@ export class RenoblockScriptContext {
     }
 
     let changed = 0;
-    const trimPat = opts.trimStairBlock ? this.pat.preserve(opts.trimStairBlock) : null;
+    const trimPat = opts.trimPattern ?? (opts.trimStairBlock ? this.pat.preserve(opts.trimStairBlock) : null);
     const outDirMap: Readonly<Record<HorizontalDir, readonly [number, number]>> = {
       north: [0, 1], south: [0, -1], east: [-1, 0], west: [1, 0],
     };
@@ -590,7 +1244,7 @@ export class RenoblockScriptContext {
           const nextSpec = opts.slabPattern(rv.x, rv.y, rv.z, rv.spec);
           if (this.set(rv.x, rv.y, rv.z, nextSpec, undefined, "replace_matching", rv.spec.blockId)) changed++;
         }
-        continue; // NEVER overwrite roof ridge slabs with stairs!
+        continue;
       }
 
       const onOuterEdge = rv.x === minX || rv.x === maxX || rv.z === minZ || rv.z === maxZ;
@@ -599,11 +1253,9 @@ export class RenoblockScriptContext {
         : opts.bodyPattern(rv.x, rv.y, rv.z, rv.spec);
       if (this.set(rv.x, rv.y, rv.z, nextSpec, undefined, "replace_matching", rv.spec.blockId)) changed++;
 
-      // Safe 1-block outward eave extension strictly along slope normal with `air_only`
       if (opts.extendEaves && isStair && rv.spec.properties.half === "bottom" && rv.spec.properties.facing) {
         const f = rv.spec.properties.facing as HorizontalDir;
         const [ox, oz] = outDirMap[f];
-        // Extend only if outward cell is outside roof footprint & empty air
         const outOfFootprint = rv.x + ox < minX || rv.x + ox > maxX || rv.z + oz < minZ || rv.z + oz > maxZ;
         if (outOfFootprint && this.isAir(rv.x + ox, rv.y, rv.z + oz) && this.isAir(rv.x + ox, rv.y - 1, rv.z + oz)) {
           const eaveSpec = (trimPat ?? opts.bodyPattern)(rv.x + ox, rv.y - 1, rv.z + oz, rv.spec);
@@ -611,7 +1263,6 @@ export class RenoblockScriptContext {
         }
       }
 
-      // Solid backing ONLY at true diagonal hip/valley corners where 3+ blocks of vertical air exist below (never crushes 2-tall attic headroom!)
       if (opts.backingBlock && isStair && rv.spec.properties.half === "bottom") {
         const isCorner = rv.spec.properties.shape && rv.spec.properties.shape !== "straight";
         if (isCorner && this.isAir(rv.x, rv.y - 1, rv.z) && this.isAir(rv.x, rv.y - 2, rv.z) && this.isAir(rv.x, rv.y - 3, rv.z)) {
@@ -658,9 +1309,9 @@ export class RenoblockScriptContext {
   }
 
   /**
-   * 6. Optional safe eave/ceiling spawn-proof lighting (`D-15` slimmed M0 version):
-   * Runs incremental 3D BFS `blockLight` and hangs lanterns ONLY in `air_only` cells directly below a sturdy ceiling
-   * with >=2 blocks headroom below — NEVER digs floors or overrides custom lighting!
+   * 6. Optional safe eave/ceiling spawn-proof lighting (`D-15` / `D-16`):
+   * Hangs lanterns strictly in `air_only` cells below sturdy ceilings with >=2 headroom,
+   * and records skip diagnostics in `ctx.lastLightDiag` so agents never wonder why it returned 0!
    */
   autoSpawnProofLight(
     bounds: Bounds3,
@@ -669,40 +1320,76 @@ export class RenoblockScriptContext {
     const maxLanterns = opts?.maxLanterns ?? 8;
     const lanternId = opts?.lanternBlock ?? "minecraft:lantern";
     let placed = 0;
+    let lastDarkSpots = 0;
+    const skippedReasons: Record<string, number> = {};
+    const bump = (r: string) => { skippedReasons[r] = (skippedReasons[r] ?? 0) + 1; };
 
     for (let iter = 0; iter < maxLanterns; iter++) {
-      const curIr: CanonicalVoxelIR = {
-        ...this.base,
-        palette: this.curPalette,
-        presence: this.curPresence,
-        paletteIndices: this.curIndices,
+      // Build temporary base-sized IR snapshot for fast 3D light check
+      const curPresence = new Uint8Array(this.base.presence);
+      const curPalette = [...this.base.palette];
+      const pMap = new Map<string, number>();
+      curPalette.forEach((p, idx) => pMap.set(p.stateStr, idx));
+      const curIndices = new Uint16Array(this.base.paletteIndices);
+      const internTmp = (spec: BlockStateSpec): number => {
+        const ex = pMap.get(spec.stateStr);
+        if (ex !== undefined) return ex;
+        const idx = curPalette.length;
+        curPalette.push(spec);
+        pMap.set(spec.stateStr, idx);
+        return idx;
       };
+      const airTmp = internTmp(makeBlockState("minecraft:air"));
+      for (const [k, spec] of this.overlay.entries()) {
+        const [x, y, z] = k.split(",").map(Number) as [number, number, number];
+        if (!this.inBaseBounds(x, y, z)) continue;
+        const idx = voxelIndex(x, y, z, this.base.size);
+        if (spec === null) { curPresence[idx] = VoxelPresence.AIR; curIndices[idx] = airTmp; }
+        else { curPresence[idx] = VoxelPresence.BLOCK; curIndices[idx] = internTmp(spec); }
+      }
+      const curIr: CanonicalVoxelIR = { ...this.base, palette: curPalette, presence: curPresence, paletteIndices: curIndices };
       const light = computeBlockLight3D(curIr, this.mcSnapshot);
 
-      // Find darkest spawnable cell with a valid overhead hanging slot (y+3 sturdy down, y+2 air for lantern, y+1 air headroom)
       let bestSpot: Vec3 | null = null;
       let bestScore = -1;
-      for (let y = bounds.min.y; y <= Math.min(bounds.max.y, this.base.size.y - 4); y++) {
-        for (let z = bounds.min.z; z <= bounds.max.z; z++) {
-          for (let x = bounds.min.x; x <= bounds.max.x; x++) {
+      let darkCount = 0;
+      const yLo = Math.max(0, bounds.min.y);
+      const yHi = Math.min(bounds.max.y, this.base.size.y - 4);
+      const zLo = Math.max(0, bounds.min.z);
+      const zHi = Math.min(bounds.max.z, this.base.size.z - 1);
+      const xLo = Math.max(0, bounds.min.x);
+      const xHi = Math.min(bounds.max.x, this.base.size.x - 1);
+
+      for (let y = yLo; y <= yHi; y++) {
+        for (let z = zLo; z <= zHi; z++) {
+          for (let x = xLo; x <= xHi; x++) {
             const floorSpec = this.currentAt(x, y, z);
             if (!floorSpec || !getBlockPhysics(this.mcSnapshot, floorSpec).isValidSpawn) continue;
             const up1Idx = voxelIndex(x, y + 1, z, this.base.size);
-            if (this.curPresence[up1Idx] !== VoxelPresence.AIR || light[up1Idx]! >= 1) continue;
-            // Check safe overhead hanging position at y+3 (so y+1, y+2 are free 2-block headroom!)
+            if (curPresence[up1Idx] !== VoxelPresence.AIR || light[up1Idx]! >= 1) continue;
+            darkCount++;
             const hangY = y + 3;
-            if (hangY + 1 >= this.base.size.y) continue;
+            if (hangY + 1 >= this.base.size.y) { if (iter === 0) bump("exceeds_top_bounds"); continue; }
             const ceilSpec = this.currentAt(x, hangY + 1, z);
-            if (!ceilSpec || !getBlockPhysics(this.mcSnapshot, ceilSpec).isFaceSturdyDown) continue;
-            if (!this.isAir(x, y + 2, z) || !this.isAir(x, hangY, z) || !this.isGreen(x, hangY, z)) continue;
-            // Count nearby dark spawnable spots within radius 4 to maximize coverage per lantern
+            if (!ceilSpec || !getBlockPhysics(this.mcSnapshot, ceilSpec).isFaceSturdyDown) {
+              if (iter === 0) bump("no_sturdy_ceiling_at_y+4");
+              continue;
+            }
+            if (!this.isAir(x, y + 2, z) || !this.isAir(x, hangY, z)) {
+              if (iter === 0) bump("low_headroom_lt3");
+              continue;
+            }
+            if (!this.isGreen(x, hangY, z)) {
+              if (iter === 0) bump("locked_hang_slot");
+              continue;
+            }
             let darkNeighbors = 0;
             for (let dz = -3; dz <= 3; dz++) {
               for (let dx = -3; dx <= 3; dx++) {
                 const nx = x + dx, nz = z + dz;
-                if (!this.inBounds(nx, y + 1, nz)) continue;
+                if (!this.inBaseBounds(nx, y + 1, nz)) continue;
                 const ni = voxelIndex(nx, y + 1, nz, this.base.size);
-                if (this.curPresence[ni] === VoxelPresence.AIR && light[ni]! === 0) darkNeighbors++;
+                if (curPresence[ni] === VoxelPresence.AIR && light[ni]! === 0) darkNeighbors++;
               }
             }
             if (darkNeighbors > bestScore) {
@@ -712,6 +1399,7 @@ export class RenoblockScriptContext {
           }
         }
       }
+      lastDarkSpots = darkCount;
       if (!bestSpot) break;
       if (this.set(bestSpot.x, bestSpot.y, bestSpot.z, lanternId, { hanging: "true", waterlogged: "false" }, "air_only")) {
         placed++;
@@ -719,6 +1407,7 @@ export class RenoblockScriptContext {
         break;
       }
     }
+    this.lastLightDiag = { placed, darkSpotsFound: lastDarkSpots, skippedReasons };
     return placed;
   }
 

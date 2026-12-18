@@ -182,15 +182,18 @@ export function collectBaseDefectFingerprints(
 export interface AuditSurvivalOptions {
   readonly maxSpawnFindings?: number;
   readonly scanAllFloating?: boolean;
+  /** Offset of original baseIr origin (0,0,0) inside expanded editedIr (set automatically by materialize() on expandBounds!). */
+  readonly baseOffset?: Vec3;
 }
 
 /**
- * M0 4-Item Core Survival Audit + BuildProfile-Aware Passability (D-14 & D-15):
- * 1. 26-adjacency floating island guard (grounded at y===0; pre-existing base floating exempted via baseDefectFingerprints!)
+ * M0 4-Item Core Survival Audit + BuildProfile-Aware Passability + Construction Defect Advisories (D-14, D-15, D-16):
+ * 1. 26-adjacency floating island guard (grounded at y===0 or y===baseOffset.y; pre-existing base floating exempted via aligned baseDefectFingerprints!)
  * 2. Class C creative-only rejection & newly placed leaves `persistent="true"` check
  * 3. Chest lid `isRedstoneConductor` + hanging entity front/back sturdy double-check
  * 4. 3D BFS `blockLight` spawn-proof check (1.18+ threshold >= 1)
- * + Creative Landmark passability advisory-only exemption!
+ * 5. BuildProfile-aware passability (aligned across baseOffset!)
+ * 6. Deterministic construction advisories: `UNSEALED_PANE_DIAGONAL_GAP` & `UNSKINNED_EXTERIOR_PATCH`
  */
 export function auditSurvival(
   baseIr: CanonicalVoxelIR,
@@ -204,15 +207,27 @@ export function auditSurvival(
   const vol = size.x * size.y * size.z;
   const profile = baseSnapshot.buildProfile;
   const baseFps = baseSnapshot.baseDefectFingerprints;
+  const ox = opts.baseOffset?.x ?? 0;
+  const oy = opts.baseOffset?.y ?? 0;
+  const oz = opts.baseOffset?.z ?? 0;
 
   const newRegressions: CheckFinding[] = [];
   const inheritedWarnings: CheckFinding[] = [];
   const advisories: CheckFinding[] = [];
 
+  const isInheritedBaseDefect = (f: CheckFinding): boolean => {
+    if (baseFps.has(f.fingerprint)) return true;
+    if (ox !== 0 || oy !== 0 || oz !== 0) {
+      const basePos = { x: f.pos.x - ox, y: f.pos.y - oy, z: f.pos.z - oz };
+      if (baseFps.has(makeFingerprint(f.ruleId, basePos, f.causeSignature))) return true;
+    }
+    return false;
+  };
+
   const pushFinding = (f: CheckFinding) => {
     if (f.advisoryOnly) {
       advisories.push(f);
-    } else if (baseFps.has(f.fingerprint)) {
+    } else if (isInheritedBaseDefect(f)) {
       inheritedWarnings.push({ ...f, severity: "WARNING" });
     } else if (f.severity === "ERROR") {
       newRegressions.push(f);
@@ -221,7 +236,7 @@ export function auditSurvival(
     }
   };
 
-  // --- CHECK 1: 26-Adjacency Floating Island Guard (grounded at y===0; catches deleting pillars under old roofs!) ---
+  // --- CHECK 1: 26-Adjacency Floating Island Guard (grounded at y===0 or original ground y===oy!) ---
   if (editedIndices.size > 0 || opts.scanAllFloating) {
     const anchored = new Uint8Array(vol);
     const q = new Int32Array(vol);
@@ -229,7 +244,8 @@ export function auditSurvival(
 
     for (let i = 0; i < vol; i++) {
       if (presence[i] !== VoxelPresence.BLOCK) continue;
-      if (coordsFromIndex(i, size).y === 0) {
+      const py = coordsFromIndex(i, size).y;
+      if (py === 0 || py === oy) {
         anchored[i] = 1;
         q[qt++] = i;
       }
@@ -424,14 +440,15 @@ export function auditSurvival(
     }
   }
 
-  // --- CHECK 5: BuildProfile-Aware Passability (Creative Landmark = advisory-only, hollow cavities exempt!) ---
+  // --- CHECK 5: BuildProfile-Aware Passability (aligned across baseOffset; Creative Landmark = advisory-only!) ---
   if (editedIndices.size > 0) {
     const beforeReachable = computeReachableFunctionalKeys(baseIr, snapshot);
     const afterReachable = computeReachableFunctionalKeys(editedIr, snapshot);
     for (const key of beforeReachable) {
-      if (!afterReachable.has(key)) {
-        const [x, y, z] = key.split(",").map(Number) as [number, number, number];
-        const pos = { x, y, z };
+      const [bx, by, bz] = key.split(",").map(Number) as [number, number, number];
+      const shiftedKey = posKey(bx + ox, by + oy, bz + oz);
+      if (!afterReachable.has(shiftedKey)) {
+        const pos = { x: bx + ox, y: by + oy, z: bz + oz };
         pushFinding({
           ruleId: "BLOCKED_CORE_ROUTE",
           severity: profile === "survival_base" ? "ERROR" : "WARNING",
@@ -440,9 +457,100 @@ export function auditSurvival(
           fingerprint: makeFingerprint("BLOCKED_CORE_ROUTE", pos, "route_severed"),
           message:
             profile === "survival_base"
-              ? `Previously reachable functional block at (${x},${y},${z}) became unreachable after edits`
-              : `Advisory (Creative Landmark): functional block at (${x},${y},${z}) is no longer on a 2-tall walkable route (safe to ignore if decorative)`,
+              ? `Previously reachable functional block at (${pos.x},${pos.y},${pos.z}) became unreachable after edits`
+              : `Advisory (Creative Landmark): functional block at (${pos.x},${pos.y},${pos.z}) is no longer on a 2-tall walkable route (safe to ignore if decorative)`,
           advisoryOnly: profile === "creative_landmark",
+        });
+      }
+    }
+  }
+
+  // --- CHECK 6: Deterministic Construction Defect — 45° Diagonal Glass Pane / Iron Bars Unsealed Wall Gap ---
+  if (editedIndices.size > 0) {
+    const seenPairs = new Set<string>();
+    let gapCount = 0;
+    const isThinPane = (id: string) => id.endsWith("_pane") || id === "minecraft:iron_bars";
+    const blockIdAt = (x: number, y: number, z: number): string | null => {
+      if (x < 0 || y < 0 || z < 0 || x >= size.x || y >= size.y || z >= size.z) return null;
+      const idx = voxelIndex(x, y, z, size);
+      return presence[idx] === VoxelPresence.BLOCK ? palette[paletteIndices[idx]!]!.blockId : null;
+    };
+    for (const idx of editedIndices) {
+      if (gapCount >= 24) break;
+      if (presence[idx] !== VoxelPresence.BLOCK) continue;
+      const id = palette[paletteIndices[idx]!]!.blockId;
+      if (!isThinPane(id)) continue;
+      const { x, y, z } = coordsFromIndex(idx, size);
+      for (const [dx, dz] of [[1, 1], [1, -1], [-1, 1], [-1, -1]] as const) {
+        const nx = x + dx, nz = z + dz;
+        const diagId = blockIdAt(nx, y, nz);
+        if (!diagId || (!isThinPane(diagId) && !getBlockPhysics(snapshot, palette[paletteIndices[voxelIndex(nx, y, nz, size)]!]!).occludes)) continue;
+        if (blockIdAt(x + dx, y, z) === null && blockIdAt(x, y, z + dz) === null) {
+          const a = x < nx || (x === nx && z < nz) ? `${x},${y},${z}|${nx},${y},${nz}` : `${nx},${y},${nz}|${x},${y},${z}`;
+          if (seenPairs.has(a)) continue;
+          seenPairs.add(a);
+          gapCount++;
+          const pos = { x, y, z };
+          pushFinding({
+            ruleId: "UNSEALED_PANE_DIAGONAL_GAP",
+            severity: "WARNING",
+            pos,
+            causeSignature: id,
+            fingerprint: makeFingerprint("UNSEALED_PANE_DIAGONAL_GAP", pos, id),
+            message: `Unsealed 45° diagonal gap at (${x},${y},${z})<->(${nx},${y},${nz}): ${id} cannot connect diagonally; use full glass or add a corner post`,
+            advisoryOnly: true,
+          });
+          if (gapCount >= 24) break;
+        }
+      }
+    }
+  }
+
+  // --- CHECK 7: Deterministic Construction Defect — Isolated Unskinned Exterior Patch inside Renovated Wall ---
+  if (editedIndices.size >= 50) {
+    let patchCount = 0;
+    const isSolidAt = (x: number, y: number, z: number): boolean => {
+      if (x < 0 || y < 0 || z < 0 || x >= size.x || y >= size.y || z >= size.z) return false;
+      const idx = voxelIndex(x, y, z, size);
+      if (presence[idx] !== VoxelPresence.BLOCK) return false;
+      return getBlockPhysics(snapshot, palette[paletteIndices[idx]!]!).occludes;
+    };
+    for (let i = 0; i < vol && patchCount < 12; i++) {
+      if (editedIndices.has(i) || presence[i] !== VoxelPresence.BLOCK) continue;
+      const spec = palette[paletteIndices[i]!]!;
+      if (!getBlockPhysics(snapshot, spec).occludes) continue;
+      const { x, y, z } = coordsFromIndex(i, size);
+      let exposedHoriz = false;
+      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+        const ax = x + dx, az = z + dz;
+        if (ax < 0 || az < 0 || ax >= size.x || az >= size.z || presence[voxelIndex(ax, y, az, size)] !== VoxelPresence.BLOCK) {
+          exposedHoriz = true;
+          break;
+        }
+      }
+      if (!exposedHoriz) continue;
+      let editedDiffSolidNeighbors = 0;
+      let totalSolidNeighbors = 0;
+      for (const [dx, dy, dz] of DIRS6) {
+        const nx = x + dx, ny = y + dy, nz = z + dz;
+        if (!isSolidAt(nx, ny, nz)) continue;
+        totalSolidNeighbors++;
+        const ni = voxelIndex(nx, ny, nz, size);
+        if (editedIndices.has(ni) && palette[paletteIndices[ni]!]!.blockId !== spec.blockId) {
+          editedDiffSolidNeighbors++;
+        }
+      }
+      if (totalSolidNeighbors >= 3 && editedDiffSolidNeighbors >= 3) {
+        patchCount++;
+        const pos = { x, y, z };
+        pushFinding({
+          ruleId: "UNSKINNED_EXTERIOR_PATCH",
+          severity: "WARNING",
+          pos,
+          causeSignature: spec.blockId,
+          fingerprint: makeFingerprint("UNSKINNED_EXTERIOR_PATCH", pos, spec.blockId),
+          message: `Unedited exterior block ${spec.blockId} at (${x},${y},${z}) is surrounded by ${editedDiffSolidNeighbors} renovated wall blocks (check for missed variant or patch)`,
+          advisoryOnly: true,
         });
       }
     }
@@ -503,45 +611,59 @@ export function computeDeliveryBom(
   baseIr: CanonicalVoxelIR,
   editedIr: CanonicalVoxelIR,
   recycleFirst = true,
+  baseOffset: Vec3 = { x: 0, y: 0, z: 0 },
 ): DeliveryBom {
   const demolishMap = new Map<string, { count: number; hazard?: "waterlogged" | "gravity" }>();
   const toolMap = new Map<string, { fromBlockId: string; toBlockId: string; tool: "axe_strip" | "honeycomb_wax" | "shovel_path"; count: number }>();
   const placeMap = new Map<string, number>();
 
-  const vol = Math.min(baseIr.presence.length, editedIr.presence.length);
-  for (let i = 0; i < vol; i++) {
-    const oldSpec = baseIr.presence[i] === VoxelPresence.BLOCK ? baseIr.palette[baseIr.paletteIndices[i]!]! : null;
-    const newSpec = editedIr.presence[i] === VoxelPresence.BLOCK ? editedIr.palette[editedIr.paletteIndices[i]!]! : null;
-    if ((oldSpec?.stateStr ?? "AIR") === (newSpec?.stateStr ?? "AIR")) continue;
-    const oldId = oldSpec?.blockId ?? null;
-    const newId = newSpec?.blockId ?? null;
-    if (oldId === newId) continue;
+  const { size: eSize } = editedIr;
+  const { size: bSize } = baseIr;
+  const ox = baseOffset.x, oy = baseOffset.y, oz = baseOffset.z;
 
-    if (oldId && newId) {
-      const tool = detectInPlaceTool(oldId, newId);
-      if (tool) {
-        const k = `${oldId}->${newId}`;
-        const cur = toolMap.get(k) ?? { fromBlockId: oldId, toBlockId: newId, tool, count: 0 };
-        cur.count++;
-        toolMap.set(k, cur);
-        continue;
+  for (let ey = 0; ey < eSize.y; ey++) {
+    for (let ez = 0; ez < eSize.z; ez++) {
+      for (let ex = 0; ex < eSize.x; ex++) {
+        const ei = voxelIndex(ex, ey, ez, eSize);
+        const newSpec = editedIr.presence[ei] === VoxelPresence.BLOCK ? editedIr.palette[editedIr.paletteIndices[ei]!]! : null;
+        const bx = ex - ox, by = ey - oy, bz = ez - oz;
+        let oldSpec = null;
+        if (bx >= 0 && by >= 0 && bz >= 0 && bx < bSize.x && by < bSize.y && bz < bSize.z) {
+          const bi = voxelIndex(bx, by, bz, bSize);
+          oldSpec = baseIr.presence[bi] === VoxelPresence.BLOCK ? baseIr.palette[baseIr.paletteIndices[bi]!]! : null;
+        }
+        if ((oldSpec?.stateStr ?? "AIR") === (newSpec?.stateStr ?? "AIR")) continue;
+        const oldId = oldSpec?.blockId ?? null;
+        const newId = newSpec?.blockId ?? null;
+        if (oldId === newId) continue;
+
+        if (oldId && newId) {
+          const tool = detectInPlaceTool(oldId, newId);
+          if (tool) {
+            const k = `${oldId}->${newId}`;
+            const cur = toolMap.get(k) ?? { fromBlockId: oldId, toBlockId: newId, tool, count: 0 };
+            cur.count++;
+            toolMap.set(k, cur);
+            continue;
+          }
+        }
+
+        if (oldId && oldSpec) {
+          const hazard: "waterlogged" | "gravity" | undefined =
+            oldSpec.properties.waterlogged === "true"
+              ? "waterlogged"
+              : oldId === "minecraft:sand" || oldId === "minecraft:gravel" || oldId.endsWith("_concrete_powder")
+                ? "gravity"
+                : undefined;
+          const cur = demolishMap.get(oldId) ?? { count: 0 };
+          cur.count++;
+          if (hazard && !cur.hazard) cur.hazard = hazard;
+          demolishMap.set(oldId, cur);
+        }
+        if (newId) {
+          placeMap.set(newId, (placeMap.get(newId) ?? 0) + 1);
+        }
       }
-    }
-
-    if (oldId && oldSpec) {
-      const hazard: "waterlogged" | "gravity" | undefined =
-        oldSpec.properties.waterlogged === "true"
-          ? "waterlogged"
-          : oldId === "minecraft:sand" || oldId === "minecraft:gravel" || oldId.endsWith("_concrete_powder")
-            ? "gravity"
-            : undefined;
-      const cur = demolishMap.get(oldId) ?? { count: 0 };
-      cur.count++;
-      if (hazard && !cur.hazard) cur.hazard = hazard;
-      demolishMap.set(oldId, cur);
-    }
-    if (newId) {
-      placeMap.set(newId, (placeMap.get(newId) ?? 0) + 1);
     }
   }
 
