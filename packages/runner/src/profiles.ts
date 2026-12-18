@@ -10,6 +10,12 @@ export interface RunnerModelProfile {
   readonly reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
   /** Minimum output tokens requested per call (allow weak/fast models to trade thinking time for quality without artificial truncation!). */
   readonly minMaxOutputTokens: number;
+  /** Output token budget for lightweight visual preflight probes (prevents max-effort thinking from exhausting 1024 tokens). */
+  readonly probeMaxOutputTokens?: number;
+  /** Timeout for lightweight visual preflight probes (ms). */
+  readonly probeTimeoutMs?: number;
+  /** Strip prior assistant thinking blocks before sending subsequent multi-turn requests (stateless store=false hygiene). */
+  readonly clearThinking?: boolean;
   readonly timeoutMs: number;
 }
 
@@ -77,23 +83,27 @@ export const BUILTIN_PROFILES: Readonly<Record<string, RunnerModelProfile>> = {
     profileId: "glm-5.3-flash",
     keyEnv: "ZHIPU_API_KEY",
     keyFileEnv: "ZHIPU_API_KEY_FILE",
-    currency: "CNY",
-    minMaxOutputTokens: 16_384,
-    timeoutMs: 180_000,
+    currency: "USD",
+    reasoningEffort: "max",
+    minMaxOutputTokens: 131_072,
+    probeMaxOutputTokens: 4_096,
+    probeTimeoutMs: 120_000,
+    clearThinking: true,
+    timeoutMs: 600_000,
     model: {
       id: "glm-5.3-flash",
-      name: "Zhipu GLM-5.3 Flash",
+      name: "Zhipu GLM-5.3-Flash",
       api: "openai-responses",
-      provider: "zai-coding-cn",
+      provider: "zai",
       baseUrl: "https://open.bigmodel.cn/api/v1",
       reasoning: true,
       input: ["text", "image"],
-      contextWindow: 128_000,
-      maxTokens: 16_384,
+      contextWindow: 1_000_000,
+      maxTokens: 131_072,
       cost: {
-        input: 8,
-        output: 28,
-        cacheRead: 2,
+        input: 0.15,
+        output: 0.50,
+        cacheRead: 0.03,
         cacheWrite: 0,
       },
       compat: {

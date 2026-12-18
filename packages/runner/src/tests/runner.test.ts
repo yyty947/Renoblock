@@ -10,6 +10,7 @@ import { loadMc12111Snapshot, writeLitematic } from "@renoblock/io";
 import { createBaseAnalysisSnapshot } from "@renoblock/core";
 import {
   buildGameTestStructureAndFunction,
+  callPiModel,
   computeCallCost,
   executeRenovationScriptSubprocess,
   gradeComprehensionReceipt,
@@ -18,6 +19,8 @@ import {
   resolveApiKeySafely,
   resolveModelProfile,
   runRuleBasedRetextureBaseline,
+  runVisualPreflight,
+  textBlock,
 } from "../index.js";
 
 function makeSampleIr(): CanonicalVoxelIR {
@@ -213,4 +216,97 @@ test("GameTest structure exporter & JUnit XML parser produce valid MC 1.21.11 da
   assert.equal(parsed[0]!.passed, true);
   assert.equal(parsed[1]!.passed, false);
   assert.equal(parsed[1]!.failureMessage, "FAIL:b8_bad");
+});
+
+test("GLM-5.3-Flash profile config, probeMaxOutputTokens & clearThinking multi-turn wire sanitization (offline mock)", async () => {
+  const glm = resolveModelProfile("glm-5.3-flash");
+  assert.equal(glm.model.api, "openai-responses");
+  assert.equal(glm.model.baseUrl, "https://open.bigmodel.cn/api/v1");
+  assert.equal(glm.model.id, "glm-5.3-flash");
+  assert.equal(glm.reasoningEffort, "max");
+  assert.equal(glm.model.contextWindow, 1_000_000);
+  assert.equal(glm.model.maxTokens, 131_072);
+  assert.equal(glm.probeMaxOutputTokens, 4_096);
+  assert.equal(glm.clearThinking, true);
+
+  const capturedPayloads: Record<string, unknown>[] = [];
+  const makeSseResponse = (textReply: string, reasoningDelta: string) => {
+    const events = [
+      { type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "rs_mock_1", summary: [] } },
+      { type: "response.reasoning_text.delta", output_index: 0, delta: reasoningDelta },
+      { type: "response.output_item.done", output_index: 0, item: { type: "reasoning", id: "rs_mock_1", summary: [] } },
+      { type: "response.output_item.added", output_index: 1, item: { type: "message", id: "msg_mock_1", role: "assistant", status: "in_progress", content: [] } },
+      { type: "response.output_text.delta", output_index: 1, content_index: 0, delta: textReply },
+      { type: "response.output_item.done", output_index: 1, item: { type: "message", id: "msg_mock_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: textReply }] } },
+      {
+        type: "response.completed",
+        response: {
+          id: "resp_mock_1",
+          status: "completed",
+          usage: { input_tokens: 120, output_tokens: 45, total_tokens: 165, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 20 } },
+        },
+      },
+    ];
+    const body = events.map((ev) => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`).join("");
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+
+  // 1. Visual preflight should request 4096 max_output_tokens, reasoning.effort=max, store=false, and send 2 images
+  const preflightRes = await runVisualPreflight(glm, {
+    seed: 12345,
+    apiKey: "dummy-offline-test-key",
+    fetchImpl: async (url, init) => {
+      assert.equal(String(url), "https://open.bigmodel.cn/api/v1/responses");
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      capturedPayloads.push(body);
+      return makeSseResponse(
+        '{"image1":{"code":"MOCK","color":"blue"},"image2":{"code":"MOCK","color":"orange"}}',
+        "Inspecting swatches.",
+      );
+    },
+  });
+  assert.equal(capturedPayloads.length, 1);
+  assert.equal(capturedPayloads[0]!.max_output_tokens, 4096);
+  assert.equal(capturedPayloads[0]!.store, false);
+  assert.deepEqual(capturedPayloads[0]!.reasoning, { effort: "max" });
+  assert.equal(capturedPayloads[0]!.include, undefined);
+  assert.equal(preflightRes.receipt.payloadAudit.imageCountSent, 2);
+  assert.equal(preflightRes.receipt.payloadAudit.hadSystemPrompt, true);
+
+  // 2. Multi-turn call with clearThinking=true must strip prior assistant thinking blocks from outgoing input
+  const turn2Res = await callPiModel(glm, {
+    stage: "04_edit",
+    callIndex: 2,
+    systemPrompt: "Renovate carefully.",
+    apiKey: "dummy-offline-test-key",
+    messages: [
+      { role: "user", timestamp: 1, content: [textBlock("Inspect the build")] },
+      {
+        role: "assistant",
+        api: "openai-responses",
+        provider: "zai",
+        model: "glm-5.3-flash",
+        stopReason: "stop",
+        timestamp: 2,
+        usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        content: [
+          { type: "thinking", thinking: "OLD_SECRET_CHAIN_OF_THOUGHT", thinkingSignature: JSON.stringify({ type: "reasoning", id: "rs_old_1", summary: [] }) },
+          { type: "text", text: "I inspected the west facade." },
+        ],
+      },
+      { role: "user", timestamp: 3, content: [textBlock("Now write the script")] },
+    ],
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      capturedPayloads.push(body);
+      return makeSseResponse("export default function renovate() {}", "Wait, let me verify coordinates first.");
+    },
+  });
+  assert.equal(capturedPayloads.length, 2);
+  assert.equal(capturedPayloads[1]!.max_output_tokens, 131_072);
+  const serializedInput = JSON.stringify(capturedPayloads[1]!.input ?? []);
+  assert.ok(!serializedInput.includes("rs_old_1"), "clearThinking=true must omit prior reasoning item from next turn input");
+  assert.ok(!serializedInput.includes("OLD_SECRET_CHAIN_OF_THOUGHT"));
+  assert.ok(serializedInput.includes("I inspected the west facade."));
+  assert.equal(turn2Res.thinking, "Wait, let me verify coordinates first.");
 });

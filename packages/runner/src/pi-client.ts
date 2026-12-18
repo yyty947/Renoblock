@@ -67,12 +67,25 @@ export interface PiClientCallOptions {
   readonly messages: Message[];
   readonly tools?: Tool[];
   readonly maxOutputTokens?: number;
+  readonly timeoutMs?: number;
   readonly temperature?: number;
   readonly apiKey?: string;
   readonly fetchImpl?: typeof globalThis.fetch;
 }
 
-function inspectAndSanitizePayload(payload: unknown, api: Api): { sanitized: unknown; audit: PayloadAuditInfo } {
+function stripPriorThinkingMessages(messages: Message[]): Message[] {
+  return messages.map((msg) => {
+    if (msg.role !== "assistant" || !Array.isArray(msg.content)) return msg;
+    const filtered = msg.content.filter((part) => part.type !== "thinking");
+    return filtered.length === msg.content.length ? msg : { ...msg, content: filtered };
+  });
+}
+
+function inspectAndSanitizePayload(
+  payload: unknown,
+  api: Api,
+  supportsStore?: boolean,
+): { sanitized: unknown; audit: PayloadAuditInfo } {
   if (!payload || typeof payload !== "object") {
     return {
       sanitized: payload,
@@ -98,8 +111,10 @@ function inspectAndSanitizePayload(payload: unknown, api: Api): { sanitized: unk
       else obj.include = filtered;
     }
   } else if (api === "openai-completions") {
-    obj.store = false;
-    storeForcedFalse = true;
+    if (supportsStore !== false) {
+      obj.store = false;
+      storeForcedFalse = true;
+    }
   }
 
   // Deep scan outgoing payload to verify systemPrompt & full-byte image delivery (Gate 3 §2.3 anti-silent-drop!)
@@ -141,14 +156,16 @@ export async function callPiModel(
   opts: PiClientCallOptions,
 ): Promise<LlmCallResult> {
   const apiKey = opts.apiKey ?? resolveApiKeySafely(profile);
+  const effectiveMessages = profile.clearThinking ? stripPriorThinkingMessages(opts.messages) : opts.messages;
   const rawCtx: Context = {
     systemPrompt: opts.systemPrompt,
-    messages: opts.messages,
+    messages: effectiveMessages,
     ...(opts.tools && opts.tools.length > 0 ? { tools: opts.tools } : {}),
   };
   // Rule #1: ALWAYS normalizeContext() so systemPrompt & tools never silently drop!
   const transcript = normalizeContext(rawCtx);
   const maxTokens = Math.max(opts.maxOutputTokens ?? profile.minMaxOutputTokens, 1024);
+  const effectiveTimeoutMs = opts.timeoutMs ?? profile.timeoutMs;
 
   let payloadAudit: PayloadAuditInfo = {
     hadSystemPrompt: false,
@@ -158,21 +175,22 @@ export async function callPiModel(
   };
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error(`LLM call timed out after ${profile.timeoutMs}ms`)), profile.timeoutMs);
+  const timer = setTimeout(() => controller.abort(new Error(`LLM call timed out after ${effectiveTimeoutMs}ms`)), effectiveTimeoutMs);
   const t0 = Date.now();
 
   try {
+    const supportsStore = (profile.model.compat as { supportsStore?: boolean } | undefined)?.supportsStore;
     const commonOpts = {
       apiKey,
       maxTokens,
       ...(profile.reasoningEffort ? { reasoningEffort: profile.reasoningEffort } : {}),
       ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
-      timeoutMs: profile.timeoutMs,
+      timeoutMs: effectiveTimeoutMs,
       maxRetries: 1,
       signal: controller.signal,
       ...(opts.fetchImpl ? { fetch: opts.fetchImpl } : {}),
       onPayload: (payload: unknown) => {
-        const res = inspectAndSanitizePayload(payload, profile.model.api);
+        const res = inspectAndSanitizePayload(payload, profile.model.api, supportsStore);
         payloadAudit = res.audit;
         return res.sanitized;
       },
@@ -364,7 +382,8 @@ export async function runVisualPreflight(
         ],
       },
     ],
-    maxOutputTokens: 1024,
+    maxOutputTokens: profile.probeMaxOutputTokens ?? 1024,
+    timeoutMs: profile.probeTimeoutMs ?? Math.min(profile.timeoutMs, 120_000),
     apiKey: opts.apiKey,
     fetchImpl: opts.fetchImpl,
   });

@@ -86,6 +86,7 @@ function discoverEntries(flags) {
       entries.push({
         id: `${idPrefix}:${baseName}`,
         label: `[实测] ${meta.buildName || baseName} (${iters.length} 轮)`,
+        workdir: dirPath,
         basePath: meta.buildPath,
         packPaths: meta.packPaths ?? [],
         groundY: meta.groundY,
@@ -96,6 +97,61 @@ function discoverEntries(flags) {
         defaultVariant: iters.length > 0 ? iters[iters.length - 1].id : "base",
       });
     } catch { /* ignore invalid meta */ }
+  };
+
+  const addRunnerBundle = (dirPath, idPrefix = "bundle") => {
+    const manifestPath = path.join(dirPath, "00_manifest.json");
+    const truthPath = path.join(dirPath, "01_input_truth.json");
+    if (!fs.existsSync(manifestPath) || !fs.existsSync(truthPath)) return;
+    try {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      const truth = JSON.parse(fs.readFileSync(truthPath, "utf8"));
+      const buildPath = truth.buildPath;
+      if (!buildPath || !fs.existsSync(buildPath)) return;
+      const variants = [{ id: "base", label: "改造前 (原建筑)", path: buildPath, baseOffset: { x: 0, y: 0, z: 0 } }];
+      const planDir = path.join(dirPath, "04_plan_and_script");
+      if (fs.existsSync(planDir)) {
+        const iters = [];
+        for (const f of fs.readdirSync(planDir)) {
+          const m = /^iter_(\d+)\.litematic$/.exec(f);
+          if (!m) continue;
+          let baseOffset = { x: 0, y: 0, z: 0 };
+          const execPath = path.join(planDir, `iter_${m[1]}_exec.json`);
+          if (fs.existsSync(execPath)) {
+            try {
+              const ex = JSON.parse(fs.readFileSync(execPath, "utf8"));
+              if (ex.baseOffset) baseOffset = ex.baseOffset;
+            } catch { /* ignore */ }
+          }
+          iters.push({ id: `iter_${m[1]}`, label: `iter_${m[1]}`, path: path.join(planDir, f), baseOffset });
+        }
+        iters.sort((a, b) => a.id.localeCompare(b.id));
+        variants.push(...iters);
+      }
+      const finalPath = path.join(dirPath, "06_after_views", "final.litematic");
+      if (fs.existsSync(finalPath)) {
+        let finalOffset = { x: 0, y: 0, z: 0 };
+        const verifyPath = path.join(dirPath, "05_verify_report.json");
+        if (fs.existsSync(verifyPath)) {
+          try {
+            const vr = JSON.parse(fs.readFileSync(verifyPath, "utf8"));
+            if (vr.baseOffset) finalOffset = vr.baseOffset;
+          } catch { /* ignore */ }
+        }
+        variants.push({ id: "final", label: "最终交付 (final)", path: finalPath, baseOffset: finalOffset });
+      }
+      const relId = path.relative(path.join(REPO_ROOT, "runs"), dirPath).replace(/\\/g, "/");
+      entries.push({
+        id: `${idPrefix}:${relId}`,
+        label: `[Runner] ${truth.buildName || relId} (${manifest.modelProfile || "model"})`,
+        workdir: dirPath,
+        basePath: buildPath,
+        packPaths: truth.packPaths ?? [],
+        groundY: truth.groundY,
+        variants,
+        defaultVariant: variants.some((v) => v.id === "final") ? "final" : variants[variants.length - 1].id,
+      });
+    } catch { /* ignore invalid manifest */ }
   };
 
   // 1. Explicit CLI target first
@@ -130,6 +186,23 @@ function discoverEntries(flags) {
       if (flags.workdir && path.resolve(String(flags.workdir)) === path.resolve(d)) continue;
       addWorkdir(d, "run");
     }
+  }
+
+  // 2b. Auto-discover black-box runner bundles in runs/ (depth <= 2)
+  const runsRoot = path.join(REPO_ROOT, "runs");
+  if (fs.existsSync(runsRoot)) {
+    const scanRuns = (dir, depth) => {
+      if (fs.existsSync(path.join(dir, "00_manifest.json"))) {
+        addRunnerBundle(dir, "bundle");
+        return;
+      }
+      if (depth >= 2) return;
+      for (const name of fs.readdirSync(dir).sort((a, b) => b.localeCompare(a))) {
+        const child = path.join(dir, name);
+        if (fs.statSync(child).isDirectory()) scanRuns(child, depth + 1);
+      }
+    };
+    scanRuns(runsRoot, 0);
   }
 
   // 3. Auto-discover local raw .litematic builds in temp/存档或建筑
@@ -195,27 +268,46 @@ const VIEWER_HTML = `<!doctype html>
     --accent-2: #3dd9a4;
   }
   * { box-sizing: border-box; user-select: none; }
+  input, textarea { user-select: text; }
   html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; }
-  #app { display: grid; grid-template-columns: 310px 1fr; width: 100%; height: 100%; }
+  #app { display: grid; grid-template-columns: 344px 1fr; width: 100%; height: 100%; }
   #sidebar {
     background: var(--panel); border-right: 1px solid var(--border);
-    padding: 12px 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px;
+    padding: 12px 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 11px;
   }
   .brand { font-size: 15px; font-weight: 700; display: flex; align-items: center; justify-content: space-between; letter-spacing: 0.2px; }
   .badge { font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px; background: rgba(79,163,255,0.16); color: var(--accent); border: 1px solid rgba(79,163,255,0.35); }
   .card { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 11px; display: flex; flex-direction: column; gap: 8px; }
   .card-title { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; display: flex; justify-content: space-between; align-items: center; }
-  select, button {
+  select, button, input[type=number], textarea {
     background: #121720; color: var(--text); border: 1px solid var(--border); border-radius: 6px;
-    padding: 6px 8px; font: inherit; cursor: pointer; outline: none; transition: border-color 0.12s, background 0.12s;
+    padding: 6px 8px; font: inherit; outline: none; transition: border-color 0.12s, background 0.12s;
   }
+  select, button { cursor: pointer; }
   select:hover, button:hover { border-color: #4b6184; background: #18202e; }
   button.active { background: rgba(79,163,255,0.2); border-color: var(--accent); color: #fff; font-weight: 600; }
   button.primary { background: rgba(61,217,164,0.18); border-color: var(--accent-2); color: #d8fff2; font-weight: 600; }
+  button.warn-active { background: rgba(34,211,238,0.22); border-color: #22d3ee; color: #e0faff; font-weight: 700; }
+  button.danger { color: #fca5a5; border-color: rgba(248,113,113,0.45); }
   .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
   .btn-row button { flex: 1; min-width: 56px; padding: 5px 6px; font-size: 12px; }
   .btn-grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
   .btn-grid-4 button { padding: 5px 4px; font-size: 12px; }
+  .coord-grid { display: grid; grid-template-columns: 24px 1fr 12px 1fr; gap: 4px; align-items: center; font-size: 11px; }
+  .coord-grid input[type=number] { width: 100%; padding: 3px 5px; font-size: 11px; text-align: center; }
+  .ann-list { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; }
+  .ann-item { background: rgba(15,19,26,0.72); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 6px; padding: 6px 8px; display: flex; flex-direction: column; gap: 3px; cursor: pointer; }
+  .ann-item.selected { border-color: #22d3ee; background: rgba(34,211,238,0.1); }
+  .ann-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 11px; }
+  .ann-tag { font-weight: 700; padding: 1px 6px; border-radius: 4px; font-size: 10px; }
+  .ann-coords { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--muted); }
+  .ann-note { font-size: 12px; color: var(--text); white-space: pre-wrap; word-break: break-word; }
+  .pick-hint { font-size: 11px; color: #67e8f9; background: rgba(34,211,238,0.1); border: 1px solid rgba(34,211,238,0.3); border-radius: 6px; padding: 5px 7px; }
+  #toast {
+    position: absolute; bottom: 44px; right: 14px; background: rgba(16,185,129,0.92); color: #052e1e;
+    font-weight: 700; font-size: 12px; padding: 6px 12px; border-radius: 7px; display: none; z-index: 20;
+  }
+  canvas.picking { cursor: crosshair !important; }
   .axis-block { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; background: rgba(15,19,26,0.55); border-radius: 6px; border: 1px solid rgba(44,55,75,0.7); }
   .axis-head { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; }
   .axis-x { color: #ff7b7b; } .axis-y { color: #6de294; } .axis-z { color: #6cb8ff; }
@@ -306,6 +398,43 @@ const VIEWER_HTML = `<!doctype html>
       <div id="story-btns" class="btn-row"></div>
     </div>
 
+    <div class="card" id="ann-card">
+      <div class="card-title">
+        <span>区域框选与批注</span>
+        <span id="ann-count">0 条</span>
+      </div>
+      <div class="btn-row">
+        <button id="btn-pick-mode" title="开启后在 3D 画面点击两个方块即可拉出选框（拖动仍可正常旋转）">3D 点击框选</button>
+        <button id="btn-slice-to-box" title="把当前 X/Y/Z 剖面滑块范围直接变成选框">切面转选框</button>
+      </div>
+      <div class="pick-hint" id="pick-status" style="display:none">框选已开启：轻点第 1 个角方块（拖动仍可旋转视角，Esc 退出）</div>
+      <div id="draft-editor" style="display:none; flex-direction:column; gap:6px; padding:7px; background:rgba(15,19,26,0.65); border:1px solid rgba(34,211,238,0.4); border-radius:6px;">
+        <div class="stat-line"><span style="color:#67e8f9;font-weight:600">当前选区 (原建筑基坐标)</span><button id="btn-clear-draft" style="padding:1px 6px;font-size:11px">清空</button></div>
+        <div class="coord-grid">
+          <span class="axis-x">X</span><input id="box-x1" type="number" /><span>..</span><input id="box-x2" type="number" />
+          <span class="axis-y">Y</span><input id="box-y1" type="number" /><span>..</span><input id="box-y2" type="number" />
+          <span class="axis-z">Z</span><input id="box-z1" type="number" /><span>..</span><input id="box-z2" type="number" />
+        </div>
+        <select id="ann-tag">
+          <option value="issue">挑刺 / 待修问题</option>
+          <option value="keep">保留原样 / 不动</option>
+          <option value="landmark">保护地标</option>
+          <option value="ornament">加强外部点缀</option>
+          <option value="remodel">重点改建区域</option>
+        </select>
+        <textarea id="ann-note" rows="2" placeholder="写下该区域的问题或修改要求（如：顶舱两端开口、玻璃角漏缝…）"></textarea>
+        <div class="btn-row">
+          <button id="btn-add-ann" class="primary">保存批注</button>
+        </div>
+      </div>
+      <label class="checkbox-row"><input type="checkbox" id="chk-show-anns" checked /> 在 3D 画面中显示批注框</label>
+      <div id="ann-list" class="ann-list"></div>
+      <div class="btn-row">
+        <button id="btn-copy-md" title="复制带精确坐标的 Markdown 列表，直接贴回对话">复制 Markdown</button>
+        <button id="btn-copy-json" title="复制结构化 JSON（兼容 v0.1a ZoneIntentRule）">复制 JSON</button>
+      </div>
+    </div>
+
     <div class="card">
       <div class="card-title"><span>快捷机位</span><button id="btn-reset-cam" style="padding:2px 7px;font-size:11px">重置</button></div>
       <div class="btn-grid-4" id="cam-btns">
@@ -330,7 +459,8 @@ const VIEWER_HTML = `<!doctype html>
       <div class="hud-pill" id="hud-title">加载中...</div>
       <div class="hud-pill" id="hud-cam">-</div>
     </div>
-    <div id="hud-help">左键拖动旋转 · 滚轮缩放 · 右键/Shift+左键平移 · 空格键一键切改造前/后 · R 重置视角</div>
+    <div id="hud-help">左键拖动旋转 · 滚轮缩放 · 右键/Shift+左键平移 · 空格键切改造前/后 · 框选模式轻点两角拉框 · R 重置</div>
+    <div id="toast">已保存</div>
     <div id="loading">正在构建网格...</div>
   </main>
 </div>
@@ -467,13 +597,180 @@ let curMode = 'textured';
 let curRemeshY = null; // null or [yMin, yMax]
 let atlasTex = null;
 let sceneBuffers = { opaque: null, transparent: null, overlay: null };
+let pickGeom = { opaque: null, transparent: null };
 let lineVao = null, lineVertCount = 0;
+let annLineVao = null, annLineVertCount = 0;
+let annTriVao = null, annTriVertCount = 0;
 let worldSize = { x: 20, y: 20, z: 20 };
 let meshOffset = [0, 0, 0]; // aligns base to latest expanded build coords!
-let alignOffset = { x: 0, y: 0, z: 0 };
+let refBaseOffset = { x: 0, y: 0, z: 0 }; // latest variant baseOffset -> worldPos = basePos + refBaseOffset!
 let clip = { minX: 0, maxX: 20, minY: 0, maxY: 20, minZ: 0, maxZ: 20 };
 let cam = { az: 35, el: 28, dist: 45, target: [10, 10, 10] };
 let needsDraw = true;
+
+// --- Region Box Picking & Annotation State ---
+const TAG_META = {
+  issue:    { label: '挑刺/待修', color: [1.0, 0.36, 0.42], hex: '#ff5c6c' },
+  keep:     { label: '保留不动',  color: [0.22, 0.74, 0.97], hex: '#38bdf8' },
+  landmark: { label: '保护地标',  color: [0.98, 0.75, 0.14], hex: '#fbbf24' },
+  ornament: { label: '加强点缀',  color: [0.20, 0.83, 0.60], hex: '#34d399' },
+  remodel:  { label: '改建区域',  color: [0.75, 0.52, 0.99], hex: '#c084fc' },
+};
+let pickMode = false;
+let pickAnchorA = null; // { x, y, z } in base-anchored coords
+let draftBox = null;    // { min: {x,y,z}, max: {x,y,z} } in base-anchored inclusive coords
+let annotations = [];   // [{ id, tag, note, variant, bbox: { min, max }, createdAt }]
+let selectedAnnId = null;
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => { el.style.display = 'none'; }, 2200);
+}
+
+function normalizeBox(a, b) {
+  return {
+    min: { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), z: Math.min(a.z, b.z) },
+    max: { x: Math.max(a.x, b.x), y: Math.max(a.y, b.y), z: Math.max(a.z, b.z) },
+  };
+}
+
+function formatBbox(b) {
+  return \`[\${b.min.x}..\${b.max.x}, Y=\${b.min.y}..\${b.max.y}, \${b.min.z}..\${b.max.z}]\`;
+}
+
+function rebuildAnnotationGeometry() {
+  const lVerts = [], lCols = [], tVerts = [], tCols = [];
+  const pushBox = (bbox, rgb, lineAlpha, fillAlpha, inflate = 0.03) => {
+    const x0 = bbox.min.x + refBaseOffset.x - inflate;
+    const y0 = bbox.min.y + refBaseOffset.y - inflate;
+    const z0 = bbox.min.z + refBaseOffset.z - inflate;
+    const x1 = bbox.max.x + 1 + refBaseOffset.x + inflate;
+    const y1 = bbox.max.y + 1 + refBaseOffset.y + inflate;
+    const z1 = bbox.max.z + 1 + refBaseOffset.z + inflate;
+    const c = [[x0,y0,z0],[x1,y0,z0],[x1,y0,z1],[x0,y0,z1],[x0,y1,z0],[x1,y1,z0],[x1,y1,z1],[x0,y1,z1]];
+    const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
+    for (const [i, j] of edges) {
+      lVerts.push(c[i][0], c[i][1], c[i][2], c[j][0], c[j][1], c[j][2]);
+      lCols.push(rgb[0], rgb[1], rgb[2], lineAlpha, rgb[0], rgb[1], rgb[2], lineAlpha);
+    }
+    const faces = [
+      [0,1,2,0,2,3], [4,6,5,4,7,6],
+      [0,4,5,0,5,1], [2,6,7,2,7,3],
+      [0,3,7,0,7,4], [1,5,6,1,6,2],
+    ];
+    for (const f of faces) {
+      for (const idx of f) {
+        tVerts.push(c[idx][0], c[idx][1], c[idx][2]);
+        tCols.push(rgb[0], rgb[1], rgb[2], fillAlpha);
+      }
+    }
+  };
+
+  if (document.getElementById('chk-show-anns').checked) {
+    for (const a of annotations) {
+      const m = TAG_META[a.tag] || TAG_META.issue;
+      const isSel = a.id === selectedAnnId;
+      pushBox(a.bbox, m.color, isSel ? 1.0 : 0.78, isSel ? 0.22 : 0.09, isSel ? 0.05 : 0.025);
+    }
+  }
+  if (draftBox) {
+    pushBox(draftBox, [0.13, 0.85, 0.94], 1.0, 0.20, 0.045);
+  } else if (pickAnchorA) {
+    pushBox({ min: pickAnchorA, max: pickAnchorA }, [0.98, 0.85, 0.22], 1.0, 0.28, 0.05);
+  }
+
+  const upload = (prevVao, verts, cols) => {
+    if (prevVao) gl.deleteVertexArray(prevVao);
+    if (verts.length === 0) return { vao: null, count: 0 };
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const bp = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, bp); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    const bc = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, bc); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(cols), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    return { vao, count: verts.length / 3 };
+  };
+  const l = upload(annLineVao, lVerts, lCols); annLineVao = l.vao; annLineVertCount = l.count;
+  const t = upload(annTriVao, tVerts, tCols); annTriVao = t.vao; annTriVertCount = t.count;
+  needsDraw = true;
+}
+
+function getCameraEyeAndBasis() {
+  const az = cam.az * Math.PI / 180;
+  const el = cam.el * Math.PI / 180;
+  const eye = [
+    cam.target[0] + cam.dist * Math.cos(el) * Math.sin(az),
+    cam.target[1] + cam.dist * Math.sin(el),
+    cam.target[2] + cam.dist * Math.cos(el) * Math.cos(az),
+  ];
+  let zx = eye[0] - cam.target[0], zy = eye[1] - cam.target[1], zz = eye[2] - cam.target[2];
+  const zl = Math.hypot(zx, zy, zz) || 1; zx /= zl; zy /= zl; zz /= zl;
+  let xx = zz, xy = 0, xz = -zx;
+  let xl = Math.hypot(xx, xy, xz);
+  if (xl < 1e-5) { xx = 1; xy = 0; xz = 0; xl = 1; }
+  xx /= xl; xy /= xl; xz /= xl;
+  const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+  return { eye, right: [xx, xy, xz], up: [yx, yy, yz], forward: [-zx, -zy, -zz] };
+}
+
+function pickVoxelAtClientPos(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
+  const ndcY = 1 - ((clientY - rect.top) / rect.height) * 2;
+  const aspect = rect.width / Math.max(1, rect.height);
+  const tanHalf = Math.tan((38 * Math.PI / 180) / 2);
+  const { eye, right, up, forward } = getCameraEyeAndBasis();
+  let dx = forward[0] + ndcX * aspect * tanHalf * right[0] + ndcY * tanHalf * up[0];
+  let dy = forward[1] + ndcX * aspect * tanHalf * right[1] + ndcY * tanHalf * up[1];
+  let dz = forward[2] + ndcX * aspect * tanHalf * right[2] + ndcY * tanHalf * up[2];
+  const dl = Math.hypot(dx, dy, dz) || 1;
+  dx /= dl; dy /= dl; dz /= dl;
+
+  let bestT = Infinity;
+  const ox = meshOffset[0], oy = meshOffset[1], oz = meshOffset[2];
+  const eps = 1e-6;
+  const testMesh = (m) => {
+    if (!m) return;
+    const pos = m.pos, idx = m.idx;
+    for (let i = 0; i < idx.length; i += 3) {
+      const i0 = idx[i] * 3, i1 = idx[i + 1] * 3, i2 = idx[i + 2] * 3;
+      const v0x = pos[i0] + ox, v0y = pos[i0 + 1] + oy, v0z = pos[i0 + 2] + oz;
+      const e1x = pos[i1] + ox - v0x, e1y = pos[i1 + 1] + oy - v0y, e1z = pos[i1 + 2] + oz - v0z;
+      const e2x = pos[i2] + ox - v0x, e2y = pos[i2 + 1] + oy - v0y, e2z = pos[i2 + 2] + oz - v0z;
+      const px = dy * e2z - dz * e2y, py = dz * e2x - dx * e2z, pz = dx * e2y - dy * e2x;
+      const det = e1x * px + e1y * py + e1z * pz;
+      if (Math.abs(det) < eps) continue;
+      const invDet = 1 / det;
+      const tx = eye[0] - v0x, ty = eye[1] - v0y, tz = eye[2] - v0z;
+      const u = (tx * px + ty * py + tz * pz) * invDet;
+      if (u < -1e-4 || u > 1 + 1e-4) continue;
+      const qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
+      const v = (dx * qx + dy * qy + dz * qz) * invDet;
+      if (v < -1e-4 || u + v > 1 + 1e-4) continue;
+      const t = (e2x * qx + e2y * qy + e2z * qz) * invDet;
+      if (t <= 0.1 || t >= bestT) continue;
+      const hx = eye[0] + dx * t, hy = eye[1] + dy * t, hz = eye[2] + dz * t;
+      if (hx < clip.minX - 0.01 || hx > clip.maxX + 0.01 || hy < clip.minY - 0.01 || hy > clip.maxY + 0.01 || hz < clip.minZ - 0.01 || hz > clip.maxZ + 0.01) continue;
+      bestT = t;
+    }
+  };
+  testMesh(pickGeom.opaque);
+  testMesh(pickGeom.transparent);
+  if (!Number.isFinite(bestT)) return null;
+  let wx = Math.floor(eye[0] + dx * (bestT + 0.02));
+  let wy = Math.floor(eye[1] + dy * (bestT + 0.02));
+  let wz = Math.floor(eye[2] + dz * (bestT + 0.02));
+  if (wx < clip.minX || wx >= clip.maxX || wy < clip.minY || wy >= clip.maxY || wz < clip.minZ || wz >= clip.maxZ) {
+    wx = Math.floor(eye[0] + dx * Math.max(0.05, bestT - 0.02));
+    wy = Math.floor(eye[1] + dy * Math.max(0.05, bestT - 0.02));
+    wz = Math.floor(eye[2] + dz * Math.max(0.05, bestT - 0.02));
+  }
+  return { x: wx - refBaseOffset.x, y: wy - refBaseOffset.y, z: wz - refBaseOffset.z };
+}
 
 function uploadSubMesh(pos, uv, col, idx) {
   if (!idx || idx.length === 0) return null;
@@ -573,20 +870,26 @@ async function loadScene(resetCamera = false) {
     const hdrStr = new TextDecoder().decode(new Uint8Array(buf, 4, hdrLen));
     const hdr = JSON.parse(hdrStr.trim());
     let off = 4 + hdrLen;
-    const readMesh = (info) => {
+    const readMesh = (info, saveKey) => {
       const pos = new Float32Array(buf, off, info.vCount * 3); off += pos.byteLength;
       const uv = new Float32Array(buf, off, info.vCount * 2); off += uv.byteLength;
       const col = new Float32Array(buf, off, info.vCount * 4); off += col.byteLength;
       const idx = new Uint32Array(buf, off, info.iCount); off += idx.byteLength;
+      if (saveKey) pickGeom[saveKey] = info.iCount > 0 ? { pos: new Float32Array(pos), idx: new Uint32Array(idx) } : null;
       return uploadSubMesh(pos, uv, col, idx);
     };
     disposeSubMesh(sceneBuffers.opaque);
     disposeSubMesh(sceneBuffers.transparent);
     disposeSubMesh(sceneBuffers.overlay);
-    sceneBuffers = { opaque: readMesh(hdr.opaque), transparent: readMesh(hdr.transparent), overlay: readMesh(hdr.overlay) };
+    sceneBuffers = {
+      opaque: readMesh(hdr.opaque, 'opaque'),
+      transparent: readMesh(hdr.transparent, 'transparent'),
+      overlay: readMesh(hdr.overlay, null),
+    };
 
     // Align base variant cleanly inside latest iteration's coordinate frame so Spacebar Before/After never jumps!
     const refOffset = curEntry.variants[curEntry.variants.length - 1]?.baseOffset ?? { x: 0, y: 0, z: 0 };
+    refBaseOffset = refOffset;
     if (curVariant.id === 'base') {
       meshOffset = [refOffset.x, refOffset.y, refOffset.z];
     } else {
@@ -607,6 +910,7 @@ async function loadScene(resetCamera = false) {
       syncSlidersToWorld(false);
     }
     buildGridAndBox(worldSize.x, worldSize.y, worldSize.z);
+    rebuildAnnotationGeometry();
 
     // Update UI stats & stories
     document.getElementById('meta-size').textContent = \`\${meta.size.x}×\${meta.size.y}×\${meta.size.z}\`;
@@ -758,17 +1062,33 @@ function renderFrame() {
     gl.bindVertexArray(lineVao);
     gl.drawArrays(gl.LINES, 0, lineVertCount);
   }
+  if (annTriVao || annLineVao) {
+    gl.useProgram(lineProg);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.uniformMatrix4fv(uLineMvp, false, mvp);
+    if (annTriVao) {
+      gl.depthMask(false);
+      gl.bindVertexArray(annTriVao);
+      gl.drawArrays(gl.TRIANGLES, 0, annTriVertCount);
+      gl.depthMask(true);
+    }
+    if (annLineVao) {
+      gl.bindVertexArray(annLineVao);
+      gl.drawArrays(gl.LINES, 0, annLineVertCount);
+    }
+  }
 
   document.getElementById('hud-cam').textContent = \`方位 \${Math.round(((cam.az%360)+360)%360)}° · 仰角 \${Math.round(cam.el)}° · 距离 \${cam.dist.toFixed(1)}\`;
 }
 
-// --- Orbit / Zoom / Pan Controls ---
-let dragMode = null, lastX = 0, lastY = 0;
+// --- Orbit / Zoom / Pan & Click-Pick Controls ---
+let dragMode = null, lastX = 0, lastY = 0, downX = 0, downY = 0, downBtn = 0;
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('pointerdown', (e) => {
   canvas.setPointerCapture(e.pointerId);
   dragMode = (e.button === 2 || e.shiftKey) ? 'pan' : 'orbit';
-  lastX = e.clientX; lastY = e.clientY;
+  lastX = downX = e.clientX; lastY = downY = e.clientY; downBtn = e.button;
 });
 canvas.addEventListener('pointermove', (e) => {
   if (!dragMode) return;
@@ -787,7 +1107,27 @@ canvas.addEventListener('pointermove', (e) => {
   }
   needsDraw = true;
 });
-canvas.addEventListener('pointerup', () => { dragMode = null; });
+canvas.addEventListener('pointerup', (e) => {
+  const moved = Math.hypot(e.clientX - downX, e.clientY - downY);
+  const wasLeftClick = downBtn === 0 && !e.shiftKey;
+  dragMode = null;
+  if (pickMode && wasLeftClick && moved < 5) {
+    const hit = pickVoxelAtClientPos(e.clientX, e.clientY);
+    if (!hit) { showToast('未命中方块，请点在建筑体素上'); return; }
+    if (!pickAnchorA) {
+      pickAnchorA = hit;
+      draftBox = { min: { ...hit }, max: { ...hit } };
+      syncDraftEditor(true);
+      document.getElementById('pick-status').textContent = \`已选第 1 角 (\${hit.x}, \${hit.y}, \${hit.z})，再点第 2 角拉出区域（或直接写单点批注）\`;
+    } else {
+      draftBox = normalizeBox(pickAnchorA, hit);
+      pickAnchorA = null;
+      syncDraftEditor(true);
+      document.getElementById('pick-status').textContent = \`已框选 \${formatBbox(draftBox)}，写批注后点保存（或继续点选新角）\`;
+    }
+    rebuildAnnotationGeometry();
+  }
+});
 canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
   cam.dist = Math.max(3, Math.min(350, cam.dist * (e.deltaY > 0 ? 1.11 : 0.90)));
@@ -795,15 +1135,221 @@ canvas.addEventListener('wheel', (e) => {
 }, { passive: false });
 window.addEventListener('resize', () => { needsDraw = true; });
 window.addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
   if (e.code === 'Space' && curEntry && curEntry.variants.length >= 2) {
     e.preventDefault();
     const latest = curEntry.variants[curEntry.variants.length - 1];
     selectVariant(curVariant.id === 'base' ? latest.id : 'base');
   } else if (e.key === 'r' || e.key === 'R') {
     resetCam();
+  } else if (e.key === 'Escape' && pickMode) {
+    setPickMode(false);
   }
 });
+
+// --- Annotation UI & Persistence ---
+function setPickMode(on) {
+  pickMode = on;
+  if (!on) pickAnchorA = null;
+  document.getElementById('btn-pick-mode').classList.toggle('warn-active', on);
+  document.getElementById('btn-pick-mode').textContent = on ? '退出框选' : '3D 点击框选';
+  canvas.classList.toggle('picking', on);
+  const st = document.getElementById('pick-status');
+  st.style.display = on ? 'block' : 'none';
+  if (on) st.textContent = '框选已开启：轻点第 1 个角方块（拖动仍可旋转视角，Esc 退出）';
+  rebuildAnnotationGeometry();
+}
+
+function syncDraftEditor(open) {
+  const ed = document.getElementById('draft-editor');
+  if (!open || !draftBox) { ed.style.display = 'none'; return; }
+  ed.style.display = 'flex';
+  document.getElementById('box-x1').value = String(draftBox.min.x);
+  document.getElementById('box-x2').value = String(draftBox.max.x);
+  document.getElementById('box-y1').value = String(draftBox.min.y);
+  document.getElementById('box-y2').value = String(draftBox.max.y);
+  document.getElementById('box-z1').value = String(draftBox.min.z);
+  document.getElementById('box-z2').value = String(draftBox.max.z);
+}
+
+for (const id of ['box-x1', 'box-x2', 'box-y1', 'box-y2', 'box-z1', 'box-z2']) {
+  document.getElementById(id).addEventListener('change', () => {
+    const x1 = Math.trunc(Number(document.getElementById('box-x1').value) || 0);
+    const x2 = Math.trunc(Number(document.getElementById('box-x2').value) || 0);
+    const y1 = Math.trunc(Number(document.getElementById('box-y1').value) || 0);
+    const y2 = Math.trunc(Number(document.getElementById('box-y2').value) || 0);
+    const z1 = Math.trunc(Number(document.getElementById('box-z1').value) || 0);
+    const z2 = Math.trunc(Number(document.getElementById('box-z2').value) || 0);
+    draftBox = normalizeBox({ x: x1, y: y1, z: z1 }, { x: x2, y: y2, z: z2 });
+    syncDraftEditor(true);
+    rebuildAnnotationGeometry();
+  });
+}
+
+async function saveAnnotationsToDisk() {
+  if (!curEntry) return;
+  const res = await fetch('/api/annotations?entry=' + encodeURIComponent(curEntry.id), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ entryId: curEntry.id, label: curEntry.label, annotations }),
+  });
+  if (res.ok) {
+    const info = await res.json();
+    showToast(\`已保存 \${annotations.length} 条批注 → \${info.fileName}\`);
+  }
+}
+
+async function loadAnnotationsForEntry() {
+  annotations = [];
+  selectedAnnId = null;
+  draftBox = null;
+  pickAnchorA = null;
+  syncDraftEditor(false);
+  if (!curEntry) { renderAnnotationList(); return; }
+  try {
+    const res = await fetch('/api/annotations?entry=' + encodeURIComponent(curEntry.id));
+    if (res.ok) {
+      const data = await res.json();
+      annotations = Array.isArray(data.annotations) ? data.annotations : [];
+    }
+  } catch { /* ignore */ }
+  renderAnnotationList();
+  rebuildAnnotationGeometry();
+}
+
+function renderAnnotationList() {
+  document.getElementById('ann-count').textContent = \`\${annotations.length} 条\`;
+  const list = document.getElementById('ann-list');
+  list.innerHTML = '';
+  if (annotations.length === 0) {
+    list.innerHTML = '<div style="font-size:11px;color:var(--muted);padding:4px 2px">暂无批注：点上方「3D 点击框选」或「切面转选框」标记区域</div>';
+    return;
+  }
+  annotations.forEach((a, idx) => {
+    const meta = TAG_META[a.tag] || TAG_META.issue;
+    const item = document.createElement('div');
+    item.className = 'ann-item' + (a.id === selectedAnnId ? ' selected' : '');
+    item.style.borderLeftColor = meta.hex;
+    item.onclick = () => {
+      selectedAnnId = (selectedAnnId === a.id) ? null : a.id;
+      if (selectedAnnId) {
+        const b = a.bbox;
+        cam.target = [
+          (b.min.x + b.max.x + 1) * 0.5 + refBaseOffset.x,
+          (b.min.y + b.max.y + 1) * 0.5 + refBaseOffset.y,
+          (b.min.z + b.max.z + 1) * 0.5 + refBaseOffset.z,
+        ];
+      }
+      renderAnnotationList();
+      rebuildAnnotationGeometry();
+    };
+    const head = document.createElement('div');
+    head.className = 'ann-head';
+    const tagSpan = document.createElement('span');
+    tagSpan.className = 'ann-tag';
+    tagSpan.style.background = meta.hex + '28';
+    tagSpan.style.color = meta.hex;
+    tagSpan.textContent = \`#\${idx + 1} \${meta.label}\`;
+    const delBtn = document.createElement('button');
+    delBtn.className = 'danger';
+    delBtn.style.padding = '1px 6px';
+    delBtn.style.fontSize = '10px';
+    delBtn.textContent = '删除';
+    delBtn.onclick = async (ev) => {
+      ev.stopPropagation();
+      annotations = annotations.filter((x) => x.id !== a.id);
+      if (selectedAnnId === a.id) selectedAnnId = null;
+      renderAnnotationList();
+      rebuildAnnotationGeometry();
+      await saveAnnotationsToDisk();
+    };
+    head.appendChild(tagSpan);
+    head.appendChild(delBtn);
+
+    const coords = document.createElement('div');
+    coords.className = 'ann-coords';
+    coords.textContent = \`\${formatBbox(a.bbox)} · \${a.variant || 'base'}\`;
+
+    const note = document.createElement('div');
+    note.className = 'ann-note';
+    note.textContent = a.note || '(无文字说明)';
+
+    item.appendChild(head);
+    item.appendChild(coords);
+    item.appendChild(note);
+    list.appendChild(item);
+  });
+}
+
+document.getElementById('btn-pick-mode').onclick = () => setPickMode(!pickMode);
+document.getElementById('btn-slice-to-box').onclick = () => {
+  const bMin = { x: clip.minX - refBaseOffset.x, y: clip.minY - refBaseOffset.y, z: clip.minZ - refBaseOffset.z };
+  const bMax = {
+    x: Math.max(bMin.x, clip.maxX - 1 - refBaseOffset.x),
+    y: Math.max(bMin.y, clip.maxY - 1 - refBaseOffset.y),
+    z: Math.max(bMin.z, clip.maxZ - 1 - refBaseOffset.z),
+  };
+  pickAnchorA = null;
+  draftBox = normalizeBox(bMin, bMax);
+  syncDraftEditor(true);
+  rebuildAnnotationGeometry();
+  showToast('已将当前剖面转为选框');
+};
+document.getElementById('btn-clear-draft').onclick = () => {
+  draftBox = null; pickAnchorA = null; syncDraftEditor(false); rebuildAnnotationGeometry();
+};
+document.getElementById('chk-show-anns').onchange = rebuildAnnotationGeometry;
+document.getElementById('btn-add-ann').onclick = async () => {
+  if (!draftBox) { showToast('请先框选区域'); return; }
+  const tag = document.getElementById('ann-tag').value;
+  const note = document.getElementById('ann-note').value.trim();
+  const entry = {
+    id: 'ann_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
+    tag,
+    note,
+    variant: curVariant ? curVariant.id : 'base',
+    bbox: draftBox,
+    createdAt: new Date().toISOString(),
+  };
+  annotations.push(entry);
+  selectedAnnId = entry.id;
+  draftBox = null;
+  pickAnchorA = null;
+  document.getElementById('ann-note').value = '';
+  syncDraftEditor(false);
+  renderAnnotationList();
+  rebuildAnnotationGeometry();
+  await saveAnnotationsToDisk();
+};
+
+function buildFeedbackMarkdown() {
+  const lines = [\`### 3D 区域批注（\${curEntry?.label || ''}）\`];
+  annotations.forEach((a, i) => {
+    const m = TAG_META[a.tag] || TAG_META.issue;
+    lines.push(\`\${i + 1}. **[\${m.label}]** \` + '\`' + formatBbox(a.bbox) + '\`' + \`（\${a.variant || 'base'}）：\${a.note || '无说明'}\`);
+  });
+  return lines.join('\\n');
+}
+
+async function copyText(text, label) {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast('已复制 ' + label);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+    showToast('已复制 ' + label);
+  }
+}
+
+document.getElementById('btn-copy-md').onclick = () => {
+  if (annotations.length === 0) { showToast('暂无批注可复制'); return; }
+  copyText(buildFeedbackMarkdown(), 'Markdown 反馈');
+};
+document.getElementById('btn-copy-json').onclick = () => {
+  if (annotations.length === 0) { showToast('暂无批注可复制'); return; }
+  copyText(JSON.stringify({ entryId: curEntry?.id, label: curEntry?.label, annotations }, null, 2), 'JSON');
+};
 
 // --- Wire Sidebar Controls ---
 for (const a of ['x', 'y', 'z']) {
@@ -868,6 +1414,7 @@ function selectEntry(entryId) {
   curVariant = curEntry.variants.find((v) => v.id === curEntry.defaultVariant) ?? curEntry.variants[0];
   document.querySelectorAll('#variant-btns button').forEach((b) => b.classList.toggle('active', b.dataset.vid === curVariant.id));
   loadScene(true);
+  loadAnnotationsForEntry();
 }
 
 async function boot() {
@@ -952,6 +1499,34 @@ async function main() {
     return item;
   }
 
+  function resolveAnnotationPath(entryId) {
+    const entry = entries.find((e) => e.id === entryId) ?? entries[0];
+    if (entry?.workdir && fs.existsSync(entry.workdir)) {
+      return path.join(entry.workdir, "user_annotations.json");
+    }
+    const dir = path.join(REPO_ROOT, "temp", "viewer_annotations");
+    fs.mkdirSync(dir, { recursive: true });
+    const safeName = String(entryId || "default").replace(/[^a-zA-Z0-9._-]+/g, "_");
+    return path.join(dir, `${safeName}.json`);
+  }
+
+  function readJsonBody(req) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+      req.on("data", (chunk) => {
+        total += chunk.length;
+        if (total > 2 * 1024 * 1024) { reject(new Error("Body too large")); req.destroy(); return; }
+        chunks.push(chunk);
+      });
+      req.on("end", () => {
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}")); }
+        catch (err) { reject(err); }
+      });
+      req.on("error", reject);
+    });
+  }
+
   const server = http.createServer(async (req, res) => {
     try {
       const u = new URL(req.url || "/", `http://${host}:${port}`);
@@ -964,6 +1539,33 @@ async function main() {
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify(entries));
         return;
+      }
+      if (u.pathname === "/api/annotations") {
+        const entryId = u.searchParams.get("entry") || entries[0].id;
+        const filePath = resolveAnnotationPath(entryId);
+        if (req.method === "GET") {
+          const payload = fs.existsSync(filePath)
+            ? JSON.parse(fs.readFileSync(filePath, "utf8"))
+            : { entryId, annotations: [] };
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+          res.end(JSON.stringify(payload));
+          return;
+        }
+        if (req.method === "POST") {
+          const body = await readJsonBody(req);
+          const list = Array.isArray(body.annotations) ? body.annotations : [];
+          const out = {
+            schemaVer: 1,
+            entryId,
+            label: typeof body.label === "string" ? body.label : entryId,
+            updatedAt: new Date().toISOString(),
+            annotations: list,
+          };
+          fs.writeFileSync(filePath, JSON.stringify(out, null, 2), "utf8");
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: true, fileName: path.basename(filePath), path: filePath, count: list.length }));
+          return;
+        }
       }
       if (u.pathname === "/api/scene-meta" || u.pathname === "/api/scene-bin" || u.pathname === "/api/atlas.png") {
         const entryId = u.searchParams.get("entry") || entries[0].id;
