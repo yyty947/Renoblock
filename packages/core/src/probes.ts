@@ -209,6 +209,10 @@ export interface SliceRegionOptions {
   readonly bbox?: Bounds3;
   readonly mode?: "blocks" | "locks" | "both";
   readonly maxSpan?: number; // hard-capped <= 48 to protect agent context
+  /** Optional shared blockId->symbol map reused across batched slices so A/B/C never change meaning per layer! */
+  readonly sharedSymbols?: Map<string, string>;
+  /** Optional baseOffset (from expanded iter_N) so displayed coords/rulers stay anchored to original 0..baseSize-1! */
+  readonly coordOffset?: Vec3;
 }
 
 export interface SliceRegionResult {
@@ -235,16 +239,16 @@ function lockChar(code: number): string {
   return ".";
 }
 
-function buildRuledHeader(uMin: number, uMax: number): string[] {
+function buildRuledHeader(uMin: number, uMax: number, uOffset = 0): string[] {
   const width = uMax - uMin + 1;
   let tens = "       ";
   let ticks = "       ";
   for (let i = 0; i < width; i++) {
-    const u = uMin + i;
-    if (u % 5 === 0) {
-      const s = String(u);
+    const dispU = uMin + i - uOffset;
+    if (Math.abs(dispU) % 5 === 0) {
+      const s = String(dispU);
       tens += s[0]!;
-      ticks += s.length > 1 ? s[1]! : "|";
+      ticks += s.length > 1 ? s[s.length - 1]! : "|";
     } else {
       tens += " ";
       ticks += ".";
@@ -266,24 +270,28 @@ export function sliceRegion(
   const mode = opts.mode ?? "both";
   const maxSpan = Math.min(48, Math.max(8, opts.maxSpan ?? 48));
   const axis = opts.axis;
+  const off = opts.coordOffset ?? { x: 0, y: 0, z: 0 };
+  const axisOff = axis === "y" ? off.y : axis === "x" ? off.x : off.z;
   const maxCoord = axis === "y" ? size.y - 1 : axis === "x" ? size.x - 1 : size.z - 1;
-  const coord = Math.max(0, Math.min(maxCoord, Math.trunc(opts.coord)));
+  const coord = Math.max(0, Math.min(maxCoord, Math.trunc(opts.coord) + axisOff));
 
   const uAxis: "x" | "z" = axis === "x" ? "z" : "x";
   const vAxis: "y" | "z" = axis === "y" ? "z" : "y";
+  const uOff = uAxis === "x" ? off.x : off.z;
+  const vOff = vAxis === "y" ? off.y : off.z;
   const uMaxDim = uAxis === "x" ? size.x - 1 : size.z - 1;
   const vMaxDim = vAxis === "y" ? size.y - 1 : size.z - 1;
 
-  let uMin = opts.bbox ? Math.max(0, uAxis === "x" ? opts.bbox.min.x : opts.bbox.min.z) : 0;
-  let uMax = opts.bbox ? Math.min(uMaxDim, uAxis === "x" ? opts.bbox.max.x : opts.bbox.max.z) : uMaxDim;
-  let vMin = opts.bbox ? Math.max(0, vAxis === "y" ? opts.bbox.min.y : opts.bbox.min.z) : 0;
-  let vMax = opts.bbox ? Math.min(vMaxDim, vAxis === "y" ? opts.bbox.max.y : opts.bbox.max.z) : vMaxDim;
+  let uMin = opts.bbox ? Math.max(0, (uAxis === "x" ? opts.bbox.min.x : opts.bbox.min.z) + uOff) : 0;
+  let uMax = opts.bbox ? Math.min(uMaxDim, (uAxis === "x" ? opts.bbox.max.x : opts.bbox.max.z) + uOff) : uMaxDim;
+  let vMin = opts.bbox ? Math.max(0, (vAxis === "y" ? opts.bbox.min.y : opts.bbox.min.z) + vOff) : 0;
+  let vMax = opts.bbox ? Math.min(vMaxDim, (vAxis === "y" ? opts.bbox.max.y : opts.bbox.max.z) + vOff) : vMaxDim;
 
   let clamped = false;
   if (uMax - uMin + 1 > maxSpan) { uMax = uMin + maxSpan - 1; clamped = true; }
   if (vMax - vMin + 1 > maxSpan) { vMax = vMin + maxSpan - 1; clamped = true; }
 
-  // Rank blocks inside slice by frequency so top blocks get clean A..Z letters
+  // Rank blocks inside slice by frequency so top blocks get clean A..Z letters (preserving sharedSymbols across batches!)
   const freq = new Map<string, number>();
   const getCoords = (u: number, v: number): [number, number, number] =>
     axis === "y" ? [u, coord, v] : axis === "x" ? [coord, v, u] : [u, v, coord];
@@ -299,11 +307,23 @@ export function sliceRegion(
     }
   }
   const sortedBlocks = [...freq.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  const symOf = new Map<string, string>();
+  const symOf = opts.sharedSymbols ?? new Map<string, string>();
+  const usedSyms = new Set(symOf.values());
+  let nextSymIdx = 0;
+  const allocSym = (): string => {
+    while (nextSymIdx < SLICE_SYMBOLS.length && usedSyms.has(SLICE_SYMBOLS[nextSymIdx]!)) nextSymIdx++;
+    const ch = SLICE_SYMBOLS[nextSymIdx % SLICE_SYMBOLS.length]!;
+    nextSymIdx++;
+    usedSyms.add(ch);
+    return ch;
+  };
   const legend: Record<string, string> = {};
-  sortedBlocks.forEach(([bid, cnt], i) => {
-    const ch = SLICE_SYMBOLS[i % SLICE_SYMBOLS.length]!;
-    symOf.set(bid, ch);
+  sortedBlocks.forEach(([bid, cnt]) => {
+    let ch = symOf.get(bid);
+    if (!ch) {
+      ch = allocSym();
+      symOf.set(bid, ch);
+    }
     legend[ch] = `${bid}(${cnt})`;
   });
 
@@ -314,7 +334,7 @@ export function sliceRegion(
     for (let v = vMin; v <= vMax; v++) vIter.push(v);
   }
 
-  const header = buildRuledHeader(uMin, uMax);
+  const header = buildRuledHeader(uMin, uMax, uOff);
   let blocksAscii: string | undefined;
   let locksAscii: string | undefined;
 
@@ -329,7 +349,7 @@ export function sliceRegion(
         const bid = palette[paletteIndices[idx]!]!.blockId.replace(/^minecraft:/, "");
         row += symOf.get(bid) ?? ".";
       }
-      lines.push(`${vAxis}=${String(v).padStart(3, " ")} |${row}`);
+      lines.push(`${vAxis}=${String(v - vOff).padStart(3, " ")} |${row}`);
     }
     blocksAscii = lines.join("\n");
   }
@@ -343,18 +363,18 @@ export function sliceRegion(
         const idx = voxelIndex(x, y, z, size);
         row += lockChar(lockResult.permissionMask[idx]!);
       }
-      lines.push(`${vAxis}=${String(v).padStart(3, " ")} |${row}`);
+      lines.push(`${vAxis}=${String(v - vOff).padStart(3, " ")} |${row}`);
     }
     locksAscii = lines.join("\n");
   }
 
   return {
     axis,
-    coord,
+    coord: coord - axisOff,
     uAxis,
     vAxis,
-    uRange: [uMin, uMax],
-    vRange: [vMin, vMax],
+    uRange: [uMin - uOff, uMax - uOff],
+    vRange: [vMin - vOff, vMax - vOff],
     clamped,
     legend,
     ...(blocksAscii ? { blocksAscii } : {}),
@@ -417,8 +437,17 @@ export function findLocks(
     }
   }
 
+  const LEVEL_PRIORITY: Readonly<Record<string, number>> = {
+    RED: 0,
+    READONLY: 1,
+    YELLOW: 2,
+    ORANGE_RESKIN: 3,
+    CUSTOM_STATE: 4,
+  };
   const byReason: Record<string, { level: string; count: number; bbox: Bounds3; sampleCoords: Vec3[] }> = {};
-  for (const [reason, g] of [...groups.entries()].sort((a, b) => b[1].count - a[1].count)) {
+  for (const [reason, g] of [...groups.entries()].sort(
+    (a, b) => (LEVEL_PRIORITY[a[1].level] ?? 9) - (LEVEL_PRIORITY[b[1].level] ?? 9) || b[1].count - a[1].count,
+  )) {
     byReason[reason] = {
       level: g.level,
       count: g.count,

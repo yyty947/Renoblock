@@ -488,7 +488,7 @@ export function auditSurvival(
         pos,
         causeSignature: `${spec.blockId}@L${blockLight[up1]!}`,
         fingerprint: makeFingerprint("SPAWN_DARK_SPOT", pos, spec.blockId),
-        message: `Dark spawnable surface (${spec.blockId}, blockLight=${blockLight[up1]!}) at (${pos.x},${pos.y},${pos.z})`,
+        message: `Dark spawnable air at (${pos.x},${pos.y},${pos.z}) above floor ${spec.blockId} at (${x - ox},${y - oy},${z - oz}) (blockLight=${blockLight[up1]!})`,
         advisoryOnly: profile === "creative_landmark",
       });
     }
@@ -626,6 +626,26 @@ export function auditSurvival(
           advisoryOnly: true,
         });
       }
+    }
+  }
+
+  // --- CHECK 7: Non-blocking Outward Horizontal Expansion Overlap Reminder (`D-18`, survival_base >3 blocks) ---
+  if (profile === "survival_base") {
+    const expNegX = ox;
+    const expPosX = Math.max(0, size.x - ox - baseIr.size.x);
+    const expNegZ = oz;
+    const expPosZ = Math.max(0, size.z - oz - baseIr.size.z);
+    const maxHorizExp = Math.max(expNegX, expPosX, expNegZ, expPosZ);
+    if (maxHorizExp > 3) {
+      advisories.push({
+        ruleId: "OUTWARD_EXPANSION_OVERLAP_HINT",
+        severity: "INFO",
+        pos: { x: 0, y: 0, z: 0 },
+        causeSignature: `horiz_expand_${maxHorizExp}`,
+        fingerprint: `OUTWARD_EXPANSION_OVERLAP_HINT:${maxHorizExp}`,
+        message: `Advisory: horizontal outward expansion reached ${maxHorizExp} blocks (negX=${expNegX}, posX=${expPosX}, negZ=${expNegZ}, posZ=${expPosZ}). Verify clearance against adjacent builds when pasting back into a survival world.`,
+        advisoryOnly: true,
+      });
     }
   }
 

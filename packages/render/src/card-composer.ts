@@ -35,7 +35,7 @@ export interface RenderDiagnosticOptions {
 }
 
 export type SemanticViewAngle = "N" | "S" | "E" | "W" | "NE" | "NW" | "SE" | "SW" | "top";
-export type SemanticViewPitch = "eye" | "iso" | "high";
+export type SemanticViewPitch = "eye" | "iso" | "high" | number;
 export type SemanticViewMode = "textured" | "locks" | "clay" | "manmade";
 
 export interface CustomViewRequest {
@@ -45,6 +45,60 @@ export interface CustomViewRequest {
   readonly pitch?: SemanticViewPitch;
   readonly cutY?: { readonly min?: number; readonly max?: number };
   readonly mode?: SemanticViewMode;
+}
+
+const ANGLE_ALIAS_MAP: Readonly<Record<string, SemanticViewAngle>> = {
+  n: "N", north: "N",
+  s: "S", south: "S",
+  e: "E", east: "E",
+  w: "W", west: "W",
+  ne: "NE", northeast: "NE",
+  nw: "NW", northwest: "NW",
+  se: "SE", southeast: "SE",
+  sw: "SW", southwest: "SW",
+  top: "top", up: "top", roof: "top",
+};
+
+const MODE_ALIAS_MAP: Readonly<Record<string, SemanticViewMode>> = {
+  textured: "textured", tex: "textured", text: "textured",
+  locks: "locks", lock: "locks",
+  clay: "clay", semantic: "clay",
+  manmade: "manmade", man: "manmade",
+};
+
+export function normalizeViewAngle(raw: string): SemanticViewAngle {
+  const key = raw.trim().toLowerCase().replace(/[\s_-]+/g, "");
+  const mapped = ANGLE_ALIAS_MAP[key];
+  if (!mapped) {
+    throw new Error(
+      `Invalid view angle "${raw}". Valid angles: N, S, E, W, NE, NW, SE, SW, top (case-insensitive; full names like 'west' accepted).`,
+    );
+  }
+  return mapped;
+}
+
+export function normalizeViewPitch(raw: string | number | undefined): SemanticViewPitch {
+  if (raw === undefined || raw === "") return "iso";
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw < -85 || raw > 89) {
+      throw new Error(`Invalid numeric pitch ${raw}. Expected degrees in [-85, 89] or one of: eye, iso, high.`);
+    }
+    return raw;
+  }
+  const s = raw.trim().toLowerCase();
+  if (s === "eye" || s === "iso" || s === "high") return s;
+  const num = Number(s);
+  if (Number.isFinite(num) && num >= -85 && num <= 89) return num;
+  throw new Error(`Invalid view pitch "${raw}". Valid pitches: eye, iso, high, or degrees (-85..89).`);
+}
+
+export function normalizeViewMode(raw: string | undefined): SemanticViewMode {
+  if (!raw || !raw.trim()) return "textured";
+  const mapped = MODE_ALIAS_MAP[raw.trim().toLowerCase()];
+  if (!mapped) {
+    throw new Error(`Invalid view mode "${raw}". Valid modes: textured, locks, clay, manmade.`);
+  }
+  return mapped;
 }
 
 function blitOpaque(
@@ -144,11 +198,12 @@ export async function renderDiagnosticBundle(
     const primaryDoorMinY = primaryFacade && primaryFacade.doorCoords.length > 0
       ? Math.min(...primaryFacade.doorCoords.map((d) => d.y))
       : undefined;
-    const hasReliableEyeAnchor = options.groundY !== undefined || primaryDoorMinY !== undefined;
+    // AGENTS.md §6: NEVER label "1.62m Eye-Level" without an explicit/verified groundY anchor!
+    const hasReliableEyeAnchor = options.groundY !== undefined;
     const eyeAnchorY = options.groundY ?? primaryDoorMinY ?? activeBounds.min.y;
     const frontLabel = hasReliableEyeAnchor
       ? `3. 1.62m Eye-Level Front (${chosenFrontFacing.toUpperCase()})`
-      : `3. Low-Angle Front (${chosenFrontFacing.toUpperCase()})`;
+      : `3. Front Elevation (${chosenFrontFacing.toUpperCase()})`;
 
     // 1. Real-Texture scene: SE (35°) + NW (235°) = 200° apart -> covers ALL 4 SIDES at Turn 0 with ZERO 180° duplicate on B1!
     const texScene = buildSceneMeshes(ir, stack, {
@@ -387,14 +442,25 @@ export async function renderCustomViews(
         min: { x: targetBounds.min.x, y: cutMin !== undefined ? Math.max(targetBounds.min.y, cutMin) : targetBounds.min.y, z: targetBounds.min.z },
         max: { x: targetBounds.max.x, y: cutMax !== undefined ? Math.min(targetBounds.max.y, cutMax + 1) : targetBounds.max.y, z: targetBounds.max.z },
       };
-      const az = ANGLE_AZIMUTH[req.angle];
-      const elev = req.angle === "top" ? 80 : req.pitch === "eye" ? 7 : req.pitch === "high" ? 50 : 28;
+      const angle = normalizeViewAngle(String(req.angle));
+      const pitch = normalizeViewPitch(req.pitch);
+      const az = ANGLE_AZIMUTH[angle];
+      const elev =
+        typeof pitch === "number"
+          ? pitch
+          : angle === "top"
+            ? 80
+            : pitch === "eye"
+              ? 7
+              : pitch === "high"
+                ? 50
+                : 28;
       const label =
         req.label ??
-        `${i + 1}. ${req.angle} ${req.pitch ?? "iso"} [${mode}]${cutMin !== undefined || cutMax !== undefined ? ` Y=${cutMin ?? 0}..${cutMax ?? ir.size.y - 1}` : ""}`;
+        `${i + 1}. ${angle} ${typeof pitch === "number" ? `${pitch}deg` : pitch} [${mode}]${cutMin !== undefined || cutMax !== undefined ? ` Y=${cutMin ?? 0}..${cutMax ?? ir.size.y - 1}` : ""}`;
       const view = await renderer.renderCamera(
         frameBounds,
-        { label, azimuthDeg: az, elevationDeg: elev, ...(req.pitch === "eye" ? { eyeLevelMeters: 1.62 } : {}) },
+        { label, azimuthDeg: az, elevationDeg: elev, ...(pitch === "eye" ? { eyeLevelMeters: 1.62 } : {}) },
         pw,
         ph,
         mode === "clay" ? [0.09, 0.11, 0.16] : [0.11, 0.14, 0.20],

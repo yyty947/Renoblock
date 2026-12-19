@@ -384,6 +384,8 @@ export class RenoblockScriptContext {
   private readonly seed: number;
   private boundsMin: Vec3;
   private boundsMax: Vec3;
+  blockedOpsCount = 0;
+  readonly expandWarnings: string[] = [];
   lastLightDiag: AutoLightDiagnostics = { placed: 0, darkSpotsFound: 0, skippedReasons: {} };
 
   /** Thin ~15-line pure coordinate samplers (`line3D`, `arch3D`, `bezier3D`, `catenary` -> `Vec3[]`). */
@@ -420,27 +422,48 @@ export class RenoblockScriptContext {
 
   /**
    * Expands writable bounds outward while keeping script coordinates 100% anchored to original `baseIr` (`0..size-1`).
-   * Horizontal expansion defaults to a safe soft cap of <= 3 blocks per side (prevents Litematica air-demolition boxes);
-   * pass `opts.allowLargeExpand = true` to unlock up to 16 blocks horizontally. Upward `+posY` allows up to 64 blocks.
+   * Default horizontal/negY soft cap is <= 8 blocks per side; pass `{ allowLargeExpand: true }` to unlock up to 48 blocks.
+   * Upward `+posY` allows up to 96 blocks. Never silently clamps without recording a warning in `expandWarnings`,
+   * and enforces a 2,000,000-voxel total volume fuse to prevent runaway OOM typos.
    */
   expandBounds(pad: BoundsPad, opts?: { readonly allowLargeExpand?: boolean }): Bounds3 {
-    const hCap = opts?.allowLargeExpand ? 16 : 3;
-    const negX = Math.max(0, Math.min(hCap, Math.trunc(pad.negX ?? 0)));
-    const posX = Math.max(0, Math.min(hCap, Math.trunc(pad.posX ?? 0)));
-    const negZ = Math.max(0, Math.min(hCap, Math.trunc(pad.negZ ?? 0)));
-    const posZ = Math.max(0, Math.min(hCap, Math.trunc(pad.posZ ?? 0)));
-    const negY = Math.max(0, Math.min(hCap, Math.trunc(pad.negY ?? 0)));
-    const posY = Math.max(0, Math.min(64, Math.trunc(pad.posY ?? 0)));
-    this.boundsMin = {
+    const hCap = opts?.allowLargeExpand ? 48 : 8;
+    const upCap = 96;
+    const clampAxis = (name: string, raw: number | undefined, cap: number): number => {
+      const req = Math.max(0, Math.trunc(raw ?? 0));
+      if (req > cap) {
+        this.expandWarnings.push(
+          `expandBounds(${name}=${req}) exceeded ${opts?.allowLargeExpand ? "max" : "default"} cap ${cap} -> granted ${cap}` +
+            (!opts?.allowLargeExpand && name !== "posY" ? " (pass { allowLargeExpand: true } to unlock up to 48)" : ""),
+        );
+        return cap;
+      }
+      return req;
+    };
+    const negX = clampAxis("negX", pad.negX, hCap);
+    const posX = clampAxis("posX", pad.posX, hCap);
+    const negZ = clampAxis("negZ", pad.negZ, hCap);
+    const posZ = clampAxis("posZ", pad.posZ, hCap);
+    const negY = clampAxis("negY", pad.negY, hCap);
+    const posY = clampAxis("posY", pad.posY, upCap);
+    const nextMin = {
       x: Math.min(this.boundsMin.x, -negX),
       y: Math.min(this.boundsMin.y, -negY),
       z: Math.min(this.boundsMin.z, -negZ),
     };
-    this.boundsMax = {
+    const nextMax = {
       x: Math.max(this.boundsMax.x, this.base.size.x - 1 + posX),
       y: Math.max(this.boundsMax.y, this.base.size.y - 1 + posY),
       z: Math.max(this.boundsMax.z, this.base.size.z - 1 + posZ),
     };
+    const nextVol = (nextMax.x - nextMin.x + 1) * (nextMax.y - nextMin.y + 1) * (nextMax.z - nextMin.z + 1);
+    if (nextVol > 2_000_000) {
+      throw new RangeError(
+        `expandBounds volume fuse exceeded: requested expanded box volume ${nextVol.toLocaleString()} exceeds 2,000,000-voxel safety limit`,
+      );
+    }
+    this.boundsMin = nextMin;
+    this.boundsMax = nextMax;
     return this.getBounds();
   }
 
@@ -598,7 +621,10 @@ export class RenoblockScriptContext {
         : specOrId;
 
     const { code, reason } = this.lockAt(x, y, z);
-    if (!canReskinLockedVoxel(code, reason, prevSpec, spec, this.mcSnapshot)) return false;
+    if (!canReskinLockedVoxel(code, reason, prevSpec, spec, this.mcSnapshot)) {
+      this.blockedOpsCount++;
+      return false;
+    }
 
     this.overlay.set(posKey(x, y, z), spec);
     this.ensureGroup().ops.push({
@@ -644,7 +670,11 @@ export class RenoblockScriptContext {
   }
 
   clear(x: number, y: number, z: number): boolean {
-    if (!this.inBounds(x, y, z) || !this.isGreen(x, y, z)) return false;
+    if (!this.inBounds(x, y, z)) return false;
+    if (!this.isGreen(x, y, z)) {
+      this.blockedOpsCount++;
+      return false;
+    }
     if (this.currentAt(x, y, z) === null) return false;
     this.overlay.set(posKey(x, y, z), null);
     this.ensureGroup().ops.push({ pos: { x, y, z }, presence: VoxelPresence.AIR, writePolicy: "green_replace" });
@@ -1316,8 +1346,9 @@ export class RenoblockScriptContext {
   }
 
   /**
-   * 6. Optional safe eave/ceiling spawn-proof lighting (`D-15` / `D-16`):
-   * Hangs lanterns strictly in `air_only` cells below sturdy ceilings with >=2 headroom,
+   * 6. Optional safe eave/ceiling spawn-proof lighting (`D-15` / `D-16` / `D-18`):
+   * Hangs lanterns strictly in `air_only` cells below sturdy ceilings in rooms with >=2 headroom
+   * (supports both 4-tall rooms `hangY = y+3` and standard 3-tall cottage rooms `hangY = y+2`!),
    * and records skip diagnostics in `ctx.lastLightDiag` so agents never wonder why it returned 0!
    */
   autoSpawnProofLight(
@@ -1361,7 +1392,7 @@ export class RenoblockScriptContext {
       let bestScore = -1;
       let darkCount = 0;
       const yLo = Math.max(0, bounds.min.y);
-      const yHi = Math.min(bounds.max.y, this.base.size.y - 4);
+      const yHi = Math.min(bounds.max.y, this.base.size.y - 3);
       const zLo = Math.max(0, bounds.min.z);
       const zHi = Math.min(bounds.max.z, this.base.size.z - 1);
       const xLo = Math.max(0, bounds.min.x);
@@ -1375,19 +1406,24 @@ export class RenoblockScriptContext {
             const up1Idx = voxelIndex(x, y + 1, z, this.base.size);
             if (curPresence[up1Idx] !== VoxelPresence.AIR || light[up1Idx]! >= 1) continue;
             darkCount++;
-            const hangY = y + 3;
-            if (hangY + 1 >= this.base.size.y) { if (iter === 0) bump("exceeds_top_bounds"); continue; }
-            const ceilSpec = this.currentAt(x, hangY + 1, z);
-            if (!ceilSpec || !getBlockPhysics(this.mcSnapshot, ceilSpec).isFaceSturdyDown) {
-              if (iter === 0) bump("no_sturdy_ceiling_at_y+4");
-              continue;
+            // Prefer hangY=y+3 (4-tall room, full 2-block head clearance) and fall back to hangY=y+2 (standard 3-tall cottage room, ceiling at y+3)
+            let chosenHangY: number | null = null;
+            let failReason = "no_sturdy_ceiling_at_y+3_or_y+4";
+            for (const candHangY of [y + 3, y + 2] as const) {
+              if (candHangY + 1 >= this.base.size.y) { failReason = "exceeds_top_bounds"; continue; }
+              const ceilSpec = this.currentAt(x, candHangY + 1, z);
+              if (!ceilSpec || !getBlockPhysics(this.mcSnapshot, ceilSpec).isFaceSturdyDown) continue;
+              let airClear = true;
+              for (let cy = y + 2; cy <= candHangY; cy++) {
+                if (!this.isAir(x, cy, z)) { airClear = false; break; }
+              }
+              if (!airClear) { failReason = "low_headroom"; continue; }
+              if (!this.isGreen(x, candHangY, z)) { failReason = "locked_hang_slot"; continue; }
+              chosenHangY = candHangY;
+              break;
             }
-            if (!this.isAir(x, y + 2, z) || !this.isAir(x, hangY, z)) {
-              if (iter === 0) bump("low_headroom_lt3");
-              continue;
-            }
-            if (!this.isGreen(x, hangY, z)) {
-              if (iter === 0) bump("locked_hang_slot");
+            if (chosenHangY === null) {
+              if (iter === 0) bump(failReason);
               continue;
             }
             let darkNeighbors = 0;
@@ -1401,7 +1437,7 @@ export class RenoblockScriptContext {
             }
             if (darkNeighbors > bestScore) {
               bestScore = darkNeighbors;
-              bestSpot = { x, y: hangY, z };
+              bestSpot = { x, y: chosenHangY, z };
             }
           }
         }

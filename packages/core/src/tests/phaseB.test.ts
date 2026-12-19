@@ -333,3 +333,62 @@ test("Phase B+ audit & styleDna: hanging lantern support, base-anchored coords, 
   assert.equal(pm.post114Count, 2);
   assert.equal(pm.lanternFroglightShare, 1);
 });
+
+test("M0 pre-close harness fixes: expandBounds 8/48 + warnings + fuse, 3-tall autoSpawnProofLight, SPAWN_DARK_SPOT msg, shared slice legend & RED-first findLocks", () => {
+  const mcSnap = loadMc12111Snapshot();
+  // Build a standard 3-tall room (floor at Y=0, air at Y=1..2, solid ceiling at Y=3) + 1 redstone block + many orange neighbors
+  const { ir, set } = makeTinyIr({ x: 8, y: 5, z: 8 });
+  for (let z = 0; z < 8; z++) for (let x = 0; x < 8; x++) {
+    set(x, 0, z, "white_concrete");
+    set(x, 3, z, "oak_planks");
+  }
+  set(2, 1, 2, "redstone_wire");
+  const { snapshot, lockResult } = createBaseAnalysisSnapshot(ir, { buildProfile: "survival_base", snapshot: mcSnap });
+
+  // 1. expandBounds default cap 8, warning on >8 without allowLargeExpand, 48 with allowLargeExpand, and volume fuse
+  const ctx = new RenoblockScriptContext(ir, snapshot, 42, mcSnap, lockResult);
+  const b1 = ctx.expandBounds({ negX: 10, posX: 5 });
+  assert.equal(b1.min.x, -8);
+  assert.equal(b1.max.x, 12);
+  assert.equal(ctx.expandWarnings.length, 1);
+  assert.ok(ctx.expandWarnings[0]!.includes("allowLargeExpand"));
+  const b2 = ctx.expandBounds({ posX: 20 }, { allowLargeExpand: true });
+  assert.equal(b2.max.x, 27);
+  // 2M volume fuse check (150*150*100 = 2.25M > 2M -> throw!)
+  const { ir: bigIr } = makeTinyIr({ x: 80, y: 60, z: 80 });
+  const bigSnap = createBaseAnalysisSnapshot(bigIr, { buildProfile: "survival_base", snapshot: mcSnap });
+  const bigCtx = new RenoblockScriptContext(bigIr, bigSnap.snapshot, 1, mcSnap, bigSnap.lockResult);
+  assert.throws(() => bigCtx.expandBounds({ negX: 48, posX: 48, negZ: 48, posZ: 48, posY: 96 }, { allowLargeExpand: true }), /volume fuse/);
+
+  // 2. autoSpawnProofLight works on standard 3-tall cottage rooms (floor=0, ceiling=3 -> hangY=2)
+  const lit = ctx.autoSpawnProofLight({ min: { x: 0, y: 0, z: 0 }, max: { x: 7, y: 4, z: 7 } }, { maxLanterns: 2 });
+  assert.ok(lit >= 1, `Expected >=1 lantern placed in 3-tall room, got ${lit} (diag=${JSON.stringify(ctx.lastLightDiag)})`);
+
+  // 3. SPAWN_DARK_SPOT message explicitly distinguishes air (y+1) vs floor (y) & blockedOpsCount increments on locked write
+  const ctx2 = new RenoblockScriptContext(ir, snapshot, 42, mcSnap, lockResult);
+  ctx2.inGroup("c1/floor", () => {
+    ctx2.set(2, 1, 2, "stone"); // RED locked -> blocked!
+    ctx2.set(5, 0, 5, "smooth_quartz");
+  });
+  assert.ok(ctx2.blockedOpsCount >= 1);
+  const mat2 = ctx2.compile(lockResult);
+  const aud2 = auditSurvival(ir, mat2.ir, snapshot, mat2.editedIndices, mcSnap, { baseOffset: mat2.baseOffset });
+  const dark = aud2.offline_checks.advisories.find((a) => a.ruleId === "SPAWN_DARK_SPOT");
+  assert.ok(dark, "Expected SPAWN_DARK_SPOT advisory on unlit edited floor");
+  assert.ok(dark!.message.includes("above floor minecraft:smooth_quartz at (5,0,5)"), `Unexpected message: ${dark!.message}`);
+  assert.ok(dark!.message.includes("air at (5,1,5)"));
+
+  // 4. sliceRegion unified sharedSymbols + base-anchored coordOffset
+  const shared = new Map<string, string>();
+  const s0 = sliceRegion(ir, lockResult, { axis: "y", coord: 0, sharedSymbols: shared, coordOffset: { x: 1, y: 0, z: 1 } });
+  const s3 = sliceRegion(ir, lockResult, { axis: "y", coord: 3, sharedSymbols: shared, coordOffset: { x: 1, y: 0, z: 1 } });
+  assert.equal(s0.uRange[0], -1);
+  assert.equal(shared.get("white_concrete"), "A");
+  assert.ok(shared.get("oak_planks") && shared.get("oak_planks") !== "A");
+  assert.ok(s3.legend[shared.get("oak_planks")!]?.startsWith("oak_planks("));
+
+  // 5. findLocks prioritizes RED strictly ahead of ORANGE_RESKIN regardless of count
+  const fl = findLocks(ir, lockResult);
+  const firstReasonKey = Object.keys(fl.byReason)[0]!;
+  assert.equal(fl.byReason[firstReasonKey]!.level, "RED");
+});

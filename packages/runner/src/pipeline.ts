@@ -19,18 +19,19 @@ import {
   formatCompactAgentSkeleton,
   probeRegion,
   sliceRegion,
+  type FindLocksResult,
 } from "@renoblock/core";
 import {
   createResourceStack,
   ensureVanillaAssets,
   inspectPackBlocks,
+  normalizeViewAngle,
+  normalizeViewMode,
+  normalizeViewPitch,
   PersistentWebGLRenderer,
   renderCustomViews,
   renderDiagnosticBundle,
   type CustomViewRequest,
-  type SemanticViewAngle,
-  type SemanticViewMode,
-  type SemanticViewPitch,
 } from "@renoblock/render";
 import {
   callPiModel,
@@ -90,6 +91,8 @@ export interface RunPipelineOptions {
   readonly includeStyleDna?: boolean;
   readonly includeDesignBrief?: boolean;
   readonly skipVisualPreflight?: boolean;
+  /** Optional 1-turn post-completion hot-cache ergonomics debrief saved to 04_plan_and_script/debrief.json. */
+  readonly debrief?: boolean;
   readonly cacheDir?: string;
   readonly apiKey?: string;
   readonly log?: (msg: string) => void;
@@ -101,6 +104,7 @@ export interface RunPipelineResult {
   readonly baseVolumeHash: string;
   readonly finalIter: number;
   readonly finalLitematicPath?: string;
+  readonly debriefPath?: string;
   readonly auditPassed: boolean;
   readonly paletteMetrics?: PaletteMetricsSummary;
   readonly totalCost: { readonly total: number; readonly currency: "USD" | "CNY"; readonly calls: number };
@@ -130,11 +134,15 @@ export function buildRunnerCheatsheet(includeLineageGuidance: boolean): string {
 Export an ES module \`export default function renovate(ctx, { makeBlockState }) { ... }\`.
 Always wrap logical parts in \`ctx.inGroup("c1/part_name", () => { ... })\` so players can toggle or revert groups independently.
 
+## CRITICAL EXECUTION CONTRACT (STATELESS!)
+- **Every \`run_script\` executes from scratch against the PRISTINE ORIGINAL build** (iterations do NOT accumulate!). Always submit the **COMPLETE** \`renovate.mjs\` script on every iteration — NEVER a partial delta patch!
+
 ## Coordinate System & Safety Rules
-- Original coords: \`0 <= x < ctx.base.size.x\`, \`0 <= y < ctx.base.size.y\`, \`0 <= z < ctx.base.size.z\` (+Y up, -Z north, +Z south, +X east, -X west). All audit coords are base-anchored.
-- \`ctx.baseAt(x,y,z)\` & \`ctx.currentAt(x,y,z)\` return \`BlockStateSpec | null\` (\`null\` on air/OOB — guard with \`cell?.blockId\`). \`ctx.pick(...)\` returns \`{ blockId, props? }\`.
-- Outward expansion: \`ctx.expandBounds({ negX?, posX?, negY?, posY?, negZ?, posZ? }, { allowLargeExpand? }?)\` keeps script coords anchored to original \`0..size-1\` (negative coords allowed; export auto-trims unused air).
-- **NEVER use \`Math.random()\`** — use \`ctx.rng(salt)\` or \`ctx.noise3D(x,y,z,scale)\`.
+- Original coords: \`0 <= x < ctx.base.size.x\`, \`0 <= y < ctx.base.size.y\`, \`0 <= z < ctx.base.size.z\` (+Y up, -Z north, +Z south, +X east, -X west). All audit & post-edit \`slice_region\` coords are base-anchored.
+- \`ctx.baseAt(x,y,z)\` & \`ctx.currentAt(x,y,z)\` return \`BlockStateSpec | null\` where \`BlockStateSpec = { blockId: string, properties: Record<string, string>, stateStr: string }\` (**use \`.properties\`, NOT \`.props\`!**; returns \`null\` on air/OOB — guard with \`cell?.blockId\`).
+- \`ctx.rng(salt)\` returns a **generator function \`() => number\`** — call it like \`const rand = ctx.rng("trim"); if (rand() < 0.5) ...\` (**NEVER** compare \`ctx.rng("s") < 0.5\` directly!). \`ctx.pick(...)\` returns \`{ blockId, props? }\`.
+- Outward expansion: \`ctx.expandBounds({ negX?, posX?, negY?, posY?, negZ?, posZ? }, { allowLargeExpand? }?)\` keeps script coords anchored to original \`0..size-1\` (default horizontal soft cap = 8 blocks/side, \`allowLargeExpand: true\` unlocks 48, \`posY\` up to 96; export auto-trims unused air).
+- **NEVER use \`Math.random()\`** — use \`ctx.rng(salt)()\` or \`ctx.noise3D(x,y,z,scale)\`.
 - **4-Tier Locks**:
   - \`GREEN\`/\`CUSTOM_STATE\`: freely editable.
   - \`ORANGE_RESKIN\`: inert solid walls behind paintings/signs/redstone/QC/fluids/climbing-wire cutoffs, movable inert solid blocks in \`piston_push_chain_movable\`, and full glass behind paintings/fluids. Allows in-place inert-solid (or glass->stained_glass) reskin; forbids air/slabs/stairs/functional/immovable/destroy-on-push blocks.
@@ -150,22 +158,33 @@ ${
   - **Vanilla Shape-Companion Note**: \`*_concrete\` and \`*_terracotta\` lack stairs/slabs/walls, and \`iron_trapdoor\` requires power to stand vertically — pair modern/classic builds with \`smooth_quartz\`, \`smooth_stone_slab\`, \`polished_andesite\`/\`polished_diorite\`, \`cut_sandstone\`, \`prismarine_brick\`, \`iron_bars\`, \`birch_trapdoor\`, or glass-pane fins instead of sliding into \`deepslate\` stairs.\n`
     : ""
 }
-## Idiomatic Snippets
+## Balanced Idiomatic Snippets (Timber / Masonry / Modern)
 \`\`\`js
-ctx.withSymmetry({ z: 11.5 }, { mirrorZ: true }, (symSet) => {
-  symSet(2, 12, 3, "minecraft:smooth_quartz_stairs", { facing: "north", half: "top" });
+// 1. Timber/Cottage: symmetric gable trim + roof reclad with auto stair-orientation preservation
+ctx.withSymmetry({ x: 7 }, { mirrorX: true }, (symSet) => {
+  symSet(3, 10, 2, "minecraft:dark_oak_stairs", { facing: "west", half: "top" });
 });
+ctx.recladAndExtendRoof(bounds, ["minecraft:oak_stairs"], "minecraft:dark_oak_stairs", { extendEaves: 1 });
+
+// 2. Masonry/Lock-Safe: bulk reskin across GREEN + ORANGE_RESKIN walls + stochastic variation
+const rand = ctx.rng("plinth");
+ctx.preserveReplace(bounds, ["minecraft:cobblestone"], ctx.pat.cluster([
+  { blockId: "minecraft:stone_bricks", weight: 7 }, { blockId: "minecraft:cracked_stone_bricks", weight: 2 },
+], 0.35), { includeReskinnable: true });
+if (ctx.isReskinnable(4, 2, 1) && rand() < 0.3) ctx.set(4, 2, 1, "minecraft:polished_andesite");
+
+// 3. Modern/Facade: outward cantilever via facade-local frame (u=left->right, v=up, d=+1 outward)
+ctx.expandBounds({ negX: 1, posX: 1, negZ: 1, posZ: 1 });
 ctx.onFacade({ min: { x: 0, y: 11, z: 0 }, max: { x: 0, y: 19, z: 23 } }, "west", (f) => {
-  f.set(2, 3, 1, "minecraft:polished_andesite_slab", { type: "top" }); // d=+1 outward, d=-1 inward
+  f.set(2, 3, 1, "minecraft:smooth_stone_slab", { type: "top" });
 });
-ctx.preserveReplace(bounds, ["minecraft:quartz_block"], ctx.pat.solid("minecraft:smooth_quartz"), { includeReskinnable: true });
 \`\`\`
 
 ## Key \`ctx\` Methods (Exact Signatures — Do NOT Guess!)
-- Layer 0: \`ctx.base.size\`, \`ctx.getBounds() -> Bounds3\`, \`ctx.expandBounds({negX?,posX?,negY?,posY?,negZ?,posZ?}, {allowLargeExpand?}?)\`, \`ctx.inBounds(x,y,z) -> bool\`, \`ctx.baseAt(x,y,z) -> Spec|null\`, \`ctx.currentAt(x,y,z) -> Spec|null\` (reflects in-script writes immediately!), \`ctx.isAir(x,y,z) -> bool\`, \`ctx.isGreen(x,y,z) -> bool\`, \`ctx.isReskinnable(x,y,z) -> bool\`, \`ctx.lockAt(x,y,z) -> {code: number (0=GREEN,3=ORANGE,4=YELLOW,5=RED — prefer isGreen/isReskinnable!), reason?}\`, \`ctx.hasLockedNeighbor(x,y,z, rx?,ry?,rz?) -> bool\`, \`ctx.exposedFaces(x,y,z) -> number (0..6, NOT an array!)\`, \`ctx.surfaceY(x,z) -> number\`, \`ctx.findBlocks(bounds, (x,y,z)=>bool, limit?) -> Vec3[]\`, \`ctx.rng(salt) -> number\`, \`ctx.noise3D(x,y,z,scale?) -> number\`, \`ctx.geo.{line3D,arch3D,bezier3D,catenary}\`
+- Layer 0: \`ctx.base.size\`, \`ctx.getBounds() -> Bounds3\`, \`ctx.expandBounds({negX?,posX?,negY?,posY?,negZ?,posZ?}, {allowLargeExpand?}?)\`, \`ctx.inBounds(x,y,z) -> bool\`, \`ctx.inBaseBounds(x,y,z) -> bool\`, \`ctx.baseAt(x,y,z) -> {blockId,properties,stateStr}|null\`, \`ctx.currentAt(x,y,z) -> {blockId,properties,stateStr}|null\` (reflects in-script writes immediately!), \`ctx.isAir(x,y,z) -> bool\`, \`ctx.isGreen(x,y,z) -> bool\`, \`ctx.isReskinnable(x,y,z) -> bool\`, \`ctx.lockAt(x,y,z) -> {code: number (0=GREEN,3=ORANGE,4=YELLOW,5=RED — prefer isGreen/isReskinnable!), reason?}\`, \`ctx.hasLockedNeighbor(x,y,z, rx?,ry?,rz?) -> bool\`, \`ctx.exposedFaces(x,y,z) -> number (0..6, NOT an array!)\`, \`ctx.surfaceY(x,z) -> number\`, \`ctx.findBlocks(bounds, (x,y,z)=>bool, limit?) -> Vec3[]\`, \`ctx.rng(salt) -> () => number\` (CALL IT: \`ctx.rng("k")()\`), \`ctx.noise3D(x,y,z,scale?) -> number\`, \`ctx.geo.{line3D,arch3D,bezier3D,catenary}\`
 - Layer 1: \`ctx.inGroup(id, fn)\`, \`ctx.set(x,y,z, blockId, props?, writePolicy?)\` (pass blockId string + props directly — no wrapper needed!), \`ctx.swap(x,y,z, targetIdOrWeightedList, extraProps?, writePolicy?, scale?)\`, \`ctx.pick(x,y,z, [{blockId,weight,props?},...], scale?) -> {blockId,props?}\`, \`ctx.clear(x,y,z)\`, \`ctx.setDoor(x,y,z, id, facing, hinge?, open?)\`, \`ctx.setBed(x,y,z, id, facing)\`, \`ctx.fill(bounds, patOrId, maskFn?, writePolicy?)\`, \`ctx.withSymmetry(pivot, opts, (symSet,symClear)=>{})\`, \`ctx.onFacade(bounds, facing, (f)=>{})\`, \`ctx.cloneRegion\`, \`ctx.stackRegion\`, \`ctx.moveRegion\`
 - Layer 2: \`ctx.mask.{onlyGreen,reskinnable,block,baseBlock,family,colorNear,connectedFrom,belowRoof,exposed,and,or,not}\`, \`ctx.pat.{solid,preserve,familySwap,cluster,paletteMatch,autoshade}\`
-- Layer 3: \`ctx.preserveReplace(bounds, fromIds, pat, opts?)\`, \`ctx.recladAndExtendRoof\`, \`ctx.planarFrameAndBand\`, \`ctx.recessedOpening\`, \`ctx.distanceFieldRoof\`, \`ctx.autoSpawnProofLight(bounds, { maxLanterns?, lanternBlock? }?)\`
+- Layer 3: \`ctx.preserveReplace(bounds, fromIds, pat, opts?)\`, \`ctx.recladAndExtendRoof\`, \`ctx.planarFrameAndBand\`, \`ctx.recessedOpening\`, \`ctx.distanceFieldRoof\`, \`ctx.autoSpawnProofLight(bounds, { maxLanterns?, lanternBlock? }?)\` (supports both 3-tall and 4-tall ceilings!)
 `;
 }
 
@@ -299,7 +318,8 @@ function buildRunnerTools(): Tool[] {
     },
     {
       name: "render_view",
-      description: "Render 1..4 batched custom camera panels into ONE PNG (max 3 calls/run). Each panel string: 'angle:pitch:mode[:yMin..yMax]'.",
+      description:
+        "Render 1..4 batched custom camera panels into ONE PNG (max 3 calls/run). Each panel string: 'angle:pitch:mode[:yMin..yMax]'. Valid angles: N|S|E|W|NE|NW|SE|SW|top (case-insensitive, full names like 'west' ok). Valid pitches: eye|iso|high or degrees (-85..89). Valid modes: textured|locks|clay|manmade. Example: ['W:eye:textured','NE:iso:textured','top:high:textured','SE:iso:textured:0..12'].",
       parameters: Type.Object({
         panels: Type.Array(Type.String(), { minItems: 1, maxItems: 4 }),
         iter: Type.Optional(Type.Integer({ description: "0 for base input, or N for latest iter_N" })),
@@ -314,9 +334,10 @@ function buildRunnerTools(): Tool[] {
     },
     {
       name: "run_script",
-      description: "Execute your complete `renovate.mjs` ES module in an isolated sandbox, audit survival/locks/geometry, and return rendered post-edit PNGs.",
+      description:
+        "STATELESS: Executes your COMPLETE `renovate.mjs` ES module from scratch against the pristine original build (iterations do NOT accumulate!), audits survival/locks/geometry, and returns material deltas + rendered post-edit PNGs.",
       parameters: Type.Object({
-        scriptSource: Type.String({ description: "Complete ES module exporting default function renovate(ctx, { makeBlockState })" }),
+        scriptSource: Type.String({ description: "COMPLETE ES module exporting default function renovate(ctx, { makeBlockState }) — never a partial patch!" }),
         note: Type.String({ description: "Short summary of what changed in this iteration" }),
       }),
     },
@@ -330,20 +351,60 @@ function buildRunnerTools(): Tool[] {
   ];
 }
 
-function parsePanelTokens(tokens: readonly string[]): CustomViewRequest[] {
+export function parsePanelTokens(tokens: readonly string[]): CustomViewRequest[] {
+  if (!Array.isArray(tokens) || tokens.length === 0) {
+    throw new Error("render_view requires 1..4 panel strings, e.g. ['W:eye:textured', 'NE:iso:textured'].");
+  }
   return tokens.slice(0, 4).map((raw) => {
     const parts = raw.trim().split(":");
-    const angle = (parts[0] || "SE") as SemanticViewAngle;
-    const pitch = (parts[1] || "iso") as SemanticViewPitch;
-    const validModes = new Set(["textured", "locks", "clay", "manmade"]);
-    const mode = (validModes.has(parts[2] ?? "") ? parts[2] : "textured") as SemanticViewMode;
+    const angle = normalizeViewAngle(parts[0] || "SE");
+    const pitch = normalizeViewPitch(parts[1] || "iso");
+    const mode = normalizeViewMode(parts[2] || "textured");
     let cutY: { min?: number; max?: number } | undefined;
     if (parts[3] && parts[3].includes("..")) {
-      const [lo, hi] = parts[3].split("..").map((s) => (s === "" ? undefined : Number(s)));
+      const [lo, hi] = parts[3].split("..").map((s: string) => (s === "" ? undefined : Number(s)));
+      if ((lo !== undefined && !Number.isFinite(lo)) || (hi !== undefined && !Number.isFinite(hi))) {
+        throw new Error(`Invalid cutY range "${parts[3]}" in panel "${raw}". Expected e.g. "0..14".`);
+      }
       cutY = { ...(lo !== undefined ? { min: lo } : {}), ...(hi !== undefined ? { max: hi } : {}) };
     }
     return { angle, pitch, mode, ...(cutY ? { cutY } : {}) };
   });
+}
+
+/**
+ * Formats priority-ordered valid JSON for `find_locks` so RED & YELLOW locks are NEVER truncated away!
+ */
+export function formatCompactFindLocks(fl: FindLocksResult, maxChars = 5800): string {
+  const entries = Object.entries(fl.byReason);
+  const buildObj = (sampleCap: number, maxReasons: number) => {
+    const byReason: Record<string, unknown> = {};
+    const kept = entries.slice(0, maxReasons);
+    for (const [k, v] of kept) {
+      byReason[k] = {
+        level: v.level,
+        count: v.count,
+        bbox: `[${v.bbox.min.x}..${v.bbox.max.x},Y=${v.bbox.min.y}..${v.bbox.max.y},${v.bbox.min.z}..${v.bbox.max.z}]`,
+        sampleCoords: v.sampleCoords.slice(0, sampleCap).map((p) => `${p.x},${p.y},${p.z}`),
+      };
+    }
+    const truncatedReasons = entries.slice(maxReasons).map(([k, v]) => `${k}(${v.level}:${v.count})`);
+    return {
+      bounds: fl.bounds,
+      counts: fl.counts,
+      byReason,
+      ...(truncatedReasons.length > 0 ? { truncatedReasons } : {}),
+    };
+  };
+  for (const sampleCap of [8, 4, 2, 1]) {
+    const s = JSON.stringify(buildObj(sampleCap, entries.length), null, 2);
+    if (s.length <= maxChars) return s;
+  }
+  for (let keep = entries.length - 1; keep >= 1; keep--) {
+    const s = JSON.stringify(buildObj(2, keep));
+    if (s.length <= maxChars) return s;
+  }
+  return JSON.stringify(buildObj(1, 1));
 }
 
 /**
@@ -619,6 +680,8 @@ export async function runRenovationPipeline(opts: RunPipelineOptions): Promise<R
     let latestIterCut3dPng: Uint8Array | null = null;
     let bestPassingCardPng: Uint8Array | null = null;
     let bestPassingCut3dPng: Uint8Array | null = null;
+    let bestPassingScriptLines = 0;
+    const iterBaseOffsets = new Map<number, Vec3>([[0, { x: 0, y: 0, z: 0 }]]);
     let finalSummary = "";
     let finished = false;
 
@@ -644,11 +707,28 @@ export async function runRenovationPipeline(opts: RunPipelineOptions): Promise<R
         stage: `${res.receipt.stage}${res.toolCalls.length > 0 ? `[${res.toolCalls.map((t) => t.name).join(",")}]` : ""}`,
       });
       appendThinkingTurn(`04_turn_${String(turn).padStart(2, "0")}`, res.receipt.callIndex, res);
-      messages.push(res.message);
 
       if (res.receipt.stopReason === "error") {
         throw new Error(`LLM call error on turn ${turn}: ${res.receipt.errorMessage ?? "unknown"}`);
       }
+
+      // Recover cleanly from timeout / max-output truncation instead of pushing an empty turn causing amnesia!
+      if (res.toolCalls.length === 0 && (res.receipt.stopReason === "aborted" || res.receipt.stopReason === "length")) {
+        const why = res.receipt.stopReason === "aborted" ? "timed out" : "hit the output token limit";
+        log(`[Stage 04] Turn ${turn} ${why} with 0 tool calls — injecting concise recovery nudge.`);
+        messages.push({
+          role: "user",
+          timestamp: Date.now(),
+          content: [
+            textBlock(
+              `[System Recovery: Your previous turn ${why} while thinking before invoking a tool. Stop over-analyzing ASCII slices and immediately call \`run_script\` now with a clean, complete <=180-line working first draft (prefer \`ctx.preserveReplace\`, \`ctx.withSymmetry\`, \`ctx.onFacade\`, \`ctx.recladAndExtendRoof\` over verbose coordinate loops)!]`,
+            ),
+          ],
+        });
+        continue;
+      }
+
+      messages.push(res.message);
 
       // Fallback if model returned raw JS code block without tool call
       if (res.toolCalls.length === 0) {
@@ -725,7 +805,9 @@ export async function runRenovationPipeline(opts: RunPipelineOptions): Promise<R
 
         try {
           if (tc.name === "slice_region") {
-            const targetIr = await loadIrForIter(typeof args.iter === "number" ? args.iter : 0);
+            const iterNum = typeof args.iter === "number" ? args.iter : 0;
+            const targetIr = await loadIrForIter(iterNum);
+            const targetOffset = iterBaseOffsets.get(iterNum) ?? { x: 0, y: 0, z: 0 };
             const targetLocks =
               targetIr === baseIr ? lockResult : createBaseAnalysisSnapshot(targetIr, { buildProfile, snapshot: mcSnap }).lockResult;
             const minA = Array.isArray(args.min) ? (args.min as number[]) : undefined;
@@ -737,17 +819,25 @@ export async function runRenovationPipeline(opts: RunPipelineOptions): Promise<R
             const coordList = Array.isArray(args.coords) && args.coords.length > 0
               ? (args.coords as number[]).slice(0, 10)
               : [Number(args.coord ?? 0)];
+            // Shared symbol map across ALL slices in this batch -> zero A/B/C legend churn!
+            const sharedSymbols = new Map<string, string>();
             const blocks: string[] = [];
             for (const cVal of coordList) {
               const sl = sliceRegion(targetIr, targetLocks, {
                 axis: (String(args.axis ?? "y") as "x" | "y" | "z"),
                 coord: Number(cVal),
                 mode: (String(args.mode ?? "both") as "both" | "blocks" | "locks"),
+                sharedSymbols,
+                coordOffset: targetOffset,
                 ...(bbox ? { bbox } : {}),
               });
+              const offNote =
+                targetOffset.x !== 0 || targetOffset.y !== 0 || targetOffset.z !== 0
+                  ? `, baseAnchored (shifted by baseOffset=${targetOffset.x},${targetOffset.y},${targetOffset.z})`
+                  : "";
               blocks.push(
                 [
-                  `=== SLICE ${String(args.axis).toUpperCase()}=${sl.coord} [iter=${args.iter ?? 0}, size=${targetIr.size.x}x${targetIr.size.y}x${targetIr.size.z}] ===`,
+                  `=== SLICE ${String(args.axis).toUpperCase()}=${sl.coord} [iter=${iterNum}, size=${targetIr.size.x}x${targetIr.size.y}x${targetIr.size.z}${offNote}] ===`,
                   `Legend: ${JSON.stringify(sl.legend)}`,
                   sl.blocksAscii ? `[BLOCKS]\n${sl.blocksAscii}` : "",
                   sl.locksAscii ? `[LOCKS: R=RED O=ORANGE Y=YELLOW .=GREEN]\n${sl.locksAscii}` : "",
@@ -756,11 +846,15 @@ export async function runRenovationPipeline(opts: RunPipelineOptions): Promise<R
                   .join("\n"),
               );
             }
+            const sharedLegendSummary =
+              coordList.length > 1
+                ? `[UNIFIED BATCH LEGEND (${coordList.length} layers share identical letters): ${JSON.stringify(Object.fromEntries([...sharedSymbols.entries()].map(([bid, ch]) => [ch, bid])))}]\n\n`
+                : "";
             const budgetHint =
               iterCount === 0 && turn >= 3
                 ? `\n[Budget Alert: turn ${turn}/${maxTurns}, 0 scripts run yet — stop inspecting and call run_script on your next turn!]`
                 : "";
-            pushToolResult([textBlock(blocks.join("\n\n") + budgetHint)]);
+            pushToolResult([textBlock(sharedLegendSummary + blocks.join("\n\n") + budgetHint)]);
           } else if (tc.name === "find_locks") {
             const minA = Array.isArray(args.min) ? (args.min as number[]) : undefined;
             const maxA = Array.isArray(args.max) ? (args.max as number[]) : undefined;
@@ -769,7 +863,7 @@ export async function runRenovationPipeline(opts: RunPipelineOptions): Promise<R
                 ? { min: { x: minA[0]!, y: minA[1]!, z: minA[2]! }, max: { x: maxA[0]!, y: maxA[1]!, z: maxA[2]! } }
                 : undefined;
             const fl = findLocks(baseIr, lockResult, bbox);
-            pushToolResult([textBlock(JSON.stringify(fl, null, 2).slice(0, 6000))]);
+            pushToolResult([textBlock(formatCompactFindLocks(fl))]);
           } else if (tc.name === "probe_region") {
             if (probeCalls >= 5) {
               pushToolResult([textBlock("Budget reached: max 5 probe_region calls per run. Use slice_region instead.")], true);
@@ -848,6 +942,7 @@ export async function runRenovationPipeline(opts: RunPipelineOptions): Promise<R
             }
 
             latestIterIr = await readLitematic(new Uint8Array(fs.readFileSync(outLit)));
+            iterBaseOffsets.set(iterCount, execRes.baseOffset ?? { x: 0, y: 0, z: 0 });
             const iterBundle = await renderDiagnosticBundle(latestIterIr, stack, {
               buildName: `${opts.buildName} [${tag}]`,
               ...(opts.groundY !== undefined ? { groundY: opts.groundY + (execRes.baseOffset?.y ?? 0) } : {}),
@@ -858,11 +953,21 @@ export async function runRenovationPipeline(opts: RunPipelineOptions): Promise<R
             latestIterCut3dPng = iterBundle.cut3dPng;
             await writeFileSafe(path.join(planDir, `${tag}_card.png`), iterBundle.diagnosticCardPng);
             await writeFileSafe(path.join(planDir, `${tag}_cut3d.png`), iterBundle.cut3dPng);
-            if (execRes.audit?.offline_checks.passed) {
+            const isShrunkWarning =
+              (execRes.editedVoxels ?? 0) === 0 ||
+              (bestPassingScriptLines >= 40 && execRes.scriptLines < bestPassingScriptLines * 0.5);
+            if (execRes.audit?.offline_checks.passed && !isShrunkWarning) {
               bestPassingIter = iterCount;
               bestPassingExec = execRes;
               bestPassingCardPng = iterBundle.diagnosticCardPng;
               bestPassingCut3dPng = iterBundle.cut3dPng;
+              bestPassingScriptLines = execRes.scriptLines;
+            } else if (execRes.audit?.offline_checks.passed && !bestPassingExec) {
+              bestPassingIter = iterCount;
+              bestPassingExec = execRes;
+              bestPassingCardPng = iterBundle.diagnosticCardPng;
+              bestPassingCut3dPng = iterBundle.cut3dPng;
+              bestPassingScriptLines = execRes.scriptLines;
             }
 
             const summaryObj = {
@@ -871,6 +976,16 @@ export async function runRenovationPipeline(opts: RunPipelineOptions): Promise<R
               finalSize: execRes.finalSize,
               baseOffset: execRes.baseOffset,
               editedVoxels: execRes.editedVoxels,
+              blockedOpsCount: execRes.blockedOpsCount ?? 0,
+              ...(execRes.expandWarnings && execRes.expandWarnings.length > 0 ? { expandWarnings: execRes.expandWarnings } : {}),
+              ...(execRes.lastLightDiag ? { lastLightDiag: execRes.lastLightDiag } : {}),
+              ...(execRes.materialDeltaTop ? { materialDeltaTop: execRes.materialDeltaTop } : {}),
+              ...(isShrunkWarning
+                ? {
+                    STATELESS_WARNING:
+                      `Your script edited ${execRes.editedVoxels ?? 0} voxels (${execRes.scriptLines} lines vs prior passing ${bestPassingScriptLines} lines). Remember: EVERY run_script runs on the PRISTINE original build (NOT cumulative!). Always submit the COMPLETE renovate.mjs!`,
+                  }
+                : {}),
               groups: execRes.groups,
               audit: {
                 passed: execRes.audit?.offline_checks.passed,
@@ -887,6 +1002,9 @@ export async function runRenovationPipeline(opts: RunPipelineOptions): Promise<R
                 recycleSavings: execRes.bom?.recycleSavingsCount ?? 0,
               },
               paletteMetrics: execRes.paletteMetrics,
+              ...(iterCount >= maxScriptIterations
+                ? { budgetNotice: `Iteration budget (${maxScriptIterations}/${maxScriptIterations}) reached. Call finish_renovation if satisfied.` }
+                : {}),
             };
             pushToolResult([
               textBlock(`Executed ${tag} cleanly:\n${JSON.stringify(summaryObj, null, 2)}`),
@@ -906,8 +1024,59 @@ export async function runRenovationPipeline(opts: RunPipelineOptions): Promise<R
       }
     }
 
+    // --- Optional Hot-Cache 1-Turn Ergonomics Debrief (`--debrief`, reuses warm in-memory messages[]) ---
+    let debriefPath: string | undefined;
+    if (opts.debrief) {
+      try {
+        log("[Stage 04b] Running 1-turn hot-cache tool ergonomics debrief...");
+        messages.push({
+          role: "user",
+          timestamp: Date.now(),
+          content: [
+            textBlock(
+              "The renovation is now saved. Out-of-character, give a brief, brutally honest 3-point tool ergonomics debrief (plain text or JSON, <=250 words):\n" +
+                "1. Did you use or skip the Layer 1-3 helpers (`withSymmetry`, `onFacade`, `preserveReplace`, `recladAndExtendRoof`, `pat.*`, `mask.*`)? Be honest why.\n" +
+                "2. Which tool output, coordinate convention, or visual gap slowed you down or forced guessing the most?\n" +
+                "3. What ONE host/workbench capability would have noticeably raised your architectural result?",
+            ),
+          ],
+        });
+        const debriefRes = await callPiModel(opts.profile, {
+          stage: "04b_debrief",
+          callIndex: receipts.length + 1,
+          systemPrompt,
+          messages,
+          maxOutputTokens: Math.max(opts.profile.probeMaxOutputTokens ?? 2048, 4096),
+          timeoutMs: 120_000,
+          apiKey: opts.apiKey,
+        });
+        await appendCallReceipt(debriefRes.receipt);
+        appendThinkingTurn("04b_debrief", debriefRes.receipt.callIndex, debriefRes);
+        debriefPath = path.join(planDir, "debrief.json");
+        await writeFileSafe(
+          debriefPath,
+          JSON.stringify(
+            {
+              modelId: opts.profile.model.id,
+              stopReason: debriefRes.receipt.stopReason,
+              latencyMs: debriefRes.receipt.latencyMs,
+              cost: debriefRes.receipt.cost,
+              response: debriefRes.text,
+            },
+            null,
+            2,
+          ),
+        );
+      } catch (err) {
+        log(`[Stage 04b] Debrief skipped due to error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
     // --- Stage 05 & 06: Persist Final Report, After Views & Manifest (prefer bestPassingExec if latest failed!) ---
-    const finalExec = latestExec?.ok && latestExec.audit?.offline_checks.passed ? latestExec : (bestPassingExec ?? latestExec);
+    const finalExec =
+      latestExec?.ok && latestExec.audit?.offline_checks.passed && (latestExec.editedVoxels ?? 0) > 0
+        ? latestExec
+        : (bestPassingExec ?? latestExec);
     const finalIterNum = finalExec === bestPassingExec && bestPassingIter > 0 ? bestPassingIter : iterCount;
     const finalCardPng = finalExec === bestPassingExec && bestPassingCardPng ? bestPassingCardPng : latestIterCardPng;
     const finalCut3dPng = finalExec === bestPassingExec && bestPassingCut3dPng ? bestPassingCut3dPng : latestIterCut3dPng;
@@ -997,6 +1166,7 @@ export async function runRenovationPipeline(opts: RunPipelineOptions): Promise<R
       baseVolumeHash: snapshot.baseVolumeHash,
       finalIter: finalIterNum,
       ...(finalLitematicPath ? { finalLitematicPath } : {}),
+      ...(debriefPath ? { debriefPath } : {}),
       auditPassed: Boolean(finalExec?.audit?.offline_checks.passed),
       ...(finalExec?.paletteMetrics ? { paletteMetrics: finalExec.paletteMetrics } : {}),
       totalCost: { total: totalCostVal, currency: opts.profile.currency, calls: receipts.length },

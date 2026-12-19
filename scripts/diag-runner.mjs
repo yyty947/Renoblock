@@ -159,9 +159,9 @@ export default function renovate(ctx, { makeBlockState }) {
 
 ## 2. Coordinate System, 4-Tier Locks & Safety Rules
 - Original coordinates: \`0 <= x < ctx.base.size.x\`, \`0 <= y < ctx.base.size.y\`, \`0 <= z < ctx.base.size.z\` (\`+Y\` up, \`-Z\` north, \`+Z\` south, \`+X\` east, \`-X\` west). All audit finding coordinates are also returned in these **original base-anchored coordinates**.
-- **Null-safety note**: \`ctx.baseAt(x, y, z)\` and \`ctx.currentAt(x, y, z)\` return \`BlockStateSpec | null\` (\`null\` for air or out-of-bounds — always guard with \`cell?.blockId\`). \`ctx.pick(...)\` returns \`{ blockId, props? }\`.
-- **Outward Expansion (\`ctx.expandBounds(pad, opts?)\`)**: Script coordinates STAY anchored to original \`0..size-1\`! After calling \`ctx.expandBounds({ negX: 2, posX: 2, posY: 6, negZ: 2, posZ: 2 })\`, write directly to negative/outer coords (e.g. \`x = -2\`, \`y = 38\`). Default horizontal soft cap is \`<= 3\` per side (pass \`{ allowLargeExpand: true }\` if bold cantilevers/annexes need >3); export auto-trims unused all-air outer slices!
-- **No \`Math.random()\`** — use \`ctx.rng(salt)\` or \`ctx.noise3D(x, y, z, scale)\`.
+- **Null-safety & BlockStateSpec note**: \`ctx.baseAt(x, y, z)\` and \`ctx.currentAt(x, y, z)\` return \`{ blockId, properties, stateStr } | null\` (**use \`.properties\`, NOT \`.props\`**; \`null\` for air/OOB — guard with \`cell?.blockId\`). \`ctx.pick(...)\` returns \`{ blockId, props? }\`.
+- **Outward Expansion (\`ctx.expandBounds(pad, opts?)\`)**: Script coordinates STAY anchored to original \`0..size-1\`! After calling \`ctx.expandBounds({ negX: 2, posX: 2, posY: 6, negZ: 2, posZ: 2 })\`, write directly to negative/outer coords (e.g. \`x = -2\`, \`y = 38\`). Default horizontal soft cap is \`<= 8\` per side (pass \`{ allowLargeExpand: true }\` to unlock up to \`48\`, \`posY\` up to \`96\`); export auto-trims unused all-air outer slices!
+- **No \`Math.random()\`** — use \`ctx.rng(salt)()\` (returns a generator \`() => number\` — CALL it!) or \`ctx.noise3D(x, y, z, scale)\`.
 - **4-Tier Lock System (zero Dalmatian spots, 100% mechanism safety)**:
   - **GREEN / CUSTOM_STATE**: Freely editable.
   - **ORANGE_RESKIN (🟠)**: Inert solid walls behind paintings/signs/redstone/QC/fluids/climbing-wire cutoffs, movable inert solid blocks in \`piston_push_chain_movable\`, and full glass behind paintings/fluids. **Allows in-place reskinning to any inert full solid opaque conductor** (movable non-destroy solids on piston chains; glass -> stained glass), forbids clearing to air or swapping to slabs/stairs/functional blocks!
@@ -197,7 +197,7 @@ ctx.preserveReplace(bounds, ["minecraft:quartz_block"], ctx.pat.solid("minecraft
 - \`ctx.inBounds(x, y, z)\`, \`ctx.baseAt(x, y, z)\` (-> \`Spec | null\`), \`ctx.currentAt(x, y, z)\` (-> \`Spec | null\`), \`ctx.isAir(x, y, z)\`
 - \`ctx.isGreen(x, y, z)\`, \`ctx.isReskinnable(x, y, z)\`, \`ctx.lockAt(x, y, z)\`, \`ctx.hasLockedNeighbor(x, y, z, rx?, ry?, rz?)\`
 - \`ctx.exposedFaces(x, y, z)\`, \`ctx.surfaceY(x, z)\`, \`ctx.findBlocks(bounds, maskFn, limit?)\`
-- \`ctx.rng(salt)\`, \`ctx.noise3D(x, y, z, scale = 0.25)\`
+- \`ctx.rng(salt)\` (-> \`() => number\`, CALL IT!), \`ctx.noise3D(x, y, z, scale = 0.25)\`
 - \`ctx.geo.line3D(a, b)\`, \`ctx.geo.arch3D(a, b, apexHeight)\`, \`ctx.geo.bezier3D(p0, p1, p2, p3?)\`, \`ctx.geo.catenary(a, b, sag)\` -> \`Vec3[]\`
 
 ### Layer 1 — Grouping, Writing, Symmetry, Facades & Region Ops

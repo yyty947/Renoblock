@@ -55,6 +55,7 @@ async function main() {
       includeStyleDna: flags["no-style-dna"] ? false : true,
       includeDesignBrief: flags["no-design-brief"] ? false : true,
       skipVisualPreflight: Boolean(flags["skip-preflight"]),
+      debrief: Boolean(flags.debrief),
       ...(flags["max-iters"] ? { maxScriptIterations: Number(flags["max-iters"]) } : {}),
       ...(flags["max-turns"] ? { maxTurns: Number(flags["max-turns"]) } : {}),
       ...(typeof flags["cache-dir"] === "string" ? { cacheDir: path.resolve(flags["cache-dir"]) } : {}),

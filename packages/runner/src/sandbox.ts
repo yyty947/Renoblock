@@ -31,11 +31,23 @@ export interface SubprocessExecutionResult {
   readonly finalSize?: { readonly x: number; readonly y: number; readonly z: number };
   readonly baseOffset?: Vec3;
   readonly editedVoxels?: number;
+  readonly blockedOpsCount?: number;
+  readonly expandWarnings?: readonly string[];
+  readonly lastLightDiag?: {
+    readonly placed: number;
+    readonly darkSpotsFound: number;
+    readonly skippedReasons: Readonly<Record<string, number>>;
+  };
+  readonly materialDeltaTop?: {
+    readonly added: readonly { readonly blockId: string; readonly count: number }[];
+    readonly removed: readonly { readonly blockId: string; readonly count: number }[];
+  };
   readonly groups?: readonly { readonly groupId: string; readonly ops: number }[];
   readonly audit?: VerifyAndDeliveryReport;
   readonly bom?: DeliveryBom;
   readonly paletteMetrics?: PaletteMetricsSummary;
   readonly trialRevertChecks?: readonly TrialRevertResult[];
+  readonly trialRevertSkippedGroups?: number;
   readonly outputLitematicPath?: string;
 }
 

@@ -10,11 +10,14 @@ import { loadMc12111Snapshot, writeLitematic } from "@renoblock/io";
 import { createBaseAnalysisSnapshot } from "@renoblock/core";
 import {
   buildGameTestStructureAndFunction,
+  buildRunnerCheatsheet,
   callPiModel,
   computeCallCost,
   executeRenovationScriptSubprocess,
+  formatCompactFindLocks,
   gradeComprehensionReceipt,
   parseJunitXml,
+  parsePanelTokens,
   renderShortCodeSwatchPng,
   resolveApiKeySafely,
   resolveModelProfile,
@@ -309,4 +312,86 @@ test("GLM-5.3-Flash profile config, probeMaxOutputTokens & clearThinking multi-t
   assert.ok(!serializedInput.includes("OLD_SECRET_CHAIN_OF_THOUGHT"));
   assert.ok(serializedInput.includes("I inspected the west facade."));
   assert.equal(turn2Res.thinking, "Wait, let me verify coordinates first.");
+});
+
+test("M0 pre-close runner fixes: cheatsheet contract, render_view normalization, compact RED-first find_locks & materialDeltaTop", async () => {
+  // 1. Cheatsheet accuracy & balanced 3-genre snippets
+  const sheet = buildRunnerCheatsheet(true);
+  assert.ok(sheet.includes("STATELESS"));
+  assert.ok(sheet.includes("() => number"));
+  assert.ok(sheet.includes(".properties"));
+  assert.ok(sheet.includes("Timber/Cottage") && sheet.includes("Masonry/Lock-Safe") && sheet.includes("Modern/Facade"));
+
+  // 2. render_view lowercase/full-word/alias/numeric pitch normalization & strict error on unknown angle
+  const parsed = parsePanelTokens(["west:5:tex:0..14", "north:25:lock", "TOP:high:manmade"]);
+  assert.equal(parsed[0]!.angle, "W");
+  assert.equal(parsed[0]!.pitch, 5);
+  assert.equal(parsed[0]!.mode, "textured");
+  assert.deepEqual(parsed[0]!.cutY, { min: 0, max: 14 });
+  assert.equal(parsed[1]!.angle, "N");
+  assert.equal(parsed[1]!.pitch, 25);
+  assert.equal(parsed[1]!.mode, "locks");
+  assert.equal(parsed[2]!.angle, "top");
+  assert.throws(() => parsePanelTokens(["sideways:iso:textured"]), /Invalid view angle/);
+
+  // 3. formatCompactFindLocks always emits valid JSON and preserves RED locks first
+  const fakeLocks = {
+    bounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 20, y: 20, z: 20 } },
+    counts: { RED: 2, YELLOW: 5, ORANGE_RESKIN: 400, READONLY: 0, CUSTOM_STATE: 0, GREEN: 1000 },
+    byReason: {
+      redstone_component: {
+        level: "RED",
+        count: 2,
+        bbox: { min: { x: 1, y: 1, z: 1 }, max: { x: 2, y: 1, z: 1 } },
+        sampleCoords: [{ x: 1, y: 1, z: 1 }, { x: 2, y: 1, z: 1 }],
+      },
+      ...Object.fromEntries(
+        Array.from({ length: 30 }, (_, i) => [
+          `orange_wall_${i}`,
+          {
+            level: "ORANGE_RESKIN",
+            count: 20,
+            bbox: { min: { x: 0, y: 0, z: 0 }, max: { x: 10, y: 10, z: 10 } },
+            sampleCoords: Array.from({ length: 12 }, (__, j) => ({ x: i, y: j, z: 0 })),
+          },
+        ]),
+      ),
+    },
+  };
+  const compactJson = formatCompactFindLocks(fakeLocks, 2000);
+  assert.ok(compactJson.length <= 2000);
+  const obj = JSON.parse(compactJson) as { byReason: Record<string, { level: string }>; truncatedReasons?: string[] };
+  assert.equal(obj.byReason.redstone_component?.level, "RED");
+
+  // 4. sandbox-worker returns materialDeltaTop & blockedOpsCount
+  const ir = makeSampleIr();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rb-delta-"));
+  try {
+    const basePath = path.join(tmpDir, "base.litematic");
+    fs.writeFileSync(basePath, await writeLitematic(ir));
+    const scriptPath = path.join(tmpDir, "s.mjs");
+    fs.writeFileSync(
+      scriptPath,
+      `export default function renovate(ctx) {
+        ctx.inGroup("c1/walls", () => {
+          ctx.set(2, 1, 2, "minecraft:stone"); // chest RED lock -> blockedOpsCount++
+          ctx.preserveReplace(ctx.getBounds(), ["minecraft:oak_planks"], ctx.pat.solid("minecraft:birch_planks"), { includeReskinnable: true });
+        });
+      }`,
+    );
+    const res = await executeRenovationScriptSubprocess({
+      baseLitematicPath: basePath,
+      scriptPath,
+      outputLitematicPath: path.join(tmpDir, "out.litematic"),
+      resultJsonPath: path.join(tmpDir, "res.json"),
+      profile: "survival_base",
+      seed: 42,
+    });
+    assert.equal(res.ok, true);
+    assert.ok((res.blockedOpsCount ?? 0) >= 1);
+    assert.equal(res.materialDeltaTop?.added[0]?.blockId, "minecraft:birch_planks");
+    assert.equal(res.materialDeltaTop?.removed[0]?.blockId, "minecraft:oak_planks");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

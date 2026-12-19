@@ -830,7 +830,7 @@ export function extractHardFactSkeleton(
     enclosedCount: number;
     semiOpenCount: number;
     minHeadroom: number;
-    maxCeilY: number;
+    ceilYs: number[];
     functionalCount: number;
     b: { minX: number; minY: number; minZ: number; maxX: number; maxY: number; maxZ: number };
   }
@@ -924,7 +924,7 @@ export function extractHardFactSkeleton(
       enclosedCount: 0,
       semiOpenCount: 0,
       minHeadroom: 99,
-      maxCeilY: y + 2,
+      ceilYs: [],
       functionalCount: 0,
       b: { minX: 1e9, minY: y, minZ: 1e9, maxX: -1e9, maxY: y + 2, maxZ: -1e9 },
     };
@@ -967,15 +967,19 @@ export function extractHardFactSkeleton(
         }
 
         if (h < bin.minHeadroom) bin.minHeadroom = h;
-        if (y + h > bin.maxCeilY) bin.maxCeilY = y + h;
+        bin.ceilYs.push(Math.min(size.y - 1, y + h));
         if (hasFuncHere) bin.functionalCount++;
         updateBounds(bin.b, x, y, z);
-        updateBounds(bin.b, x, Math.min(size.y - 1, y + h), z);
       }
     }
 
     const totalHere = bin.enclosedCount + bin.semiOpenCount;
-    if (totalHere >= 6) storyBins.push(bin);
+    if (totalHere >= 6) {
+      bin.ceilYs.sort((a, b) => a - b);
+      const medCeil = bin.ceilYs[Math.floor(bin.ceilYs.length / 2)] ?? (y + 2);
+      bin.b.maxY = Math.max(y + 2, medCeil);
+      storyBins.push(bin);
+    }
   }
 
   // Signal 3: Pick story local peaks (suppressing step-noise within 1 block of a larger floor) -> stories[]
@@ -996,13 +1000,14 @@ export function extractHardFactSkeleton(
     const nextArea = nextBin ? nextBin.enclosedCount + nextBin.semiOpenCount : 0;
     if (prevArea > area || nextArea >= area && nextArea > 0 && nextArea > area) continue;
     // Avoid duplicate adjacent stories separated by <= 1 block (or tiny balcony/portico ledges within 2 blocks of a dominant story!)
+    const medCeilY = sb.ceilYs.length > 0 ? sb.ceilYs[Math.floor(sb.ceilYs.length / 2)]! : sb.yFloor + 2;
     const last = stories[stories.length - 1];
     if (last && (sb.yFloor - last.yFloor <= 1 || (sb.yFloor - last.yFloor <= 2 && area < last.area * 0.45 && sb.functionalCount === 0))) {
       if (area > last.area) {
         stories[stories.length - 1] = {
           storyId: last.storyId,
           yFloor: sb.yFloor,
-          ceilingY: sb.maxCeilY,
+          ceilingY: medCeilY,
           headroomMin: sb.minHeadroom === 99 ? 2 : sb.minHeadroom,
           bounds: toBounds(sb.b),
           area,
@@ -1015,7 +1020,7 @@ export function extractHardFactSkeleton(
     stories.push({
       storyId: `s${stories.length + 1}`,
       yFloor: sb.yFloor,
-      ceilingY: sb.maxCeilY,
+      ceilingY: medCeilY,
       headroomMin: sb.minHeadroom === 99 ? 2 : sb.minHeadroom,
       bounds: toBounds(sb.b),
       area,
