@@ -1,7 +1,7 @@
 # Renoblock 实时项目看板（唯一活状态 · 严控 <= 80 行）
 
-- **当前阶段**：**`建筑5` B/C 确认过线；`GLM-5.3-Flash max` 离线接入与 3D 工作台框选批注实机验通（`36/36` 单测全绿）**；按用户指示暂停于发真实模型请求之前，待下次指令一键并行启动 4 组模型实测（`DeepSeek max` + `GLM-5.3-Flash max` × `B5, B10`）+ `Helium XHigh` 思维链解剖后收官 M0 进 **v0.1a**
-- **代码与协议状态**：**`GPL-3.0`**；`packages/{contracts,io,core,render,runner}` 五包全绿，**`36/36` 单测通过**
+- **当前阶段**：**Milestone 0 全部门禁与跨模型排雷验收通关（`38/38` 单测全绿 + 6/6 真机 200-tick GameTest PASS，`D-19`）**；待用户一声确认释放待命 worker，正式转入 **Step 5a（v0.1a：无头 MCP + 宿主独有能力 + Web 3D 审阅/框选批注/涂锁/导出工作台）**
+- **代码与协议状态**：**`GPL-3.0`**；`packages/{contracts,io,core,render,runner}` 五包全绿，**`38/38` 单测通过**
 - **最后更新**：2026-12-19
 
 ## 并行目录占用锁（动手前先登记，完工必释放）
@@ -12,17 +12,19 @@
 
 ## 最近 5 项已完成里程碑
 
-1. **[2026-12-19] `建筑5` 过线确认、`GLM-5.3-Flash max` 离线接入与 3D 工作台框选批注落地（`D-18`）**：用户确认 `建筑5` `Option B/C` 达标过线并锁测试口径 A；在 `packages/runner` 按用户实配完成 `glm-5.3-flash`（`openai-responses`、`max`、1M/131K、`probeMaxOutputTokens: 4096`、`clearThinking: true`）离线单测；升级 `scripts/dev-viewer.mjs` 支持 3D 点击两角框选、切面转选框、彩色高亮盒、`runs/` 自动发现、`user_annotations.json` 持久化与一键复制 Markdown/JSON（Chrome WebGL2 0 报错实机验通）；同步归档外扩滑块、外部点缀强度与渐进式动画/实时步骤回放设计。
-2. **[2026-12-18] Step 4 `packages/runner`、200-tick 官方无头 GameTest、跨模型 CoT 诊断与 `建筑5` 盲选池全通**：离线装入 `@earendil-works/pi-ai@1.3.0`，落地随机色块短码视觉预检、6 阶段黑匣子、Node 子进程执行、`$0` 纯规则换材基线、`replay` 与 `thinking_transcript.jsonl`；跑通 Java 21 + MC `1.21.11` 官方无头 GameTest 200-tick 真机仿真；完成 `未来概念2` 反事实、`B10`+`B4` 跨模型对比与 `建筑5` 5/5 盲选揭晓。
-3. **[2026-12-18] Phase B 留活盲测复验、活塞链/审计/渲染精准收尾与开发用 3D 剖面工作台落地**：放行可推动活塞链实心块/实心爬线块/楼梯与挡水木门 1:1 换皮；补吊灯垂直依附检、基坐标对齐、纯客观 `styleDna`、16 色旗帜代理、`cut3d` 修复与本地 3D 剖面工作台 `scripts/dev-viewer.mjs`。
-4. **[2026-12-18] Phase B 四档锁、安全外扩、两翼轻积木、开放式室内识别与渲染/X 光升级通关**：落地 🟠 `ORANGE_RESKIN`、`ctx.expandBounds` + `trimAirBounds`、两翼轻积木、开放式 `stories[]`、修半砖邻面误剔除、`stripNatural` 与纯 CPU X 光。
-5. **[2026-12-18] Phase A 全量盲测诊断与跨尺度评估收官**：完成检查 1、检查 2、跨尺度评估与方案 B 自由摸底。
+1. **[2026-12-19] 4 组跨模型实测、`Helium XHigh` 思维链排雷与 `DeepSeek max` A/B 验收通关（`D-19`，M0 收官就绪）**：跑完 `DeepSeek max` + `GLM-5.3-Flash max` × (`B10`, `B5`) 4 组口径 A 基准（4/4 真机 200-tick PASS）；经 `Helium XHigh` 深挖 152 万字原始 CoT 揪出并一次性修清 8 个被旗舰掩盖的 Harness 缺陷 + 落地 `expandBounds` 8/48 放宽与 `--debrief` 热缓存追问（`bd3dce3`，`38/38` 单测全绿）；`DeepSeek max` 复测 `B5` 从 `D+` 跃升为 1 轮零硬伤 `B-` PASS（14/14 分组试退 0 回归），`B10` 补出西门悬挑雨棚且 `render_view` 0 黑屏，并从两份热缓存 `debrief` 挖出正交立面图与写入 Diff 回显两项 v0.1a 核心宿主能力。
+2. **[2026-12-19] `建筑5` 过线确认、`GLM-5.3-Flash max` 离线接入与本地 3D 框选批注落地（`D-18`）**：确认 `建筑5` `Option B/C` 过线；完成 `glm-5.3-flash` 接入配置与本地开发 3D 预览台（含一键启动脚本 `start-dev-viewer.bat` 并移入 `.gitignore`）。
+3. **[2026-12-18] Step 4 `packages/runner`、200-tick 官方无头 GameTest、资源包反事实与 `建筑5` 盲选揭晓**：打通全套黑匣子流水线、Java 21 + MC `1.21.11` 200-tick 真机仿真、`未来概念2` 100% 反事实翻转与无透题双向风格保魂。
+4. **[2026-12-18] Phase B / B+ 四档锁、活塞链/楼梯/木门放行、安全外扩与开放式室内识别通关**：落地 🟠 `ORANGE_RESKIN`、`styleDna`、16 色旗帜代理与全实心剔除。
+5. **[2026-12-17] Step 1–3 冻结契约、I/O、渲染与核心引擎全线通关**：`contracts`/`io`/`render`/`core` 四包及首次里程碑只读盲审全清。
 
 ## 当前唯一焦点与无缝开工指引
 
-- **下一步焦点（待用户下达开工指令 → 跑完 4 组同口径跨模型测试 + `Helium XHigh` 思维链解剖 → 收官 M0 进 v0.1a）**：
-  1. **待发 4 组并行实测（严格口径 A，未改提示词/外扩）**：`glm-5.3-flash` 先跑 2s 视觉短码 `preflight` → 并行跑 `DeepSeek-V4.1-Flash max` × (`B5`, `B10`) 与 `GLM-5.3-Flash max` × (`B5`, `B10`) → 视觉 QA 验图 → 派 `gemini-helium-xhigh` 深挖 4 份 `thinking_transcript.jsonl` 中的 `actually wait / wait / but wait` 硬回退、工具卡点、宿主独有增强建议与曾被强模型掩盖的问题 → 输出弱/中档提升对策及 M0 收口建议（结合 [model_benchmark_comparison_20261219.md](research/model_benchmark_comparison_20261219.md)）；
-  2. **M0 收口 → Step 5a（v0.1a 启动）**：释放待命的 `b10-arm1-neon` 与 `reno-holdout-n1`；落地 `expandBounds` 放宽（默认 8 / 大扩 48 / 向上 96 / 取消静默截断）、无头 MCP 与极薄 Web 3D 审阅/框选批注/涂锁/导出工作台（顺手把速查表 3 段示例配平为木/石/现代各一条）。
+- **下一步焦点（待用户确认 M0 正式收官 → 释放 `cot-auditor-helium` → 启动 Step 5a · v0.1a）**：
+  1. **Step 5a（v0.1a：Pillar A 最小可爱版，按 `IMPLEMENTATION_PLAN.md §3` + `D-16`/`D-18`/`D-19`）**：
+     - **无头 Daemon + `<10` 无状态 MCP**（`MCP 2026-07-28`、`opId`/`expectedRevision`、`CVE-2025-66414`）与 **v0.1a 宿主独有能力**（有状态 `patch_script` 增量编辑 + 快照回滚、静态 Linter + 写入前后 Diff 回显 + `ctx.copyState`、**正交 2D 立面图 Facade Elevation Sheet** + 全会话统一切片图例 + `skylight_deck` 地板标签、自动前后局部特写 Diff-Crop Zoom）；
+     - **极薄 Web 3D 审阅/框选批注/涂锁/导出工作台**（从 `dev-viewer.mjs` 原型升格至 `packages/web`：Mojang EULA 弹窗、手动生存进度过滤与 3D 吸管、`ZoneIntentRule[]` 含 3 档强度/外部点缀强度/地标保护/高级外扩滑块、改造前设计方案确认闸门、按组一键开关 + Recycle-First 净材料单 + 零拆毁快捷包）；
+  2. **v0.1a 落地后再跑小而精跨档位多样化基准**（4–5 栋覆盖粗糙房/红石屋/多层楼/木屋/资源包，横评 `Neon / Hydrogen / DeepSeek max / 本地 Qwen4 Q4`）。
 
 ## 非紧急优化备忘（Parking Lot · 不打断当前主线）
 

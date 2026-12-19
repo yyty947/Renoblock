@@ -87,3 +87,11 @@
 - **3D 区域框选批注 & 渐进式变化动画 / 实时交互回放**：
   - 开发期 [dev-viewer.mjs](../scripts/dev-viewer.mjs) 已率先落地原型：3D 射线点击两角框选 + X/Y/Z 切面一键转选框 + 原建筑基坐标对齐 + 彩色半透明/线框渲染 + 自动发现 `runs/` 与 `temp/diag_runs/` + 本地 `user_annotations.json` 持久化 + 一键复制 Markdown/JSON，v0.1a 直接升格为正式 `ZoneIntentRule[]` 框选与批注面板；
   - **渐进式建筑变化动画与实时交互步骤回放**（记入 v0.1b / 产品交互路线图）：AI 放置/替换方块时用轻量过渡动画展示新方块浮现与旧方块退场（**提供一键禁用开关**照顾性能或偏好）；交稿后基于真实分组/操作日志做**纯前端实时渲染回放（不录视频）**，并与反馈闭环打通——用户停在任意一步即可标注“此步不好/撤销/定向修改”。
+
+### D-19 · 跨模型思维链排雷实证、`DeepSeek max` A/B 验收与 Milestone 0 正式收官（2026-12-19）
+- **4 组口径 A 跨模型基准与 `Helium XHigh` 思维链解剖**：对 `DeepSeek-V4.1-Flash max` 与 `GLM-5.3-Flash max` 在 `B10` / `B5` 的 4 份全量原始思考链（152 万字符）进行硬回退取证，揪出 8 个被旗舰 `Neon XHigh` 掩盖的工具/文档缺陷（`ctx.rng` 签名误标、`.properties` 缺漏、`render_view` 大小写枚举黑屏、`find_locks` 6KB 截断丢红锁、`run_script` 未标无状态导致增量洗白、`slice_region` 跨层图例漂移与 `baseOffset` 未减回、`SPAWN_DARK_SPOT` 空气/地板坐标混淆、`autoSpawnProofLight` 硬卡 4 格层高与 `skeleton` `ceilY` 井口偏高）。全部 8 项修复 + `expandBounds`（默认 8 / 大扩 48 / 向上 96 / 200 万格防爆熔断）+ `--debrief` 热缓存追问已落盘提交（`bd3dce3`，`38/38` 单测全绿）。
+- **`DeepSeek max` 修前 → 修后 A/B 验收（MC `1.21.11` 200-tick GameTest 2/2 PASS）**：
+  - `B5` 由 `D+` 3 轮崩 1 次（烟囱开窗/大铁砧帽/锯齿檐/独眼窗）跃升为 **`B-` PASS 1 轮零报错**（5m31s / `$0.131`，14/14 分组试退 0 回归，4 处几何硬伤 100% 清零）；
+  - `B10` 补出西门悬挑雨棚、消除顶舱悬空角柱、开始采用 `preserveReplace`/`pat.cluster` 且 `render_view` 0 黑屏，但因语义判断失误把 S3 蓝玻璃天窗铺实，清晰划清了 **Harness 可治（几何/工具误差）** 与 **需靠 v0.1a 宿主交互兜底（分组一键回退、3D 框选批注、天窗地板标签）** 的边界；不再重跑慢至 50 分钟的 `GLM-5.3-Flash max`，经济档主力聚焦 `DeepSeek-V4.1-Flash` / `Hydrogen` / 未来本地 `Qwen4-35B-A3B Q4_K_XL`。
+- **v0.1a 宿主独有能力定稿（吸收 `Helium XHigh` + 两份热缓存 `--debrief` 一手反馈）**：① 有状态 `patch_script` 增量修改 + 快照回滚；② 前置静态 Linter + 写入前后 Diff 回显（`B5 debrief` #1 诉求）+ `ctx.copyState`；③ **正交 2D 立面图（Facade Elevation Sheet，带方块图例与暴露深度，`B10 debrief` #1 诉求）** + **全会话持久化的 `slice_region` 统一图例** + `skylight_deck` 地板标签；④ `run_script` 自动前后局部特写图（Diff-Crop Zoom）；⑤ v0.1b 补 `plan_scratchpad` 防长思考失忆。
+- **Milestone 0 正式具备收官条件**：5 包契约/IO/核心/渲染/Runner 与 200-tick 官方无头 GameTest 全线通关，`建筑5` 旗舰/单退达标且 `DeepSeek max` 完成排雷验证，下一步转入 **Step 5a（v0.1a：无头 MCP + 宿主独有能力 + 极薄 Web 3D 审阅/框选批注/涂锁/导出工作台）**，大规模跨档位多样化横评安排在 v0.1a 落地之后执行。
