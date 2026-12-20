@@ -162,7 +162,7 @@ const EXCLUDED_FLUID_OR_SPARSE_FLORA = new Set([
   // Fluids (excluded per user decision)
   "minecraft:water", "minecraft:lava", "minecraft:bubble_column",
   // Sparse transparent foliage / flowers / crops (large empty pixel area, low pack-meaning shift)
-  "minecraft:short_grass", "minecraft:tall_grass", "minecraft:fern", "minecraft:large_fern",
+  "minecraft:grass", "minecraft:short_grass", "minecraft:tall_grass", "minecraft:fern", "minecraft:large_fern",
   "minecraft:dead_bush", "minecraft:bush", "minecraft:firefly_bush", "minecraft:vine",
   "minecraft:glow_lichen", "minecraft:seagrass", "minecraft:tall_seagrass", "minecraft:kelp",
   "minecraft:kelp_plant", "minecraft:sugar_cane", "minecraft:lily_pad", "minecraft:sweet_berry_bush",
@@ -187,6 +187,7 @@ export function isExcludedFromAutoPackCompare(blockId: string): boolean {
     blockId === "minecraft:lever" ||
     blockId === "minecraft:iron_bars" ||
     blockId === "minecraft:iron_chain" ||
+    blockId === "minecraft:chain" ||
     blockId.endsWith("_tulip") ||
     blockId.endsWith("_sapling") ||
     blockId.endsWith("_mushroom") ||
@@ -201,7 +202,7 @@ export function isExcludedFromAutoPackCompare(blockId: string): boolean {
 
 const NATURAL_TERRAIN_DOWNWEIGHT = new Set([
   "minecraft:grass_block", "minecraft:dirt", "minecraft:coarse_dirt", "minecraft:rooted_dirt",
-  "minecraft:podzol", "minecraft:mycelium", "minecraft:farmland", "minecraft:dirt_path",
+  "minecraft:podzol", "minecraft:mycelium", "minecraft:farmland", "minecraft:dirt_path", "minecraft:grass_path",
   "minecraft:sand", "minecraft:red_sand", "minecraft:gravel", "minecraft:stone",
   "minecraft:deepslate", "minecraft:granite", "minecraft:diorite", "minecraft:andesite",
   "minecraft:tuff", "minecraft:calcite", "minecraft:clay", "minecraft:mud",

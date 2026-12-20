@@ -3,6 +3,8 @@ export * from "./oklab.js";
 export * from "./bitmap-font.js";
 export * from "./resource-pack.js";
 export * from "./pack-compare-sheet.js";
+export * from "./shaders.js";
+export * from "./dda-pick.js";
 export * from "./mesher.js";
 export * from "./cut-slice.js";
 export * from "./webgl-host.js";

@@ -1,8 +1,26 @@
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { decode as decodePng, encode as encodePng } from "fast-png";
 import type { Bounds3, Vec3 } from "@renoblock/contracts";
-import type { BuiltSceneMeshes, PackedMeshBuffers } from "./mesher.js";
+import type { BuiltSceneMeshes, OverlayLineBuffers, PackedMeshBuffers } from "./mesher.js";
+import {
+  DEFAULT_DAY_BG,
+  OVERLAY_LINE_FRAGMENT_SHADER,
+  OVERLAY_LINE_VERTEX_SHADER,
+  UNCLIPPED_MAX,
+  UNCLIPPED_MIN,
+  VOXEL_FRAGMENT_SHADER,
+  VOXEL_VERTEX_SHADER,
+} from "./shaders.js";
+
+export class BrowserUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BrowserUnavailableError";
+  }
+}
 
 export interface CameraSpec {
   readonly label: string;
@@ -11,6 +29,49 @@ export interface CameraSpec {
   readonly eyeLevelMeters?: number; // When set (e.g. 1.62), anchors eye height to (eyeAnchorY ?? activeBounds.min.y) + eyeLevelMeters
   readonly eyeAnchorY?: number;
   readonly fovDeg?: number;
+}
+
+export interface RenderShotOptions {
+  readonly clipBounds?: Bounds3;
+  readonly offset?: Vec3;
+  readonly nightMix?: number; // 0 = daylight, 1 = night warm-light (0ms toggle)
+  readonly showLocks?: boolean;
+  readonly showEntities?: boolean;
+  readonly showDarkSpots?: boolean;
+}
+
+export interface FastCardPanelSpec {
+  readonly label: string;
+  readonly bounds: Bounds3;
+  readonly camera: CameraSpec;
+  readonly bgColor?: readonly [number, number, number];
+  readonly clipBounds?: Bounds3;
+  readonly offset?: Vec3;
+  readonly nightMix?: number;
+  readonly showLocks?: boolean;
+  readonly showEntities?: boolean;
+  readonly showDarkSpots?: boolean;
+}
+
+export interface FastCardRenderOptions {
+  readonly panelWidth?: number; // default 800 for 2x2 (1624x1338 ~1080p), 1280 for single-panel close-up
+  readonly panelHeight?: number; // default 600 for 2x2, 960 for single-panel close-up
+  readonly format?: "jpeg" | "png"; // default "jpeg"
+  readonly jpegQuality?: number; // default 0.90
+  readonly maxBytes?: number; // default 350 * 1024 (350 KiB; base64 ~467 KiB, safely < AGY 1 MiB cap)
+  readonly contourProbes?: number; // default 4 (fast in-browser 160x120 probes with zero CDP round trips)
+  /** GPU supersampling factor: "auto" (default: 2x on GPU, auto-clamped on SwiftShader/small MAX_RENDERBUFFER_SIZE) or 1..2. */
+  readonly supersample?: number | "auto";
+}
+
+export interface FastCardRenderResult {
+  readonly bytes: Uint8Array;
+  readonly mimeType: "image/jpeg" | "image/png";
+  readonly width: number;
+  readonly height: number;
+  readonly qualityUsed?: number;
+  readonly supersampleUsed?: number;
+  readonly isSoftwareRenderer?: boolean;
 }
 
 export interface RenderedView {
@@ -22,34 +83,51 @@ export interface RenderedView {
   readonly fillRatio: number;
 }
 
-const BROWSER_CANDIDATES_WIN = [
-  "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-  "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-  "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-];
+function getWindowsBrowserCandidates(): string[] {
+  const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local");
+  return [
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+    path.join(localAppData, "Microsoft", "Edge", "Application", "msedge.exe"),
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    path.join(localAppData, "Google", "Chrome", "Application", "chrome.exe"),
+    "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+    "C:\\Program Files (x86)\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+    path.join(localAppData, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+  ];
+}
 
 const BROWSER_CANDIDATES_UNIX = [
   "/usr/bin/chromium",
   "/usr/bin/chromium-browser",
   "/usr/bin/google-chrome",
+  "/usr/bin/google-chrome-stable",
+  "/usr/bin/brave-browser",
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
   "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+  "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
 ];
 
-export function detectLocalBrowserPath(): string {
+export function detectLocalBrowserPathOrNull(): string | null {
   const envPath = process.env.RENOBLOCK_BROWSER_PATH;
   if (envPath && fs.existsSync(envPath)) return envPath;
-  const list = process.platform === "win32" ? BROWSER_CANDIDATES_WIN : BROWSER_CANDIDATES_UNIX;
+  const list = process.platform === "win32" ? getWindowsBrowserCandidates() : BROWSER_CANDIDATES_UNIX;
   for (const p of list) {
     if (fs.existsSync(p)) return p;
   }
-  throw new Error(
-    "No local Edge/Chrome executable found for Playwright WebGL2 rendering. Set RENOBLOCK_BROWSER_PATH to your browser executable.",
+  return null;
+}
+
+export function detectLocalBrowserPath(): string {
+  const found = detectLocalBrowserPathOrNull();
+  if (found) return found;
+  throw new BrowserUnavailableError(
+    "No local Edge/Chrome/Brave executable found for Playwright WebGL2 rendering. Install Edge/Chrome or set RENOBLOCK_BROWSER_PATH.",
   );
 }
 
-// Inline minimal WebGL2 renderer HTML (zero external dependencies, 32-bit Uint32 indices, nearest-neighbor atlas!)
+// Inline minimal WebGL2 renderer HTML using shared @renoblock/render/shaders (aLight + uNightMix + GPU clip + detached overlays + fast in-browser JPEG card!)
 const RENDER_PAGE_HTML = `<!doctype html>
 <html>
 <head><meta charset="utf-8"><style>html,body{margin:0;padding:0;background:#161a22;overflow:hidden;}</style></head>
@@ -60,33 +138,10 @@ const canvas = document.getElementById('c');
 const gl = canvas.getContext('webgl2', { antialias: false, preserveDrawingBuffer: true, alpha: false });
 if (!gl) throw new Error('WebGL2 unavailable');
 
-const VS = \`#version 300 es
-precision highp float;
-layout(location=0) in vec3 aPos;
-layout(location=1) in vec2 aUv;
-layout(location=2) in vec4 aCol;
-uniform mat4 uMvp;
-out vec2 vUv;
-out vec4 vCol;
-void main() {
-  vUv = aUv;
-  vCol = aCol;
-  gl_Position = uMvp * vec4(aPos, 1.0);
-}\`;
-
-const FS = \`#version 300 es
-precision highp float;
-in vec2 vUv;
-in vec4 vCol;
-uniform sampler2D uAtlas;
-uniform float uAlphaCutoff;
-out vec4 outColor;
-void main() {
-  vec4 tex = texture(uAtlas, vUv);
-  float a = tex.a * vCol.a;
-  if (a < uAlphaCutoff) discard;
-  outColor = vec4(tex.rgb * vCol.rgb, a);
-}\`;
+const VS = ${JSON.stringify(VOXEL_VERTEX_SHADER)};
+const FS = ${JSON.stringify(VOXEL_FRAGMENT_SHADER)};
+const LINE_VS = ${JSON.stringify(OVERLAY_LINE_VERTEX_SHADER)};
+const LINE_FS = ${JSON.stringify(OVERLAY_LINE_FRAGMENT_SHADER)};
 
 function compile(type, src) {
   const s = gl.createShader(type);
@@ -95,22 +150,54 @@ function compile(type, src) {
   if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
   return s;
 }
-const prog = gl.createProgram();
-gl.attachShader(prog, compile(gl.VERTEX_SHADER, VS));
-gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FS));
-gl.linkProgram(prog);
-if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+function linkProg(vsSrc, fsSrc) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fsSrc));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+
+const prog = linkProg(VS, FS);
 const uMvpLoc = gl.getUniformLocation(prog, 'uMvp');
+const uOffsetLoc = gl.getUniformLocation(prog, 'uOffset');
 const uAtlasLoc = gl.getUniformLocation(prog, 'uAtlas');
 const uAlphaLoc = gl.getUniformLocation(prog, 'uAlphaCutoff');
+const uNightMixLoc = gl.getUniformLocation(prog, 'uNightMix');
+const uClipMinLoc = gl.getUniformLocation(prog, 'uClipMin');
+const uClipMaxLoc = gl.getUniformLocation(prog, 'uClipMax');
+
+const lineProg = linkProg(LINE_VS, LINE_FS);
+const uLineMvpLoc = gl.getUniformLocation(lineProg, 'uMvp');
+const uLineOffsetLoc = gl.getUniformLocation(lineProg, 'uOffset');
+const uLineClipMinLoc = gl.getUniformLocation(lineProg, 'uClipMin');
+const uLineClipMaxLoc = gl.getUniformLocation(lineProg, 'uClipMax');
+
+const dbgExt = gl.getExtension('WEBGL_debug_renderer_info');
+const glRendererStr = String(dbgExt ? gl.getParameter(dbgExt.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) || '');
+const isSoftwareRenderer = /(swiftshader|llvmpipe|softpipe|microsoft basic|software)/i.test(glRendererStr);
+const maxRenderbufferSize = Math.max(1024, Number(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE)) || 2048);
 
 let atlasTex = null;
-let sceneBuffers = { opaque: null, transparent: null, overlay: null };
+let sceneBuffers = {
+  opaque: null,
+  transparent: null,
+  locks: null,
+  entities: null,
+  darkSpotsQuads: null,
+  darkSpotsLines: null,
+  legacyOverlay: null,
+};
 
 function decodeB64Bytes(b64) {
+  if (typeof Uint8Array.fromBase64 === 'function') {
+    return Uint8Array.fromBase64(b64);
+  }
   const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  const len = bin.length;
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
 
@@ -123,31 +210,72 @@ function uploadMesh(m) {
   const uvBytes = decodeB64Bytes(m.uvB64);
   const colBytes = decodeB64Bytes(m.colB64);
   const idxBytes = decodeB64Bytes(m.idxB64);
+  const buffers = [];
 
   const bPos = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, bPos);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(posBytes.buffer), gl.STATIC_DRAW);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(posBytes.buffer, posBytes.byteOffset, posBytes.byteLength / 4), gl.STATIC_DRAW);
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+  buffers.push(bPos);
 
   const bUv = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, bUv);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(uvBytes.buffer), gl.STATIC_DRAW);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(uvBytes.buffer, uvBytes.byteOffset, uvBytes.byteLength / 4), gl.STATIC_DRAW);
   gl.enableVertexAttribArray(1);
   gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 0, 0);
+  buffers.push(bUv);
 
   const bCol = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, bCol);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(colBytes.buffer), gl.STATIC_DRAW);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(colBytes.buffer, colBytes.byteOffset, colBytes.byteLength / 4), gl.STATIC_DRAW);
   gl.enableVertexAttribArray(2);
   gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 0, 0);
+  buffers.push(bCol);
+
+  if (m.lightB64) {
+    const lightBytes = decodeB64Bytes(m.lightB64);
+    const bLight = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, bLight);
+    gl.bufferData(gl.ARRAY_BUFFER, lightBytes, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 2, gl.UNSIGNED_BYTE, true, 0, 0);
+    buffers.push(bLight);
+  } else {
+    gl.disableVertexAttribArray(3);
+    gl.vertexAttrib2f(3, 0.0, 1.0);
+  }
 
   const bIdx = gl.createBuffer();
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bIdx);
-  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(idxBytes.buffer), gl.STATIC_DRAW);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(idxBytes.buffer, idxBytes.byteOffset, idxBytes.byteLength / 4), gl.STATIC_DRAW);
+  buffers.push(bIdx);
 
   gl.bindVertexArray(null);
-  return { vao, buffers: [bPos, bUv, bCol, bIdx], indexCount: m.indexCount };
+  return { vao, buffers, indexCount: m.indexCount };
+}
+
+function uploadLines(l) {
+  if (!l || l.vertexCount === 0) return null;
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const posBytes = decodeB64Bytes(l.posB64);
+  const colBytes = decodeB64Bytes(l.colB64);
+
+  const bPos = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, bPos);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(posBytes.buffer, posBytes.byteOffset, posBytes.byteLength / 4), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+  const bCol = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, bCol);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(colBytes.buffer, colBytes.byteOffset, colBytes.byteLength / 4), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0);
+
+  gl.bindVertexArray(null);
+  return { vao, buffers: [bPos, bCol], vertexCount: l.vertexCount };
 }
 
 function disposeMesh(entry) {
@@ -159,7 +287,11 @@ function disposeMesh(entry) {
 window.__loadScene = async (payload) => {
   disposeMesh(sceneBuffers.opaque);
   disposeMesh(sceneBuffers.transparent);
-  disposeMesh(sceneBuffers.overlay);
+  disposeMesh(sceneBuffers.locks);
+  disposeMesh(sceneBuffers.entities);
+  disposeMesh(sceneBuffers.darkSpotsQuads);
+  disposeMesh(sceneBuffers.darkSpotsLines);
+  disposeMesh(sceneBuffers.legacyOverlay);
 
   const img = new Image();
   await new Promise((resolve, reject) => {
@@ -181,13 +313,25 @@ window.__loadScene = async (payload) => {
   sceneBuffers = {
     opaque: uploadMesh(payload.opaque),
     transparent: uploadMesh(payload.transparent),
-    overlay: uploadMesh(payload.overlay),
+    locks: uploadMesh(payload.locks),
+    entities: uploadMesh(payload.entities),
+    darkSpotsQuads: uploadMesh(payload.darkSpotsQuads),
+    darkSpotsLines: uploadLines(payload.darkSpotsLines),
+    legacyOverlay: uploadMesh(payload.legacyOverlay),
   };
   return true;
 };
 
-window.__renderShot = (opts) => {
+function drawScenePass(opts) {
   const { width, height, mvp, bg } = opts;
+  const offset = opts.offset || [0, 0, 0];
+  const clipMin = opts.clipMin || [${UNCLIPPED_MIN.join(",")}];
+  const clipMax = opts.clipMax || [${UNCLIPPED_MAX.join(",")}];
+  const nightMix = opts.nightMix || 0.0;
+  const showLocks = opts.showLocks !== false;
+  const showEntities = opts.showEntities !== false;
+  const showDarkSpots = opts.showDarkSpots === true;
+
   if (canvas.width !== width || canvas.height !== height) {
     canvas.width = width;
     canvas.height = height;
@@ -201,16 +345,21 @@ window.__renderShot = (opts) => {
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
   gl.useProgram(prog);
-  gl.uniformMatrix4fv(uMvpLoc, false, new Float32Array(mvp));
+  const mvpArr = new Float32Array(mvp);
+  gl.uniformMatrix4fv(uMvpLoc, false, mvpArr);
+  gl.uniform3f(uOffsetLoc, offset[0], offset[1], offset[2]);
+  gl.uniform3f(uClipMinLoc, clipMin[0], clipMin[1], clipMin[2]);
+  gl.uniform3f(uClipMaxLoc, clipMax[0], clipMax[1], clipMax[2]);
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, atlasTex);
   gl.uniform1i(uAtlasLoc, 0);
 
-  // Pass 1: Opaque + alpha-tested cutout geometry (leaves, doors, fences, bars, torches)
+  // Pass 1: Opaque + alpha-tested cutout geometry
   if (sceneBuffers.opaque) {
     gl.disable(gl.BLEND);
     gl.depthMask(true);
     gl.uniform1f(uAlphaLoc, 0.15);
+    gl.uniform1f(uNightMixLoc, nightMix);
     gl.bindVertexArray(sceneBuffers.opaque.vao);
     gl.drawElements(gl.TRIANGLES, sceneBuffers.opaque.indexCount, gl.UNSIGNED_INT, 0);
   }
@@ -221,49 +370,131 @@ window.__renderShot = (opts) => {
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(false);
     gl.uniform1f(uAlphaLoc, 0.02);
+    gl.uniform1f(uNightMixLoc, nightMix);
     gl.bindVertexArray(sceneBuffers.transparent.vao);
     gl.drawElements(gl.TRIANGLES, sceneBuffers.transparent.indexCount, gl.UNSIGNED_INT, 0);
   }
 
-  // Pass 3: Lock & Entity overlays (depthMask false)
-  if (sceneBuffers.overlay) {
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    gl.depthMask(false);
-    gl.uniform1f(uAlphaLoc, 0.01);
-    gl.bindVertexArray(sceneBuffers.overlay.vao);
-    gl.drawElements(gl.TRIANGLES, sceneBuffers.overlay.indexCount, gl.UNSIGNED_INT, 0);
+  // Pass 3: Detached dynamic overlays (uNightMix = 0.0 so locks/darkspots/entities stay vivid at night!)
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false);
+  gl.uniform1f(uAlphaLoc, 0.01);
+  gl.uniform1f(uNightMixLoc, 0.0);
+
+  const hasDetached = Boolean(sceneBuffers.locks || sceneBuffers.entities);
+  if (showLocks && sceneBuffers.locks) {
+    gl.bindVertexArray(sceneBuffers.locks.vao);
+    gl.drawElements(gl.TRIANGLES, sceneBuffers.locks.indexCount, gl.UNSIGNED_INT, 0);
+  }
+  if (showEntities && sceneBuffers.entities) {
+    gl.bindVertexArray(sceneBuffers.entities.vao);
+    gl.drawElements(gl.TRIANGLES, sceneBuffers.entities.indexCount, gl.UNSIGNED_INT, 0);
+  }
+  if (!hasDetached && sceneBuffers.legacyOverlay && (showLocks || showEntities)) {
+    gl.bindVertexArray(sceneBuffers.legacyOverlay.vao);
+    gl.drawElements(gl.TRIANGLES, sceneBuffers.legacyOverlay.indexCount, gl.UNSIGNED_INT, 0);
+  }
+  if (showDarkSpots && sceneBuffers.darkSpotsQuads) {
+    gl.bindVertexArray(sceneBuffers.darkSpotsQuads.vao);
+    gl.drawElements(gl.TRIANGLES, sceneBuffers.darkSpotsQuads.indexCount, gl.UNSIGNED_INT, 0);
+  }
+  if (showDarkSpots && sceneBuffers.darkSpotsLines) {
+    gl.useProgram(lineProg);
+    gl.uniformMatrix4fv(uLineMvpLoc, false, mvpArr);
+    gl.uniform3f(uLineOffsetLoc, offset[0], offset[1], offset[2]);
+    gl.uniform3f(uLineClipMinLoc, clipMin[0], clipMin[1], clipMin[2]);
+    gl.uniform3f(uLineClipMaxLoc, clipMax[0], clipMax[1], clipMax[2]);
+    gl.bindVertexArray(sceneBuffers.darkSpotsLines.vao);
+    gl.drawArrays(gl.LINES, 0, sceneBuffers.darkSpotsLines.vertexCount);
   }
 
   gl.depthMask(true);
-  gl.finish();
+}
 
-  if (opts.probeOnly) {
-    const px = new Uint8Array(width * height * 4);
-    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, px);
-    const bgR = Math.round(bg[0] * 255), bgG = Math.round(bg[1] * 255), bgB = Math.round(bg[2] * 255);
-    let minX = width, minY = height, maxX = -1, maxY = -1, nonBg = 0;
-    for (let y = 0; y < height; y++) {
-      for (let x = 0; x < width; x++) {
-        const i = (y * width + x) * 4;
-        if (Math.abs(px[i] - bgR) > 3 || Math.abs(px[i + 1] - bgG) > 3 || Math.abs(px[i + 2] - bgB) > 3) {
-          nonBg++;
-          if (x < minX) minX = x; if (x > maxX) maxX = x;
-          if (y < minY) minY = y; if (y > maxY) maxY = y;
-        }
+function probeViewportPixels(width, height, bg) {
+  const px = new Uint8Array(width * height * 4);
+  gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  const bgR = Math.round(bg[0] * 255), bgG = Math.round(bg[1] * 255), bgB = Math.round(bg[2] * 255);
+  let minX = width, minY = height, maxX = -1, maxY = -1, nonBg = 0;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4;
+      if (Math.abs(px[i] - bgR) > 3 || Math.abs(px[i + 1] - bgG) > 3 || Math.abs(px[i + 2] - bgB) > 3) {
+        nonBg++;
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
       }
     }
-    const spanX = maxX >= minX ? (maxX - minX + 1) / width : 0;
-    const spanY = maxY >= minY ? (maxY - minY + 1) / height : 0;
-    const touchesEdge = nonBg > 0 && (minX <= 2 || maxX >= width - 3 || minY <= 2 || maxY >= height - 3);
-    return { fillRatio: Math.max(spanX, spanY), nonBg, touchesEdge };
   }
+  const spanX = maxX >= minX ? (maxX - minX + 1) / width : 0;
+  const spanY = maxY >= minY ? (maxY - minY + 1) / height : 0;
+  const touchesEdge = nonBg > 0 && (minX <= 2 || maxX >= width - 3 || minY <= 2 || maxY >= height - 3);
+  return { fillRatio: Math.max(spanX, spanY), nonBg, touchesEdge };
+}
 
+window.__renderShot = (opts) => {
+  drawScenePass(opts);
+  gl.finish();
+  if (opts.probeOnly) {
+    return probeViewportPixels(opts.width, opts.height, opts.bg);
+  }
   return { dataUrl: canvas.toDataURL('image/png') };
 };
 
-// Crisp vector sans-serif Canvas2D compositor (Segoe UI / Microsoft YaHei, native CJK + LLM-friendly text,
-// while preserving imageSmoothingEnabled = false for pixel-sharp nearest-neighbor Minecraft textures!)
+// In-browser matrix helpers so fast multi-panel JPEG cards execute with ZERO intermediate CDP round trips!
+function bMat4Mul(a, b) {
+  const out = new Float32Array(16);
+  for (let col = 0; col < 4; col++) {
+    for (let row = 0; row < 4; row++) {
+      out[col * 4 + row] =
+        a[0 * 4 + row] * b[col * 4 + 0] +
+        a[1 * 4 + row] * b[col * 4 + 1] +
+        a[2 * 4 + row] * b[col * 4 + 2] +
+        a[3 * 4 + row] * b[col * 4 + 3];
+    }
+  }
+  return out;
+}
+function bMat4Persp(fovRad, aspect, near, far) {
+  const f = 1 / Math.tan(fovRad / 2);
+  const nf = 1 / (near - far);
+  return [f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0];
+}
+function bMat4LookAt(eye, center) {
+  let zx = eye.x - center.x, zy = eye.y - center.y, zz = eye.z - center.z;
+  const zLen = Math.hypot(zx, zy, zz) || 1;
+  zx /= zLen; zy /= zLen; zz /= zLen;
+  let xx = zz, xy = 0, xz = -zx;
+  const xLen = Math.hypot(xx, xy, xz) || 1;
+  xx /= xLen; xy /= xLen; xz /= xLen;
+  const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+  return [
+    xx, yx, zx, 0, xy, yy, zy, 0, xz, yz, zz, 0,
+    -(xx * eye.x + xy * eye.y + xz * eye.z),
+    -(yx * eye.x + yy * eye.y + yz * eye.z),
+    -(zx * eye.x + zy * eye.y + zz * eye.z),
+    1,
+  ];
+}
+function bBuildMvp(p, dist) {
+  const eye = p.eyeLevelMeters !== undefined
+    ? {
+        x: p.center.x + Math.sin(p.azRad) * dist,
+        y: p.eyeAnchorY + p.eyeLevelMeters + Math.max(0, (p.boundsMaxY - p.eyeAnchorY - 12) * 0.08),
+        z: p.center.z + Math.cos(p.azRad) * dist,
+      }
+    : {
+        x: p.center.x + p.camDir.x * dist,
+        y: p.center.y + p.camDir.y * dist,
+        z: p.center.z + p.camDir.z * dist,
+      };
+  const near = Math.max(0.2, dist - p.radius * 2.5);
+  const far = dist + p.radius * 3.8 + 48;
+  return bMat4Mul(bMat4Persp(p.fovRad, p.aspect, near, far), bMat4LookAt(eye, p.center));
+}
+
+// Crisp vector sans-serif Canvas2D compositor (Segoe UI / Microsoft YaHei)
 const c2d = document.createElement('canvas');
 const ctx2d = c2d.getContext('2d');
 const FONT_STACK = '"Segoe UI", "Microsoft YaHei", "PingFang SC", Arial, sans-serif';
@@ -277,6 +508,103 @@ async function loadPngImage(b64) {
   });
   return img;
 }
+
+window.__renderFastCardJpeg = (opts) => {
+  const { panels, headerTitle, headerSub, pw, ph, format, quality, maxBytes, contourProbes, supersample } = opts;
+  const pad = 8, gap = 8, headerH = 54, panelTitleH = 30;
+  const cellW = pw, cellH = ph + panelTitleH;
+  const cols = panels.length === 1 ? 1 : 2;
+  const rows = Math.ceil(panels.length / cols);
+  const W = pad * 2 + cellW * cols + (cols - 1) * gap;
+  const H = pad * 2 + headerH + cellH * rows + (rows - 1) * gap;
+
+  // Compute safe GPU supersampling factor (Option A+ D-21):
+  // Hardware GPU -> 2x SSAA (clamped to MAX_RENDERBUFFER_SIZE & 2560px);
+  // Software renderer (SwiftShader/llvmpipe) -> 2x up to 800x600 (1600x1200 internal), 1.5x for larger panels so weak CPUs stay <1s!
+  let effSs = supersample === 'auto' || supersample === undefined ? 2.0 : Math.max(1.0, Math.min(2.0, Number(supersample) || 1.0));
+  if (supersample === 'auto' || supersample === undefined) {
+    if (isSoftwareRenderer && (pw > 800 || ph > 600)) {
+      effSs = 1.5;
+    }
+  }
+  const hardDimCap = Math.min(maxRenderbufferSize, isSoftwareRenderer ? 2048 : 2560);
+  const maxFitSs = Math.min(hardDimCap / Math.max(1, pw), hardDimCap / Math.max(1, ph));
+  effSs = Math.max(1.0, Math.min(effSs, maxFitSs));
+  const ssW = Math.max(pw, Math.round(pw * effSs));
+  const ssH = Math.max(ph, Math.round(ph * effSs));
+
+  c2d.width = W; c2d.height = H;
+  ctx2d.fillStyle = '#10141b';
+  ctx2d.fillRect(0, 0, W, H);
+  ctx2d.fillStyle = '#1b2230';
+  ctx2d.fillRect(0, 0, W, headerH);
+  ctx2d.textBaseline = 'middle';
+  ctx2d.textAlign = 'left';
+  ctx2d.fillStyle = '#f4f8ff';
+  ctx2d.font = '700 20px ' + FONT_STACK;
+  ctx2d.fillText(headerTitle, 14, 20, W - 28);
+  ctx2d.fillStyle = '#a3b3c9';
+  ctx2d.font = '500 13px ' + FONT_STACK;
+  ctx2d.fillText(headerSub, 14, 41, W - 28);
+
+  for (let i = 0; i < panels.length; i++) {
+    const p = panels[i];
+    let dist = p.initialDist;
+    const rounds = contourProbes || 0;
+    for (let r = 0; r < rounds; r++) {
+      const mvpProbe = bBuildMvp(p, dist);
+      drawScenePass({
+        width: 160, height: 120, mvp: mvpProbe, bg: p.bg,
+        clipMin: p.clipMin, clipMax: p.clipMax, offset: p.offset,
+        nightMix: 0.0, showLocks: p.showLocks, showEntities: p.showEntities, showDarkSpots: false,
+      });
+      const pr = probeViewportPixels(160, 120, p.bg);
+      if (pr.nonBg < 10) break;
+      if (pr.touchesEdge) { dist *= 1.18; continue; }
+      if (pr.fillRatio >= 0.85 && pr.fillRatio <= 0.94) break;
+      dist *= Math.max(0.72, Math.min(1.32, pr.fillRatio / 0.90));
+    }
+    const mvpFinal = bBuildMvp(p, dist);
+    drawScenePass({
+      width: ssW, height: ssH, mvp: mvpFinal, bg: p.bg,
+      clipMin: p.clipMin, clipMax: p.clipMax, offset: p.offset,
+      nightMix: p.nightMix, showLocks: p.showLocks, showEntities: p.showEntities, showDarkSpots: p.showDarkSpots,
+    });
+    gl.finish();
+
+    const col = i % cols, row = Math.floor(i / cols);
+    const cx = pad + col * (cellW + gap);
+    const cy = pad + headerH + row * (cellH + gap);
+    ctx2d.fillStyle = '#232c3b';
+    ctx2d.fillRect(cx, cy, cellW, panelTitleH);
+    ctx2d.fillStyle = '#eef4fc';
+    ctx2d.font = '600 15px ' + FONT_STACK;
+    ctx2d.textAlign = 'center';
+    ctx2d.fillText(p.label, cx + cellW / 2, cy + panelTitleH / 2, cellW - 14);
+    ctx2d.imageSmoothingEnabled = effSs > 1.01;
+    ctx2d.imageSmoothingQuality = 'high';
+    ctx2d.drawImage(canvas, 0, 0, ssW, ssH, cx, cy + panelTitleH, pw, ph);
+  }
+
+  if (format === 'png') {
+    return { dataUrl: c2d.toDataURL('image/png'), width: W, height: H, mimeType: 'image/png', supersampleUsed: Number(effSs.toFixed(2)), isSoftwareRenderer };
+  }
+
+  const baseQ = quality || 0.90;
+  const qualities = [baseQ, Math.min(baseQ, 0.85), 0.80, 0.74, 0.66];
+  const uniqueQ = [...new Set(qualities)];
+  let chosenUrl = '';
+  let chosenQ = uniqueQ[0];
+  for (const q of uniqueQ) {
+    const url = c2d.toDataURL('image/jpeg', q);
+    const b64Len = url.length - 'data:image/jpeg;base64,'.length;
+    const approxBytes = Math.floor((b64Len * 3) / 4);
+    chosenUrl = url;
+    chosenQ = q;
+    if (!maxBytes || approxBytes <= maxBytes) break;
+  }
+  return { dataUrl: chosenUrl, width: W, height: H, mimeType: 'image/jpeg', qualityUsed: chosenQ, supersampleUsed: Number(effSs.toFixed(2)), isSoftwareRenderer };
+};
 
 window.__compose2x2Card = async (opts) => {
   const { panels, headerTitle, headerSub } = opts;
@@ -502,13 +830,40 @@ function compute8CornerDistance(bounds: Bounds3, camDir: Vec3, fovRad: number, a
   return { center: { x: cx, y: cy, z: cz }, dist: Math.max(2, requiredDist), radius };
 }
 
-function packMeshForTransfer(m: PackedMeshBuffers) {
+function packMeshForTransfer(m: PackedMeshBuffers | undefined) {
+  if (!m || m.indices.length === 0) return { indexCount: 0, posB64: "", uvB64: "", colB64: "", idxB64: "" };
   return {
     indexCount: m.indices.length,
     posB64: Buffer.from(m.positions.buffer, m.positions.byteOffset, m.positions.byteLength).toString("base64"),
     uvB64: Buffer.from(m.uvs.buffer, m.uvs.byteOffset, m.uvs.byteLength).toString("base64"),
     colB64: Buffer.from(m.colors.buffer, m.colors.byteOffset, m.colors.byteLength).toString("base64"),
+    ...(m.lights && m.lights.byteLength > 0
+      ? { lightB64: Buffer.from(m.lights.buffer, m.lights.byteOffset, m.lights.byteLength).toString("base64") }
+      : {}),
     idxB64: Buffer.from(m.indices.buffer, m.indices.byteOffset, m.indices.byteLength).toString("base64"),
+  };
+}
+
+function packLinesForTransfer(l: OverlayLineBuffers | undefined) {
+  if (!l || l.vertexCount === 0) return null;
+  return {
+    vertexCount: l.vertexCount,
+    posB64: Buffer.from(l.positions.buffer, l.positions.byteOffset, l.positions.byteLength).toString("base64"),
+    colB64: Buffer.from(l.colors.buffer, l.colors.byteOffset, l.colors.byteLength).toString("base64"),
+  };
+}
+
+function toClipUniforms(clipBounds?: Bounds3): { clipMin: [number, number, number]; clipMax: [number, number, number] } {
+  if (!clipBounds) {
+    return {
+      clipMin: [UNCLIPPED_MIN[0], UNCLIPPED_MIN[1], UNCLIPPED_MIN[2]],
+      clipMax: [UNCLIPPED_MAX[0], UNCLIPPED_MAX[1], UNCLIPPED_MAX[2]],
+    };
+  }
+  // Inclusive voxel range [min..max] occupies world space [min, max+1] with tiny 0.001 margin
+  return {
+    clipMin: [clipBounds.min.x - 0.001, clipBounds.min.y - 0.001, clipBounds.min.z - 0.001],
+    clipMax: [clipBounds.max.x + 1.001, clipBounds.max.y + 1.001, clipBounds.max.z + 1.001],
   };
 }
 
@@ -539,17 +894,32 @@ export class PersistentWebGLRenderer {
 
   async init(): Promise<void> {
     if (this.page) return;
-    const executablePath = detectLocalBrowserPath();
-    this.browser = await chromium.launch({
-      executablePath,
-      headless: true,
-      args: [
-        "--enable-unsafe-swiftshader",
-        "--ignore-gpu-blocklist",
-        "--disable-gpu-sandbox",
-        "--no-sandbox",
-      ],
-    });
+    const launchArgs = [
+      "--enable-unsafe-swiftshader",
+      "--ignore-gpu-blocklist",
+      "--disable-gpu-sandbox",
+      "--no-sandbox",
+    ];
+    const executablePath = detectLocalBrowserPathOrNull();
+    if (executablePath) {
+      this.browser = await chromium.launch({ executablePath, headless: true, args: launchArgs });
+    } else {
+      let launched: Browser | null = null;
+      for (const channel of ["msedge", "chrome"] as const) {
+        try {
+          launched = await chromium.launch({ channel, headless: true, args: launchArgs });
+          break;
+        } catch {
+          // Try next channel
+        }
+      }
+      if (!launched) {
+        throw new BrowserUnavailableError(
+          "No local Edge/Chrome/Brave executable found for Playwright WebGL2 rendering. Install Edge/Chrome or set RENOBLOCK_BROWSER_PATH.",
+        );
+      }
+      this.browser = launched;
+    }
     const context = await this.browser.newContext({ viewport: { width: 1600, height: 1200 } });
     this.page = await context.newPage();
     await this.page.setContent(RENDER_PAGE_HTML, { waitUntil: "load" });
@@ -557,11 +927,17 @@ export class PersistentWebGLRenderer {
 
   async loadScene(scene: BuiltSceneMeshes): Promise<void> {
     await this.init();
+    const hasDetached =
+      (scene.locksOverlay?.indices.length ?? 0) > 0 || (scene.entitiesOverlay?.indices.length ?? 0) > 0;
     const payload = {
       atlasPngB64: Buffer.from(scene.atlasPng).toString("base64"),
       opaque: packMeshForTransfer(scene.opaque),
       transparent: packMeshForTransfer(scene.transparent),
-      overlay: packMeshForTransfer(scene.overlay),
+      locks: packMeshForTransfer(scene.locksOverlay),
+      entities: packMeshForTransfer(scene.entitiesOverlay),
+      darkSpotsQuads: packMeshForTransfer(scene.darkSpotsOverlay?.quads),
+      darkSpotsLines: packLinesForTransfer(scene.darkSpotsOverlay?.lines),
+      legacyOverlay: hasDetached ? { indexCount: 0, posB64: "", uvB64: "", colB64: "", idxB64: "" } : packMeshForTransfer(scene.overlay),
     };
     await this.page!.evaluate((p) => (globalThis as unknown as { __loadScene(arg: unknown): Promise<boolean> }).__loadScene(p), payload);
   }
@@ -572,12 +948,15 @@ export class PersistentWebGLRenderer {
     outWidth = 640,
     outHeight = 480,
     bgColor: readonly [number, number, number] = [0.10, 0.13, 0.18],
+    shotOpts: RenderShotOptions = {},
   ): Promise<RenderedView> {
     await this.init();
     const fovRad = ((camera.fovDeg ?? 40) * Math.PI) / 180;
     const aspect = outWidth / outHeight;
     const azRad = (camera.azimuthDeg * Math.PI) / 180;
     const elRad = (camera.elevationDeg * Math.PI) / 180;
+    const { clipMin, clipMax } = toClipUniforms(shotOpts.clipBounds);
+    const offset = shotOpts.offset ? [shotOpts.offset.x, shotOpts.offset.y, shotOpts.offset.z] : [0, 0, 0];
 
     const camDir: Vec3 = {
       x: Math.sin(azRad) * Math.cos(elRad),
@@ -615,7 +994,20 @@ export class PersistentWebGLRenderer {
       const mvpProbe = buildMvp(dist);
       const probeRes = (await this.page!.evaluate(
         (opts) => (globalThis as unknown as { __renderShot(arg: unknown): { fillRatio: number; nonBg: number; touchesEdge: boolean } }).__renderShot(opts),
-        { width: 160, height: 120, mvp: mvpProbe, bg: bgColor, probeOnly: true },
+        {
+          width: 160,
+          height: 120,
+          mvp: mvpProbe,
+          bg: bgColor,
+          clipMin,
+          clipMax,
+          offset,
+          nightMix: 0,
+          showLocks: shotOpts.showLocks,
+          showEntities: shotOpts.showEntities,
+          showDarkSpots: false,
+          probeOnly: true,
+        },
       )) as { fillRatio: number; nonBg: number; touchesEdge: boolean };
       fillRatio = probeRes.fillRatio;
       if (probeRes.nonBg < 10) break;
@@ -635,7 +1027,20 @@ export class PersistentWebGLRenderer {
     const mvpFinal = buildMvp(dist);
     const res = (await this.page!.evaluate(
       (opts) => (globalThis as unknown as { __renderShot(arg: unknown): { dataUrl: string } }).__renderShot(opts),
-      { width: ssW, height: ssH, mvp: mvpFinal, bg: bgColor, probeOnly: false },
+      {
+        width: ssW,
+        height: ssH,
+        mvp: mvpFinal,
+        bg: bgColor,
+        clipMin,
+        clipMax,
+        offset,
+        nightMix: shotOpts.nightMix ?? 0,
+        showLocks: shotOpts.showLocks,
+        showEntities: shotOpts.showEntities,
+        showDarkSpots: shotOpts.showDarkSpots,
+        probeOnly: false,
+      },
     )) as { dataUrl: string };
 
     const rawPng = new Uint8Array(Buffer.from(res.dataUrl.replace(/^data:image\/png;base64,/, ""), "base64"));
@@ -656,6 +1061,110 @@ export class PersistentWebGLRenderer {
 
     const pngBytes = encodePng({ width: ds.width, height: ds.height, data: ds.data, channels: 4, depth: 8 });
     return { label: camera.label, width: ds.width, height: ds.height, rgba: ds.data, pngBytes, fillRatio };
+  }
+
+  /**
+   * Fast single-CDP-call 1..4 panel GPU-supersampled JPEG/PNG card renderer (Option A+ D-21):
+   * - Defaults to 800x600 per panel for 2x2 (1624x1338 ~1080p) and 1280x960 for single-panel close-ups
+   * - Uses in-browser GPU 2x SSAA (auto-clamped on SwiftShader / small MAX_RENDERBUFFER_SIZE)
+   * - Uses GPU uClipMin/uClipMax + 0ms uNightMix + detached overlay flags with adaptive JPEG <= 350 KiB.
+   */
+  async renderFastCardJpeg(
+    panels: readonly FastCardPanelSpec[],
+    headerTitle: string,
+    headerSub: string,
+    opts: FastCardRenderOptions = {},
+  ): Promise<FastCardRenderResult> {
+    await this.init();
+    const isSingle = panels.length === 1;
+    const pw = opts.panelWidth ?? (isSingle ? 1280 : 800);
+    const ph = opts.panelHeight ?? (isSingle ? 960 : 600);
+    const aspect = pw / ph;
+    const format = opts.format ?? "jpeg";
+    const quality = opts.jpegQuality ?? 0.90;
+    const maxBytes = opts.maxBytes ?? 350 * 1024;
+    const contourProbes = opts.contourProbes ?? 4;
+    const supersample = opts.supersample ?? "auto";
+
+    const preparedPanels = panels.map((p) => {
+      const fovRad = ((p.camera.fovDeg ?? 40) * Math.PI) / 180;
+      const azRad = (p.camera.azimuthDeg * Math.PI) / 180;
+      const elRad = (p.camera.elevationDeg * Math.PI) / 180;
+      const camDir: Vec3 = {
+        x: Math.sin(azRad) * Math.cos(elRad),
+        y: Math.sin(elRad),
+        z: Math.cos(azRad) * Math.cos(elRad),
+      };
+      const { center, dist: initialDist, radius } = compute8CornerDistance(p.bounds, camDir, fovRad, aspect);
+      const { clipMin, clipMax } = toClipUniforms(p.clipBounds);
+      return {
+        label: p.label,
+        center,
+        camDir,
+        initialDist,
+        radius,
+        fovRad,
+        aspect,
+        azRad,
+        eyeLevelMeters: p.camera.eyeLevelMeters,
+        eyeAnchorY: p.camera.eyeAnchorY ?? p.bounds.min.y,
+        boundsMaxY: p.bounds.max.y,
+        bg: p.bgColor ?? DEFAULT_DAY_BG,
+        clipMin,
+        clipMax,
+        offset: p.offset ? [p.offset.x, p.offset.y, p.offset.z] : [0, 0, 0],
+        nightMix: p.nightMix ?? 0,
+        showLocks: p.showLocks ?? true,
+        showEntities: p.showEntities ?? true,
+        showDarkSpots: p.showDarkSpots ?? false,
+      };
+    });
+
+    const res = (await this.page!.evaluate(
+      (arg) =>
+        (globalThis as unknown as {
+          __renderFastCardJpeg(a: unknown): {
+            dataUrl: string;
+            width: number;
+            height: number;
+            mimeType: "image/jpeg" | "image/png";
+            qualityUsed?: number;
+            supersampleUsed?: number;
+            isSoftwareRenderer?: boolean;
+          };
+        }).__renderFastCardJpeg(arg),
+      {
+        panels: preparedPanels,
+        headerTitle,
+        headerSub,
+        pw,
+        ph,
+        format,
+        quality,
+        maxBytes,
+        contourProbes,
+        supersample,
+      },
+    )) as {
+      dataUrl: string;
+      width: number;
+      height: number;
+      mimeType: "image/jpeg" | "image/png";
+      qualityUsed?: number;
+      supersampleUsed?: number;
+      isSoftwareRenderer?: boolean;
+    };
+
+    const b64 = res.dataUrl.replace(/^data:image\/(?:jpeg|png);base64,/, "");
+    return {
+      bytes: new Uint8Array(Buffer.from(b64, "base64")),
+      mimeType: res.mimeType,
+      width: res.width,
+      height: res.height,
+      ...(res.qualityUsed !== undefined ? { qualityUsed: res.qualityUsed } : {}),
+      ...(res.supersampleUsed !== undefined ? { supersampleUsed: res.supersampleUsed } : {}),
+      ...(res.isSoftwareRenderer !== undefined ? { isSoftwareRenderer: res.isSoftwareRenderer } : {}),
+    };
   }
 
   async compose2x2CardCrisp(

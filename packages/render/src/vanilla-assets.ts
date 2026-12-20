@@ -30,6 +30,46 @@ export interface VanillaAssetsResult {
   readonly cacheSizeBytes: number;
 }
 
+/**
+ * Windows-safe atomic file rename with exponential retry for transient Defender/indexer EPERM/EBUSY locks.
+ */
+export async function renameFileWithRetry(
+  srcPath: string,
+  dstPath: string,
+  retries = 6,
+  baseDelayMs = 40,
+): Promise<void> {
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      fs.renameSync(srcPath, dstPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "EXDEV") {
+        fs.copyFileSync(srcPath, dstPath);
+        fs.rmSync(srcPath, { force: true });
+        return;
+      }
+      if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") {
+        throw err;
+      }
+      if (attempt < retries) {
+        await new Promise((resolve) => setTimeout(resolve, baseDelayMs * (attempt + 1)));
+      }
+    }
+  }
+  // Final Windows fallback if rename remains transiently locked: copy over + clean up tmp
+  try {
+    fs.copyFileSync(srcPath, dstPath);
+    fs.rmSync(srcPath, { force: true });
+    return;
+  } catch {
+    throw lastErr;
+  }
+}
+
 export function getDefaultVanillaCacheDir(): string {
   if (process.platform === "win32") {
     const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local");
@@ -241,7 +281,7 @@ export async function ensureVanillaAssets(options: EnsureVanillaAssetsOptions): 
       const finalPath = path.join(cacheDir, finalName);
       const tmpZipPath = `${finalPath}.tmp_${process.pid}`;
       fs.writeFileSync(tmpZipPath, zipBytes);
-      fs.renameSync(tmpZipPath, finalPath);
+      await renameFileWithRetry(tmpZipPath, finalPath);
 
       log(`Cached ${entryCount} vanilla assets (${(zipBytes.byteLength / (1024 * 1024)).toFixed(2)} MB) at ${finalPath} and deleted client.jar.`);
       return {

@@ -288,6 +288,26 @@ export function canReskinLockedVoxel(
         (oldSpec.properties.powered ?? "false") === (newSpec.properties.powered ?? "false")
       );
     }
+    if (reason && (reason.startsWith("villager_stall_y1:") || reason.startsWith("villager_stall_ceiling:"))) {
+      const o = oldSpec.blockId;
+      const n = newSpec.blockId;
+      if (o.endsWith("_trapdoor") && n.endsWith("_trapdoor")) {
+        return (
+          (oldSpec.properties.facing ?? "north") === (newSpec.properties.facing ?? "north") &&
+          (oldSpec.properties.half ?? "bottom") === (newSpec.properties.half ?? "bottom") &&
+          (oldSpec.properties.open ?? "false") === (newSpec.properties.open ?? "false")
+        );
+      }
+      if (o.endsWith("_slab") && n.endsWith("_slab")) {
+        return (oldSpec.properties.type ?? "bottom") === (newSpec.properties.type ?? "bottom");
+      }
+      if (o.endsWith("_pane") && n.endsWith("_pane")) return true;
+      if (o.endsWith("_wall") && n.endsWith("_wall")) return true;
+      if (o.endsWith("_fence") && n.endsWith("_fence")) return true;
+      if (isFullGlassBlock(o) && isFullGlassBlock(n)) return true;
+      if (isInertSolidConductor(oldSpec, snapshot) && isInertSolidConductor(newSpec, snapshot)) return true;
+      return false;
+    }
     const isMobOrStandEnclosure =
       reason !== undefined &&
       (reason.startsWith("mob_buffer:") || reason.startsWith("mob_floor:") || reason === "armor_stand_floor");
@@ -430,6 +450,17 @@ export function computeTopologicalPermissionMask(
       setPerm(ap.x, ap.y - 1, ap.z, PermissionCode.YELLOW, `mob_floor:${id}`);
       for (const [dx, dz] of HORIZ4) {
         setPerm(ap.x + dx, ap.y, ap.z + dz, PermissionCode.YELLOW, `mob_buffer:${id}`);
+      }
+      // Villager trading cell y+1 retaining barrier & ceiling lock (prevents villager escape over 1-tall workstations!)
+      if (id === "minecraft:villager" || id === "minecraft:zombie_villager") {
+        for (const [dx, dz] of HORIZ4) {
+          if (blockAt(ap.x + dx, ap.y + 1, ap.z + dz) !== null) {
+            setPerm(ap.x + dx, ap.y + 1, ap.z + dz, PermissionCode.YELLOW, `villager_stall_y1:${id}`);
+          }
+        }
+        if (blockAt(ap.x, ap.y + 2, ap.z) !== null) {
+          setPerm(ap.x, ap.y + 2, ap.z, PermissionCode.YELLOW, `villager_stall_ceiling:${id}`);
+        }
       }
     }
   }

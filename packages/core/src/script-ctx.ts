@@ -296,8 +296,9 @@ export function materialize(
 }
 
 /**
- * Trial-revert verification (D-15 / D-16): removes `groupIdToRemove`, re-runs `materialize()` on remaining groups,
- * and audits remaining edited zones with exact `baseOffset` alignment!
+ * Trial-revert verification (D-15 / D-16 / D-20): removes `groupIdToRemove`, re-runs `materialize()` on remaining groups,
+ * reuses optional `precomputedFullMat` to eliminate redundant full-build materialization, and diffs only
+ * edited + 2-hop candidate coordinates instead of scanning the full 3D bounding box.
  */
 export function trialRevertGroup(
   baseSnapshot: BaseAnalysisSnapshot,
@@ -306,20 +307,15 @@ export function trialRevertGroup(
   groupIdToRemove: string,
   lockResult?: LockComputationResult,
   mcSnapshot: McVersionSnapshot = loadMc12111Snapshot(),
+  precomputedFullMat?: MaterializeResult,
 ): TrialRevertResult {
-  const fullMat = materialize(baseSnapshot, baseIr, groups, undefined, lockResult, mcSnapshot);
+  const fullMat = precomputedFullMat ?? materialize(baseSnapshot, baseIr, groups, undefined, lockResult, mcSnapshot);
   const keepIds = new Set(groups.map((g) => g.groupId).filter((id) => id !== groupIdToRemove));
   const revertedMat = materialize(baseSnapshot, baseIr, groups, keepIds, lockResult, mcSnapshot);
 
-  // Compare in original base-anchored coordinates across union bounds
+  // Compare in original base-anchored coordinates strictly across edited + 2-hop updateShape candidates
   const fOff = fullMat.baseOffset;
   const rOff = revertedMat.baseOffset;
-  const minX = Math.min(-fOff.x, -rOff.x);
-  const minY = Math.min(-fOff.y, -rOff.y);
-  const minZ = Math.min(-fOff.z, -rOff.z);
-  const maxX = Math.max(fullMat.ir.size.x - 1 - fOff.x, revertedMat.ir.size.x - 1 - rOff.x);
-  const maxY = Math.max(fullMat.ir.size.y - 1 - fOff.y, revertedMat.ir.size.y - 1 - rOff.y);
-  const maxZ = Math.max(fullMat.ir.size.z - 1 - fOff.z, revertedMat.ir.size.z - 1 - rOff.z);
 
   const stateAt = (ir: CanonicalVoxelIR, off: Vec3, x: number, y: number, z: number): string => {
     const ix = x + off.x, iy = y + off.y, iz = z + off.z;
@@ -328,12 +324,40 @@ export function trialRevertGroup(
     return ir.presence[i] === VoxelPresence.BLOCK ? ir.palette[ir.paletteIndices[i]!]!.stateStr : "AIR";
   };
 
-  let impacted = 0;
-  for (let y = minY; y <= maxY; y++) {
-    for (let z = minZ; z <= maxZ; z++) {
-      for (let x = minX; x <= maxX; x++) {
-        if (stateAt(fullMat.ir, fOff, x, y, z) !== stateAt(revertedMat.ir, rOff, x, y, z)) impacted++;
+  const candidates = new Map<string, Vec3>();
+  const addCoord = (x: number, y: number, z: number) => {
+    const k = posKey(x, y, z);
+    if (!candidates.has(k)) candidates.set(k, { x, y, z });
+  };
+  const addWith2Hop = (x: number, y: number, z: number) => {
+    for (let dy = -2; dy <= 2; dy++) {
+      for (let dz = -2; dz <= 2; dz++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          if (Math.abs(dx) + Math.abs(dy) + Math.abs(dz) <= 2) {
+            addCoord(x + dx, y + dy, z + dz);
+          }
+        }
       }
+    }
+  };
+
+  const removedGroup = groups.find((g) => g.groupId === groupIdToRemove);
+  if (removedGroup) {
+    for (const op of removedGroup.ops) addWith2Hop(op.pos.x, op.pos.y, op.pos.z);
+  }
+  for (const fi of fullMat.editedIndices) {
+    const p = coordsFromIndex(fi, fullMat.ir.size);
+    addCoord(p.x - fOff.x, p.y - fOff.y, p.z - fOff.z);
+  }
+  for (const ri of revertedMat.editedIndices) {
+    const p = coordsFromIndex(ri, revertedMat.ir.size);
+    addCoord(p.x - rOff.x, p.y - rOff.y, p.z - rOff.z);
+  }
+
+  let impacted = 0;
+  for (const p of candidates.values()) {
+    if (stateAt(fullMat.ir, fOff, p.x, p.y, p.z) !== stateAt(revertedMat.ir, rOff, p.x, p.y, p.z)) {
+      impacted++;
     }
   }
 
@@ -667,6 +691,27 @@ export class RenoblockScriptContext {
     }
     const last = entries[entries.length - 1]!;
     return { blockId: normId(last.blockId), ...(last.props ? { props: last.props } : {}) };
+  }
+
+  /**
+   * Copies an existing block (ID + exact blockstate properties) from `(srcX, srcY, srcZ)` to `(dstX, dstY, dstZ)`.
+   * Honors 4-tier lock checks, bounds, writePolicy, and optional `overrideProps` / `fromBase`.
+   */
+  copyState(
+    srcX: number, srcY: number, srcZ: number,
+    dstX: number, dstY: number, dstZ: number,
+    opts?: {
+      readonly fromBase?: boolean;
+      readonly writePolicy?: WritePolicy;
+      readonly overrideProps?: BlockProperties;
+    },
+  ): boolean {
+    const src = opts?.fromBase ? this.baseAt(srcX, srcY, srcZ) : this.currentAt(srcX, srcY, srcZ);
+    if (!src) return false;
+    const spec = opts?.overrideProps
+      ? makeBlockState(src.blockId, normPropsForBlock(src.blockId, opts.overrideProps, src, true, this.mcSnapshot))
+      : src;
+    return this.set(dstX, dstY, dstZ, spec, undefined, opts?.writePolicy ?? "green_replace");
   }
 
   clear(x: number, y: number, z: number): boolean {

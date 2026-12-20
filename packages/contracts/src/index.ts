@@ -190,6 +190,8 @@ export interface PackBlockVisualDrift {
 export interface HabitableStory {
   readonly storyId: string; readonly yFloor: number; readonly ceilingY: number; readonly headroomMin: number;
   readonly bounds: Bounds3; readonly area: number; readonly enclosure: "enclosed" | "semi_open"; readonly functionalCount: number;
+  readonly floorTag?: "skylight_deck";
+  readonly skylightRatio?: number;
 }
 
 export interface BoundaryContextSummary {
@@ -313,4 +315,109 @@ export interface VerifyAndDeliveryReport {
   };
   readonly live_mc_verified?: { readonly passed: boolean; readonly engine: "gametest" | "manual_litematica"; readonly ticksRun: number; readonly notes?: string };
   readonly bomByGroup: Readonly<Record<string, DeliveryBom>>;
+}
+
+// 6. Step 5a (v0.1a) Workbench & Host Contracts (D-16 / D-18 / D-20)
+export type ZoneIntentIntensity = "locked" | "reskin" | "light_remodel" | "deep_rebuild";
+export type ExteriorOrnamentIntensity = "minimal" | "balanced" | "ornate";
+export type LandmarkProtectionLevel = "none" | "tweakable" | "strict";
+export type SurvivalProgressPreset = "early" | "mid_nether" | "late_end";
+export type ProjectId = string; // Pure ASCII slug: `proj_<8hex>`
+export type ProjectStorageMode = "embedded_schematic" | "readonly_world_ref";
+export type PlanApprovalMode = "chat_or_ui" | "strict_webui";
+export type PlanProposalStatus = "proposed" | "approved" | "changes_requested" | "superseded";
+
+export const PROJECT_ID_RE = /^proj_[0-9a-f]{8}$/;
+export function isValidProjectId(id: string): boolean { return PROJECT_ID_RE.test(id); }
+
+export interface ZoneIntentRule {
+  readonly id: string;
+  readonly label?: string;
+  readonly bounds?: Bounds3; // Base-anchored inclusive 3D box (may contain negative coords after expansion)
+  readonly clusterId?: string;
+  /** 4th tier `"locked"` unifies manual Do-Not-Touch protection alongside the 3 renovation intensities (D-20). */
+  readonly intensity: ZoneIntentIntensity;
+  readonly exteriorOrnament?: ExteriorOrnamentIntensity;
+  readonly landmarkProtection?: LandmarkProtectionLevel;
+  readonly allowMove?: boolean;
+  readonly allowTerrainEdit?: boolean;
+  readonly note?: string;
+}
+
+/** Auto-downgrades `strict` landmark protection to `tweakable` when conflicting with `allowMove` / `allowTerrainEdit` (D-16). */
+export function resolveZoneIntentRule(rule: ZoneIntentRule): {
+  readonly rule: ZoneIntentRule;
+  readonly effectiveLandmarkProtection: LandmarkProtectionLevel;
+  readonly downgradedWarning?: string;
+} {
+  const requested = rule.landmarkProtection ?? "none";
+  if (requested === "strict" && (rule.allowMove || rule.allowTerrainEdit)) {
+    return {
+      rule: { ...rule, landmarkProtection: "tweakable" },
+      effectiveLandmarkProtection: "tweakable",
+      downgradedWarning: `Zone "${rule.label ?? rule.id}" downgraded landmarkProtection from strict to tweakable because allowMove/allowTerrainEdit is enabled.`,
+    };
+  }
+  return { rule, effectiveLandmarkProtection: requested };
+}
+
+export interface SurvivalPaletteFilter {
+  readonly enabled: boolean;
+  readonly preset: SurvivalProgressPreset;
+  readonly bannedBlockIds: readonly string[];
+  readonly preferredBlockIds?: readonly string[];
+  readonly recycleFirst?: boolean;
+}
+
+export type ProjectSourceRef =
+  | {
+      readonly mode: "embedded_schematic";
+      readonly originalFileName: string;
+      readonly relativeBasePath: string; // e.g. "source/base.litematic" (immutable copy <= 16 MiB)
+      readonly sizeBytes: number;
+      readonly sha256: string;
+    }
+  | {
+      readonly mode: "readonly_world_ref";
+      readonly worldDir: string;
+      readonly dimension: "overworld" | "the_nether" | "the_end";
+      readonly selectionBounds: Bounds3;
+      readonly regionFilesWhitelist: readonly string[]; // Strict whitelist: level.dat + hit region/entities/*.mca only
+    };
+
+export interface ProjectRecord {
+  readonly projectId: ProjectId;
+  readonly displayName: string; // User-editable UTF-8/CJK display label; never used as directory name
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+  readonly buildProfile: BuildProfile;
+  readonly edition: Edition;
+  readonly versionId: string;
+  readonly dataVersion: number;
+  readonly source: ProjectSourceRef;
+  readonly customPackPaths: readonly string[];
+  readonly revision: number;
+  readonly lastWriter?: { readonly client: string; readonly updatedAtIso: string };
+  readonly zoneRules: readonly ZoneIntentRule[];
+  readonly survivalFilter: SurvivalPaletteFilter;
+  readonly maxExpandBlocks?: number;
+  readonly requireWebUiApproval?: boolean;
+}
+
+export interface PlanProposal {
+  readonly planId: string;
+  readonly projectId: ProjectId;
+  readonly baseRevision: number;
+  readonly createdAtIso: string;
+  readonly proposedByClient: string;
+  readonly summary: string;
+  readonly preserveLineage: boolean;
+  readonly recycledAnchors: readonly string[];
+  readonly contrastTrimBlocks: readonly string[];
+  readonly plannedGroups: readonly { readonly groupId: string; readonly description: string }[];
+  readonly registeredLandmarks?: readonly { readonly label: string; readonly bounds: Bounds3; readonly protection: LandmarkProtectionLevel }[];
+  readonly approvalMode: PlanApprovalMode;
+  readonly status: PlanProposalStatus;
+  readonly userFeedback?: string;
+  readonly decidedAtIso?: string;
 }

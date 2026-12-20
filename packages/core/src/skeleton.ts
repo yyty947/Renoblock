@@ -832,6 +832,8 @@ export function extractHardFactSkeleton(
     minHeadroom: number;
     ceilYs: number[];
     functionalCount: number;
+    glazingFloorCount: number;
+    totalFloorCount: number;
     b: { minX: number; minY: number; minZ: number; maxX: number; maxY: number; maxZ: number };
   }
   const storyBins: StoryBin[] = [];
@@ -926,6 +928,8 @@ export function extractHardFactSkeleton(
       minHeadroom: 99,
       ceilYs: [],
       functionalCount: 0,
+      glazingFloorCount: 0,
+      totalFloorCount: 0,
       b: { minX: 1e9, minY: y, minZ: 1e9, maxX: -1e9, maxY: y + 2, maxZ: -1e9 },
     };
 
@@ -969,6 +973,12 @@ export function extractHardFactSkeleton(
         if (h < bin.minHeadroom) bin.minHeadroom = h;
         bin.ceilYs.push(Math.min(size.y - 1, y + h));
         if (hasFuncHere) bin.functionalCount++;
+        const floorIdx = voxelIndex(x, y - 1, z, size);
+        if (presence[floorIdx] === VoxelPresence.BLOCK) {
+          bin.totalFloorCount++;
+          const floorId = palette[paletteIndices[floorIdx]!]!.blockId;
+          if (floorId.includes("glass")) bin.glazingFloorCount++;
+        }
         updateBounds(bin.b, x, y, z);
       }
     }
@@ -1001,6 +1011,11 @@ export function extractHardFactSkeleton(
     if (prevArea > area || nextArea >= area && nextArea > 0 && nextArea > area) continue;
     // Avoid duplicate adjacent stories separated by <= 1 block (or tiny balcony/portico ledges within 2 blocks of a dominant story!)
     const medCeilY = sb.ceilYs.length > 0 ? sb.ceilYs[Math.floor(sb.ceilYs.length / 2)]! : sb.yFloor + 2;
+    const skylightRatio = sb.totalFloorCount > 0 ? sb.glazingFloorCount / sb.totalFloorCount : 0;
+    const isSkylightDeck = sb.totalFloorCount >= 4 && sb.glazingFloorCount >= 4 && skylightRatio >= 0.40;
+    const floorTagMeta = isSkylightDeck
+      ? { floorTag: "skylight_deck" as const, skylightRatio: Number(skylightRatio.toFixed(2)) }
+      : {};
     const last = stories[stories.length - 1];
     if (last && (sb.yFloor - last.yFloor <= 1 || (sb.yFloor - last.yFloor <= 2 && area < last.area * 0.45 && sb.functionalCount === 0))) {
       if (area > last.area) {
@@ -1013,6 +1028,7 @@ export function extractHardFactSkeleton(
           area,
           enclosure: sb.enclosedCount >= sb.semiOpenCount ? "enclosed" : "semi_open",
           functionalCount: sb.functionalCount,
+          ...floorTagMeta,
         };
       }
       continue;
@@ -1026,6 +1042,7 @@ export function extractHardFactSkeleton(
       area,
       enclosure: sb.enclosedCount >= sb.semiOpenCount ? "enclosed" : "semi_open",
       functionalCount: sb.functionalCount,
+      ...floorTagMeta,
     });
   }
 
@@ -1412,6 +1429,7 @@ export function formatCompactAgentSkeleton(skel: TopologySkeletonJSON): string {
             area: s.area,
             enclosure: s.enclosure,
             bbox: shortB(s.bounds),
+            ...(s.floorTag ? { floorTag: s.floorTag, skylightRatio: s.skylightRatio } : {}),
             ...(s.functionalCount > 0 ? { func: s.functionalCount } : {}),
           })),
         }

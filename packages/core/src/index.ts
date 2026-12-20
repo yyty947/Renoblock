@@ -5,5 +5,6 @@ export * from "./update-shape.js";
 export * from "./audit.js";
 export * from "./palette-families.js";
 export * from "./script-ctx.js";
+export * from "./script-lint.js";
 export * from "./golden/golden_b4_barn.js";
 export * from "./golden/golden_b6_cottage.js";

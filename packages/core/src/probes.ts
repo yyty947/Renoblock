@@ -7,9 +7,11 @@ import {
   type CanonicalVoxelIR,
   type DesensitizedBlockEntityMeta,
   type DesensitizedEntityMeta,
+  type HorizontalDir,
   type Vec3,
 } from "@renoblock/contracts";
 import type { LockComputationResult } from "./locks.js";
+import { computeNaturalMasks } from "./skeleton.js";
 
 export interface ProbeRegionResult {
   readonly bounds: Bounds3;
@@ -36,6 +38,7 @@ export interface TraceNetworkResult {
 }
 
 function isRedstoneBlock(blockId: string): boolean {
+  if (blockId.endsWith("_ore")) return false;
   return (
     blockId.includes("redstone") || blockId === "minecraft:repeater" || blockId === "minecraft:comparator" ||
     blockId === "minecraft:observer" || blockId.includes("piston") || blockId === "minecraft:hopper" ||
@@ -461,4 +464,215 @@ export function findLocks(
     counts,
     byReason,
   };
+}
+
+export interface FacadeElevationOptions {
+  /** Outward facade direction being viewed (looking from outside inward). */
+  readonly facing: HorizontalDir;
+  readonly bbox?: Bounds3;
+  readonly maxSpan?: number; // hard-capped <= 48 to protect agent context
+  readonly maxDepth?: number; // inward raycast depth limit (default: full bbox depth)
+  readonly includeDepthMap?: boolean; // default true
+  readonly includeLocks?: boolean; // default false unless lockResult passed and true
+  readonly skipNatural?: boolean; // optionally skip natural terrain/leaves/flora obstructing facade
+  readonly sharedSymbols?: Map<string, string>;
+  readonly coordOffset?: Vec3;
+}
+
+export interface FacadeElevationResult {
+  readonly facing: HorizontalDir;
+  readonly uAxis: "x" | "z";
+  readonly vAxis: "y";
+  readonly depthAxis: "x" | "z";
+  readonly uRange: readonly [number, number];
+  readonly vRange: readonly [number, number];
+  readonly clamped: boolean;
+  /** Base-anchored coordinate along depthAxis of the outermost visible block (depth = 0). */
+  readonly outermostPlaneCoord: number | null;
+  /** +1 if increasing depth moves toward +depthAxis (N/W), -1 if toward -depthAxis (S/E). */
+  readonly depthStepSign: 1 | -1;
+  readonly legend: Readonly<Record<string, string>>;
+  readonly blocksAscii: string;
+  readonly depthAscii?: string;
+  readonly locksAscii?: string;
+}
+
+function depthChar(delta: number): string {
+  if (delta < 0) return ".";
+  if (delta <= 9) return String(delta);
+  if (delta <= 35) return String.fromCharCode(97 + (delta - 10)); // a=10 .. z=35
+  return "+";
+}
+
+/**
+ * Pure-CPU Orthogonal 2D Facade Elevation Sheet (D-19 / D-20):
+ * Orthographically projects the outermost visible block on N/S/E/W with ruled coordinates,
+ * persistent block symbol legend (`sharedSymbols`), and inward recess depth map (`0` = outermost trim/cornice).
+ */
+export function facadeElevationSheet(
+  ir: CanonicalVoxelIR,
+  lockResult: LockComputationResult | undefined,
+  opts: FacadeElevationOptions,
+): FacadeElevationResult {
+  const { size, presence, palette, paletteIndices } = ir;
+  const facing = opts.facing;
+  const maxSpan = Math.min(48, Math.max(8, opts.maxSpan ?? 48));
+  const off = opts.coordOffset ?? { x: 0, y: 0, z: 0 };
+  const nat = opts.skipNatural ? computeNaturalMasks(ir) : null;
+
+  const isNS = facing === "north" || facing === "south";
+  const uAxis: "x" | "z" = isNS ? "x" : "z";
+  const depthAxis: "x" | "z" = isNS ? "z" : "x";
+  const uOff = uAxis === "x" ? off.x : off.z;
+  const vOff = off.y;
+  const dOff = depthAxis === "x" ? off.x : off.z;
+
+  const uMaxDim = uAxis === "x" ? size.x - 1 : size.z - 1;
+  const vMaxDim = size.y - 1;
+  const dMaxDim = depthAxis === "x" ? size.x - 1 : size.z - 1;
+
+  let uMin = opts.bbox ? Math.max(0, (uAxis === "x" ? opts.bbox.min.x : opts.bbox.min.z) + uOff) : 0;
+  let uMax = opts.bbox ? Math.min(uMaxDim, (uAxis === "x" ? opts.bbox.max.x : opts.bbox.max.z) + uOff) : uMaxDim;
+  let vMin = opts.bbox ? Math.max(0, opts.bbox.min.y + vOff) : 0;
+  let vMax = opts.bbox ? Math.min(vMaxDim, opts.bbox.max.y + vOff) : vMaxDim;
+  const dMin = opts.bbox ? Math.max(0, (depthAxis === "x" ? opts.bbox.min.x : opts.bbox.min.z) + dOff) : 0;
+  const dMax = opts.bbox ? Math.min(dMaxDim, (depthAxis === "x" ? opts.bbox.max.x : opts.bbox.max.z) + dOff) : dMaxDim;
+
+  let clamped = false;
+  if (uMax - uMin + 1 > maxSpan) { uMax = uMin + maxSpan - 1; clamped = true; }
+  if (vMax - vMin + 1 > maxSpan) { vMax = vMin + maxSpan - 1; clamped = true; }
+
+  const depthStepSign: 1 | -1 = facing === "north" || facing === "west" ? 1 : -1;
+  const dStart = depthStepSign === 1 ? dMin : dMax;
+  const dLimit = Math.min(dMax - dMin + 1, Math.max(1, opts.maxDepth ?? (dMax - dMin + 1)));
+
+  const width = Math.max(0, uMax - uMin + 1);
+  const height = Math.max(0, vMax - vMin + 1);
+  const hitBid: Array<string | null> = new Array(width * height).fill(null);
+  const hitDepthCoord = new Int32Array(width * height).fill(-1);
+  const hitVoxelIdx = new Int32Array(width * height).fill(-1);
+
+  const freq = new Map<string, number>();
+  let outermostDist = Number.POSITIVE_INFINITY;
+
+  for (let row = 0; row < height; row++) {
+    const y = vMax - row; // Top-down Y
+    for (let col = 0; col < width; col++) {
+      const u = uMin + col;
+      const cell = row * width + col;
+      for (let step = 0; step < dLimit; step++) {
+        const d = dStart + step * depthStepSign;
+        if (d < dMin || d > dMax) break;
+        const x = isNS ? u : d;
+        const z = isNS ? d : u;
+        const idx = voxelIndex(x, y, z, size);
+        if (presence[idx] !== VoxelPresence.BLOCK) continue;
+        if (nat && (nat.isTerrainMask[idx] === 1 || nat.isNatLeafMask[idx] === 1 || nat.isNaturalTreeTrunk[idx] === 1 || nat.isFloraMask[idx] === 1)) {
+          continue;
+        }
+        const bid = palette[paletteIndices[idx]!]!.blockId.replace(/^minecraft:/, "");
+        if (bid === "air" || bid === "cave_air" || bid === "void_air") continue;
+        hitBid[cell] = bid;
+        hitDepthCoord[cell] = d;
+        hitVoxelIdx[cell] = idx;
+        freq.set(bid, (freq.get(bid) ?? 0) + 1);
+        if (step < outermostDist) outermostDist = step;
+        break;
+      }
+    }
+  }
+
+  const sortedBlocks = [...freq.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const symOf = opts.sharedSymbols ?? new Map<string, string>();
+  const usedSyms = new Set(symOf.values());
+  let nextSymIdx = 0;
+  const allocSym = (): string => {
+    while (nextSymIdx < SLICE_SYMBOLS.length && usedSyms.has(SLICE_SYMBOLS[nextSymIdx]!)) nextSymIdx++;
+    const ch = SLICE_SYMBOLS[nextSymIdx % SLICE_SYMBOLS.length]!;
+    nextSymIdx++;
+    usedSyms.add(ch);
+    return ch;
+  };
+  const legend: Record<string, string> = {};
+  for (const [bid, cnt] of sortedBlocks) {
+    let ch = symOf.get(bid);
+    if (!ch) {
+      ch = allocSym();
+      symOf.set(bid, ch);
+    }
+    legend[ch] = `${bid}(${cnt})`;
+  }
+
+  const outermostPlaneLocal = Number.isFinite(outermostDist) ? dStart + outermostDist * depthStepSign : null;
+  const outermostPlaneCoord = outermostPlaneLocal !== null ? outermostPlaneLocal - dOff : null;
+
+  const header = buildRuledHeader(uMin, uMax, uOff);
+  const blockLines = [...header];
+  const includeDepth = opts.includeDepthMap ?? true;
+  const depthLines = includeDepth ? [...header] : null;
+  const includeLocks = Boolean(opts.includeLocks && lockResult);
+  const lockLines = includeLocks ? [...header] : null;
+
+  for (let row = 0; row < height; row++) {
+    const y = vMax - row;
+    let bRow = "";
+    let dRow = "";
+    let lRow = "";
+    for (let col = 0; col < width; col++) {
+      const cell = row * width + col;
+      const bid = hitBid[cell];
+      if (!bid) {
+        bRow += ".";
+        if (depthLines) dRow += ".";
+        if (lockLines) lRow += ".";
+      } else {
+        bRow += symOf.get(bid) ?? ".";
+        if (depthLines) {
+          const delta = outermostPlaneLocal !== null ? Math.abs(hitDepthCoord[cell]! - outermostPlaneLocal) : 0;
+          dRow += depthChar(delta);
+        }
+        if (lockLines && lockResult) {
+          lRow += lockChar(lockResult.permissionMask[hitVoxelIdx[cell]!]!);
+        }
+      }
+    }
+    const prefix = `y=${String(y - vOff).padStart(3, " ")} |`;
+    blockLines.push(`${prefix}${bRow}`);
+    if (depthLines) depthLines.push(`${prefix}${dRow}`);
+    if (lockLines) lockLines.push(`${prefix}${lRow}`);
+  }
+
+  return {
+    facing,
+    uAxis,
+    vAxis: "y",
+    depthAxis,
+    uRange: [uMin - uOff, uMax - uOff],
+    vRange: [vMin - vOff, vMax - vOff],
+    clamped,
+    outermostPlaneCoord,
+    depthStepSign,
+    legend,
+    blocksAscii: blockLines.join("\n"),
+    ...(depthLines ? { depthAscii: depthLines.join("\n") } : {}),
+    ...(lockLines ? { locksAscii: lockLines.join("\n") } : {}),
+  };
+}
+
+/**
+ * Generates all 4 orthogonal facade elevation sheets (N/S/E/W) sharing a single persistent symbol legend.
+ */
+export function renderAllFacadeElevations(
+  ir: CanonicalVoxelIR,
+  lockResult?: LockComputationResult,
+  opts: Omit<FacadeElevationOptions, "facing"> = {},
+): { readonly sharedSymbols: Map<string, string>; readonly facades: Readonly<Record<HorizontalDir, FacadeElevationResult>> } {
+  const sharedSymbols = opts.sharedSymbols ?? new Map<string, string>();
+  const facades: Record<HorizontalDir, FacadeElevationResult> = {
+    north: facadeElevationSheet(ir, lockResult, { ...opts, facing: "north", sharedSymbols }),
+    south: facadeElevationSheet(ir, lockResult, { ...opts, facing: "south", sharedSymbols }),
+    east: facadeElevationSheet(ir, lockResult, { ...opts, facing: "east", sharedSymbols }),
+    west: facadeElevationSheet(ir, lockResult, { ...opts, facing: "west", sharedSymbols }),
+  };
+  return { sharedSymbols, facades };
 }

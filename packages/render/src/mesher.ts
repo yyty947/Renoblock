@@ -21,8 +21,14 @@ import {
   type CardinalDir,
   type Vec3,
 } from "@renoblock/contracts";
-import { computeNaturalMasks } from "@renoblock/core";
+import {
+  computeBlockLight3D,
+  computeNaturalMasks,
+  computeSkyColumnLight,
+  type SpawnableDarkSpotSet,
+} from "@renoblock/core";
 import { getBlockPhysics, loadMc12111Snapshot, type McVersionSnapshot } from "@renoblock/io";
+import { buildOccupancyBitmap, type OccupancyBitmap } from "./dda-pick.js";
 import { decodeTextureRgbaFrame0, type ResolvedResourceStack, type RgbaImage } from "./resource-pack.js";
 
 export interface PackedMeshBuffers {
@@ -30,17 +36,40 @@ export interface PackedMeshBuffers {
   readonly normals: Float32Array;
   readonly uvs: Float32Array;
   readonly colors: Float32Array; // RGBA per vertex [0..1]
+  readonly lights?: Uint8Array; // 2 bytes per vertex: [blockLight*17, skyLight*17] (normalized UNSIGNED_BYTE)
   readonly indices: Uint32Array;
   readonly quadCount: number;
+}
+
+export interface OverlayLineBuffers {
+  readonly positions: Float32Array;
+  readonly colors: Float32Array;
+  readonly vertexCount: number;
+}
+
+export interface DarkSpotsOverlayBuffers {
+  readonly quads: PackedMeshBuffers;
+  readonly lines: OverlayLineBuffers;
+  readonly spotCount: number;
 }
 
 export interface BuiltSceneMeshes {
   readonly atlasPng: Uint8Array;
   readonly atlasWidth: number;
   readonly atlasHeight: number;
+  readonly whiteUv: UV;
   readonly opaque: PackedMeshBuffers;
   readonly transparent: PackedMeshBuffers;
-  readonly overlay: PackedMeshBuffers; // depthMask(false) locks & entity bounding boxes
+  /** Legacy merged overlay buffer (empty when `detachOverlays: true`, zero-copy alias when only one overlay exists). */
+  readonly overlay: PackedMeshBuffers;
+  /** Detached 4-tier RED/ORANGE/YELLOW lock boxes (0ms toggle, never re-packs atlas). */
+  readonly locksOverlay: PackedMeshBuffers;
+  /** Detached shulker clearance / painting anchor / armor stand / mob boxes (0ms toggle). */
+  readonly entitiesOverlay: PackedMeshBuffers;
+  /** Optional detached MiniHUD-style spawnable dark-spot red/amber floor quads + X lines (0ms toggle). */
+  readonly darkSpotsOverlay?: DarkSpotsOverlayBuffers;
+  /** 1-bit packed occupancy bitmap for <0.05ms Amanatides-Woo 3D Voxel DDA picking. */
+  readonly occupancyBits: OccupancyBitmap;
   readonly boundsMin: Vec3;
   readonly boundsMax: Vec3;
 }
@@ -54,6 +83,16 @@ export interface BuildSceneMeshOptions {
   readonly stripNatural?: boolean;
   readonly permissionMask?: Uint8Array;
   readonly showEntityOverlays?: boolean;
+  /** Optional uncapped spawnable dark-spot set to build detached MiniHUD 3D overlay. */
+  readonly darkSpots?: SpawnableDarkSpotSet;
+  /** Optional precomputed 3D blockLight (0..15) to avoid redundant BFS when already computed. */
+  readonly blockLight?: Uint8Array;
+  /** Optional precomputed top-down skyLight (0..15) to avoid redundant column pass. */
+  readonly skyLight?: Uint8Array;
+  /** Skip baking 2-byte `aLight` attribute (defaults to true = bake aLight for 0ms Day/Night toggle). */
+  readonly includeLights?: boolean;
+  /** When true, keeps `overlay` empty to avoid merging `locksOverlay` + `entitiesOverlay`. */
+  readonly detachOverlays?: boolean;
   readonly snapshot?: McVersionSnapshot;
 }
 
@@ -203,13 +242,63 @@ class DynamicCpuAtlas implements TextureAtlasProvider {
   }
 }
 
-class MeshAccumulator {
-  private readonly pos: number[] = [];
-  private readonly norm: number[] = [];
-  private readonly uv: number[] = [];
-  private readonly col: number[] = [];
-  private readonly idx: number[] = [];
+/**
+ * Growable TypedArray MeshAccumulator (D-20): eliminates boxed JS number[] GC churn on 100^3 (300K+ tris) builds
+ * and packs 2-byte `aLight = [blockLight*17, skyLight*17]` per vertex for 0ms Day/Night switching.
+ */
+export class MeshAccumulator {
+  private pos: Float32Array;
+  private norm: Float32Array;
+  private uv: Float32Array;
+  private col: Float32Array;
+  private light: Uint8Array;
+  private idx: Uint32Array;
+  private vertCap: number;
+  private idxCap: number;
   private vertCount = 0;
+  private idxCount = 0;
+
+  constructor(initialQuads = 256) {
+    this.vertCap = Math.max(16, initialQuads * 4);
+    this.idxCap = Math.max(24, initialQuads * 6);
+    this.pos = new Float32Array(this.vertCap * 3);
+    this.norm = new Float32Array(this.vertCap * 3);
+    this.uv = new Float32Array(this.vertCap * 2);
+    this.col = new Float32Array(this.vertCap * 4);
+    this.light = new Uint8Array(this.vertCap * 2);
+    this.idx = new Uint32Array(this.idxCap);
+  }
+
+  private ensureCapacity(extraVerts: number, extraIndices: number): void {
+    if (this.vertCount + extraVerts > this.vertCap) {
+      let nextCap = this.vertCap;
+      while (nextCap < this.vertCount + extraVerts) nextCap *= 2;
+      const nextPos = new Float32Array(nextCap * 3);
+      nextPos.set(this.pos.subarray(0, this.vertCount * 3));
+      this.pos = nextPos;
+      const nextNorm = new Float32Array(nextCap * 3);
+      nextNorm.set(this.norm.subarray(0, this.vertCount * 3));
+      this.norm = nextNorm;
+      const nextUv = new Float32Array(nextCap * 2);
+      nextUv.set(this.uv.subarray(0, this.vertCount * 2));
+      this.uv = nextUv;
+      const nextCol = new Float32Array(nextCap * 4);
+      nextCol.set(this.col.subarray(0, this.vertCount * 4));
+      this.col = nextCol;
+      const nextLight = new Uint8Array(nextCap * 2);
+      nextLight.set(this.light.subarray(0, this.vertCount * 2));
+      this.light = nextLight;
+      this.vertCap = nextCap;
+    }
+    if (this.idxCount + extraIndices > this.idxCap) {
+      let nextCap = this.idxCap;
+      while (nextCap < this.idxCount + extraIndices) nextCap *= 2;
+      const nextIdx = new Uint32Array(nextCap);
+      nextIdx.set(this.idx.subarray(0, this.idxCount));
+      this.idx = nextIdx;
+      this.idxCap = nextCap;
+    }
+  }
 
   pushQuad(
     p: readonly [Vec3, Vec3, Vec3, Vec3],
@@ -217,23 +306,36 @@ class MeshAccumulator {
     uvs: readonly [readonly [number, number], readonly [number, number], readonly [number, number], readonly [number, number]],
     cols: readonly [readonly [number, number, number, number], readonly [number, number, number, number], readonly [number, number, number, number], readonly [number, number, number, number]],
     flipDiagonal = false,
+    lightPair: readonly [number, number] = [0, 255],
   ): void {
+    this.ensureCapacity(4, 6);
     const base = this.vertCount;
+    const bLightByte = lightPair[0];
+    const sLightByte = lightPair[1];
     for (let i = 0; i < 4; i++) {
+      const vi = base + i;
       const pt = p[i]!;
       const t = uvs[i]!;
       const c = cols[i]!;
-      this.pos.push(pt.x, pt.y, pt.z);
-      this.norm.push(n.x, n.y, n.z);
-      this.uv.push(t[0], t[1]);
-      this.col.push(c[0], c[1], c[2], c[3]);
+      const pOff = vi * 3;
+      this.pos[pOff] = pt.x; this.pos[pOff + 1] = pt.y; this.pos[pOff + 2] = pt.z;
+      this.norm[pOff] = n.x; this.norm[pOff + 1] = n.y; this.norm[pOff + 2] = n.z;
+      const uOff = vi * 2;
+      this.uv[uOff] = t[0]; this.uv[uOff + 1] = t[1];
+      this.light[uOff] = bLightByte; this.light[uOff + 1] = sLightByte;
+      const cOff = vi * 4;
+      this.col[cOff] = c[0]; this.col[cOff + 1] = c[1]; this.col[cOff + 2] = c[2]; this.col[cOff + 3] = c[3];
     }
+    const iOff = this.idxCount;
     if (flipDiagonal) {
-      this.idx.push(base + 1, base + 2, base + 3, base + 1, base + 3, base + 0);
+      this.idx[iOff] = base + 1; this.idx[iOff + 1] = base + 2; this.idx[iOff + 2] = base + 3;
+      this.idx[iOff + 3] = base + 1; this.idx[iOff + 4] = base + 3; this.idx[iOff + 5] = base + 0;
     } else {
-      this.idx.push(base + 0, base + 1, base + 2, base + 0, base + 2, base + 3);
+      this.idx[iOff] = base + 0; this.idx[iOff + 1] = base + 1; this.idx[iOff + 2] = base + 2;
+      this.idx[iOff + 3] = base + 0; this.idx[iOff + 4] = base + 2; this.idx[iOff + 5] = base + 3;
     }
     this.vertCount += 4;
+    this.idxCount += 6;
   }
 
   pushBox(
@@ -241,6 +343,7 @@ class MeshAccumulator {
     x1: number, y1: number, z1: number,
     uvRect: UV,
     color: readonly [number, number, number, number],
+    lightPair: readonly [number, number] = [0, 255],
   ): void {
     const [u0, v0, u1, v1] = uvRect;
     const uvQuad: readonly [readonly [number, number], readonly [number, number], readonly [number, number], readonly [number, number]] = [
@@ -258,20 +361,59 @@ class MeshAccumulator {
       const c: readonly [number, number, number, number] = [
         color[0] * f.shade, color[1] * f.shade, color[2] * f.shade, color[3],
       ];
-      this.pushQuad(f.pts, f.n, uvQuad, [c, c, c, c], false);
+      this.pushQuad(f.pts, f.n, uvQuad, [c, c, c, c], false, lightPair);
     }
   }
 
   toBuffers(): PackedMeshBuffers {
     return {
-      positions: new Float32Array(this.pos),
-      normals: new Float32Array(this.norm),
-      uvs: new Float32Array(this.uv),
-      colors: new Float32Array(this.col),
-      indices: new Uint32Array(this.idx),
+      positions: this.pos.slice(0, this.vertCount * 3),
+      normals: this.norm.slice(0, this.vertCount * 3),
+      uvs: this.uv.slice(0, this.vertCount * 2),
+      colors: this.col.slice(0, this.vertCount * 4),
+      lights: this.light.slice(0, this.vertCount * 2),
+      indices: this.idx.slice(0, this.idxCount),
       quadCount: this.vertCount / 4,
     };
   }
+}
+
+function emptyPackedMesh(): PackedMeshBuffers {
+  return {
+    positions: new Float32Array(0),
+    normals: new Float32Array(0),
+    uvs: new Float32Array(0),
+    colors: new Float32Array(0),
+    lights: new Uint8Array(0),
+    indices: new Uint32Array(0),
+    quadCount: 0,
+  };
+}
+
+function mergePackedMeshes(a: PackedMeshBuffers, b: PackedMeshBuffers): PackedMeshBuffers {
+  if (a.quadCount === 0) return b;
+  if (b.quadCount === 0) return a;
+  const aVerts = a.positions.length / 3;
+  const bVerts = b.positions.length / 3;
+  const positions = new Float32Array((aVerts + bVerts) * 3);
+  positions.set(a.positions, 0);
+  positions.set(b.positions, a.positions.length);
+  const normals = new Float32Array((aVerts + bVerts) * 3);
+  normals.set(a.normals, 0);
+  normals.set(b.normals, a.normals.length);
+  const uvs = new Float32Array((aVerts + bVerts) * 2);
+  uvs.set(a.uvs, 0);
+  uvs.set(b.uvs, a.uvs.length);
+  const colors = new Float32Array((aVerts + bVerts) * 4);
+  colors.set(a.colors, 0);
+  colors.set(b.colors, a.colors.length);
+  const lights = new Uint8Array((aVerts + bVerts) * 2);
+  if (a.lights) lights.set(a.lights, 0);
+  if (b.lights) lights.set(b.lights, aVerts * 2);
+  const indices = new Uint32Array(a.indices.length + b.indices.length);
+  indices.set(a.indices, 0);
+  for (let i = 0; i < b.indices.length; i++) indices[a.indices.length + i] = b.indices[i]! + aVerts;
+  return { positions, normals, uvs, colors, lights, indices, quadCount: a.quadCount + b.quadCount };
 }
 
 function classifyClayColorKey(blockId: string): keyof typeof CLAY_SWATCHES {
@@ -279,7 +421,7 @@ function classifyClayColorKey(blockId: string): keyof typeof CLAY_SWATCHES {
   if (/(redstone|repeater|comparator|piston|observer|hopper|dispenser|dropper|crafter|rail|slime_block|honey_block|copper_bulb|lever|button|pressure_plate)/.test(blockId)) return "redstone";
   if (/(chest|furnace|enchanting_table|bed|crafting_table|barrel|anvil|shulker_box|sign|lectern|brewing_stand|smoker)/.test(blockId)) return "functional";
   if (/(glass|door|trapdoor|pane|iron_bars|grate|water)/.test(blockId)) return "glass";
-  if (/(grass_block|dirt|stone$|deepslate$|granite|diorite|andesite|sand$|gravel|leaves|short_grass|tall_grass|fern|flower|tulip|poppy|dandelion|farmland|wheat|carrot|potato|beetroot|moss|water|lava)/.test(blockId)) return "ground";
+  if (/(grass_block|dirt_path|grass_path|dirt|stone$|deepslate$|granite|diorite|andesite|sand$|gravel|leaves|short_grass|tall_grass|^minecraft:grass$|fern|flower|tulip|poppy|dandelion|farmland|wheat|carrot|potato|beetroot|moss|water|lava)/.test(blockId)) return "ground";
   if (/(stairs|slab|roof|terracotta|brick)/.test(blockId)) return "roof";
   if (/(log|wood|pillar|fence|wall$|post)/.test(blockId)) return "pillar";
   return "wall";
@@ -416,8 +558,187 @@ function resolveFacingOffsets(facing: CardinalDir | undefined): { dx: number; dz
   return { dx: 0, dz: 1 };
 }
 
+const atlasByStackCache = new WeakMap<ResolvedResourceStack, Map<string, DynamicCpuAtlas>>();
+
 /**
- * Builds complete 3-layer zero-shader meshes + single potpack <=4096^2 CPU atlas for a CanonicalVoxelIR.
+ * Standalone detached 4-tier Locks overlay builder (RED / ORANGE_RESKIN / YELLOW translucent boxes).
+ * Zero atlas re-pack; toggleable in 0ms on the GPU.
+ */
+export function buildLocksOverlayMesh(
+  ir: CanonicalVoxelIR,
+  permissionMask: Uint8Array,
+  whiteUv: UV = [0, 0, 1, 1],
+  opts?: {
+    readonly cutYMin?: number;
+    readonly cutYMax?: number;
+    readonly clipBounds?: Bounds3;
+    readonly isSkippedNatural?: (idx: number) => boolean;
+  },
+): PackedMeshBuffers {
+  const { size, presence, palette, paletteIndices } = ir;
+  const clip = opts?.clipBounds;
+  const minXClip = clip ? Math.max(0, clip.min.x) : 0;
+  const maxXClip = clip ? Math.min(size.x - 1, clip.max.x) : size.x - 1;
+  const minZClip = clip ? Math.max(0, clip.min.z) : 0;
+  const maxZClip = clip ? Math.min(size.z - 1, clip.max.z) : size.z - 1;
+  const minYClip = Math.max(0, opts?.cutYMin ?? 0, clip ? clip.min.y : 0);
+  const maxYClip = Math.min(size.y - 1, opts?.cutYMax ?? size.y - 1, clip ? clip.max.y : size.y - 1);
+  const skipNat = opts?.isSkippedNatural;
+  const acc = new MeshAccumulator(256);
+
+  for (let y = minYClip; y <= maxYClip; y++) {
+    for (let z = minZClip; z <= maxZClip; z++) {
+      for (let x = minXClip; x <= maxXClip; x++) {
+        const i = voxelIndex(x, y, z, size);
+        if (presence[i] !== VoxelPresence.BLOCK || (skipNat && skipNat(i))) continue;
+        const bid = palette[paletteIndices[i]!]!.blockId;
+        if (bid === "minecraft:air" || bid === "minecraft:cave_air" || bid === "minecraft:void_air") continue;
+        const perm = permissionMask[i]!;
+        if (perm === PermissionCode.RED) {
+          acc.pushBox(x - 0.015, y - 0.015, z - 0.015, x + 1.015, y + 1.015, z + 1.015, whiteUv, [0.95, 0.2, 0.2, 0.34]);
+        } else if (perm === PermissionCode.ORANGE_RESKIN) {
+          acc.pushBox(x - 0.015, y - 0.015, z - 0.015, x + 1.015, y + 1.015, z + 1.015, whiteUv, [1.0, 0.44, 0.04, 0.44]);
+        } else if (perm === PermissionCode.YELLOW) {
+          acc.pushBox(x - 0.015, y - 0.015, z - 0.015, x + 1.015, y + 1.015, z + 1.015, whiteUv, [0.96, 0.78, 0.14, 0.28]);
+        }
+      }
+    }
+  }
+  return acc.toBuffers();
+}
+
+/**
+ * Standalone detached MiniHUD-style 3D spawnable dark-spot overlay builder (zero atlas re-pack; 0ms GPU toggle):
+ * - Red (`skyExposed === 0`): enclosed room/basement/cave (always spawnable)
+ * - Amber (`skyExposed === 1`): outdoor roof/yard (night-only spawnable)
+ */
+export function buildDarkSpotsOverlayMesh(
+  darkSpots: SpawnableDarkSpotSet,
+  whiteUv: UV = [0, 0, 1, 1],
+): DarkSpotsOverlayBuffers {
+  const n = darkSpots.count;
+  const quadAcc = new MeshAccumulator(Math.max(16, n));
+  const linePositions = new Float32Array(n * 4 * 3); // 2 diagonal segments = 4 vertices per dark spot
+  const lineColors = new Float32Array(n * 4 * 4);
+  const [u0, v0, u1, v1] = whiteUv;
+  const uvQuad: readonly [readonly [number, number], readonly [number, number], readonly [number, number], readonly [number, number]] = [
+    [u0, v1], [u1, v1], [u1, v0], [u0, v0],
+  ];
+  const upN: Vec3 = { x: 0, y: 1, z: 0 };
+
+  for (let i = 0; i < n; i++) {
+    const fx = darkSpots.coords[i * 3]!;
+    const fy = darkSpots.coords[i * 3 + 1]!;
+    const fz = darkSpots.coords[i * 3 + 2]!;
+    const isNightOnly = darkSpots.skyExposed[i] === 1;
+    const fill: readonly [number, number, number, number] = isNightOnly
+      ? [1.0, 0.58, 0.12, 0.26]
+      : [0.95, 0.16, 0.16, 0.34];
+    const lineCol: readonly [number, number, number, number] = isNightOnly
+      ? [1.0, 0.65, 0.18, 0.88]
+      : [1.0, 0.25, 0.25, 0.94];
+
+    const yQ = fy + 1.02;
+    const x0 = fx + 0.08, x1 = fx + 0.92;
+    const z0 = fz + 0.08, z1 = fz + 0.92;
+    quadAcc.pushQuad(
+      [{ x: x0, y: yQ, z: z1 }, { x: x1, y: yQ, z: z1 }, { x: x1, y: yQ, z: z0 }, { x: x0, y: yQ, z: z0 }],
+      upN,
+      uvQuad,
+      [fill, fill, fill, fill],
+      false,
+      [255, 255],
+    );
+
+    const yL = fy + 1.025;
+    const pBase = i * 12;
+    // Diagonal 1: (x0, z0) -> (x1, z1)
+    linePositions[pBase] = x0; linePositions[pBase + 1] = yL; linePositions[pBase + 2] = z0;
+    linePositions[pBase + 3] = x1; linePositions[pBase + 4] = yL; linePositions[pBase + 5] = z1;
+    // Diagonal 2: (x1, z0) -> (x0, z1)
+    linePositions[pBase + 6] = x1; linePositions[pBase + 7] = yL; linePositions[pBase + 8] = z0;
+    linePositions[pBase + 9] = x0; linePositions[pBase + 10] = yL; linePositions[pBase + 11] = z1;
+
+    const cBase = i * 16;
+    for (let k = 0; k < 4; k++) {
+      lineColors[cBase + k * 4] = lineCol[0];
+      lineColors[cBase + k * 4 + 1] = lineCol[1];
+      lineColors[cBase + k * 4 + 2] = lineCol[2];
+      lineColors[cBase + k * 4 + 3] = lineCol[3];
+    }
+  }
+
+  return {
+    quads: quadAcc.toBuffers(),
+    lines: { positions: linePositions, colors: lineColors, vertexCount: n * 4 },
+    spotCount: n,
+  };
+}
+
+/**
+ * Standalone detached Entities & Shulker Clearance overlay builder (zero atlas re-pack; 0ms GPU toggle).
+ */
+export function buildEntitiesOverlayMesh(
+  ir: CanonicalVoxelIR,
+  whiteUv: UV = [0, 0, 1, 1],
+  opts?: {
+    readonly cutYMin?: number;
+    readonly cutYMax?: number;
+    readonly clipBounds?: Bounds3;
+  },
+): PackedMeshBuffers {
+  const { size, presence, palette, paletteIndices } = ir;
+  const clip = opts?.clipBounds;
+  const minXClip = clip ? Math.max(0, clip.min.x) : 0;
+  const maxXClip = clip ? Math.min(size.x - 1, clip.max.x) : size.x - 1;
+  const minZClip = clip ? Math.max(0, clip.min.z) : 0;
+  const maxZClip = clip ? Math.min(size.z - 1, clip.max.z) : size.z - 1;
+  const minYClip = Math.max(0, opts?.cutYMin ?? 0, clip ? clip.min.y : 0);
+  const maxYClip = Math.min(size.y - 1, opts?.cutYMax ?? size.y - 1, clip ? clip.max.y : size.y - 1);
+  const acc = new MeshAccumulator(64);
+
+  // Shulker open-clearance proxies
+  for (let y = minYClip; y <= maxYClip; y++) {
+    for (let z = minZClip; z <= maxZClip; z++) {
+      for (let x = minXClip; x <= maxXClip; x++) {
+        const i = voxelIndex(x, y, z, size);
+        if (presence[i] !== VoxelPresence.BLOCK) continue;
+        const spec = palette[paletteIndices[i]!]!;
+        if (!spec.blockId.endsWith("shulker_box")) continue;
+        const f = resolveFacingOffsets(spec.properties.facing as CardinalDir | undefined);
+        const dy = spec.properties.facing === "up" ? 1 : spec.properties.facing === "down" ? -1 : 0;
+        acc.pushBox(
+          x + (f.dx > 0 ? 1 : f.dx < 0 ? -0.5 : 0.1),
+          y + (dy > 0 ? 1 : dy < 0 ? -0.5 : 0.1),
+          z + (f.dz > 0 ? 1 : f.dz < 0 ? -0.5 : 0.1),
+          x + (f.dx > 0 ? 1.5 : f.dx < 0 ? 0 : 0.9),
+          y + (dy > 0 ? 1.5 : dy < 0 ? 0 : 0.9),
+          z + (f.dz > 0 ? 1.5 : f.dz < 0 ? 0 : 0.9),
+          whiteUv,
+          [0.82, 0.45, 0.98, 0.35],
+        );
+      }
+    }
+  }
+
+  for (const ent of ir.sidecar.entities) {
+    const id = ent.meta.id;
+    const p = ent.meta.pos;
+    if (p.y < minYClip - 1 || p.y > maxYClip + 1 || p.x < minXClip - 1 || p.x > maxXClip + 1 || p.z < minZClip - 1 || p.z > maxZClip + 1) continue;
+    if (id === "minecraft:painting") {
+      acc.pushBox(p.x - 0.15, p.y - 0.15, p.z - 0.15, p.x + 0.15, p.y + 0.15, p.z + 0.15, whiteUv, [1.0, 0.85, 0.15, 0.5]);
+    } else if (id === "minecraft:armor_stand") {
+      acc.pushBox(p.x - 0.25, p.y, p.z - 0.25, p.x + 0.25, p.y + 1.975, p.z + 0.25, whiteUv, [0.22, 0.85, 0.96, 0.55]);
+    } else if (id !== "minecraft:item_frame" && id !== "minecraft:glow_item_frame") {
+      acc.pushBox(p.x - 0.45, p.y, p.z - 0.45, p.x + 0.45, p.y + 1.4, p.z + 0.45, whiteUv, [0.98, 0.56, 0.16, 0.52]);
+    }
+  }
+  return acc.toBuffers();
+}
+
+/**
+ * Builds complete 3-layer zero-shader meshes + single potpack <=4096^2 CPU atlas + 2-byte `aLight` +
+ * detached dynamic overlays (`locks`, `entities`, `darkspots`) + 1-bit occupancy bitmap for DDA picking.
  */
 export function buildSceneMeshes(
   ir: CanonicalVoxelIR,
@@ -443,6 +764,34 @@ export function buildSceneMeshes(
       natMasks.isSurfaceGroundTorch[idx] === 1);
   const { definitions, modelProvider, collectTextureIds } = createResourceProviders(stack);
 
+  // Precompute per-palette physics, deepslate definitions, merged props, and clay colors ONCE (50-300 entries vs 1M voxels!)
+  const palCache = palette.map((spec) => {
+    const blockId = spec.blockId;
+    const isAir = blockId === "minecraft:air" || blockId === "minecraft:cave_air" || blockId === "minecraft:void_air";
+    const phys = getBlockPhysics(snapshot, spec);
+    const isSemi = isSemiTransparentBlock(blockId);
+    const isFullCubeOpaque =
+      !isAir &&
+      phys.occludes &&
+      phys.lightBlock === 15 &&
+      phys.isFaceSturdyUp &&
+      phys.isFaceSturdyDown &&
+      phys.isFaceSturdySide &&
+      !isSemi;
+    const def = isAir ? undefined : definitions.get(blockId);
+    const wlDefaults = snapshot.blocks[blockId]?.defaultProperties ?? {};
+    const mergedProps = { ...wlDefaults, ...spec.properties };
+    let identifier: Identifier | null = null;
+    if (def) {
+      try { identifier = Identifier.parse(blockId); } catch { identifier = null; }
+    }
+    const claySw = CLAY_SWATCHES[classifyClayColorKey(blockId)]!;
+    const clayColor: readonly [number, number, number, number] = [
+      claySw[0] / 255, claySw[1] / 255, claySw[2] / 255, claySw[3] / 255,
+    ];
+    return { spec, blockId, isAir, phys, isSemi, isFullCubeOpaque, def, mergedProps, identifier, clayColor };
+  });
+
   // Collect ONLY textures actually needed for this build (keeps single potpack atlas tiny & crisp!)
   const neededTextures = new Set<string>([
     "minecraft:block/oak_planks",
@@ -455,15 +804,10 @@ export function buildSceneMeshes(
   ]);
 
   if (options.mode === "textured") {
-    for (const spec of palette) {
-      if (spec.blockId === "minecraft:air" || spec.blockId === "minecraft:cave_air" || spec.blockId === "minecraft:void_air") continue;
-      const def = definitions.get(spec.blockId);
-      if (def) {
-        const wlDefaults = snapshot.blocks[spec.blockId]?.defaultProperties ?? {};
-        const mergedProps = { ...wlDefaults, ...spec.properties };
-        for (const variant of def.getModelVariants(mergedProps)) {
-          if (variant?.model) collectTextureIds(variant.model, neededTextures);
-        }
+    for (const entry of palCache) {
+      if (entry.isAir || !entry.def) continue;
+      for (const variant of entry.def.getModelVariants(entry.mergedProps)) {
+        if (variant?.model) collectTextureIds(variant.model, neededTextures);
       }
     }
     // Add painting textures present in entities
@@ -475,51 +819,63 @@ export function buildSceneMeshes(
     }
   }
 
-  // Decode tiles & pack dynamic CPU atlas
-  const tiles = new Map<string, RgbaImage>();
-  tiles.set("__missing__", makeMissingTile(16));
-  tiles.set("__white__", makeSolidTile([255, 255, 255, 255], 8));
-  for (const [k, rgba] of Object.entries(CLAY_SWATCHES)) {
-    tiles.set(`__clay_${k}__`, makeSolidTile(rgba, 8));
+  // Reuse packed CPU atlas when (stack, mode, neededTextures) match (eliminates redundant PNG re-encoding!)
+  let stackAtlasCache = atlasByStackCache.get(stack);
+  if (!stackAtlasCache) {
+    stackAtlasCache = new Map<string, DynamicCpuAtlas>();
+    atlasByStackCache.set(stack, stackAtlasCache);
   }
+  const atlasCacheKey = `${options.mode}|${[...neededTextures].sort().join(",")}`;
+  let atlas = stackAtlasCache.get(atlasCacheKey);
+  if (!atlas) {
+    const tiles = new Map<string, RgbaImage>();
+    tiles.set("__missing__", makeMissingTile(16));
+    tiles.set("__white__", makeSolidTile([255, 255, 255, 255], 8));
+    for (const [k, rgba] of Object.entries(CLAY_SWATCHES)) {
+      tiles.set(`__clay_${k}__`, makeSolidTile(rgba, 8));
+    }
 
-  if (options.mode === "textured") {
-    for (const texKey of neededTextures) {
-      const relPath = `assets/minecraft/textures/${stripNs(texKey)}.png`;
-      const raw = stack.mergedFiles.get(relPath);
-      if (!raw) continue;
-      try {
-        const decoded = decodeTextureRgbaFrame0(raw, stack.mergedFiles.has(`${relPath}.mcmeta`));
-        tiles.set(texKey, alphaBleed(decoded));
-      } catch {
-        // Fall back to missing tile
+    if (options.mode === "textured") {
+      for (const texKey of neededTextures) {
+        const relPath = `assets/minecraft/textures/${stripNs(texKey)}.png`;
+        const raw = stack.mergedFiles.get(relPath);
+        if (!raw) continue;
+        try {
+          const decoded = decodeTextureRgbaFrame0(raw, stack.mergedFiles.get(`${relPath}.mcmeta`) ?? false);
+          tiles.set(texKey, alphaBleed(decoded));
+        } catch {
+          // Fall back to missing tile
+        }
       }
     }
+    atlas = new DynamicCpuAtlas(tiles);
+    if (stackAtlasCache.size >= 16) {
+      const oldest = stackAtlasCache.keys().next().value;
+      if (oldest !== undefined) stackAtlasCache.delete(oldest);
+    }
+    stackAtlasCache.set(atlasCacheKey, atlas);
   }
 
-  const atlas = new DynamicCpuAtlas(tiles);
-  const opaqueAcc = new MeshAccumulator();
-  const transAcc = new MeshAccumulator();
-  const overlayAcc = new MeshAccumulator();
+  const bakeLights = options.includeLights !== false;
+  const blockLight = bakeLights ? (options.blockLight ?? computeBlockLight3D(ir, snapshot)) : null;
+  const skyLight = bakeLights ? (options.skyLight ?? computeSkyColumnLight(ir, snapshot)) : null;
+  const occupancyBits = buildOccupancyBitmap(ir, natMasks ? { naturalMasks: natMasks } : undefined);
+
+  const opaqueAcc = new MeshAccumulator(2048);
+  const transAcc = new MeshAccumulator(256);
 
   // Fast FULL-CUBE opaque lookup array for face culling & 4-neighbor AO (fixes slab/stair/wall neighbor face-culling bug!)
-  const opaqueGrid = new Uint8Array(size.x * size.y * size.z);
+  const sx = size.x, sy = size.y, sz = size.z;
+  const layer = sx * sz;
+  const opaqueGrid = new Uint8Array(sx * sy * sz);
   for (let y = minYClip; y <= maxY; y++) {
+    const yOff = y * layer;
     for (let z = minZClip; z <= maxZClip; z++) {
+      const yzOff = yOff + z * sx;
       for (let x = minXClip; x <= maxXClip; x++) {
-        const i = voxelIndex(x, y, z, size);
+        const i = yzOff + x;
         if (presence[i] !== VoxelPresence.BLOCK || isSkippedNatural(i)) continue;
-        const spec = palette[paletteIndices[i]!]!;
-        const phys = getBlockPhysics(snapshot, spec);
-        // Strictly require full 1x1x1 solid opaque cube (lightBlock === 15 + sturdy all faces) — NEVER let slabs/stairs/fences/walls cull adjacent full faces!
-        if (
-          phys.occludes &&
-          phys.lightBlock === 15 &&
-          phys.isFaceSturdyUp &&
-          phys.isFaceSturdyDown &&
-          phys.isFaceSturdySide &&
-          !isSemiTransparentBlock(spec.blockId)
-        ) {
+        if (palCache[paletteIndices[i]!]!.isFullCubeOpaque) {
           opaqueGrid[i] = 1;
         }
       }
@@ -527,13 +883,33 @@ export function buildSceneMeshes(
   }
   const isOpaqueAt = (x: number, y: number, z: number): boolean => {
     if (x < minXClip || y < minYClip || z < minZClip || x > maxXClip || y > maxY || z > maxZClip) return false;
-    return opaqueGrid[voxelIndex(x, y, z, size)] === 1;
+    return opaqueGrid[y * layer + z * sx + x] === 1;
   };
   const sameSelfCull = (x: number, y: number, z: number, blockId: string): boolean => {
     if (x < minXClip || y < minYClip || z < minZClip || x > maxXClip || y > maxY || z > maxZClip) return false;
-    const i = voxelIndex(x, y, z, size);
+    const i = y * layer + z * sx + x;
     if (isSkippedNatural(i)) return false;
     return presence[i] === VoxelPresence.BLOCK && palette[paletteIndices[i]!]!.blockId === blockId;
+  };
+
+  // Sample 2-byte [blockLight*17, skyLight*17] per face using Math.max(self, neighbor) so emissive cubes stay lit and solid faces sample air!
+  const sampleFaceLight = (bx: number, by: number, bz: number, sIdx: number, nx: number, ny: number, nz: number): readonly [number, number] => {
+    if (!blockLight || !skyLight) return [0, 255];
+    const ax = bx + Math.round(nx);
+    const ay = by + Math.round(ny);
+    const az = bz + Math.round(nz);
+    const inB = ax >= 0 && ay >= 0 && az >= 0 && ax < sx && ay < sy && az < sz;
+    const nIdx = inB ? ay * layer + az * sx + ax : -1;
+    const blSelf = blockLight[sIdx]!;
+    const blNb = nIdx >= 0 ? blockLight[nIdx]! : 0;
+    const slSelf = skyLight[sIdx]!;
+    const slNb = nIdx >= 0 ? skyLight[nIdx]! : 15;
+    return [(blSelf > blNb ? blSelf : blNb) * 17, (slSelf > slNb ? slSelf : slNb) * 17];
+  };
+
+  const sampleCellLight = (sIdx: number): readonly [number, number] => {
+    if (!blockLight || !skyLight) return [0, 255];
+    return [blockLight[sIdx]! * 17, skyLight[sIdx]! * 17];
   };
 
   let minX = 1e9, minY = 1e9, minZ = 1e9, maxX = -1e9, maxYSeen = -1e9, maxZ = -1e9;
@@ -542,12 +918,22 @@ export function buildSceneMeshes(
     if (x + 1 > maxX) maxX = x + 1; if (y + 1 > maxYSeen) maxYSeen = y + 1; if (z + 1 > maxZ) maxZ = z + 1;
   };
 
-  const emitDeepslateQuads = (mesh: Mesh, bx: number, by: number, bz: number, target: MeshAccumulator, overrideColor?: readonly [number, number, number, number]) => {
+  const whiteUv = atlas.getUvByKey("__white__");
+  const whiteMidU = (whiteUv[0] + whiteUv[2]) * 0.5;
+  const whiteMidV = (whiteUv[1] + whiteUv[3]) * 0.5;
+
+  const emitDeepslateQuads = (
+    mesh: Mesh,
+    bx: number, by: number, bz: number, sIdx: number,
+    target: MeshAccumulator,
+    overrideColor?: readonly [number, number, number, number],
+  ) => {
     for (const q of mesh.quads) {
       const verts = q.vertices();
       const nVec = q.normal();
       const n: Vec3 = { x: nVec.x, y: nVec.y, z: nVec.z };
       const shade = directionalShade(n);
+      const lightPair = sampleFaceLight(bx, by, bz, sIdx, n.x, n.y, n.z);
       const pts: Vec3[] = [];
       const uvs: Array<[number, number]> = [];
       const aos: number[] = [];
@@ -560,19 +946,13 @@ export function buildSceneMeshes(
         const ao = computeVertexAo4(isOpaqueAt, bx, by, bz, p, n);
         aos.push(ao);
         if (overrideColor) {
-          uvs.push([0, 0]); // will be remapped to __white__ UV below
+          uvs.push([whiteMidU, whiteMidV]);
           cols.push([overrideColor[0] * shade * ao, overrideColor[1] * shade * ao, overrideColor[2] * shade * ao, overrideColor[3]]);
         } else {
           const tc = v.color ?? [1, 1, 1];
           uvs.push(v.texture ? [v.texture[0], v.texture[1]] : [0, 0]);
           cols.push([tc[0] * shade * ao, tc[1] * shade * ao, tc[2] * shade * ao, 1]);
         }
-      }
-      if (overrideColor) {
-        const wUv = atlas.getUvByKey("__white__");
-        const mu = (wUv[0] + wUv[2]) * 0.5;
-        const mv = (wUv[1] + wUv[3]) * 0.5;
-        for (let vi = 0; vi < 4; vi++) uvs[vi] = [mu, mv];
       }
       const flip = aos[0]! + aos[2]! < aos[1]! + aos[3]!;
       target.pushQuad(
@@ -581,11 +961,11 @@ export function buildSceneMeshes(
         uvs as [[number, number], [number, number], [number, number], [number, number]],
         cols as [[number, number, number, number], [number, number, number, number], [number, number, number, number], [number, number, number, number]],
         flip,
+        lightPair,
       );
     }
   };
 
-  const whiteUv = atlas.getUvByKey("__white__");
   const movingPistonStateByPos = new Map<string, { blockId: string; properties: Record<string, string> }>();
   for (const be of ir.sidecar.blockEntities) {
     if (be.meta.id === "minecraft:piston") {
@@ -598,35 +978,24 @@ export function buildSceneMeshes(
     }
   }
 
-  // Main block meshing loop
+  // Main block meshing loop (static geometry only; dynamic locks/entities/darkspots built detached!)
   for (let y = minYClip; y <= maxY; y++) {
+    const yOff = y * layer;
     for (let z = minZClip; z <= maxZClip; z++) {
+      const yzOff = yOff + z * sx;
       for (let x = minXClip; x <= maxXClip; x++) {
-        const i = voxelIndex(x, y, z, size);
+        const i = yzOff + x;
         if (presence[i] !== VoxelPresence.BLOCK || isSkippedNatural(i)) continue;
-        const spec = palette[paletteIndices[i]!]!;
-        const blockId = spec.blockId;
-        if (blockId === "minecraft:air" || blockId === "minecraft:cave_air" || blockId === "minecraft:void_air") continue;
+        const pEntry = palCache[paletteIndices[i]!]!;
+        if (pEntry.isAir) continue;
+        const { spec, blockId, isSemi } = pEntry;
         trackBounds(x, y, z);
 
-        const isSemi = isSemiTransparentBlock(blockId);
         const target = isSemi ? transAcc : opaqueAcc;
-
-        // Permission lock overlay (depthMask(false) pass — 4-tier: RED / ORANGE_RESKIN / YELLOW)
-        if (options.permissionMask) {
-          const perm = options.permissionMask[i]!;
-          if (perm === PermissionCode.RED) {
-            overlayAcc.pushBox(x - 0.015, y - 0.015, z - 0.015, x + 1.015, y + 1.015, z + 1.015, whiteUv, [0.95, 0.2, 0.2, 0.34]);
-          } else if (perm === PermissionCode.ORANGE_RESKIN) {
-            overlayAcc.pushBox(x - 0.015, y - 0.015, z - 0.015, x + 1.015, y + 1.015, z + 1.015, whiteUv, [1.0, 0.44, 0.04, 0.44]);
-          } else if (perm === PermissionCode.YELLOW) {
-            overlayAcc.pushBox(x - 0.015, y - 0.015, z - 0.015, x + 1.015, y + 1.015, z + 1.015, whiteUv, [0.96, 0.78, 0.14, 0.28]);
-          }
-        }
 
         // Mod block placeholder (D-13)
         if (!blockId.startsWith("minecraft:")) {
-          opaqueAcc.pushBox(x, y, z, x + 1, y + 1, z + 1, whiteUv, [0.69, 0.33, 0.88, 1.0]);
+          opaqueAcc.pushBox(x, y, z, x + 1, y + 1, z + 1, whiteUv, [0.69, 0.33, 0.88, 1.0], sampleCellLight(i));
           continue;
         }
 
@@ -637,12 +1006,13 @@ export function buildSceneMeshes(
             : atlas.getUvByKey(blockId === "minecraft:ender_chest" ? "minecraft:block/obsidian" : "minecraft:block/oak_planks");
           const tint: readonly [number, number, number, number] =
             options.mode === "semantic_clay" ? [1, 1, 1, 1] : blockId === "minecraft:ender_chest" ? [0.45, 0.35, 0.6, 1] : [0.85, 0.68, 0.42, 1];
-          opaqueAcc.pushBox(x + 0.0625, y, z + 0.0625, x + 0.9375, y + 0.875, z + 0.9375, uv, tint);
+          const lp = sampleCellLight(i);
+          opaqueAcc.pushBox(x + 0.0625, y, z + 0.0625, x + 0.9375, y + 0.875, z + 0.9375, uv, tint, lp);
           const f = resolveFacingOffsets(spec.properties.facing as CardinalDir | undefined);
           opaqueAcc.pushBox(
             x + 0.4375 + f.dx * 0.44, y + 0.4375, z + 0.4375 + f.dz * 0.44,
             x + 0.5625 + f.dx * 0.48, y + 0.6875, z + 0.5625 + f.dz * 0.48,
-            atlas.getUvByKey("minecraft:block/gold_block"), [1, 0.9, 0.4, 1],
+            atlas.getUvByKey("minecraft:block/gold_block"), [1, 0.9, 0.4, 1], lp,
           );
           continue;
         }
@@ -653,9 +1023,10 @@ export function buildSceneMeshes(
           const uv = options.mode === "semantic_clay"
             ? atlas.getUvByKey("__clay_functional__")
             : atlas.getUvByKey(isHead ? "minecraft:block/white_wool" : "minecraft:block/red_wool");
-          opaqueAcc.pushBox(x, y + 0.1875, z, x + 1, y + 0.5625, z + 1, uv, [1, 1, 1, 1]);
-          opaqueAcc.pushBox(x + 0.05, y, z + 0.05, x + 0.25, y + 0.1875, z + 0.25, atlas.getUvByKey("minecraft:block/oak_planks"), [0.8, 0.7, 0.55, 1]);
-          opaqueAcc.pushBox(x + 0.75, y, z + 0.75, x + 0.95, y + 0.1875, z + 0.95, atlas.getUvByKey("minecraft:block/oak_planks"), [0.8, 0.7, 0.55, 1]);
+          const lp = sampleCellLight(i);
+          opaqueAcc.pushBox(x, y + 0.1875, z, x + 1, y + 0.5625, z + 1, uv, [1, 1, 1, 1], lp);
+          opaqueAcc.pushBox(x + 0.05, y, z + 0.05, x + 0.25, y + 0.1875, z + 0.25, atlas.getUvByKey("minecraft:block/oak_planks"), [0.8, 0.7, 0.55, 1], lp);
+          opaqueAcc.pushBox(x + 0.75, y, z + 0.75, x + 0.95, y + 0.1875, z + 0.95, atlas.getUvByKey("minecraft:block/oak_planks"), [0.8, 0.7, 0.55, 1], lp);
           continue;
         }
 
@@ -663,15 +1034,16 @@ export function buildSceneMeshes(
         if (blockId.endsWith("_sign")) {
           const isWall = blockId.includes("_wall_");
           const uv = options.mode === "semantic_clay" ? atlas.getUvByKey("__clay_functional__") : atlas.getUvByKey("minecraft:block/oak_planks");
+          const lp = sampleCellLight(i);
           if (isWall) {
             const f = spec.properties.facing;
-            if (f === "north") opaqueAcc.pushBox(x + 0.05, y + 0.25, z + 0.88, x + 0.95, y + 0.78, z + 1.0, uv, [0.95, 0.88, 0.72, 1]);
-            else if (f === "south") opaqueAcc.pushBox(x + 0.05, y + 0.25, z, x + 0.95, y + 0.78, z + 0.12, uv, [0.95, 0.88, 0.72, 1]);
-            else if (f === "west") opaqueAcc.pushBox(x + 0.88, y + 0.25, z + 0.05, x + 1.0, y + 0.78, z + 0.95, uv, [0.95, 0.88, 0.72, 1]);
-            else opaqueAcc.pushBox(x, y + 0.25, z + 0.05, x + 0.12, y + 0.78, z + 0.95, uv, [0.95, 0.88, 0.72, 1]);
+            if (f === "north") opaqueAcc.pushBox(x + 0.05, y + 0.25, z + 0.88, x + 0.95, y + 0.78, z + 1.0, uv, [0.95, 0.88, 0.72, 1], lp);
+            else if (f === "south") opaqueAcc.pushBox(x + 0.05, y + 0.25, z, x + 0.95, y + 0.78, z + 0.12, uv, [0.95, 0.88, 0.72, 1], lp);
+            else if (f === "west") opaqueAcc.pushBox(x + 0.88, y + 0.25, z + 0.05, x + 1.0, y + 0.78, z + 0.95, uv, [0.95, 0.88, 0.72, 1], lp);
+            else opaqueAcc.pushBox(x, y + 0.25, z + 0.05, x + 0.12, y + 0.78, z + 0.95, uv, [0.95, 0.88, 0.72, 1], lp);
           } else {
-            opaqueAcc.pushBox(x + 0.44, y, z + 0.44, x + 0.56, y + 0.55, z + 0.56, uv, [0.85, 0.75, 0.6, 1]);
-            opaqueAcc.pushBox(x + 0.06, y + 0.52, z + 0.44, x + 0.94, y + 1.02, z + 0.56, uv, [0.95, 0.88, 0.72, 1]);
+            opaqueAcc.pushBox(x + 0.44, y, z + 0.44, x + 0.56, y + 0.55, z + 0.56, uv, [0.85, 0.75, 0.6, 1], lp);
+            opaqueAcc.pushBox(x + 0.06, y + 0.52, z + 0.44, x + 0.94, y + 1.02, z + 0.56, uv, [0.95, 0.88, 0.72, 1], lp);
           }
           continue;
         }
@@ -692,52 +1064,39 @@ export function buildSceneMeshes(
           const clothTint = options.mode === "semantic_clay" ? ([1, 1, 1, 1] as const) : (BANNER_RGB[colorKey] ?? ([0.85, 0.85, 0.85, 1] as const));
           const clothUv = options.mode === "semantic_clay" ? atlas.getUvByKey("__clay_functional__") : atlas.getUvByKey("minecraft:block/white_wool");
           const barUv = atlas.getUvByKey("minecraft:block/oak_planks");
+          const lp = sampleCellLight(i);
           if (isWall) {
             const f = spec.properties.facing;
-            // Wall banner hangs downward from upper bar at y+0.78 down to y-0.95 (clamped nicely inside its voxel & below)
             if (f === "north") {
-              opaqueAcc.pushBox(x + 0.08, y + 0.74, z + 0.86, x + 0.92, y + 0.84, z + 0.98, barUv, [0.85, 0.72, 0.52, 1]);
-              opaqueAcc.pushBox(x + 0.10, y - 0.65, z + 0.89, x + 0.90, y + 0.76, z + 0.95, clothUv, clothTint);
+              opaqueAcc.pushBox(x + 0.08, y + 0.74, z + 0.86, x + 0.92, y + 0.84, z + 0.98, barUv, [0.85, 0.72, 0.52, 1], lp);
+              opaqueAcc.pushBox(x + 0.10, y - 0.65, z + 0.89, x + 0.90, y + 0.76, z + 0.95, clothUv, clothTint, lp);
             } else if (f === "south") {
-              opaqueAcc.pushBox(x + 0.08, y + 0.74, z + 0.02, x + 0.92, y + 0.84, z + 0.14, barUv, [0.85, 0.72, 0.52, 1]);
-              opaqueAcc.pushBox(x + 0.10, y - 0.65, z + 0.05, x + 0.90, y + 0.76, z + 0.11, clothUv, clothTint);
+              opaqueAcc.pushBox(x + 0.08, y + 0.74, z + 0.02, x + 0.92, y + 0.84, z + 0.14, barUv, [0.85, 0.72, 0.52, 1], lp);
+              opaqueAcc.pushBox(x + 0.10, y - 0.65, z + 0.05, x + 0.90, y + 0.76, z + 0.11, clothUv, clothTint, lp);
             } else if (f === "west") {
-              opaqueAcc.pushBox(x + 0.86, y + 0.74, z + 0.08, x + 0.98, y + 0.84, z + 0.92, barUv, [0.85, 0.72, 0.52, 1]);
-              opaqueAcc.pushBox(x + 0.89, y - 0.65, z + 0.10, x + 0.95, y + 0.76, z + 0.90, clothUv, clothTint);
+              opaqueAcc.pushBox(x + 0.86, y + 0.74, z + 0.08, x + 0.98, y + 0.84, z + 0.92, barUv, [0.85, 0.72, 0.52, 1], lp);
+              opaqueAcc.pushBox(x + 0.89, y - 0.65, z + 0.10, x + 0.95, y + 0.76, z + 0.90, clothUv, clothTint, lp);
             } else {
-              opaqueAcc.pushBox(x + 0.02, y + 0.74, z + 0.08, x + 0.14, y + 0.84, z + 0.92, barUv, [0.85, 0.72, 0.52, 1]);
-              opaqueAcc.pushBox(x + 0.05, y - 0.65, z + 0.10, x + 0.11, y + 0.76, z + 0.90, clothUv, clothTint);
+              opaqueAcc.pushBox(x + 0.02, y + 0.74, z + 0.08, x + 0.14, y + 0.84, z + 0.92, barUv, [0.85, 0.72, 0.52, 1], lp);
+              opaqueAcc.pushBox(x + 0.05, y - 0.65, z + 0.10, x + 0.11, y + 0.76, z + 0.90, clothUv, clothTint, lp);
             }
           } else {
-            opaqueAcc.pushBox(x + 0.45, y, z + 0.45, x + 0.55, y + 1.85, z + 0.55, barUv, [0.82, 0.70, 0.50, 1]);
-            opaqueAcc.pushBox(x + 0.10, y + 0.35, z + 0.42, x + 0.90, y + 1.80, z + 0.50, clothUv, clothTint);
+            opaqueAcc.pushBox(x + 0.45, y, z + 0.45, x + 0.55, y + 1.85, z + 0.55, barUv, [0.82, 0.70, 0.50, 1], lp);
+            opaqueAcc.pushBox(x + 0.10, y + 0.35, z + 0.42, x + 0.90, y + 1.80, z + 0.50, clothUv, clothTint, lp);
           }
           continue;
         }
 
-        // Shulker box translucent open-clearance proxy (D-15)
+        // Shulker box solid body (translucent open-clearance proxy lives in detached entitiesOverlay!)
         if (blockId.endsWith("shulker_box")) {
-          opaqueAcc.pushBox(x, y, z, x + 1, y + 1, z + 1, whiteUv, [0.62, 0.42, 0.78, 1]);
-          const f = resolveFacingOffsets(spec.properties.facing as CardinalDir | undefined);
-          const dy = spec.properties.facing === "up" ? 1 : spec.properties.facing === "down" ? -1 : 0;
-          overlayAcc.pushBox(
-            x + (f.dx > 0 ? 1 : f.dx < 0 ? -0.5 : 0.1),
-            y + (dy > 0 ? 1 : dy < 0 ? -0.5 : 0.1),
-            z + (f.dz > 0 ? 1 : f.dz < 0 ? -0.5 : 0.1),
-            x + (f.dx > 0 ? 1.5 : f.dx < 0 ? 0 : 0.9),
-            y + (dy > 0 ? 1.5 : dy < 0 ? 0 : 0.9),
-            z + (f.dz > 0 ? 1.5 : f.dz < 0 ? 0 : 0.9),
-            whiteUv,
-            [0.82, 0.45, 0.98, 0.35],
-          );
+          opaqueAcc.pushBox(x, y, z, x + 1, y + 1, z + 1, whiteUv, [0.62, 0.42, 0.78, 1], sampleCellLight(i));
           continue;
         }
 
         // Standard deepslate BlockDefinition + BlockModel mesh (with moving_piston TileEntity blockState fallback)
         const resolvedMoving = blockId === "minecraft:moving_piston" ? movingPistonStateByPos.get(`${x},${y},${z}`) : undefined;
         const effBlockId = resolvedMoving?.blockId ?? blockId;
-        const effProps = resolvedMoving?.properties ?? spec.properties;
-        const def = definitions.get(effBlockId);
+        const def = resolvedMoving ? definitions.get(effBlockId) : pEntry.def;
         const cull: Cull = {
           up: isOpaqueAt(x, y + 1, z) || (isSemi && sameSelfCull(x, y + 1, z, effBlockId)),
           down: isOpaqueAt(x, y - 1, z) || (isSemi && sameSelfCull(x, y - 1, z, effBlockId)),
@@ -751,17 +1110,26 @@ export function buildSceneMeshes(
 
         if (def) {
           try {
-            const wlDefaults = snapshot.blocks[effBlockId]?.defaultProperties ?? {};
-            const mergedProps = { ...wlDefaults, ...effProps };
-            const blockMesh = def.getMesh(Identifier.parse(effBlockId), mergedProps, atlas, modelProvider, cull);
-            if (!blockMesh.isEmpty()) {
-              if (options.mode === "semantic_clay") {
-                const sw = CLAY_SWATCHES[classifyClayColorKey(effBlockId)]!;
-                emitDeepslateQuads(blockMesh, x, y, z, target, [sw[0] / 255, sw[1] / 255, sw[2] / 255, sw[3] / 255]);
-              } else {
-                emitDeepslateQuads(blockMesh, x, y, z, target);
+            const effIdObj = resolvedMoving ? Identifier.parse(effBlockId) : pEntry.identifier;
+            const mergedProps = resolvedMoving
+              ? { ...(snapshot.blocks[effBlockId]?.defaultProperties ?? {}), ...resolvedMoving.properties }
+              : pEntry.mergedProps;
+            if (effIdObj) {
+              const blockMesh = def.getMesh(effIdObj, mergedProps, atlas, modelProvider, cull);
+              if (!blockMesh.isEmpty()) {
+                if (options.mode === "semantic_clay") {
+                  const clayCol = resolvedMoving
+                    ? (() => {
+                        const sw = CLAY_SWATCHES[classifyClayColorKey(effBlockId)]!;
+                        return [sw[0] / 255, sw[1] / 255, sw[2] / 255, sw[3] / 255] as const;
+                      })()
+                    : pEntry.clayColor;
+                  emitDeepslateQuads(blockMesh, x, y, z, i, target, clayCol);
+                } else {
+                  emitDeepslateQuads(blockMesh, x, y, z, i, target);
+                }
+                continue;
               }
-              continue;
             }
           } catch {
             // Fall through to simple box fallback if model missing
@@ -770,21 +1138,25 @@ export function buildSceneMeshes(
 
         // Fallback box (water/lava/rare blocks with empty JSON model)
         if (blockId === "minecraft:water") {
-          transAcc.pushBox(x, y, z, x + 1, y + 0.875, z + 1, whiteUv, [0.22, 0.48, 0.86, 0.55]);
+          transAcc.pushBox(x, y, z, x + 1, y + 0.875, z + 1, whiteUv, [0.22, 0.48, 0.86, 0.55], sampleCellLight(i));
         } else if (blockId === "minecraft:lava") {
-          opaqueAcc.pushBox(x, y, z, x + 1, y + 0.875, z + 1, whiteUv, [0.96, 0.44, 0.12, 1.0]);
+          opaqueAcc.pushBox(x, y, z, x + 1, y + 0.875, z + 1, whiteUv, [0.96, 0.44, 0.12, 1.0], [255, 255]);
         }
       }
     }
   }
 
-  // High-frequency proxy #4 (Paintings), #5 (Item Frames) & Translucent Entity Boxes (Armor Stands / Mobs)
+  // Opaque visual proxies for Paintings & Item Frames (part of static opaque scene)
   const showEnts = options.showEntityOverlays ?? true;
   if (showEnts) {
     for (const ent of ir.sidecar.entities) {
       const id = ent.meta.id;
       const p = ent.meta.pos;
       if (p.y < minYClip - 1 || p.y > maxY + 1 || p.x < minXClip - 1 || p.x > maxXClip + 1 || p.z < minZClip - 1 || p.z > maxZClip + 1) continue;
+      const ex = Math.max(0, Math.min(sx - 1, Math.floor(p.x)));
+      const ey = Math.max(0, Math.min(sy - 1, Math.floor(p.y)));
+      const ez = Math.max(0, Math.min(sz - 1, Math.floor(p.z)));
+      const lp = sampleCellLight(ey * layer + ez * sx + ex);
 
       if (id === "minecraft:painting") {
         const variant = stripNs(String((ent.rawNbt as Record<string, unknown>).variant ?? "kebab"));
@@ -797,30 +1169,46 @@ export function buildSceneMeshes(
         const halfH = ph / 2;
         const thick = 0.0625;
         if (facing === "north" || facing === "south") {
-          opaqueAcc.pushBox(p.x - halfW, p.y - halfH, p.z - thick, p.x + halfW, p.y + halfH, p.z + thick, uv, [1, 1, 1, 1]);
+          opaqueAcc.pushBox(p.x - halfW, p.y - halfH, p.z - thick, p.x + halfW, p.y + halfH, p.z + thick, uv, [1, 1, 1, 1], lp);
         } else {
-          opaqueAcc.pushBox(p.x - thick, p.y - halfH, p.z - halfW, p.x + thick, p.y + halfH, p.z + halfW, uv, [1, 1, 1, 1]);
+          opaqueAcc.pushBox(p.x - thick, p.y - halfH, p.z - halfW, p.x + thick, p.y + halfH, p.z + halfW, uv, [1, 1, 1, 1], lp);
         }
-        overlayAcc.pushBox(p.x - 0.15, p.y - 0.15, p.z - 0.15, p.x + 0.15, p.y + 0.15, p.z + 0.15, whiteUv, [1.0, 0.85, 0.15, 0.5]);
       } else if (id === "minecraft:item_frame" || id === "minecraft:glow_item_frame") {
         const uv = atlas.getUvByKey("minecraft:block/birch_planks");
         const facing = ent.meta.facing ?? "south";
+        const frameLp: readonly [number, number] = id === "minecraft:glow_item_frame" ? [255, 255] : lp;
         if (facing === "north" || facing === "south") {
-          opaqueAcc.pushBox(p.x - 0.375, p.y - 0.375, p.z - 0.05, p.x + 0.375, p.y + 0.375, p.z + 0.05, uv, [0.95, 0.82, 0.55, 1]);
+          opaqueAcc.pushBox(p.x - 0.375, p.y - 0.375, p.z - 0.05, p.x + 0.375, p.y + 0.375, p.z + 0.05, uv, [0.95, 0.82, 0.55, 1], frameLp);
         } else if (facing === "east" || facing === "west") {
-          opaqueAcc.pushBox(p.x - 0.05, p.y - 0.375, p.z - 0.375, p.x + 0.05, p.y + 0.375, p.z + 0.375, uv, [0.95, 0.82, 0.55, 1]);
+          opaqueAcc.pushBox(p.x - 0.05, p.y - 0.375, p.z - 0.375, p.x + 0.05, p.y + 0.375, p.z + 0.375, uv, [0.95, 0.82, 0.55, 1], frameLp);
         } else {
-          opaqueAcc.pushBox(p.x - 0.375, p.y - 0.05, p.z - 0.375, p.x + 0.375, p.y + 0.05, p.z + 0.375, uv, [0.95, 0.82, 0.55, 1]);
+          opaqueAcc.pushBox(p.x - 0.375, p.y - 0.05, p.z - 0.375, p.x + 0.375, p.y + 0.05, p.z + 0.375, uv, [0.95, 0.82, 0.55, 1], frameLp);
         }
-      } else if (id === "minecraft:armor_stand") {
-        // Translucent oriented bounding box + torso hint (D-15)
-        overlayAcc.pushBox(p.x - 0.25, p.y, p.z - 0.25, p.x + 0.25, p.y + 1.975, p.z + 0.25, whiteUv, [0.22, 0.85, 0.96, 0.55]);
-      } else {
-        // Live mobs (cow, panda, llama, villager, etc.)
-        overlayAcc.pushBox(p.x - 0.45, p.y, p.z - 0.45, p.x + 0.45, p.y + 1.4, p.z + 0.45, whiteUv, [0.98, 0.56, 0.16, 0.52]);
       }
     }
   }
+
+  // Build detached dynamic overlays cleanly (0ms GPU toggles, never re-packs atlas!)
+  const locksOverlay = options.permissionMask
+    ? buildLocksOverlayMesh(ir, options.permissionMask, whiteUv, {
+        cutYMin: minYClip,
+        cutYMax: maxY,
+        clipBounds: clip,
+        isSkippedNatural,
+      })
+    : emptyPackedMesh();
+
+  const entitiesOverlay = showEnts
+    ? buildEntitiesOverlayMesh(ir, whiteUv, { cutYMin: minYClip, cutYMax: maxY, clipBounds: clip })
+    : emptyPackedMesh();
+
+  const darkSpotsOverlay = options.darkSpots
+    ? buildDarkSpotsOverlayMesh(options.darkSpots, whiteUv)
+    : undefined;
+
+  const overlay = options.detachOverlays
+    ? emptyPackedMesh()
+    : mergePackedMeshes(locksOverlay, entitiesOverlay);
 
   if (minX > maxX) {
     minX = 0; minY = 0; minZ = 0; maxX = size.x; maxYSeen = size.y; maxZ = size.z;
@@ -830,9 +1218,14 @@ export function buildSceneMeshes(
     atlasPng: atlas.pngBytes,
     atlasWidth: atlas.width,
     atlasHeight: atlas.height,
+    whiteUv,
     opaque: opaqueAcc.toBuffers(),
     transparent: transAcc.toBuffers(),
-    overlay: overlayAcc.toBuffers(),
+    overlay,
+    locksOverlay,
+    entitiesOverlay,
+    ...(darkSpotsOverlay ? { darkSpotsOverlay } : {}),
+    occupancyBits,
     boundsMin: { x: minX, y: minY, z: minZ },
     boundsMax: { x: maxX, y: maxYSeen, z: maxZ },
   };

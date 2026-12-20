@@ -30,7 +30,8 @@ function makeFingerprint(ruleId: string, pos: Vec3, causeSignature: string): Def
 }
 
 /**
- * 80-line pure-TS 3D BFS `blockLight` propagation (1.18–26.x exact emission + lightBlock attenuation).
+ * Pure-TS 3D BFS `blockLight` propagation (1.18–26.x exact emission + lightBlock attenuation).
+ * Uses per-palette cached physics arrays for fast 100^3 execution.
  */
 export function computeBlockLight3D(
   ir: CanonicalVoxelIR,
@@ -43,27 +44,45 @@ export function computeBlockLight3D(
   const queue = new Int32Array(vol * 2);
   let qh = 0, qt = 0;
 
+  const palLen = palette.length;
+  const palLightBlock = new Uint8Array(palLen);
+  const palLightEmit = new Uint8Array(palLen);
+  for (let p = 0; p < palLen; p++) {
+    const phys = getBlockPhysics(snapshot, palette[p]!);
+    palLightBlock[p] = phys.lightBlock;
+    palLightEmit[p] = phys.lightEmission;
+  }
+
   for (let i = 0; i < vol; i++) {
     if (presence[i] !== VoxelPresence.BLOCK) continue;
-    const spec = palette[paletteIndices[i]!]!;
-    const phys = getBlockPhysics(snapshot, spec);
-    lightBlock[i] = phys.lightBlock;
-    if (phys.lightEmission > 0) {
-      light[i] = phys.lightEmission;
+    const pi = paletteIndices[i]!;
+    lightBlock[i] = palLightBlock[pi]!;
+    const emit = palLightEmit[pi]!;
+    if (emit > 0) {
+      light[i] = emit;
       queue[qt++] = i;
     }
   }
 
+  const sx = size.x;
+  const sz = size.z;
+  const sy = size.y;
+  const layer = sx * sz;
   while (qh < qt) {
     const cur = queue[qh++]!;
     const curL = light[cur]!;
     if (curL <= 1) continue;
-    const { x, y, z } = coordsFromIndex(cur, size);
-    for (const [dx, dy, dz] of DIRS6) {
-      const nx = x + dx, ny = y + dy, nz = z + dz;
-      if (nx < 0 || ny < 0 || nz < 0 || nx >= size.x || ny >= size.y || nz >= size.z) continue;
-      const ni = voxelIndex(nx, ny, nz, size);
-      const atten = Math.max(1, lightBlock[ni]!);
+    const y = Math.floor(cur / layer);
+    const rem = cur - y * layer;
+    const z = Math.floor(rem / sx);
+    const x = rem - z * sx;
+    for (let d = 0; d < 6; d++) {
+      const dir = DIRS6[d]!;
+      const nx = x + dir[0], ny = y + dir[1], nz = z + dir[2];
+      if (nx < 0 || ny < 0 || nz < 0 || nx >= sx || ny >= sy || nz >= sz) continue;
+      const ni = ny * layer + nz * sx + nx;
+      const lb = lightBlock[ni]!;
+      const atten = lb > 1 ? lb : 1;
       if (atten >= 15) continue;
       const nextL = curL - atten;
       if (nextL > light[ni]!) {
@@ -73,6 +92,122 @@ export function computeBlockLight3D(
     }
   }
   return light;
+}
+
+/**
+ * 12-line top-down skylight column pass (`0..15`): passes cleanly through glass (`lightBlock === 0`),
+ * softly attenuates through water/leaves (`lightBlock === 1`), and drops to `0` under solid roofs.
+ */
+export function computeSkyColumnLight(
+  ir: CanonicalVoxelIR,
+  snapshot: McVersionSnapshot = loadMc12111Snapshot(),
+): Uint8Array {
+  const { size, presence, palette, paletteIndices } = ir;
+  const sx = size.x, sy = size.y, sz = size.z;
+  const layer = sx * sz;
+  const skyLight = new Uint8Array(sx * sy * sz);
+  const palLightBlock = new Uint8Array(palette.length);
+  for (let p = 0; p < palette.length; p++) {
+    palLightBlock[p] = getBlockPhysics(snapshot, palette[p]!).lightBlock;
+  }
+
+  for (let z = 0; z < sz; z++) {
+    const zOff = z * sx;
+    for (let x = 0; x < sx; x++) {
+      let sky = 15;
+      for (let y = sy - 1; y >= 0; y--) {
+        const idx = y * layer + zOff + x;
+        if (presence[idx] === VoxelPresence.BLOCK) {
+          const atten = palLightBlock[paletteIndices[idx]!]!;
+          if (atten >= 15) sky = 0;
+          else if (atten > 0) sky = sky > atten ? sky - atten : 0;
+        }
+        skyLight[idx] = sky;
+      }
+    }
+  }
+  return skyLight;
+}
+
+export interface SpawnableDarkSpotSet {
+  readonly threshold: number; // 1 for dataVersion >= 2860 (1.18+), 8 for <= 1.17
+  readonly count: number;
+  readonly enclosedCount: number; // skyExposed === 0 (spawns anytime!)
+  readonly nightOnlyCount: number; // skyExposed === 1 (spawns at night only)
+  readonly coords: Int32Array; // packed [fx, fy, fz, ...] floor block coordinates
+  readonly skyExposed: Uint8Array; // 1 = night-only, 0 = enclosed
+}
+
+/**
+ * Uncapped spawnable dark-spot finder for MiniHUD-style 3D overlays (zero 64-item cap, zero edit-only filter!).
+ * Returns floor block coordinates `(fx, fy, fz)` where air at `fy+1` and `fy+2` allows mob spawns.
+ */
+export function computeSpawnableDarkSpots(
+  ir: CanonicalVoxelIR,
+  blockLight: Uint8Array,
+  skyLight: Uint8Array,
+  snapshot: McVersionSnapshot = loadMc12111Snapshot(),
+): SpawnableDarkSpotSet {
+  const { size, presence, palette, paletteIndices } = ir;
+  const sx = size.x, sy = size.y, sz = size.z;
+  const layer = sx * sz;
+  const threshold = ir.dataVersion >= 2860 ? 1 : 8;
+
+  const palValidSpawn = new Uint8Array(palette.length);
+  for (let p = 0; p < palette.length; p++) {
+    palValidSpawn[p] = getBlockPhysics(snapshot, palette[p]!).isValidSpawn ? 1 : 0;
+  }
+
+  let cap = 256;
+  let coords = new Int32Array(cap * 3);
+  let skyExposed = new Uint8Array(cap);
+  let count = 0;
+  let enclosedCount = 0;
+  let nightOnlyCount = 0;
+
+  for (let y = 0; y < sy - 2; y++) {
+    const yOff = y * layer;
+    for (let z = 0; z < sz; z++) {
+      const yzOff = yOff + z * sx;
+      for (let x = 0; x < sx; x++) {
+        const i = yzOff + x;
+        if (presence[i] !== VoxelPresence.BLOCK) continue;
+        if (palValidSpawn[paletteIndices[i]!] !== 1) continue;
+        const up1 = i + layer;
+        const up2 = up1 + layer;
+        if (presence[up1] !== VoxelPresence.AIR || presence[up2] !== VoxelPresence.AIR) continue;
+        if (blockLight[up1]! >= threshold) continue;
+
+        if (count >= cap) {
+          cap *= 2;
+          const nextCoords = new Int32Array(cap * 3);
+          nextCoords.set(coords);
+          coords = nextCoords;
+          const nextSky = new Uint8Array(cap);
+          nextSky.set(skyExposed);
+          skyExposed = nextSky;
+        }
+        const cOff = count * 3;
+        coords[cOff] = x;
+        coords[cOff + 1] = y;
+        coords[cOff + 2] = z;
+        const exposed = skyLight[up1]! > 0 ? 1 : 0;
+        skyExposed[count] = exposed;
+        if (exposed === 1) nightOnlyCount++;
+        else enclosedCount++;
+        count++;
+      }
+    }
+  }
+
+  return {
+    threshold,
+    count,
+    enclosedCount,
+    nightOnlyCount,
+    coords: coords.subarray(0, count * 3),
+    skyExposed: skyExposed.subarray(0, count),
+  };
 }
 
 function isPassableAirOrDoor(ir: CanonicalVoxelIR, idx: number, snapshot: McVersionSnapshot): boolean {
@@ -187,6 +322,8 @@ export interface AuditSurvivalOptions {
   readonly scanAllFloating?: boolean;
   /** Offset of original baseIr origin (0,0,0) inside expanded editedIr (set automatically by materialize() on expandBounds!). */
   readonly baseOffset?: Vec3;
+  /** Optional precomputed `computeBlockLight3D(editedIr)` to avoid redundant 3D BFS work. */
+  readonly precomputedBlockLight?: Uint8Array;
 }
 
 /**
@@ -459,15 +596,16 @@ export function auditSurvival(
   }
 
   // --- CHECK 4: 3D BFS `blockLight` Spawn-Proof Audit (1.18+ threshold: blockLight >= 1) ---
-  const blockLight = computeBlockLight3D(editedIr, snapshot);
+  const blockLight = opts.precomputedBlockLight ?? computeBlockLight3D(editedIr, snapshot);
+  const palPhys = palette.map((spec) => getBlockPhysics(snapshot, spec));
   const spawnThreshold = editedIr.dataVersion >= 2860 ? 1 : 8; // >=1.18 uses 1, <=1.17 uses 8
   const maxSpawn = opts.maxSpawnFindings ?? 64;
   let spawnFindingCount = 0;
   for (let i = 0; i < vol && spawnFindingCount < maxSpawn; i++) {
     if (presence[i] !== VoxelPresence.BLOCK) continue;
-    const spec = palette[paletteIndices[i]!]!;
-    const phys = getBlockPhysics(snapshot, spec);
-    if (!phys.isValidSpawn) continue;
+    const pi = paletteIndices[i]!;
+    if (!palPhys[pi]!.isValidSpawn) continue;
+    const spec = palette[pi]!;
     const { x, y, z } = coordsFromIndex(i, size);
     if (y + 2 >= size.y) continue;
     const up1 = voxelIndex(x, y + 1, z, size);
@@ -646,6 +784,184 @@ export function auditSurvival(
         message: `Advisory: horizontal outward expansion reached ${maxHorizExp} blocks (negX=${expNegX}, posX=${expPosX}, negZ=${expNegZ}, posZ=${expPosZ}). Verify clearance against adjacent builds when pasting back into a survival world.`,
         advisoryOnly: true,
       });
+    }
+  }
+
+  // --- CHECK 8: Survival Fire Safety — Lava / Fire Near Flammable Wood (`LAVA_FIRE_HAZARD`, D-20) ---
+  // Faithful to vanilla MC `LavaFluid.randomTick` ignition box: air at dy=1 (3x3), dy=2 (5x5), or direct side touching flammable blocks.
+  {
+    const seenFlam = new Set<number>();
+    let hazardCount = 0;
+    const maxHazards = 24;
+    const inVol = (x: number, y: number, z: number) =>
+      x >= 0 && y >= 0 && z >= 0 && x < size.x && y < size.y && z < size.z;
+
+    const checkAirIgnitesFlammable = (ax: number, ay: number, az: number, srcIdx: number, srcPos: Vec3, srcId: string): void => {
+      if (hazardCount >= maxHazards || !inVol(ax, ay, az)) return;
+      const airIdx = voxelIndex(ax, ay, az, size);
+      if (presence[airIdx] !== VoxelPresence.AIR) return;
+      for (const [dx, dy, dz] of DIRS6) {
+        const fx = ax + dx, fy = ay + dy, fz = az + dz;
+        if (!inVol(fx, fy, fz)) continue;
+        const fIdx = voxelIndex(fx, fy, fz, size);
+        if (presence[fIdx] !== VoxelPresence.BLOCK || seenFlam.has(fIdx)) continue;
+        const fPi = paletteIndices[fIdx]!;
+        if (!palPhys[fPi]!.flammable) continue;
+        const fSpec = palette[fPi]!;
+        if (editedIndices.size > 0 && !editedIndices.has(srcIdx) && !editedIndices.has(fIdx) && !editedIndices.has(airIdx)) {
+          continue;
+        }
+        seenFlam.add(fIdx);
+        hazardCount++;
+        const pos = { x: fx, y: fy, z: fz };
+        pushFinding({
+          ruleId: "LAVA_FIRE_HAZARD",
+          severity: profile === "survival_base" ? "ERROR" : "WARNING",
+          pos,
+          causeSignature: `${srcId}:${fSpec.blockId}`,
+          fingerprint: makeFingerprint("LAVA_FIRE_HAZARD", pos, `${srcId}:${fSpec.blockId}`),
+          message: `Fire hazard: flammable ${fSpec.blockId} at (${fx},${fy},${fz}) can ignite from ${srcId} at (${srcPos.x - ox},${srcPos.y - oy},${srcPos.z - oz}) via air cell (${ax - ox},${ay - oy},${az - oz})`,
+          advisoryOnly: profile === "creative_landmark",
+        });
+        if (hazardCount >= maxHazards) return;
+      }
+    };
+
+    for (let i = 0; i < vol && hazardCount < maxHazards; i++) {
+      if (presence[i] !== VoxelPresence.BLOCK) continue;
+      const srcId = palette[paletteIndices[i]!]!.blockId;
+      if (srcId !== "minecraft:lava" && srcId !== "minecraft:fire") continue;
+      const srcPos = coordsFromIndex(i, size);
+      const { x, y, z } = srcPos;
+      if (srcId === "minecraft:lava") {
+        // Direct horizontal air neighbors (dy=0)
+        for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+          checkAirIgnitesFlammable(x + dx, y, z + dz, i, srcPos, srcId);
+        }
+        // Vanilla LavaFluid dy=1 (3x3)
+        for (let dz = -1; dz <= 1; dz++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            checkAirIgnitesFlammable(x + dx, y + 1, z + dz, i, srcPos, srcId);
+          }
+        }
+        // Vanilla LavaFluid dy=2 (5x5, only when column below at dy=1 is not a full occluding seal)
+        for (let dz = -2; dz <= 2; dz++) {
+          for (let dx = -2; dx <= 2; dx++) {
+            const mx = x + dx, my = y + 1, mz = z + dz;
+            if (inVol(mx, my, mz)) {
+              const mIdx = voxelIndex(mx, my, mz, size);
+              if (presence[mIdx] === VoxelPresence.BLOCK && palPhys[paletteIndices[mIdx]!]!.occludes) continue;
+            }
+            checkAirIgnitesFlammable(x + dx, y + 2, z + dz, i, srcPos, srcId);
+          }
+        }
+      } else {
+        // Active fire: 3x4x3 upward/adjacent ignition envelope
+        for (let dy = -1; dy <= 2; dy++) {
+          for (let dz = -1; dz <= 1; dz++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              checkAirIgnitesFlammable(x + dx, y + dy, z + dz, i, srcPos, srcId);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // --- CHECK 9: Survival Villager Trading Cell y+1 Lock & Suffocation/Escape Check (`VILLAGER_STALL_BREACH`, D-20) ---
+  if (editedIndices.size > 0 && baseIr.sidecar.entities.length > 0) {
+    const VILLAGER_WORKSTATIONS = new Set<string>([
+      "minecraft:lectern", "minecraft:composter", "minecraft:barrel", "minecraft:smoker",
+      "minecraft:blast_furnace", "minecraft:cartography_table", "minecraft:fletching_table",
+      "minecraft:grindstone", "minecraft:loom", "minecraft:smithing_table",
+      "minecraft:stonecutter", "minecraft:brewing_stand", "minecraft:cauldron",
+      "minecraft:water_cauldron", "minecraft:lava_cauldron", "minecraft:powder_snow_cauldron",
+    ]);
+    const baseSpecAt = (bx: number, by: number, bz: number) => {
+      if (bx < 0 || by < 0 || bz < 0 || bx >= baseIr.size.x || by >= baseIr.size.y || bz >= baseIr.size.z) return null;
+      const bi = voxelIndex(bx, by, bz, baseIr.size);
+      return baseIr.presence[bi] === VoxelPresence.BLOCK ? baseIr.palette[baseIr.paletteIndices[bi]!]! : null;
+    };
+    const editedSpecAt = (ex: number, ey: number, ez: number) => {
+      if (ex < 0 || ey < 0 || ez < 0 || ex >= size.x || ey >= size.y || ez >= size.z) return null;
+      const ei = voxelIndex(ex, ey, ez, size);
+      return presence[ei] === VoxelPresence.BLOCK ? palette[paletteIndices[ei]!]! : null;
+    };
+
+    for (const ent of baseIr.sidecar.entities) {
+      const id = ent.meta.id;
+      if (id !== "minecraft:villager" && id !== "minecraft:zombie_villager") continue;
+      const bx = ent.meta.anchor.pos.x;
+      const by = ent.meta.anchor.pos.y;
+      const bz = ent.meta.anchor.pos.z;
+      const vx = bx + ox, vy = by + oy, vz = bz + oz;
+
+      // 1. Suffocation check at (vx, vy, vz) and (vx, vy+1, vz)
+      for (const dy of [0, 1] as const) {
+        const cur = editedSpecAt(vx, vy + dy, vz);
+        if (cur && getBlockPhysics(snapshot, cur).occludes) {
+          const pos = { x: vx, y: vy + dy, z: vz };
+          pushFinding({
+            ruleId: "VILLAGER_STALL_BREACH",
+            severity: profile === "survival_base" ? "ERROR" : "WARNING",
+            pos,
+            causeSignature: `suffocate:${id}`,
+            fingerprint: makeFingerprint("VILLAGER_STALL_BREACH", pos, `suffocate:${id}`),
+            message: `Villager at (${bx},${by},${bz}) would suffocate inside ${cur.blockId} placed at (${bx},${by + dy},${bz})`,
+            advisoryOnly: profile === "creative_landmark",
+          });
+        }
+      }
+
+      // 2. Horizontal y+1 retaining barrier removal (villager escape!) & workstation trading window seal
+      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+        const baseY1 = baseSpecAt(bx + dx, by + 1, bz + dz);
+        const editY1 = editedSpecAt(vx + dx, vy + 1, vz + dz);
+        const baseY0 = baseSpecAt(bx + dx, by, bz + dz);
+
+        if (baseY1 !== null && editY1 === null) {
+          const pos = { x: vx + dx, y: vy + 1, z: vz + dz };
+          pushFinding({
+            ruleId: "VILLAGER_STALL_BREACH",
+            severity: profile === "survival_base" ? "ERROR" : "WARNING",
+            pos,
+            causeSignature: "y1_barrier_removed",
+            fingerprint: makeFingerprint("VILLAGER_STALL_BREACH", pos, "y1_barrier_removed"),
+            message: `Villager trading stall y+1 retaining barrier (${baseY1.blockId}) at (${bx + dx},${by + 1},${bz + dz}) was cleared to air — villager can escape!`,
+            advisoryOnly: profile === "creative_landmark",
+          });
+        } else if (baseY0 && VILLAGER_WORKSTATIONS.has(baseY0.blockId) && baseY1 === null && editY1 !== null) {
+          const ep = getBlockPhysics(snapshot, editY1);
+          if (ep.occludes && ep.lightBlock === 15 && ep.isFaceSturdyUp && ep.isFaceSturdyDown && ep.isFaceSturdySide) {
+            const pos = { x: vx + dx, y: vy + 1, z: vz + dz };
+            pushFinding({
+              ruleId: "VILLAGER_STALL_BREACH",
+              severity: profile === "survival_base" ? "ERROR" : "WARNING",
+              pos,
+              causeSignature: "trading_window_sealed",
+              fingerprint: makeFingerprint("VILLAGER_STALL_BREACH", pos, "trading_window_sealed"),
+              message: `Villager trading window at (${bx + dx},${by + 1},${bz + dz}) above ${baseY0.blockId} was sealed with solid ${editY1.blockId}`,
+              advisoryOnly: profile === "creative_landmark",
+            });
+          }
+        }
+      }
+
+      // 3. Stall ceiling at y+2 removed (allows villager jump-escape over 1-tall barriers)
+      const baseCeil = baseSpecAt(bx, by + 2, bz);
+      const editCeil = editedSpecAt(vx, vy + 2, vz);
+      if (baseCeil !== null && editCeil === null) {
+        const pos = { x: vx, y: vy + 2, z: vz };
+        pushFinding({
+          ruleId: "VILLAGER_STALL_BREACH",
+          severity: profile === "survival_base" ? "ERROR" : "WARNING",
+          pos,
+          causeSignature: "stall_ceiling_removed",
+          fingerprint: makeFingerprint("VILLAGER_STALL_BREACH", pos, "stall_ceiling_removed"),
+          message: `Villager stall ceiling (${baseCeil.blockId}) at (${bx},${by + 2},${bz}) was removed`,
+          advisoryOnly: profile === "creative_landmark",
+        });
+      }
     }
   }
 
