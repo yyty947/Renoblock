@@ -830,7 +830,7 @@ export async function renderFastDiagnosticCard(
           jpegQuality: options.jpegQuality ?? 0.90,
           totalMaxBytes: options.maxBytes ?? 600 * 1024,
           ...(options.maxBytesPerImage !== undefined ? { maxBytesPerImage: options.maxBytesPerImage } : {}),
-          contourProbes: 4,
+          contourProbes: 6,
           supersample: options.supersample ?? "auto",
         },
       );
@@ -861,7 +861,7 @@ export async function renderFastDiagnosticCard(
       format: options.format ?? "jpeg",
       jpegQuality: options.jpegQuality ?? 0.90,
       maxBytes: options.maxBytes ?? 350 * 1024,
-      contourProbes: 4,
+      contourProbes: 6,
       supersample: options.supersample ?? "auto",
     });
     const renderMs = Number((performance.now() - tRend0).toFixed(1));
@@ -1065,7 +1065,7 @@ export async function renderCustomViewBatch(
           jpegQuality: options.jpegQuality ?? 0.90,
           totalMaxBytes: options.maxBytes ?? 600 * 1024,
           ...(options.maxBytesPerImage !== undefined ? { maxBytesPerImage: options.maxBytesPerImage } : {}),
-          contourProbes: 4,
+          contourProbes: 6,
           supersample: options.supersample ?? "auto",
         },
       );
@@ -1099,7 +1099,7 @@ export async function renderCustomViewBatch(
           jpegQuality: options.jpegQuality ?? 0.90,
           totalMaxBytes: perCap,
           ...(options.maxBytesPerImage !== undefined ? { maxBytesPerImage: options.maxBytesPerImage } : {}),
-          contourProbes: 4,
+          contourProbes: 6,
           supersample: options.supersample ?? "auto",
         },
       );
@@ -1238,7 +1238,7 @@ export async function renderCustomViews(
           format: wantsFastJpeg ? "jpeg" : "png",
           jpegQuality: options.jpegQuality ?? 0.90,
           maxBytes: options.maxBytes ?? 350 * 1024,
-          contourProbes: 4,
+          contourProbes: 6,
           supersample: options.supersample ?? "auto",
         },
       );

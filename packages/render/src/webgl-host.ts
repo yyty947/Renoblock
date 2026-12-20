@@ -457,8 +457,10 @@ function probeViewportPixels(width, height, bg) {
   }
   const spanX = maxX >= minX ? (maxX - minX + 1) / width : 0;
   const spanY = maxY >= minY ? (maxY - minY + 1) / height : 0;
-  const touchesEdge = nonBg > 0 && (minX <= 4 || maxX >= width - 5 || minY <= 4 || maxY >= height - 5);
-  return { fillRatio: Math.max(spanX, spanY), nonBg, touchesEdge };
+  const cxNorm = maxX >= minX ? ((minX + maxX + 1) * 0.5) / width - 0.5 : 0;
+  const cyNorm = maxY >= minY ? ((minY + maxY + 1) * 0.5) / height - 0.5 : 0;
+  const touchesEdge = nonBg > 0 && (minX <= 3 || maxX >= width - 4 || minY <= 3 || maxY >= height - 4);
+  return { fillRatio: Math.max(spanX, spanY), nonBg, touchesEdge, cxNorm, cyNorm };
 }
 
 window.__renderShot = (opts) => {
@@ -504,6 +506,65 @@ function bMat4LookAt(eye, center) {
     -(zx * eye.x + zy * eye.y + zz * eye.z),
     1,
   ];
+}
+function bComputeCameraBasis(p) {
+  let zx = p.camDir.x, zy = p.camDir.y, zz = p.camDir.z;
+  const zLen = Math.hypot(zx, zy, zz) || 1;
+  zx /= zLen; zy /= zLen; zz /= zLen;
+  let rx = zz, ry = 0, rz = -zx;
+  const rLen = Math.hypot(rx, rz) || 1;
+  rx /= rLen; rz /= rLen;
+  const ux = zy * rz - zz * ry;
+  const uy = zz * rx - zx * rz;
+  const uz = zx * ry - zy * rx;
+  return { right: { x: rx, y: 0, z: rz }, up: { x: ux, y: uy, z: uz } };
+}
+function bRefineFraming(p, rounds) {
+  let dist = p.initialDist;
+  let pulledBack = false;
+  const center = { x: p.center.x, y: p.center.y, z: p.center.z };
+  const basis = bComputeCameraBasis(p);
+  const tanHalfFov = Math.tan(p.fovRad * 0.5);
+  const probeP = { ...p, center };
+
+  for (let r = 0; r < rounds; r++) {
+    const mvpProbe = bBuildMvp(probeP, dist);
+    drawScenePass({
+      width: 160, height: 120, mvp: mvpProbe, bg: p.bg,
+      clipMin: p.clipMin, clipMax: p.clipMax, offset: p.offset,
+      nightMix: 0.0, showLocks: p.showLocks, showEntities: p.showEntities, showDarkSpots: false,
+    });
+    const pr = probeViewportPixels(160, 120, p.bg);
+    if (pr.nonBg < 10) break;
+
+    // Always re-center lookAt target on actual rendered pixel centroid (eliminates top/bottom dead sky!)
+    const centered = Math.abs(pr.cxNorm) <= 0.035 && Math.abs(pr.cyNorm) <= 0.035;
+    if (!centered) {
+      const visH = 2 * dist * tanHalfFov;
+      const visW = visH * p.aspect;
+      const damp = pr.touchesEdge ? 0.60 : 0.85;
+      center.x += basis.right.x * (pr.cxNorm * visW * damp);
+      center.z += basis.right.z * (pr.cxNorm * visW * damp);
+      if (p.eyeLevelMeters === undefined) {
+        center.x += basis.up.x * (pr.cyNorm * visH * damp);
+        center.y += basis.up.y * (pr.cyNorm * visH * damp);
+        center.z += basis.up.z * (pr.cyNorm * visH * damp);
+      }
+    }
+
+    if (pr.touchesEdge) {
+      dist *= 1.10;
+      if (centered) pulledBack = true;
+      continue;
+    }
+    if (pulledBack && centered) break;
+    if (!pulledBack) {
+      if (pr.fillRatio >= 0.89 && pr.fillRatio <= 0.95 && centered) break;
+      const targetFill = 0.92;
+      dist *= Math.max(0.66, Math.min(1.25, pr.fillRatio / targetFill));
+    }
+  }
+  return bBuildMvp(probeP, dist);
 }
 function bBuildMvp(p, dist) {
   const eye = p.eyeLevelMeters !== undefined
@@ -577,23 +638,7 @@ window.__renderFastCardJpeg = (opts) => {
 
   for (let i = 0; i < panels.length; i++) {
     const p = panels[i];
-    let dist = p.initialDist;
-    let pulledBack = false;
-    const rounds = contourProbes || 0;
-    for (let r = 0; r < rounds; r++) {
-      const mvpProbe = bBuildMvp(p, dist);
-      drawScenePass({
-        width: 160, height: 120, mvp: mvpProbe, bg: p.bg,
-        clipMin: p.clipMin, clipMax: p.clipMax, offset: p.offset,
-        nightMix: 0.0, showLocks: p.showLocks, showEntities: p.showEntities, showDarkSpots: false,
-      });
-      const pr = probeViewportPixels(160, 120, p.bg);
-      if (pr.nonBg < 10) break;
-      if (pr.touchesEdge) { dist *= 1.18; pulledBack = true; continue; }
-      if (pulledBack || (pr.fillRatio >= 0.82 && pr.fillRatio <= 0.90)) break;
-      dist *= Math.max(0.75, Math.min(1.32, pr.fillRatio / 0.86));
-    }
-    const mvpFinal = bBuildMvp(p, dist);
+    const mvpFinal = bRefineFraming(p, contourProbes || 0);
     drawScenePass({
       width: ssW, height: ssH, mvp: mvpFinal, bg: p.bg,
       clipMin: p.clipMin, clipMax: p.clipMax, offset: p.offset,
@@ -662,23 +707,7 @@ window.__renderFastSeparateJpegs = (opts) => {
 
   for (let i = 0; i < panels.length; i++) {
     const p = panels[i];
-    let dist = p.initialDist;
-    let pulledBack = false;
-    const rounds = contourProbes || 0;
-    for (let r = 0; r < rounds; r++) {
-      const mvpProbe = bBuildMvp(p, dist);
-      drawScenePass({
-        width: 160, height: 120, mvp: mvpProbe, bg: p.bg,
-        clipMin: p.clipMin, clipMax: p.clipMax, offset: p.offset,
-        nightMix: 0.0, showLocks: p.showLocks, showEntities: p.showEntities, showDarkSpots: false,
-      });
-      const pr = probeViewportPixels(160, 120, p.bg);
-      if (pr.nonBg < 10) break;
-      if (pr.touchesEdge) { dist *= 1.18; pulledBack = true; continue; }
-      if (pulledBack || (pr.fillRatio >= 0.82 && pr.fillRatio <= 0.90)) break;
-      dist *= Math.max(0.75, Math.min(1.32, pr.fillRatio / 0.86));
-    }
-    const mvpFinal = bBuildMvp(p, dist);
+    const mvpFinal = bRefineFraming(p, contourProbes || 0);
     drawScenePass({
       width: ssW, height: ssH, mvp: mvpFinal, bg: p.bg,
       clipMin: p.clipMin, clipMax: p.clipMax, offset: p.offset,
@@ -1210,7 +1239,7 @@ export class PersistentWebGLRenderer {
     const format = opts.format ?? "jpeg";
     const quality = opts.jpegQuality ?? 0.90;
     const maxBytes = opts.maxBytes ?? 350 * 1024;
-    const contourProbes = opts.contourProbes ?? 4;
+    const contourProbes = opts.contourProbes ?? 6;
     const supersample = opts.supersample ?? "auto";
 
     const preparedPanels = panels.map((p) => {
@@ -1312,7 +1341,7 @@ export class PersistentWebGLRenderer {
     const quality = opts.jpegQuality ?? 0.90;
     const totalMaxBytes = opts.totalMaxBytes ?? 600 * 1024;
     const maxBytesPerImage = opts.maxBytesPerImage;
-    const contourProbes = opts.contourProbes ?? 4;
+    const contourProbes = opts.contourProbes ?? 6;
     const supersample = opts.supersample ?? "auto";
 
     const preparedPanels = panels.map((p) => {
