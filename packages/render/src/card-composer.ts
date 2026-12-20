@@ -22,6 +22,8 @@ import {
   PersistentWebGLRenderer,
   type CameraSpec,
   type FastCardPanelSpec,
+  type FastSeparateImageItem,
+  type FastSeparateImagesResult,
   type RenderedView,
 } from "./webgl-host.js";
 
@@ -410,12 +412,18 @@ export interface FastDiagnosticCardOptions {
   readonly skeleton?: TopologySkeletonJSON;
   /** Optional prebuilt scene meshes to skip meshing entirely (e.g. when daemon already cached it). */
   readonly prebuiltScene?: BuiltSceneMeshes;
-  /** Optional inclusive voxel focus box (e.g. `diff.changedBounds` or a specific cluster) for GPU-clipped close-up Panels 3 & 4. */
+  /** Optional inclusive voxel focus box (e.g. `diff.changedBounds` or a specific cluster) for GPU-clipped close-up panels. */
   readonly focusBounds?: Bounds3;
-  readonly panelWidth?: number; // default 800 (1624x1338 ~1080p 2x2 card)
-  readonly panelHeight?: number; // default 600
+  /**
+   * "grid" (default): 1 composite 2x2 JPEG (800x600 x 4 = 1624x1338 <= 350 KiB) for single-image hosts like dsh.
+   * "separate": 4 standalone 1280x960 2x SSAA JPEGs (total <= 600 KiB -> <=800 KiB base64) so models inspect each angle at full resolution!
+   */
+  readonly layout?: "grid" | "separate";
+  readonly panelWidth?: number; // default 800 for grid, 1280 for separate
+  readonly panelHeight?: number; // default 600 for grid, 960 for separate
   readonly format?: "jpeg" | "png"; // default "jpeg"
-  readonly maxBytes?: number; // default 350 * 1024 (350 KiB)
+  readonly maxBytes?: number; // default 350 KiB for grid, 600 KiB total for separate
+  readonly maxBytesPerImage?: number; // optional per-image cap in separate mode
   readonly jpegQuality?: number; // default 0.90
   readonly supersample?: number | "auto"; // default "auto" (2x GPU SSAA, weak-device auto-clamped)
   readonly nightMix?: number; // optional night warm-light blend on Panel 4
@@ -427,7 +435,11 @@ export interface FastDiagnosticCardOptions {
 }
 
 export interface FastDiagnosticCardResult {
+  readonly layout: "grid" | "separate";
   readonly imageBytes: Uint8Array;
+  /** Populated in both modes (1 item in "grid", 4 standalone images in "separate") for uniform MCP & disk handling. */
+  readonly images: readonly FastSeparateImageItem[];
+  readonly totalBytes: number;
   readonly mimeType: "image/jpeg" | "image/png";
   readonly width: number;
   readonly height: number;
@@ -639,11 +651,23 @@ export async function renderFastDiagnosticCard(
       : Math.floor(skel.activeBuiltBounds.min.y + (skel.activeBuiltBounds.max.y - skel.activeBuiltBounds.min.y) * 0.48)
   );
 
+  const layout = options.layout ?? "grid";
+
   if (options.forceCpuFallback) {
     const fb = renderCpu2dFallbackCard(ir, stack, { buildName: options.buildName, cutY: defaultCutY, skeleton: skel });
     const totalMs = Number((performance.now() - tStart).toFixed(1));
+    const fbItem: FastSeparateImageItem = {
+      label: `${options.buildName} (2D CPU Fallback)`,
+      bytes: fb.pngBytes,
+      mimeType: "image/png",
+      width: fb.width,
+      height: fb.height,
+    };
     return {
+      layout,
       imageBytes: fb.pngBytes,
+      images: [fbItem],
+      totalBytes: fb.pngBytes.byteLength,
       mimeType: "image/png",
       width: fb.width,
       height: fb.height,
@@ -755,7 +779,7 @@ export async function renderFastDiagnosticCard(
 
     const panels: FastCardPanelSpec[] = [
       {
-        label: "1. Textured SE Orbit (S+E)",
+        label: "1. Textured SE Orbit (Full Context)",
         bounds: sceneBounds,
         camera: { label: "1. SE", azimuthDeg: 35, elevationDeg: 28 },
         bgColor: DEFAULT_DAY_BG,
@@ -765,9 +789,10 @@ export async function renderFastDiagnosticCard(
         showDarkSpots: false,
       },
       {
-        label: options.showLocksOnPanel2 && options.permissionMask ? "2. NW Orbit + 4-Tier Locks" : "2. Textured NW Orbit (N+W)",
-        bounds: sceneBounds,
+        label: `${options.showLocksOnPanel2 && options.permissionMask ? "2. NW Orbit + 4-Tier Locks" : "2. Textured NW Orbit (N+W)"}${focusClip ? focusTag : ""}`,
+        bounds: focusClip ? focusFrameBounds : sceneBounds,
         camera: { label: "2. NW", azimuthDeg: 235, elevationDeg: 28 },
+        ...(focusClip ? { clipBounds: focusClip } : {}),
         bgColor: DEFAULT_DAY_BG,
         nightMix: 0,
         showLocks: Boolean(options.showLocksOnPanel2 && options.permissionMask),
@@ -794,6 +819,42 @@ export async function renderFastDiagnosticCard(
     const headerTitle = `${options.buildName}  |  ${ir.size.x}×${ir.size.y}×${ir.size.z}  |  DV ${ir.dataVersion}`;
     const headerSub = `BE: ${ir.sidecar.blockEntities.length}   Entities: ${ir.sidecar.entities.length}   Clusters: ${skel.clusters.length}   Stories: ${(skel.stories ?? []).length}   Pack: ${packLabelFull}`;
 
+    if (layout === "separate") {
+      const sepRes = await renderer.renderFastSeparateJpegs(
+        panels,
+        `${options.buildName} (${ir.size.x}×${ir.size.y}×${ir.size.z})  |  ${headerSub}`,
+        {
+          panelWidth: options.panelWidth ?? 1280,
+          panelHeight: options.panelHeight ?? 960,
+          format: options.format ?? "jpeg",
+          jpegQuality: options.jpegQuality ?? 0.90,
+          totalMaxBytes: options.maxBytes ?? 600 * 1024,
+          ...(options.maxBytesPerImage !== undefined ? { maxBytesPerImage: options.maxBytesPerImage } : {}),
+          contourProbes: 4,
+          supersample: options.supersample ?? "auto",
+        },
+      );
+      const renderMs = Number((performance.now() - tRend0).toFixed(1));
+      const totalMs = Number((performance.now() - tStart).toFixed(1));
+      const first = sepRes.images[0]!;
+      return {
+        layout: "separate",
+        imageBytes: first.bytes,
+        images: sepRes.images,
+        totalBytes: sepRes.totalBytes,
+        mimeType: first.mimeType,
+        width: first.width,
+        height: first.height,
+        activeBounds,
+        primaryFrontFacing: chosenFrontFacing,
+        is2dFallback: false,
+        ...(first.qualityUsed !== undefined ? { qualityUsed: first.qualityUsed } : {}),
+        ...(sepRes.supersampleUsed !== undefined ? { supersampleUsed: sepRes.supersampleUsed } : {}),
+        ...(sepRes.isSoftwareRenderer !== undefined ? { isSoftwareRenderer: sepRes.isSoftwareRenderer } : {}),
+        timingsMs: { meshMs, uploadMs, renderMs, totalMs },
+      };
+    }
+
     const res = await renderer.renderFastCardJpeg(panels, headerTitle, headerSub, {
       panelWidth: options.panelWidth ?? 800,
       panelHeight: options.panelHeight ?? 600,
@@ -805,9 +866,20 @@ export async function renderFastDiagnosticCard(
     });
     const renderMs = Number((performance.now() - tRend0).toFixed(1));
     const totalMs = Number((performance.now() - tStart).toFixed(1));
+    const gridItem: FastSeparateImageItem = {
+      label: headerTitle,
+      bytes: res.bytes,
+      mimeType: res.mimeType,
+      width: res.width,
+      height: res.height,
+      ...(res.qualityUsed !== undefined ? { qualityUsed: res.qualityUsed } : {}),
+    };
 
     return {
+      layout: "grid",
       imageBytes: res.bytes,
+      images: [gridItem],
+      totalBytes: res.bytes.byteLength,
       mimeType: res.mimeType,
       width: res.width,
       height: res.height,
@@ -823,8 +895,18 @@ export async function renderFastDiagnosticCard(
     if (err instanceof BrowserUnavailableError) {
       const fb = renderCpu2dFallbackCard(ir, stack, { buildName: options.buildName, cutY: defaultCutY, skeleton: skel });
       const totalMs = Number((performance.now() - tStart).toFixed(1));
+      const fbItem: FastSeparateImageItem = {
+        label: `${options.buildName} (2D CPU Fallback)`,
+        bytes: fb.pngBytes,
+        mimeType: "image/png",
+        width: fb.width,
+        height: fb.height,
+      };
       return {
+        layout,
         imageBytes: fb.pngBytes,
+        images: [fbItem],
+        totalBytes: fb.pngBytes.byteLength,
         mimeType: "image/png",
         width: fb.width,
         height: fb.height,
@@ -850,15 +932,200 @@ export interface RenderCustomViewsOptions {
   readonly permissionMask?: Uint8Array;
   readonly darkSpots?: SpawnableDarkSpotSet;
   readonly renderer?: PersistentWebGLRenderer;
+  readonly layout?: "grid" | "separate";
   readonly format?: "png" | "jpeg";
   readonly panelWidth?: number;
   readonly panelHeight?: number;
   readonly maxBytes?: number;
+  readonly maxBytesPerImage?: number;
   readonly jpegQuality?: number;
   readonly supersample?: number | "auto";
   readonly nightMix?: number;
   readonly showDarkSpots?: boolean;
   readonly forceCpuFallback?: boolean;
+}
+
+/**
+ * Multi-image batch variant of `renderCustomViews` (`layout: "separate" | "grid"`, D-21):
+ * Returns 1..4 standalone 1280x960 2x SSAA JPEGs (total <= 600 KiB) in `"separate"` mode,
+ * or 1 composite 2x2 JPEG/PNG in `"grid"` mode.
+ */
+export async function renderCustomViewBatch(
+  ir: CanonicalVoxelIR,
+  stack: ResolvedResourceStack,
+  requests: readonly CustomViewRequest[],
+  options: RenderCustomViewsOptions,
+): Promise<FastSeparateImagesResult> {
+  const layout = options.layout ?? "separate";
+  if (layout === "grid") {
+    const bytes = await renderCustomViews(ir, stack, requests, { ...options, layout: "grid" });
+    const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8;
+    return {
+      images: [{ label: options.buildName, bytes, mimeType: isJpeg ? "image/jpeg" : "image/png", width: 0, height: 0 }],
+      totalBytes: bytes.byteLength,
+    };
+  }
+  const capped = requests.slice(0, 4);
+  if (capped.length === 0) throw new Error("renderCustomViewBatch requires 1..4 view requests");
+  const skel = extractHardFactSkeleton(ir);
+  const fullBounds: Bounds3 = {
+    min: skel.activeBuiltBounds.min,
+    max: { x: skel.activeBuiltBounds.max.x + 1, y: skel.activeBuiltBounds.max.y + 1, z: skel.activeBuiltBounds.max.z + 1 },
+  };
+  if (options.forceCpuFallback) {
+    const fb = renderCpu2dFallbackCard(ir, stack, { buildName: options.buildName, skeleton: skel });
+    return {
+      images: [{ label: `${options.buildName} (2D Fallback)`, bytes: fb.pngBytes, mimeType: "image/png", width: fb.width, height: fb.height }],
+      totalBytes: fb.pngBytes.byteLength,
+    };
+  }
+  const ownedRenderer = !options.renderer;
+  const renderer = options.renderer ?? new PersistentWebGLRenderer();
+  try {
+    const baseKeyOf = (mode: SemanticViewMode) => (mode === "clay" ? "clay" : mode === "manmade" ? "manmade" : "textured");
+    const uniqueBaseModes = new Set(capped.map((r) => baseKeyOf(r.mode ?? "textured")));
+    const pw = options.panelWidth ?? 1280;
+    const ph = options.panelHeight ?? 960;
+
+    const toFastPanel = (req: CustomViewRequest, i: number, hasDarkOverlay: boolean): FastCardPanelSpec => {
+      const mode = req.mode ?? "textured";
+      const targetBounds: Bounds3 =
+        req.target && req.target !== "full"
+          ? {
+              min: { x: Math.max(0, req.target.min.x), y: Math.max(0, req.target.min.y), z: Math.max(0, req.target.min.z) },
+              max: { x: Math.min(ir.size.x, req.target.max.x + 1), y: Math.min(ir.size.y, req.target.max.y + 1), z: Math.min(ir.size.z, req.target.max.z + 1) },
+            }
+          : fullBounds;
+      const cutMin = req.cutY?.min;
+      const cutMax = req.cutY?.max;
+      const hasClip = (req.target && req.target !== "full") || cutMin !== undefined || cutMax !== undefined;
+      const clipBounds: Bounds3 | undefined = hasClip
+        ? {
+            min: {
+              x: req.target && req.target !== "full" ? Math.max(0, req.target.min.x) : 0,
+              y: Math.max(0, cutMin ?? (req.target && req.target !== "full" ? req.target.min.y : 0)),
+              z: req.target && req.target !== "full" ? Math.max(0, req.target.min.z) : 0,
+            },
+            max: {
+              x: req.target && req.target !== "full" ? Math.min(ir.size.x - 1, req.target.max.x) : ir.size.x - 1,
+              y: Math.min(ir.size.y - 1, cutMax ?? (req.target && req.target !== "full" ? req.target.max.y : ir.size.y - 1)),
+              z: req.target && req.target !== "full" ? Math.min(ir.size.z - 1, req.target.max.z) : ir.size.z - 1,
+            },
+          }
+        : undefined;
+      const frameBounds: Bounds3 = {
+        min: { x: targetBounds.min.x, y: cutMin !== undefined ? Math.max(targetBounds.min.y, cutMin) : targetBounds.min.y, z: targetBounds.min.z },
+        max: { x: targetBounds.max.x, y: cutMax !== undefined ? Math.min(targetBounds.max.y, cutMax + 1) : targetBounds.max.y, z: targetBounds.max.z },
+      };
+      const angle = normalizeViewAngle(String(req.angle));
+      const pitch = normalizeViewPitch(req.pitch);
+      const az = ANGLE_AZIMUTH[angle];
+      const elev =
+        typeof pitch === "number" ? pitch
+          : angle === "top" ? 80
+            : pitch === "eye" ? 7
+              : pitch === "high" ? 50 : 28;
+      const label =
+        req.label ??
+        `${i + 1}. ${angle} ${typeof pitch === "number" ? `${pitch}deg` : pitch} [${mode}]${cutMin !== undefined || cutMax !== undefined ? ` Y=${cutMin ?? 0}..${cutMax ?? ir.size.y - 1}` : ""}`;
+      const nm = options.nightMix ?? 0;
+      return {
+        label,
+        bounds: frameBounds,
+        camera: { label, azimuthDeg: az, elevationDeg: elev, ...(pitch === "eye" ? { eyeLevelMeters: 1.62 } : {}) },
+        ...(clipBounds ? { clipBounds } : {}),
+        bgColor: nm > 0.5 ? DEFAULT_NIGHT_BG : mode === "clay" ? [0.09, 0.11, 0.16] : DEFAULT_DAY_BG,
+        nightMix: nm,
+        showLocks: mode === "locks",
+        showEntities: true,
+        showDarkSpots: Boolean(options.showDarkSpots && hasDarkOverlay),
+      };
+    };
+
+    const sub = `${options.buildName} (${ir.size.x}×${ir.size.y}×${ir.size.z})`;
+    if (uniqueBaseModes.size === 1) {
+      const onlyBase = [...uniqueBaseModes][0]!;
+      const anyLocks = capped.some((r) => (r.mode ?? "textured") === "locks");
+      const scene = buildSceneMeshes(ir, stack, {
+        mode: onlyBase === "clay" ? "semantic_clay" : "textured",
+        stripNatural: onlyBase === "manmade",
+        ...(anyLocks && options.permissionMask ? { permissionMask: options.permissionMask } : {}),
+        ...(options.darkSpots ? { darkSpots: options.darkSpots } : {}),
+        showEntityOverlays: true,
+        detachOverlays: true,
+      });
+      await renderer.loadScene(scene);
+      return await renderer.renderFastSeparateJpegs(
+        capped.map((req, i) => toFastPanel(req, i, Boolean(scene.darkSpotsOverlay))),
+        sub,
+        {
+          panelWidth: pw,
+          panelHeight: ph,
+          format: options.format ?? "jpeg",
+          jpegQuality: options.jpegQuality ?? 0.90,
+          totalMaxBytes: options.maxBytes ?? 600 * 1024,
+          ...(options.maxBytesPerImage !== undefined ? { maxBytesPerImage: options.maxBytesPerImage } : {}),
+          contourProbes: 4,
+          supersample: options.supersample ?? "auto",
+        },
+      );
+    }
+
+    // Mixed base modes: render each group sequentially sharing the total byte budget
+    const allImages: FastSeparateImageItem[] = [];
+    let remBudget = options.maxBytes ?? 600 * 1024;
+    let ssUsed: number | undefined;
+    let isSw: boolean | undefined;
+    for (let i = 0; i < capped.length; i++) {
+      const req = capped[i]!;
+      const mode = req.mode ?? "textured";
+      const scene = buildSceneMeshes(ir, stack, {
+        mode: mode === "clay" ? "semantic_clay" : "textured",
+        stripNatural: mode === "manmade",
+        ...(mode === "locks" && options.permissionMask ? { permissionMask: options.permissionMask } : {}),
+        ...(options.darkSpots ? { darkSpots: options.darkSpots } : {}),
+        showEntityOverlays: true,
+        detachOverlays: true,
+      });
+      await renderer.loadScene(scene);
+      const perCap = Math.floor(remBudget / (capped.length - i));
+      const one = await renderer.renderFastSeparateJpegs(
+        [toFastPanel(req, i, Boolean(scene.darkSpotsOverlay))],
+        sub,
+        {
+          panelWidth: pw,
+          panelHeight: ph,
+          format: options.format ?? "jpeg",
+          jpegQuality: options.jpegQuality ?? 0.90,
+          totalMaxBytes: perCap,
+          ...(options.maxBytesPerImage !== undefined ? { maxBytesPerImage: options.maxBytesPerImage } : {}),
+          contourProbes: 4,
+          supersample: options.supersample ?? "auto",
+        },
+      );
+      allImages.push(...one.images);
+      remBudget = Math.max(32768, remBudget - one.totalBytes);
+      ssUsed = one.supersampleUsed;
+      isSw = one.isSoftwareRenderer;
+    }
+    return {
+      images: allImages,
+      totalBytes: allImages.reduce((a, b) => a + b.bytes.byteLength, 0),
+      ...(ssUsed !== undefined ? { supersampleUsed: ssUsed } : {}),
+      ...(isSw !== undefined ? { isSoftwareRenderer: isSw } : {}),
+    };
+  } catch (err) {
+    if (err instanceof BrowserUnavailableError) {
+      const fb = renderCpu2dFallbackCard(ir, stack, { buildName: options.buildName, skeleton: skel });
+      return {
+        images: [{ label: `${options.buildName} (2D Fallback)`, bytes: fb.pngBytes, mimeType: "image/png", width: fb.width, height: fb.height }],
+        totalBytes: fb.pngBytes.byteLength,
+      };
+    }
+    throw err;
+  } finally {
+    if (ownedRenderer) await renderer.close();
+  }
 }
 
 /**

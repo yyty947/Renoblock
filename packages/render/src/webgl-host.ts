@@ -74,6 +74,34 @@ export interface FastCardRenderResult {
   readonly isSoftwareRenderer?: boolean;
 }
 
+export interface FastSeparateRenderOptions {
+  readonly panelWidth?: number; // default 1280
+  readonly panelHeight?: number; // default 960
+  readonly format?: "jpeg" | "png"; // default "jpeg"
+  readonly jpegQuality?: number; // default 0.90
+  /** Total byte cap across ALL returned images (default 600 KiB -> <=800 KiB base64, safely inside AGY 1 MiB CallToolResult cap). */
+  readonly totalMaxBytes?: number;
+  readonly maxBytesPerImage?: number;
+  readonly contourProbes?: number; // default 4
+  readonly supersample?: number | "auto";
+}
+
+export interface FastSeparateImageItem {
+  readonly label: string;
+  readonly bytes: Uint8Array;
+  readonly mimeType: "image/jpeg" | "image/png";
+  readonly width: number;
+  readonly height: number;
+  readonly qualityUsed?: number;
+}
+
+export interface FastSeparateImagesResult {
+  readonly images: readonly FastSeparateImageItem[];
+  readonly totalBytes: number;
+  readonly supersampleUsed?: number;
+  readonly isSoftwareRenderer?: boolean;
+}
+
 export interface RenderedView {
   readonly label: string;
   readonly width: number;
@@ -429,7 +457,7 @@ function probeViewportPixels(width, height, bg) {
   }
   const spanX = maxX >= minX ? (maxX - minX + 1) / width : 0;
   const spanY = maxY >= minY ? (maxY - minY + 1) / height : 0;
-  const touchesEdge = nonBg > 0 && (minX <= 2 || maxX >= width - 3 || minY <= 2 || maxY >= height - 3);
+  const touchesEdge = nonBg > 0 && (minX <= 4 || maxX >= width - 5 || minY <= 4 || maxY >= height - 5);
   return { fillRatio: Math.max(spanX, spanY), nonBg, touchesEdge };
 }
 
@@ -550,6 +578,7 @@ window.__renderFastCardJpeg = (opts) => {
   for (let i = 0; i < panels.length; i++) {
     const p = panels[i];
     let dist = p.initialDist;
+    let pulledBack = false;
     const rounds = contourProbes || 0;
     for (let r = 0; r < rounds; r++) {
       const mvpProbe = bBuildMvp(p, dist);
@@ -560,9 +589,9 @@ window.__renderFastCardJpeg = (opts) => {
       });
       const pr = probeViewportPixels(160, 120, p.bg);
       if (pr.nonBg < 10) break;
-      if (pr.touchesEdge) { dist *= 1.18; continue; }
-      if (pr.fillRatio >= 0.85 && pr.fillRatio <= 0.94) break;
-      dist *= Math.max(0.72, Math.min(1.32, pr.fillRatio / 0.90));
+      if (pr.touchesEdge) { dist *= 1.18; pulledBack = true; continue; }
+      if (pulledBack || (pr.fillRatio >= 0.82 && pr.fillRatio <= 0.90)) break;
+      dist *= Math.max(0.75, Math.min(1.32, pr.fillRatio / 0.86));
     }
     const mvpFinal = bBuildMvp(p, dist);
     drawScenePass({
@@ -604,6 +633,104 @@ window.__renderFastCardJpeg = (opts) => {
     if (!maxBytes || approxBytes <= maxBytes) break;
   }
   return { dataUrl: chosenUrl, width: W, height: H, mimeType: 'image/jpeg', qualityUsed: chosenQ, supersampleUsed: Number(effSs.toFixed(2)), isSoftwareRenderer };
+};
+
+window.__renderFastSeparateJpegs = (opts) => {
+  const { panels, headerSub, pw, ph, format, quality, totalMaxBytes, maxBytesPerImage, contourProbes, supersample } = opts;
+  const headerH = 44;
+  const W = pw;
+  const H = ph + headerH;
+
+  let effSs = supersample === 'auto' || supersample === undefined ? 2.0 : Math.max(1.0, Math.min(2.0, Number(supersample) || 1.0));
+  if (supersample === 'auto' || supersample === undefined) {
+    if (isSoftwareRenderer && (pw > 800 || ph > 600)) {
+      effSs = 1.5;
+    }
+  }
+  const hardDimCap = Math.min(maxRenderbufferSize, isSoftwareRenderer ? 2048 : 2560);
+  const maxFitSs = Math.min(hardDimCap / Math.max(1, pw), hardDimCap / Math.max(1, ph));
+  effSs = Math.max(1.0, Math.min(effSs, maxFitSs));
+  const ssW = Math.max(pw, Math.round(pw * effSs));
+  const ssH = Math.max(ph, Math.round(ph * effSs));
+
+  c2d.width = W; c2d.height = H;
+  const baseQ = quality || 0.90;
+  const uniqueQ = [...new Set([baseQ, Math.min(baseQ, 0.86), 0.82, 0.76, 0.70, 0.62])];
+
+  let remainingBudget = totalMaxBytes || 0;
+  const results = [];
+
+  for (let i = 0; i < panels.length; i++) {
+    const p = panels[i];
+    let dist = p.initialDist;
+    let pulledBack = false;
+    const rounds = contourProbes || 0;
+    for (let r = 0; r < rounds; r++) {
+      const mvpProbe = bBuildMvp(p, dist);
+      drawScenePass({
+        width: 160, height: 120, mvp: mvpProbe, bg: p.bg,
+        clipMin: p.clipMin, clipMax: p.clipMax, offset: p.offset,
+        nightMix: 0.0, showLocks: p.showLocks, showEntities: p.showEntities, showDarkSpots: false,
+      });
+      const pr = probeViewportPixels(160, 120, p.bg);
+      if (pr.nonBg < 10) break;
+      if (pr.touchesEdge) { dist *= 1.18; pulledBack = true; continue; }
+      if (pulledBack || (pr.fillRatio >= 0.82 && pr.fillRatio <= 0.90)) break;
+      dist *= Math.max(0.75, Math.min(1.32, pr.fillRatio / 0.86));
+    }
+    const mvpFinal = bBuildMvp(p, dist);
+    drawScenePass({
+      width: ssW, height: ssH, mvp: mvpFinal, bg: p.bg,
+      clipMin: p.clipMin, clipMax: p.clipMax, offset: p.offset,
+      nightMix: p.nightMix, showLocks: p.showLocks, showEntities: p.showEntities, showDarkSpots: p.showDarkSpots,
+    });
+    gl.finish();
+
+    ctx2d.fillStyle = '#1b2230';
+    ctx2d.fillRect(0, 0, W, headerH);
+    ctx2d.textBaseline = 'middle';
+    ctx2d.textAlign = 'left';
+    ctx2d.fillStyle = '#f4f8ff';
+    ctx2d.font = '700 18px ' + FONT_STACK;
+    ctx2d.fillText(p.label, 12, 16, W - 24);
+    if (headerSub) {
+      ctx2d.fillStyle = '#9fb0c7';
+      ctx2d.font = '500 12px ' + FONT_STACK;
+      ctx2d.fillText(headerSub, 12, 34, W - 24);
+    }
+    ctx2d.imageSmoothingEnabled = effSs > 1.01;
+    ctx2d.imageSmoothingQuality = 'high';
+    ctx2d.drawImage(canvas, 0, 0, ssW, ssH, 0, headerH, pw, ph);
+
+    if (format === 'png') {
+      const url = c2d.toDataURL('image/png');
+      results.push({ label: p.label, dataUrl: url, width: W, height: H, mimeType: 'image/png' });
+      continue;
+    }
+
+    const leftCount = panels.length - i;
+    const dynamicBudget = remainingBudget > 0 ? Math.floor(remainingBudget / leftCount) : 0;
+    const imgCap = maxBytesPerImage && dynamicBudget > 0
+      ? Math.min(maxBytesPerImage, dynamicBudget)
+      : (maxBytesPerImage || dynamicBudget || 0);
+
+    let chosenUrl = '';
+    let chosenQ = uniqueQ[0];
+    let chosenBytes = 0;
+    for (const q of uniqueQ) {
+      const url = c2d.toDataURL('image/jpeg', q);
+      const b64Len = url.length - 'data:image/jpeg;base64,'.length;
+      const approxBytes = Math.floor((b64Len * 3) / 4);
+      chosenUrl = url;
+      chosenQ = q;
+      chosenBytes = approxBytes;
+      if (!imgCap || approxBytes <= imgCap) break;
+    }
+    if (remainingBudget > 0) remainingBudget = Math.max(32768, remainingBudget - chosenBytes);
+    results.push({ label: p.label, dataUrl: chosenUrl, width: W, height: H, mimeType: 'image/jpeg', qualityUsed: chosenQ });
+  }
+
+  return { images: results, supersampleUsed: Number(effSs.toFixed(2)), isSoftwareRenderer };
 };
 
 window.__compose2x2Card = async (opts) => {
@@ -1162,6 +1289,122 @@ export class PersistentWebGLRenderer {
       width: res.width,
       height: res.height,
       ...(res.qualityUsed !== undefined ? { qualityUsed: res.qualityUsed } : {}),
+      ...(res.supersampleUsed !== undefined ? { supersampleUsed: res.supersampleUsed } : {}),
+      ...(res.isSoftwareRenderer !== undefined ? { isSoftwareRenderer: res.isSoftwareRenderer } : {}),
+    };
+  }
+
+  /**
+   * Fast single-CDP-call separate-image renderer (`layout: "separate"`, D-21):
+   * Emits 1..4 standalone 1280x960 2x GPU SSAA JPEGs (so multimodal models evaluate each angle independently at full resolution!)
+   * while sharing a strict `totalMaxBytes` budget (default 600 KiB -> <=800 KiB base64, safely inside AGY's 1 MiB CallToolResult cap).
+   */
+  async renderFastSeparateJpegs(
+    panels: readonly FastCardPanelSpec[],
+    headerSub: string,
+    opts: FastSeparateRenderOptions = {},
+  ): Promise<FastSeparateImagesResult> {
+    await this.init();
+    const pw = opts.panelWidth ?? 1280;
+    const ph = opts.panelHeight ?? 960;
+    const aspect = pw / ph;
+    const format = opts.format ?? "jpeg";
+    const quality = opts.jpegQuality ?? 0.90;
+    const totalMaxBytes = opts.totalMaxBytes ?? 600 * 1024;
+    const maxBytesPerImage = opts.maxBytesPerImage;
+    const contourProbes = opts.contourProbes ?? 4;
+    const supersample = opts.supersample ?? "auto";
+
+    const preparedPanels = panels.map((p) => {
+      const fovRad = ((p.camera.fovDeg ?? 40) * Math.PI) / 180;
+      const azRad = (p.camera.azimuthDeg * Math.PI) / 180;
+      const elRad = (p.camera.elevationDeg * Math.PI) / 180;
+      const camDir: Vec3 = {
+        x: Math.sin(azRad) * Math.cos(elRad),
+        y: Math.sin(elRad),
+        z: Math.cos(azRad) * Math.cos(elRad),
+      };
+      const { center, dist: initialDist, radius } = compute8CornerDistance(p.bounds, camDir, fovRad, aspect);
+      const { clipMin, clipMax } = toClipUniforms(p.clipBounds);
+      return {
+        label: p.label,
+        center,
+        camDir,
+        initialDist,
+        radius,
+        fovRad,
+        aspect,
+        azRad,
+        eyeLevelMeters: p.camera.eyeLevelMeters,
+        eyeAnchorY: p.camera.eyeAnchorY ?? p.bounds.min.y,
+        boundsMaxY: p.bounds.max.y,
+        bg: p.bgColor ?? DEFAULT_DAY_BG,
+        clipMin,
+        clipMax,
+        offset: p.offset ? [p.offset.x, p.offset.y, p.offset.z] : [0, 0, 0],
+        nightMix: p.nightMix ?? 0,
+        showLocks: p.showLocks ?? true,
+        showEntities: p.showEntities ?? true,
+        showDarkSpots: p.showDarkSpots ?? false,
+      };
+    });
+
+    const res = (await this.page!.evaluate(
+      (arg) =>
+        (globalThis as unknown as {
+          __renderFastSeparateJpegs(a: unknown): {
+            images: Array<{
+              label: string;
+              dataUrl: string;
+              width: number;
+              height: number;
+              mimeType: "image/jpeg" | "image/png";
+              qualityUsed?: number;
+            }>;
+            supersampleUsed?: number;
+            isSoftwareRenderer?: boolean;
+          };
+        }).__renderFastSeparateJpegs(arg),
+      {
+        panels: preparedPanels,
+        headerSub,
+        pw,
+        ph,
+        format,
+        quality,
+        totalMaxBytes,
+        maxBytesPerImage,
+        contourProbes,
+        supersample,
+      },
+    )) as {
+      images: Array<{
+        label: string;
+        dataUrl: string;
+        width: number;
+        height: number;
+        mimeType: "image/jpeg" | "image/png";
+        qualityUsed?: number;
+      }>;
+      supersampleUsed?: number;
+      isSoftwareRenderer?: boolean;
+    };
+
+    const images: FastSeparateImageItem[] = res.images.map((it) => {
+      const b64 = it.dataUrl.replace(/^data:image\/(?:jpeg|png);base64,/, "");
+      return {
+        label: it.label,
+        bytes: new Uint8Array(Buffer.from(b64, "base64")),
+        mimeType: it.mimeType,
+        width: it.width,
+        height: it.height,
+        ...(it.qualityUsed !== undefined ? { qualityUsed: it.qualityUsed } : {}),
+      };
+    });
+    const totalBytes = images.reduce((acc, it) => acc + it.bytes.byteLength, 0);
+    return {
+      images,
+      totalBytes,
       ...(res.supersampleUsed !== undefined ? { supersampleUsed: res.supersampleUsed } : {}),
       ...(res.isSoftwareRenderer !== undefined ? { isSoftwareRenderer: res.isSoftwareRenderer } : {}),
     };

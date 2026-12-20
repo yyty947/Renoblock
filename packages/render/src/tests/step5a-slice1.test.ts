@@ -21,6 +21,7 @@ import {
   parsePackMetadata,
   pickVoxelDDA,
   renameFileWithRetry,
+  renderCustomViewBatch,
   renderCustomViews,
   renderFastDiagnosticCard,
   resolvePrimaryBlockTexturePath,
@@ -296,6 +297,40 @@ test("Step 5a render: shared shaders, 2-byte aLight, detached overlays, 1-bit oc
       assert.equal(closeup[0], 0xff);
       assert.equal(closeup[1], 0xd8);
       assert.ok(closeup.byteLength <= 350 * 1024, `Single-panel close-up exceeded 350 KiB: ${closeup.byteLength}`);
+
+      // Separate 4x standalone 1280x960 2x SSAA JPEG overview mode (total <= 600 KiB -> <= 800 KiB base64 < AGY 1 MiB cap!)
+      const separate = await renderFastDiagnosticCard(ir, stack, {
+        buildName: "mini_separate_4x",
+        layout: "separate",
+        permissionMask: locks.permissionMask,
+        darkSpots,
+        blockLight: bl,
+        skyLight: sl,
+        showLocksOnPanel2: true,
+        nightPanel4: true,
+        showDarkSpotsOnPanel4: true,
+      });
+      assert.equal(separate.layout, "separate");
+      assert.equal(separate.images.length, 4);
+      assert.equal(separate.images[0]!.width, 1280);
+      assert.equal(separate.images[0]!.height, 1004); // 960 + 44 header
+      assert.ok(separate.totalBytes <= 600 * 1024, `4 separate JPEGs exceeded 600 KiB total: ${separate.totalBytes}`);
+      for (const img of separate.images) {
+        assert.equal(img.bytes[0], 0xff);
+        assert.equal(img.bytes[1], 0xd8);
+      }
+
+      const batch = await renderCustomViewBatch(
+        ir,
+        stack,
+        [
+          { angle: "SE", pitch: "iso" },
+          { angle: "NW", pitch: "iso", mode: "locks" },
+        ],
+        { buildName: "mini_batch", layout: "separate", permissionMask: locks.permissionMask },
+      );
+      assert.equal(batch.images.length, 2);
+      assert.ok(batch.totalBytes <= 600 * 1024);
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

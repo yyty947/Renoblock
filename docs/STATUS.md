@@ -1,6 +1,6 @@
 # Renoblock 实时项目看板（唯一活状态 · 严控 <= 80 行）
 
-- **当前阶段**：**Step 5a（v0.1a）切片 1 正式收口 + `D-21` 批次间战略校准落盘（`47/47` 单测全绿，`B3` 1080p 2× 超采样端到端 `0.74–0.89s` / `242.3 KiB`，单格 `1280×960` 特写 `169.6 KiB`，纯 CPU 软渲染 `155ms`）**；待命启动 **切片 2**
+- **当前阶段**：**Step 5a（v0.1a）切片 1 正式收口 + `D-21` 方案 A+ 独立高清多图落盘（`47/47` 单测全绿，`B3` 端到端 `0.74–0.85s`，4 张独立 `1280×960` 2× SSAA 全部 `q=0.90` 总计 `527.4 KiB` / Base64 `703 KiB`，2×2 拼图 `241 KiB`，纯 CPU 软渲染 `155ms`）**；待命启动 **切片 2**
 - **代码与协议状态**：**`GPL-3.0`**；`packages/{contracts,io,core,render,runner}` 五包全绿，**`47/47` 单测通过**
 - **最后更新**：2026-12-20
 
@@ -12,7 +12,7 @@
 
 ## 最近 5 项已完成里程碑
 
-1. **[2026-12-20] Step 5a（v0.1a）切片 1 正式收口与 `D-21` 批次间战略校准**：完成 `packages/{contracts,core,render}` 全部切片 1 底座与 **方案 A+** 渲染升级（`800×600` × 4 格 `1624×1338` ≈ 1080p + GPU 2× 超采样抗锯齿 + `<= 350 KiB` JPEG + 软渲染/帧缓冲上限保护 + 单格 `1280×960` 特写 + `focusBounds` 大建筑/地形局部聚焦 + 纯 CPU 2D 降级）；全仓 `47/47` 单测全绿，`B3` 端到端 `0.74–0.89s` / `242.3 KiB`、真实 `100³` `1.06s` / `267.1 KiB`，锁定 `D-21` 收敛版 Option B+ 与净室边界。
+1. **[2026-12-20] Step 5a（v0.1a）切片 1 正式收口与 `D-21` 批次间战略校准**：完成 `packages/{contracts,core,render}` 全部切片 1 底座与 **方案 A+** 渲染升级（`layout: "separate"` 4×`1280×960` 独立 2× GPU 超采样总计 `<= 600 KiB` + `layout: "grid"` `1624×1338` `<= 350 KiB` JPEG + 软渲染/帧缓冲保护 + `focusBounds` 地上建筑局部聚焦 + 纯 CPU 2D 降级）；全仓 `47/47` 单测全绿，`B3` 端到端 `0.74–0.85s`、4 独立图全部 `q=0.90` 共 `527.4 KiB`（Base64 `703 KiB`）、真实 `100³` `1.06s`，锁定 `D-21` 收敛版 Option B+ 与净室边界。
 2. **[2026-12-19] Step 5a（v0.1a）Preflight 4 路调研、`Neon XHigh` 挑刺与 Option B+ / 工程隔离终版定稿（`D-20`）**：锁定端口 `19417` 单守护进程、9 工具无状态 HTTP MCP、`scriptPath` 原生编辑、多工程隔离、4 层解耦 Vite+React19+WebGL2、懒触发 EULA 与 45% 瘦身红线。
 3. **[2026-12-19] 4 组跨模型实测、`Helium XHigh` 思维链排雷与 `DeepSeek max` A/B 验收通关（`D-19`，M0 收官）**：完成 `DeepSeek max` + `GLM-5.3-Flash max` 基准与 8 项 Harness 排雷（`bd3dce3`），200-tick GameTest 6/6 PASS。
 4. **[2026-12-19] `建筑5` 过线确认、`GLM-5.3-Flash max` 离线接入与本地 3D 框选批注落地（`D-18`）**：本地开发预览台移入 `.gitignore`。
@@ -21,8 +21,8 @@
 ## 当前唯一焦点与无缝开工指引
 
 - **下一步唯一焦点（按 [DECISIONS.md](DECISIONS.md) `D-20`/`D-21` 启动 Step 5a · v0.1a 切片 2 → 4）**：
-  1. ✅ **切片 1（已收口）**：契约扩展 + 核心引擎底座 + 方案 A+ 1080p 2× SSAA 渲染提速与兼容修复（`B3` `0.74–0.89s` & `242.3 KiB`，`47/47` 单测绿，视觉 QA PASS）；
-  2. 👉 **切片 2（待命下一步：`packages/daemon` + 9 无状态 HTTP MCP + 短 `SKILL.md` / 4 份原创技法卡 + CLI）**：端口 `19417` 单进程 `node:http`（`127.0.0.1` + `Host`/`Origin` + WebUI 隐形 CSRF + `daemon.json`）、多工程 `proj_<8hex>` 隔离 + 自定义 `displayName` + `embedded_schematic` 零冗余存储、`KeyedMutex` + `expectedRevision` OCC + `opId` 幂等环 + `?client=<h>&images=inline|path`（OpenCode 自动 `path`）+ 无 Hook 三层状态同步（`revisionLog` 冲突增量回吐 + 真无状态 `syncHeader`）+ 完整报告/原图双通道落盘 + SSE、工作区 `./renoblock_<projectId>.mjs` 子进程吐补丁 + 守护进程缓存物化/审计、9 MCP 工具、~800–1,000 tok `SKILL.md` + 4 份原创 `references/*.md`（映射 `get_guide`）与 `start|stop|status|setup|gametest|call` CLI；
+  1. ✅ **切片 1（已收口）**：契约扩展 + 核心引擎底座 + 方案 A+ `4×1280×960` 独立多图/1080p 2× SSAA 渲染提速与兼容修复（`B3` `0.74–0.85s`、4 独立图 `527 KiB`，`47/47` 单测绿，视觉 QA PASS）；
+  2. 👉 **切片 2（待命下一步：`packages/daemon` + 9 无状态 HTTP MCP + 短 `SKILL.md` / 4 份原创技法卡 + CLI）**：端口 `19417` 单进程 `node:http`（`127.0.0.1` + `Host`/`Origin` + WebUI 隐形 CSRF + `daemon.json`）、多工程 `proj_<8hex>` 隔离 + 自定义 `displayName` + `embedded_schematic` 零冗余存储、`KeyedMutex` + `expectedRevision` OCC + `opId` 幂等环 + `?client=<h>&images=inline|path&layout=separate|grid`（OpenCode 自动 `path`、`dsh` 自动 `grid`）+ 无 Hook 三层状态同步（`revisionLog` 冲突增量回吐 + 真无状态 `syncHeader`）+ 完整报告/原图双通道落盘 + SSE、工作区 `./renoblock_<projectId>.mjs` 子进程吐补丁 + 守护进程缓存物化/审计、9 MCP 工具、~800–1,000 tok `SKILL.md` + 4 份原创 `references/*.md`（映射 `get_guide`）与 `start|stop|status|setup|gametest|call` CLI；
   3. **切片 3（4 层解耦 Vite+React19+WebGL2 `packages/web` 多工程工作台，懒触发 EULA + 一键复制变更提示）** → **切片 4（单包 `npm pack` 洁净机验收 + 200t GameTest + 盲审 + 4 栋跨档位复测）**。
 
 ## 非紧急优化备忘（Parking Lot · 严格留 v0.1a.1 / v0.1b / v0.2，绝不塞入 v0.1a）
