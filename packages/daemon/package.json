@@ -1,0 +1,32 @@
+{
+  "name": "@renoblock/daemon",
+  "version": "0.0.1",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "renoblock": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./gametest": {
+      "types": "./dist/gametest.d.ts",
+      "import": "./dist/gametest.js"
+    }
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.0",
+    "@renoblock/contracts": "0.0.1",
+    "@renoblock/core": "0.0.1",
+    "@renoblock/io": "0.0.1",
+    "@renoblock/render": "0.0.1",
+    "fflate": "^0.8.4",
+    "nbtify": "^2.2.0",
+    "zod": "^3.25.76"
+  }
+}

@@ -5,6 +5,7 @@
     { "path": "./packages/io" },
     { "path": "./packages/core" },
     { "path": "./packages/render" },
+    { "path": "./packages/daemon" },
     { "path": "./packages/runner" }
   ]
 }

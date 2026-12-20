@@ -1,0 +1,642 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import path from "node:path";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import type { BuildProfile, ProjectId, SurvivalPaletteFilter, ZoneIntentRule } from "@renoblock/contracts";
+import type { AssetMirrorMode } from "@renoblock/render";
+import { ConflictRevisionStaleError } from "./concurrency.js";
+import { createRenoblockMcpServer, resolveMcpRequestContext } from "./mcp-server.js";
+import {
+  assertPathInside,
+  atomicWriteJson,
+  DEFAULT_DAEMON_HOST,
+  DEFAULT_DAEMON_PORT,
+  getDaemonInfoPath,
+  getProjectDir,
+  type DaemonRuntimeInfo,
+} from "./paths.js";
+import { ProjectStore } from "./project-store.js";
+
+export const DAEMON_VERSION = "0.0.1";
+const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB JSON cap
+
+const MIME_BY_EXT: Readonly<Record<string, string>> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+};
+
+export interface RenoblockDaemonOptions {
+  readonly homeDir: string;
+  readonly host?: string;
+  readonly port?: number;
+  readonly vanillaCacheDir?: string;
+  readonly webDistDir?: string;
+  readonly devOrigin?: string;
+  readonly writeDaemonInfo?: boolean;
+  readonly disableBrowserRender?: boolean;
+  readonly onShutdownRequested?: () => void;
+}
+
+function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
+  if (res.writableEnded) return;
+  const body = JSON.stringify(data);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(body);
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  return await new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on("data", (chunk: Buffer) => {
+      total += chunk.byteLength;
+      if (total > MAX_JSON_BODY_BYTES) {
+        reject(new Error(`Request body exceeded ${MAX_JSON_BODY_BYTES} byte cap`));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (chunks.length === 0) {
+        resolve({});
+        return;
+      }
+      const text = Buffer.concat(chunks).toString("utf8").trim();
+      if (!text) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(text));
+      } catch (err) {
+        reject(new Error(`Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function buildFallbackStatusHtml(port: number, version: string): string {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Renoblock Daemon (${port})</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #14171c; color: #e6ebf2; margin: 40px auto; max-width: 720px; line-height: 1.6; padding: 0 20px; }
+    code, pre { background: #1f242d; padding: 2px 6px; border-radius: 4px; color: #8ad8ff; }
+    pre { padding: 12px 16px; overflow-x: auto; }
+    .badge { display: inline-block; background: #1f6f43; color: #d8ffe9; padding: 2px 10px; border-radius: 999px; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <h1>Renoblock Local Daemon <span class="badge">v${version} · Running</span></h1>
+  <p>Stateless HTTP MCP endpoint is live at <code>http://127.0.0.1:${port}/mcp</code>.</p>
+  <p>The full 3D React/WebGL2 workbench (<code>packages/web</code>) will be served from this address in Slice 3.</p>
+  <pre>{
+  "mcpServers": {
+    "renoblock": {
+      "url": "http://127.0.0.1:${port}/mcp?client=agy"
+    }
+  }
+}</pre>
+  <p>Health check: <a href="/health" style="color:#8ad8ff">/health</a> · Projects API: <a href="/api/projects" style="color:#8ad8ff">/api/projects</a></p>
+</body>
+</html>`;
+}
+
+export class RenoblockDaemonServer {
+  readonly store: ProjectStore;
+  readonly host: string;
+  readonly requestedPort: number;
+  readonly csrfToken: string;
+  readonly shutdownSecret: string;
+  readonly startedAtIso: string;
+  private readonly webDistDir?: string;
+  private readonly devOrigin?: string;
+  private readonly writeDaemonInfoFlag: boolean;
+  private readonly onShutdownRequested?: () => void;
+  private server: http.Server | null = null;
+  private actualPort = 0;
+
+  constructor(opts: RenoblockDaemonOptions) {
+    this.host = opts.host ?? DEFAULT_DAEMON_HOST;
+    if (this.host !== "127.0.0.1" && this.host !== "localhost") {
+      throw new Error(`Security guardrail (D-20): daemon must bind strictly to 127.0.0.1, refusing "${this.host}"`);
+    }
+    this.requestedPort = opts.port ?? DEFAULT_DAEMON_PORT;
+    this.webDistDir = opts.webDistDir ? path.resolve(opts.webDistDir) : undefined;
+    this.devOrigin = opts.devOrigin ?? process.env.RENOBLOCK_DEV_ORIGIN;
+    this.writeDaemonInfoFlag = opts.writeDaemonInfo ?? true;
+    this.onShutdownRequested = opts.onShutdownRequested;
+    this.csrfToken = crypto.randomBytes(24).toString("hex");
+    this.shutdownSecret = crypto.randomBytes(24).toString("hex");
+    this.startedAtIso = new Date().toISOString();
+    this.store = new ProjectStore({
+      homeDir: opts.homeDir,
+      vanillaCacheDir: opts.vanillaCacheDir,
+      disableBrowserRender: opts.disableBrowserRender,
+    });
+  }
+
+  get port(): number {
+    return this.actualPort;
+  }
+
+  get baseUrl(): string {
+    return `http://127.0.0.1:${this.actualPort}`;
+  }
+
+  /**
+   * 8-line local Host + Origin security guard (D-20 / CVE-2025-66414):
+   * Blocks DNS rebinding and cross-site browser CSRF without requiring manual Bearer token configs.
+   */
+  private isAllowedHostAndOrigin(req: IncomingMessage): { ok: true } | { ok: false; reason: string } {
+    const allowedHosts = new Set([
+      `127.0.0.1:${this.actualPort}`,
+      `localhost:${this.actualPort}`,
+      "127.0.0.1",
+      "localhost",
+    ]);
+    const hostHeader = (req.headers.host ?? "").trim().toLowerCase();
+    if (!hostHeader || !allowedHosts.has(hostHeader)) {
+      return { ok: false, reason: `Disallowed Host header "${hostHeader}"` };
+    }
+    const originHeader = req.headers.origin?.trim();
+    if (originHeader) {
+      const allowedOrigins = new Set([
+        `http://127.0.0.1:${this.actualPort}`,
+        `http://localhost:${this.actualPort}`,
+        ...(this.devOrigin ? [this.devOrigin] : []),
+      ]);
+      if (!allowedOrigins.has(originHeader)) {
+        return { ok: false, reason: `Disallowed Origin header "${originHeader}"` };
+      }
+    }
+    return { ok: true };
+  }
+
+  private hasValidCsrf(req: IncomingMessage): boolean {
+    const token = req.headers["x-renoblock-csrf"];
+    return typeof token === "string" && token === this.csrfToken;
+  }
+
+  async start(): Promise<DaemonRuntimeInfo> {
+    if (this.server) {
+      return {
+        pid: process.pid,
+        host: this.host,
+        port: this.actualPort,
+        startedAtIso: this.startedAtIso,
+        version: DAEMON_VERSION,
+        shutdownSecret: this.shutdownSecret,
+      };
+    }
+
+    this.server = http.createServer((req, res) => {
+      void this.handleRequest(req, res).catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        sendJson(res, 500, { error: "INTERNAL_ERROR", message });
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      const srv = this.server!;
+      srv.once("error", reject);
+      srv.listen(this.requestedPort, "127.0.0.1", () => {
+        srv.off("error", reject);
+        const addr = srv.address() as AddressInfo;
+        this.actualPort = addr.port;
+        resolve();
+      });
+    });
+
+    const info: DaemonRuntimeInfo = {
+      pid: process.pid,
+      host: "127.0.0.1",
+      port: this.actualPort,
+      startedAtIso: this.startedAtIso,
+      version: DAEMON_VERSION,
+      shutdownSecret: this.shutdownSecret,
+    };
+
+    if (this.writeDaemonInfoFlag) {
+      await atomicWriteJson(getDaemonInfoPath(this.store.homeDir), info);
+    }
+    return info;
+  }
+
+  async stop(): Promise<void> {
+    const srv = this.server;
+    this.server = null;
+    if (srv) {
+      await new Promise<void>((resolve) => {
+        srv.close(() => resolve());
+        srv.closeAllConnections?.();
+      });
+    }
+    await this.store.close();
+    if (this.writeDaemonInfoFlag) {
+      const infoPath = getDaemonInfoPath(this.store.homeDir);
+      try {
+        if (fs.existsSync(infoPath)) {
+          const parsed = JSON.parse(fs.readFileSync(infoPath, "utf8")) as Partial<DaemonRuntimeInfo>;
+          if (parsed.pid === process.pid) {
+            fs.rmSync(infoPath, { force: true });
+          }
+        }
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+
+  private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const guard = this.isAllowedHostAndOrigin(req);
+    if (!guard.ok) {
+      sendJson(res, 403, { error: "FORBIDDEN", message: guard.reason });
+      return;
+    }
+
+    // Optional CORS reflection solely for explicitly allowed Origin (e.g. Vite dev server)
+    if (req.headers.origin) {
+      res.setHeader("Access-Control-Allow-Origin", req.headers.origin);
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Renoblock-Csrf, Accept, Mcp-Session-Id");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS");
+    }
+    if (req.method === "OPTIONS") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const url = new URL(req.url ?? "/", `http://127.0.0.1:${this.actualPort}`);
+    const pathname = url.pathname;
+    const method = (req.method ?? "GET").toUpperCase();
+
+    // 1. Health endpoint
+    if (pathname === "/health" && method === "GET") {
+      const assets = this.store.getVanillaAssetsStatus();
+      sendJson(res, 200, {
+        ok: true,
+        name: "renoblock-daemon",
+        version: DAEMON_VERSION,
+        pid: process.pid,
+        host: "127.0.0.1",
+        port: this.actualPort,
+        startedAtIso: this.startedAtIso,
+        projectCount: this.store.listProjects().length,
+        vanillaAssetsCached: assets.cached,
+      });
+      return;
+    }
+
+    // 2. Stateless Streamable HTTP MCP endpoint (/mcp?client=<h>&images=inline|path&layout=separate|grid)
+    if (pathname === "/mcp") {
+      await this.handleMcpRequest(req, res, url);
+      return;
+    }
+
+    // 3. WebUI bootstrap & SSE
+    if (pathname === "/api/bootstrap" && method === "GET") {
+      sendJson(res, 200, {
+        version: DAEMON_VERSION,
+        port: this.actualPort,
+        csrfToken: this.csrfToken,
+        vanillaAssets: this.store.getVanillaAssetsStatus(),
+        activeClients: this.store.events.getActiveClients(),
+        projects: this.store.listProjects(),
+      });
+      return;
+    }
+
+    if (pathname === "/api/events" && method === "GET") {
+      this.store.events.subscribe(res);
+      return;
+    }
+
+    // 4. Daemon shutdown (accepts either WebUI CSRF or CLI daemon.json shutdownSecret)
+    if (pathname === "/api/shutdown" && method === "POST") {
+      const secret = req.headers["x-renoblock-shutdown"];
+      const okAuth = this.hasValidCsrf(req) || (typeof secret === "string" && secret === this.shutdownSecret);
+      if (!okAuth) {
+        sendJson(res, 403, { error: "CSRF_REQUIRED", message: "Missing valid CSRF or shutdown secret header" });
+        return;
+      }
+      sendJson(res, 200, { ok: true, stopping: true });
+      setTimeout(() => {
+        void this.stop().finally(() => {
+          this.onShutdownRequested?.();
+        });
+      }, 20);
+      return;
+    }
+
+    // 5. WebUI REST API (/api/*)
+    if (pathname.startsWith("/api/")) {
+      if (method !== "GET" && !this.hasValidCsrf(req)) {
+        sendJson(res, 403, { error: "CSRF_REQUIRED", message: "State-mutating /api/* requires X-Renoblock-Csrf" });
+        return;
+      }
+      await this.handleRestApi(req, res, method, pathname, url);
+      return;
+    }
+
+    // 6. WebUI static assets / fallback status page
+    if (method === "GET") {
+      this.serveStaticWeb(res, pathname);
+      return;
+    }
+
+    sendJson(res, 404, { error: "NOT_FOUND", message: `Unknown route ${method} ${pathname}` });
+  }
+
+  private async handleMcpRequest(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    const method = (req.method ?? "POST").toUpperCase();
+    if (method !== "POST") {
+      // Stateless MCP 2026-07-28: reject standalone GET/DELETE SSE cleanly with 405
+      res.writeHead(405, { Allow: "POST", "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          error: { code: -32000, message: "Stateless MCP endpoint accepts POST JSON-RPC requests only." },
+          id: null,
+        }),
+      );
+      return;
+    }
+
+    let parsedBody: unknown;
+    try {
+      parsedBody = await readJsonBody(req);
+    } catch (err) {
+      sendJson(res, 400, {
+        jsonrpc: "2.0",
+        error: { code: -32700, message: err instanceof Error ? err.message : "Invalid JSON" },
+        id: null,
+      });
+      return;
+    }
+
+    const reqCtx = resolveMcpRequestContext(url.searchParams);
+    const mcpServer = createRenoblockMcpServer(this.store, reqCtx);
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    });
+
+    res.on("close", () => {
+      void transport.close().catch(() => {});
+      void mcpServer.close().catch(() => {});
+    });
+
+    await mcpServer.connect(transport);
+    await transport.handleRequest(req, res, parsedBody);
+  }
+
+  private async handleRestApi(
+    req: IncomingMessage,
+    res: ServerResponse,
+    method: string,
+    pathname: string,
+    url: URL,
+  ): Promise<void> {
+    try {
+      // Lazy Mojang EULA vanilla asset download
+      if (pathname === "/api/assets/download" && method === "POST") {
+        const body = (await readJsonBody(req)) as {
+          versionId?: string;
+          acceptMojangEula?: boolean;
+          mirror?: AssetMirrorMode;
+        };
+        const result = await this.store.downloadVanillaAssets({
+          versionId: body.versionId,
+          acceptMojangEula: Boolean(body.acceptMojangEula),
+          mirror: body.mirror,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (pathname === "/api/projects" && method === "GET") {
+        sendJson(res, 200, { projects: this.store.listProjects() });
+        return;
+      }
+
+      if (pathname === "/api/projects" && method === "POST") {
+        const body = (await readJsonBody(req)) as {
+          schematicPath?: string;
+          displayName?: string;
+          buildProfile?: BuildProfile;
+          customPackPaths?: string[];
+          renderOverview?: boolean;
+        };
+        if (!body.schematicPath) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "schematicPath is required" });
+          return;
+        }
+        const created = await this.store.createProject({
+          schematicPath: body.schematicPath,
+          displayName: body.displayName,
+          buildProfile: body.buildProfile,
+          customPackPaths: body.customPackPaths,
+          actor: "webui",
+          renderOverview: body.renderOverview ?? false,
+        });
+        sendJson(res, 201, {
+          project: created.state,
+          syncHeader: created.syncHeader,
+          vanillaAssetsMissing: created.vanillaAssetsMissing,
+        });
+        return;
+      }
+
+      // Match /api/projects/:id(/...)
+      const match = /^\/api\/projects\/(proj_[0-9a-f]{8})(?:\/(.*))?$/.exec(pathname);
+      if (!match) {
+        sendJson(res, 404, { error: "NOT_FOUND", message: `Unknown API route ${method} ${pathname}` });
+        return;
+      }
+      const projectId = match[1] as ProjectId;
+      const sub = match[2] ?? "";
+
+      if (sub === "" && method === "GET") {
+        const state = this.store.getPersistedProject(projectId);
+        sendJson(res, 200, { project: state, activePlan: this.store.getActivePlan(state) });
+        return;
+      }
+
+      if (sub === "" && method === "PATCH") {
+        const body = (await readJsonBody(req)) as {
+          expectedRevision?: number;
+          opId?: string;
+          displayName?: string;
+          buildProfile?: BuildProfile;
+          customPackPaths?: string[];
+          zoneRules?: ZoneIntentRule[];
+          survivalFilter?: Partial<SurvivalPaletteFilter>;
+          maxExpandBlocks?: number | null;
+          requireWebUiApproval?: boolean;
+        };
+        const current = this.store.getPersistedProject(projectId);
+        const expectedRevision = body.expectedRevision ?? current.record.revision;
+        const updated = await this.store.configureProject({
+          projectId,
+          expectedRevision,
+          opId: body.opId,
+          actor: "webui",
+          patch: {
+            displayName: body.displayName,
+            buildProfile: body.buildProfile,
+            customPackPaths: body.customPackPaths,
+            zoneRules: body.zoneRules,
+            survivalFilter: body.survivalFilter,
+            maxExpandBlocks: body.maxExpandBlocks,
+            requireWebUiApproval: body.requireWebUiApproval,
+          },
+        });
+        sendJson(res, 200, updated);
+        return;
+      }
+
+      if (sub === "" && method === "DELETE") {
+        const deleted = await this.store.deleteProject(projectId, "webui");
+        sendJson(res, 200, deleted);
+        return;
+      }
+
+      if (sub === "clone" && method === "POST") {
+        const body = (await readJsonBody(req)) as { displayName?: string };
+        const cloned = await this.store.cloneProject(projectId, body.displayName, "webui");
+        sendJson(res, 201, { project: cloned });
+        return;
+      }
+
+      if (sub === "groups/toggle" && method === "POST") {
+        const body = (await readJsonBody(req)) as {
+          groupId?: string;
+          enabled?: boolean;
+          enabledGroupIds?: string[];
+          expectedRevision?: number;
+        };
+        const current = this.store.getPersistedProject(projectId);
+        const result = await this.store.manageGroups({
+          projectId,
+          action: "toggle",
+          groupId: body.groupId,
+          enabled: body.enabled,
+          enabledGroupIds: body.enabledGroupIds,
+          expectedRevision: body.expectedRevision ?? current.record.revision,
+          actor: "webui",
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (sub === "export" && method === "POST") {
+        const body = (await readJsonBody(req)) as { outputPath?: string; recycleFirst?: boolean };
+        const result = await this.store.exportDelivery({
+          projectId,
+          outputPath: body.outputPath,
+          recycleFirst: body.recycleFirst,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (sub === "render-meta" && method === "GET") {
+        const target = url.searchParams.get("target") === "base" ? "base" : "current";
+        const meta = await this.store.getProjectRenderMeta(projectId, target);
+        sendJson(res, 200, meta);
+        return;
+      }
+
+      if (sub === "render-file" && method === "GET") {
+        const rel = url.searchParams.get("rel") ?? "";
+        if (!rel) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "Missing rel query parameter" });
+          return;
+        }
+        const projectDir = getProjectDir(this.store.homeDir, projectId);
+        const abs = assertPathInside(projectDir, path.join(projectDir, rel));
+        if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+          sendJson(res, 404, { error: "NOT_FOUND", message: "Render file not found" });
+          return;
+        }
+        const ext = path.extname(abs).toLowerCase();
+        res.writeHead(200, {
+          "Content-Type": MIME_BY_EXT[ext] ?? "application/octet-stream",
+          "Cache-Control": "no-cache",
+        });
+        fs.createReadStream(abs).pipe(res);
+        return;
+      }
+
+      const planMatch = /^plans\/([^/]+)\/decide$/.exec(sub);
+      if (planMatch && method === "POST") {
+        const planId = planMatch[1]!;
+        const body = (await readJsonBody(req)) as { decision?: "approved" | "changes_requested"; feedback?: string };
+        if (body.decision !== "approved" && body.decision !== "changes_requested") {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: 'decision must be "approved" or "changes_requested"' });
+          return;
+        }
+        const decided = await this.store.decidePlan({
+          projectId,
+          planId,
+          decision: body.decision,
+          feedback: body.feedback,
+          actor: "webui",
+        });
+        sendJson(res, 200, decided);
+        return;
+      }
+
+      sendJson(res, 404, { error: "NOT_FOUND", message: `Unknown project route ${method} ${pathname}` });
+    } catch (err) {
+      if (err instanceof ConflictRevisionStaleError) {
+        sendJson(res, 409, err.toPayload());
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      const status = message.includes("not found") ? 404 : 400;
+      sendJson(res, status, { error: "API_ERROR", message });
+    }
+  }
+
+  private serveStaticWeb(res: ServerResponse, pathname: string): void {
+    if (this.webDistDir && fs.existsSync(this.webDistDir)) {
+      const cleanRel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+      try {
+        let abs = assertPathInside(this.webDistDir, path.join(this.webDistDir, cleanRel));
+        if (!fs.existsSync(abs) || fs.statSync(abs).isDirectory()) {
+          abs = path.join(this.webDistDir, "index.html");
+        }
+        if (fs.existsSync(abs)) {
+          const ext = path.extname(abs).toLowerCase();
+          res.writeHead(200, { "Content-Type": MIME_BY_EXT[ext] ?? "application/octet-stream" });
+          fs.createReadStream(abs).pipe(res);
+          return;
+        }
+      } catch {
+        // fall through to 403/404
+      }
+    }
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(buildFallbackStatusHtml(this.actualPort, DAEMON_VERSION));
+  }
+}

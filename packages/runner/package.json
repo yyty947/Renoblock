@@ -16,6 +16,7 @@
     "@earendil-works/pi-ai": "1.3.0",
     "@renoblock/contracts": "0.0.1",
     "@renoblock/core": "0.0.1",
+    "@renoblock/daemon": "0.0.1",
     "@renoblock/io": "0.0.1",
     "@renoblock/render": "0.0.1",
     "fast-png": "^8.0.0",

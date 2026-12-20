@@ -21,10 +21,10 @@ Renoblock（`renovate + block`，原内部代号 Renovox）是一款 **GPL-3.0**
 
 | 维度 | 最终锁定方案（已吸收双评审、Step 0 与 2026-12-16 战略校准） |
 |---|---|
-| **产品形态** | **Pattern B（本地伴生 3D 工作台守护进程）**：本地 Daemon 提供浏览器 WebGL 3D 视口（资源包/框选/涂锁/生存开关与 3D 吸管/按组审阅/拉帘对比/内置 PI），同时暴露 **`<10` 个无状态标准 MCP（适配 `MCP 2026-07-28` + `CVE-2025-66414`）**与 CLI `--json` + `SKILL.md`，零 ToS 风险联动原版 Claude Code / Codex / Antigravity / Cursor；首期不打包 Tauri/Electron |
+| **产品形态** | **Pattern B（本地伴生 3D 工作台守护进程，按 `D-20`/`D-22` 演进 Tauri v2 桌面端）**：本地单进程 Daemon（`127.0.0.1:19417`）提供浏览器 WebGL2 3D 工作台（后期外包 Tauri v2 系统 WebView2 安装包，不走 Electron、不自研内置聊天 Harness），同时暴露 **9 个无状态标准 HTTP MCP（适配 `MCP 2026-07-28` + `CVE-2025-66414`）**与极薄 CLI + `SKILL.md`，零 ToS 风险联动 Claude Code / Codex / Antigravity / OpenCode / PI / DeepSeek Harness |
 | **版本与格式边界** | **同版本无损精修（Java 为 v0.1 唯一物理核；契约轻预留基岩 `edition`/`versionId`）**：按输入 `DataVersion` 加载离线随包 `misode/mcmeta` 白名单 + **`net.minestom:data` 物理谓词快照（M0 1A 路线；v0.1b 补 Java 导出器）**同版无损导出；**M0 死锁 `1.21.11`（`DataVersion 4671`）`.litematic` v7**；**v0.1b 扩展 `.schem`/`.nbt`**；底包基于 **`nbtify`（MIT）+ `fflate`（MIT）**（补串联 GZip 与解压熔断）；v0.2+ 增 `.mca`/`.mcc`（相对地表 `DTM` 多高度层扫描）与基岩外包 Rust **`BE-Community-Dev/bedrock-leveldb` + `bedrock-world`** 单文件 CLI |
 | **语言栈与协议** | **`packages/core` 100% 纯 TypeScript / Node.js（普通玩家免装 Python/编译链）**；仓库采用 **`GPL-3.0`**（同步维护 `THIRD_PARTY_NOTICES.md`，仍坚持净室自研且禁用闭源/ARR）；Python SDK 后置至 v0.2 |
-| **内置 PI 与安全** | 内置 BYOK 基于 **`@earendil-works/pi-agent-core` + `@earendil-works/pi-ai`**（v0.1b 接入面板；v0.1a 先主攻原生 Agent 订阅 + 极薄 3D 审阅台）；文件读写/搜索用内置结构化工具 + 预编译 Rust **`@vscode/ripgrep`**；v0.1b 对外脚本执行接入 **`@jitl/quickjs-ng-wasmfile-release-sync`（MIT）+ 16K `Int32Array` 批量指令缓冲**（Host 用 `stripTypeScriptTypes({ mode: "transform" })`，M0 本地先走 Node 子进程）；Daemon 严格绑定 `127.0.0.1` + `Host`/`Origin` 校验 + 隔离工作区 + 仅暴露脱敏元数据（`isNonEmpty`/`hasSignText` + 原版物品大类桶分布，绝不吐告示牌原文）+ 彻底移除 CLI 改锁后门 + 4 阶段 `StageReceipt` |
+| **脚本隔离与安全** | 按 `D-22` 永久移除内置 PI 聊天面板/密钥库/`@vscode/ripgrep`（外部宿主已自带原生文件/搜索与多供应商 BYOK）；用户脚本由静态 Linter 预检并在独立 Node 子进程（`v8` 序列化 `<115ms` 吐稀疏补丁 + 18s 硬中止）中执行；Daemon 严格绑定 `127.0.0.1` + `Host`/`Origin` + WebUI 隐形内存 CSRF 校验 + 多工程 `proj_<8hex>` 隔离 + 仅暴露脱敏元数据（`isNonEmpty`/`hasSignText` + 原版物品大类桶分布，绝不吐告示牌原文）+ 彻底移除 CLI 改锁后门 |
 | **渲染与资源包** | 彻底弃用 `headless-gl`，统一浏览器 WebGL 通道（在线 FBO / 离线 `playwright-core`）；**全线不扫本地游戏目录 Jar**：原版贴图由 M0 Step 2 起直接经 Mojang 官方源或 BMCLAPI 现下抽壳缓存并立删 `.jar`；支持 `.zip` 与文件夹版自定义资源包（同版原版贴图自动兜底、过滤 `*_e.png`）；`deepslate` 采用 3 层零着色器切法（单张 `4096²` CPU 图集 + `fast-png` OKLab + 45 行 AO + M0 5 类高频代理 + `cutY` 室内剖切 + **全最近邻放大 2D“原版 vs 资源包”高频方块并排对照图**与按 ID 查图 `inspect_pack_blocks`；剪影/4 阶明度与其余 5 代理延后至 v0.1b；夜景暖光/暗点红框/拉帘对比进 v0.1a） |
 | **看房与编辑闭环** | **折叠式硬事实索引（6-邻接保守中性聚类 + 4 格受限人工走廊地下 BFS + 普通未明小构造不提前冻结、归独立可撤回组）+ 按需轻探针（`probe_region` 限 5 次/`trace_network`/`inspect_pack_blocks`）** + 大字零重叠视图与 `cutY` 剖切 + 资源包 `visualDrift` 1 句识包确认；L1/L2/L3 分级规则；5 层纯 TS API（三态 `writePolicy` + `recladAndExtendRoof` + 可选安全补灯，原语不限制强模型自由手写）+ 试退重物化复核；单栋单请求（DeepSeek `max_output_tokens >= 32000`），改参数整份重编译 |
 | **红石、实体与生存保护** | **红/黄/绿三色拓扑分级** + **Mod/AE2/Create 红灯防火墙（D-13）** + **非传统生电与生活动线保护**（冰道/水电梯截水牌、交易所/刷铁机视线活板门、门厅潜影盒卸货区与下界门防漏怪）+ **原房已有材保底 + 手动生存进度档 & `Recycle-First` 就地回收** + **普通实体 100% 无损（`1.21.5+ block_pos`）** + **26 邻接防悬空** + **通行/人体工学按 `Build Profile` 分级**（创造巨构仅提醒豁免装饰空腔；生存仅硬保护原可达核心生活动线） |
@@ -38,15 +38,14 @@ Renoblock（`renovate + block`，原内部代号 Renovox）是一款 **GPL-3.0**
 ```mermaid
 flowchart TB
   subgraph Clients["多前端入口"]
-    WebUI["浏览器 WebGL 3D 工作台\n资源包 / 选区涂锁 / 保留与改善点 / 按组审阅Diff"]
-    NativeHarness["原生前沿 Harness\nClaude Code / Codex / Antigravity / Cursor"]
-    BYOK["内置 PI Agent 面板\npi-agent-core + pi-ai (DeepSeek / GLM / OpenRouter)"]
+    WebUI["WebGL2 3D 工作台 (后期 Tauri v2 桌面壳)\n资源包 / 3D 框选涂锁 / 审批卡 / 按组审阅 / 拉帘对比"]
+    NativeHarness["6 大原生编程 Agent 宿主\nClaude Code / Codex / Antigravity / OpenCode / PI / DeepSeek Harness"]
   end
 
-  subgraph Daemon["本地伴生守护进程 renoblock-daemon (127.0.0.1, Node 26+ / TS)"]
-    MCP["无状态标准 MCP (<10 聚焦工具, 2026-07-28) + CLI --json"]
-    Bus["串行提交区 (OCC: project_id + instance_gen + revision + op_id)\n统一撤销栈 + 独占锁防火墙 + 目标版 mcmeta 白名单"]
-    Tools["内置 Agent 工具层\n结构化读写 + @vscode/ripgrep + QuickJS-NG 沙盒(v0.1) + beforeToolCall 权限闸"]
+  subgraph Daemon["本地伴生守护进程 packages/daemon (127.0.0.1:19417, Node 22+ / TS)"]
+    MCP["9 工具无状态 HTTP MCP (2026-07-28) + 薄 CLI (start/stop/status/setup/call/gametest)"]
+    Bus["多工程隔离 proj_<8hex> + KeyedMutex + expectedRevision OCC + 128 项 opId 环\n无 Hook 三层同步 (revisionLog + syncHeader) + SSE + Host/Origin/CSRF 守卫"]
+    Tools["隔离脚本子进程 (v8 缓存 <115ms 吐稀疏补丁 + 18s 硬中止) + 静态 Linter"]
   end
 
   subgraph Core["packages/core (100% 纯 TypeScript, 零 Python 依赖)"]

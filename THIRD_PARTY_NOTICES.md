@@ -18,10 +18,10 @@ This document tracks third-party open-source dependencies, external tools, and r
 | `potpack` | ISC | CPU 2D rectangle packing for single `4096×4096` dynamic texture atlas | https://github.com/mapbox/potpack |
 | `playwright-core` | Apache-2.0 | Headless browser WebGL automation reusing local Edge/Chrome (zero bundled browser binary) | https://github.com/microsoft/playwright |
 | `simplex-noise` (v4) | MIT | Deterministic seeded 2D/3D simplex noise for clustering & terrain blending | https://github.com/jwagner/simplex-noise.js |
-| `@earendil-works/pi-ai` / `pi-agent-core` | MIT | Built-in BYOK LLM protocol & agent tool loop | https://github.com/earendil-works/pi |
-| `@modelcontextprotocol/sdk` (`>=1.24.0`) | MIT | Standard MCP server/client protocol layer | https://github.com/modelcontextprotocol/typescript-sdk |
-| `quickjs-emscripten-core` & `@jitl/quickjs-ng-wasmfile-release-sync` | MIT | Zero-native-compile Wasm JS sandbox for AI renovation scripts (v0.1) | https://github.com/justjake/quickjs-emscripten |
-| `@vscode/ripgrep` | MIT | Precompiled fast search binary for built-in agent tools (v0.1) | https://github.com/microsoft/vscode-ripgrep |
+| `@earendil-works/pi-ai` | MIT | Dev-only private benchmark runner (`packages/runner`; permanently excluded from user releases per D-22) | https://github.com/earendil-works/pi |
+| `@modelcontextprotocol/sdk` (`>=1.24.0`) | MIT | Stateless Streamable HTTP MCP server & client layer (`packages/daemon`) | https://github.com/modelcontextprotocol/typescript-sdk |
+| `zod` | MIT | Runtime schema validation for MCP tool inputs & daemon REST endpoints | https://github.com/colinhacks/zod |
+| `quickjs-emscripten-core` & `@jitl/quickjs-ng-wasmfile-release-sync` | MIT | Optional future Wasm sandbox if importing untrusted third-party scripts (deferred per D-22) | https://github.com/justjake/quickjs-emscripten |
 | `PrismarineJS/minecraft-data` | MIT | Versioned block/item/collision reference metadata | https://github.com/PrismarineJS/minecraft-data |
 | `Minestom/MinestomDataGenerator` (`net.minestom:data`) | MIT | Offline versioned per-state block physics predicates (`redstoneConductor`/`lightEmission`/`occludes`/`flammable`/`collisionShape`) | https://github.com/Minestom/MinestomDataGenerator |
 | `rbush` | MIT | R*-Tree 2D spatial index for mega-city building lookup (v0.2) | https://github.com/mourner/rbush |

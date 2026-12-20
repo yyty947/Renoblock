@@ -8,7 +8,8 @@
     { "path": "../contracts" },
     { "path": "../io" },
     { "path": "../core" },
-    { "path": "../render" }
+    { "path": "../render" },
+    { "path": "../daemon" }
   ],
   "include": ["src/**/*.ts"]
 }

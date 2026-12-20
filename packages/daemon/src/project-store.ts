@@ -1,0 +1,2266 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  isValidProjectId,
+  PermissionCode,
+  resolveZoneIntentRule,
+  voxelIndex,
+  VoxelPresence,
+  type BaseAnalysisSnapshot,
+  type Bounds3,
+  type BuildProfile,
+  type CanonicalVoxelIR,
+  type CheckFinding,
+  type DefectFingerprint,
+  type DeliveryBom,
+  type HorizontalDir,
+  type IntentPatchGroup,
+  type LandmarkProtectionLevel,
+  type PalettePolicy,
+  type PlanProposal,
+  type ProjectId,
+  type ProjectRecord,
+  type SurvivalPaletteFilter,
+  type SurvivalTier,
+  type TrialRevertResult,
+  type Vec3,
+  type VerifyAndDeliveryReport,
+  type ZoneIntentRule,
+} from "@renoblock/contracts";
+import { loadMc12111Snapshot, readLitematic, writeLitematic, type McVersionSnapshot } from "@renoblock/io";
+import {
+  auditSurvival,
+  collectBaseDefectFingerprints,
+  computeBlockLight3D,
+  computeCompactWriteDiff,
+  computeDeliveryBom,
+  computeSkyColumnLight,
+  computeSpawnableDarkSpots,
+  createBaseAnalysisSnapshot,
+  facadeElevationSheet,
+  findLocks,
+  formatCompactAgentSkeleton,
+  lintRenovationScript,
+  materialize,
+  probeRegion,
+  renderAllFacadeElevations,
+  sliceRegion,
+  traceNetwork,
+  trialRevertGroup,
+  type CompactWriteDiff,
+  type LockComputationResult,
+  type MaterializeResult,
+  type NetworkKind,
+  type ScriptLintResult,
+  type SpawnableDarkSpotSet,
+} from "@renoblock/core";
+import {
+  BrowserUnavailableError,
+  buildSceneMeshes,
+  createResourceStack,
+  ensureVanillaAssets,
+  getDefaultVanillaCacheDir,
+  inspectPackBlocks,
+  loadPackLayer,
+  PersistentWebGLRenderer,
+  renderCustomViewBatch,
+  renderFastDiagnosticCard,
+  type AssetMirrorMode,
+  type CustomViewRequest,
+  type FastDiagnosticCardResult,
+  type FastSeparateImageItem,
+  type PackAssetLayer,
+  type ResolvedResourceStack,
+} from "@renoblock/render";
+import {
+  buildStatelessSyncHeader,
+  ConflictRevisionStaleError,
+  EventHub,
+  IdempotencyRing,
+  KeyedMutex,
+  type RevisionLogEntry,
+  type StatelessSyncHeader,
+} from "./concurrency.js";
+import {
+  allocateProjectId,
+  assertPathInside,
+  atomicWriteBytes,
+  atomicWriteJson,
+  atomicWriteText,
+  getProjectDir,
+  getProjectsRoot,
+  MAX_EMBEDDED_SCHEMATIC_BYTES,
+} from "./paths.js";
+import { runScriptInWorker, writeWorkerCache } from "./script-runner.js";
+
+export interface IterationRecord {
+  readonly iteration: number;
+  readonly createdAtIso: string;
+  readonly client: string;
+  readonly summary: string;
+  readonly seed: number;
+  readonly scriptRelPath: string;
+  readonly auditRelPath: string;
+  readonly renderRelPaths: readonly string[];
+  readonly groupIds: readonly string[];
+  readonly totalChangedVoxels: number;
+  readonly changedBounds: Bounds3 | null;
+  readonly blockedOpsCount: number;
+  readonly auditPassed: boolean;
+  readonly newRegressionsCount: number;
+  readonly inheritedWarningsCount: number;
+  readonly advisoriesCount: number;
+  readonly darkSpotsEnclosed: number;
+  readonly darkSpotsTotal: number;
+  readonly recycleSavingsCount: number;
+  readonly timingMs: {
+    readonly lintMs: number;
+    readonly scriptMs: number;
+    readonly materializeMs: number;
+    readonly auditMs: number;
+    readonly renderMs: number;
+    readonly totalMs: number;
+  };
+}
+
+export interface PersistedProjectState {
+  readonly record: ProjectRecord;
+  readonly activeIteration: number | null;
+  readonly disabledGroupIds: readonly string[];
+  readonly iterations: readonly IterationRecord[];
+  readonly plans: readonly PlanProposal[];
+  readonly activePlanId?: string;
+  readonly revisionLog: readonly RevisionLogEntry[];
+}
+
+interface LoadedProjectCache {
+  baseIr: CanonicalVoxelIR;
+  baseSnapshot: BaseAnalysisSnapshot;
+  lockResult: LockComputationResult;
+  baseDefectFingerprints: ReadonlySet<DefectFingerprint>;
+  workerCachePath: string;
+  analysisKey: string;
+  sharedSymbols: Map<string, string>;
+  activeIterationLoaded: number | null;
+  activeGroups?: readonly IntentPatchGroup[];
+  activeFullMat?: MaterializeResult;
+  activeMat?: MaterializeResult;
+  activeBlockLight?: Uint8Array;
+  activeSkyLight?: Uint8Array;
+  activeDarkSpots?: SpawnableDarkSpotSet;
+  activeAudit?: VerifyAndDeliveryReport;
+  activeBom?: DeliveryBom;
+  activeDiff?: CompactWriteDiff;
+  disabledKey: string;
+}
+
+export interface SavedImageArtifact {
+  readonly label: string;
+  readonly filePath: string;
+  readonly relPath: string;
+  readonly mimeType: "image/jpeg" | "image/png";
+  readonly width: number;
+  readonly height: number;
+  readonly byteLength: number;
+  readonly bytes: Uint8Array;
+}
+
+export interface AnalysisArtifactPaths {
+  readonly skeletonJsonPath: string;
+  readonly locksFullJsonPath: string;
+  readonly elevationsTxtPath: string;
+}
+
+const DEFAULT_SURVIVAL_FILTER: SurvivalPaletteFilter = {
+  enabled: true,
+  preset: "mid_nether",
+  bannedBlockIds: [],
+  preferredBlockIds: [],
+  recycleFirst: true,
+};
+
+const MAX_REVISION_LOG = 64;
+
+function mapSurvivalPresetToTier(preset: SurvivalPaletteFilter["preset"]): SurvivalTier {
+  if (preset === "early") return "early_stone";
+  if (preset === "late_end") return "endgame";
+  return "post_nether";
+}
+
+function buildPalettePolicy(buildProfile: BuildProfile, filter: SurvivalPaletteFilter): Partial<PalettePolicy> {
+  const active = buildProfile === "survival_base" && filter.enabled;
+  return {
+    excludeSurvivalUnobtainable: active,
+    softPenalizeExpensive: active,
+    survivalTier: mapSurvivalPresetToTier(filter.preset),
+    recycleFirst: filter.recycleFirst ?? (buildProfile === "survival_base"),
+    excludedBlockIds: filter.enabled ? [...filter.bannedBlockIds] : [],
+    preferredBlockIds: filter.preferredBlockIds ? [...filter.preferredBlockIds] : [],
+  };
+}
+
+function applyZoneRulesToLocks(
+  baseIr: CanonicalVoxelIR,
+  baseLockResult: LockComputationResult,
+  zoneRules: readonly ZoneIntentRule[],
+): { readonly lockResult: LockComputationResult; readonly warnings: readonly string[] } {
+  const warnings: string[] = [];
+  const hasHardZone = zoneRules.some((r) => r.bounds && (r.intensity === "locked" || r.landmarkProtection === "strict"));
+  if (!hasHardZone) {
+    for (const r of zoneRules) {
+      const resolved = resolveZoneIntentRule(r);
+      if (resolved.downgradedWarning) warnings.push(resolved.downgradedWarning);
+    }
+    return { lockResult: baseLockResult, warnings };
+  }
+
+  const mask = new Uint8Array(baseLockResult.permissionMask);
+  const reasons = new Map(baseLockResult.lockReasons);
+  const { size } = baseIr;
+
+  for (const rawRule of zoneRules) {
+    const resolved = resolveZoneIntentRule(rawRule);
+    if (resolved.downgradedWarning) warnings.push(resolved.downgradedWarning);
+    const rule = resolved.rule;
+    if (!rule.bounds) continue;
+    const isHardLock = rule.intensity === "locked" || resolved.effectiveLandmarkProtection === "strict";
+    if (!isHardLock) continue;
+    const reasonTag =
+      rule.intensity === "locked"
+        ? `user_zone_locked:${rule.id}`
+        : `user_landmark_strict:${rule.id}`;
+
+    const minX = Math.max(0, Math.trunc(rule.bounds.min.x));
+    const minY = Math.max(0, Math.trunc(rule.bounds.min.y));
+    const minZ = Math.max(0, Math.trunc(rule.bounds.min.z));
+    const maxX = Math.min(size.x - 1, Math.trunc(rule.bounds.max.x));
+    const maxY = Math.min(size.y - 1, Math.trunc(rule.bounds.max.y));
+    const maxZ = Math.min(size.z - 1, Math.trunc(rule.bounds.max.z));
+
+    for (let y = minY; y <= maxY; y++) {
+      for (let z = minZ; z <= maxZ; z++) {
+        for (let x = minX; x <= maxX; x++) {
+          const idx = voxelIndex(x, y, z, size);
+          if (mask[idx]! < PermissionCode.RED) {
+            mask[idx] = PermissionCode.RED;
+          }
+          if (!reasons.has(idx)) {
+            reasons.set(idx, reasonTag);
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    lockResult: {
+      ...baseLockResult,
+      permissionMask: mask,
+      lockReasons: reasons,
+    },
+    warnings,
+  };
+}
+
+function normalizeBlockId(id: string): string {
+  const clean = id.trim().toLowerCase();
+  return clean.includes(":") ? clean : `minecraft:${clean}`;
+}
+
+function checkBannedBlocksPlaced(
+  baseIr: CanonicalVoxelIR,
+  editedIr: CanonicalVoxelIR,
+  baseOffset: Vec3,
+  bannedIds: readonly string[],
+): CheckFinding[] {
+  if (bannedIds.length === 0) return [];
+  const bannedSet = new Set(bannedIds.map(normalizeBlockId));
+  const findings: CheckFinding[] = [];
+  const { size, presence, palette, paletteIndices } = editedIr;
+  const ox = baseOffset.x, oy = baseOffset.y, oz = baseOffset.z;
+
+  for (let y = 0; y < size.y; y++) {
+    for (let z = 0; z < size.z; z++) {
+      for (let x = 0; x < size.x; x++) {
+        const ei = voxelIndex(x, y, z, size);
+        if (presence[ei] !== VoxelPresence.BLOCK) continue;
+        const newId = palette[paletteIndices[ei]!]!.blockId;
+        if (!bannedSet.has(newId)) continue;
+
+        const bx = x - ox, by = y - oy, bz = z - oz;
+        let wasSameInBase = false;
+        if (bx >= 0 && by >= 0 && bz >= 0 && bx < baseIr.size.x && by < baseIr.size.y && bz < baseIr.size.z) {
+          const bi = voxelIndex(bx, by, bz, baseIr.size);
+          if (baseIr.presence[bi] === VoxelPresence.BLOCK && baseIr.palette[baseIr.paletteIndices[bi]!]!.blockId === newId) {
+            wasSameInBase = true;
+          }
+        }
+        if (wasSameInBase) continue;
+        if (findings.length < 32) {
+          findings.push({
+            ruleId: "USER_BANNED_BLOCK",
+            severity: "ERROR",
+            pos: { x: bx, y: by, z: bz },
+            causeSignature: newId,
+            fingerprint: `USER_BANNED_BLOCK|${bx},${by},${bz}|${newId}`,
+            message: `Placed user-banned survival block ${newId} at (${bx},${by},${bz})`,
+          });
+        }
+      }
+    }
+  }
+  return findings;
+}
+
+function formatBomMarkdown(record: ProjectRecord, bom: DeliveryBom, activeGroups: readonly string[]): string {
+  const lines: string[] = [
+    `# Renoblock Survival Delivery BOM — ${record.displayName} (${record.projectId})`,
+    "",
+    `- **Build Profile**: \`${record.buildProfile}\``,
+    `- **Revision**: \`r${record.revision}\``,
+    `- **Active Groups**: ${activeGroups.length > 0 ? activeGroups.map((g) => `\`${g}\``).join(", ") : "(none)"}`,
+    `- **Recycle-First Savings**: **${bom.recycleSavingsCount}** blocks reused in place`,
+    "",
+    "## 1. Net New Materials Needed (`netPlace`)",
+    "",
+  ];
+  if (bom.netPlace.length === 0) {
+    lines.push("_No additional blocks required beyond recycled stock._");
+  } else {
+    lines.push("| Block | Count | Shulker Boxes |");
+    lines.push("|---|---:|---:|");
+    for (const item of bom.netPlace) {
+      lines.push(`| \`${item.blockId}\` | ${item.count} | ${item.shulkerBoxes.toFixed(2)} |`);
+    }
+  }
+  lines.push("", "## 2. In-Place Tool Conversions", "");
+  if (bom.inPlaceToolConvert.length === 0) {
+    lines.push("_None._");
+  } else {
+    lines.push("| From | To | Tool | Count |");
+    lines.push("|---|---|---|---:|");
+    for (const item of bom.inPlaceToolConvert) {
+      lines.push(`| \`${item.fromBlockId}\` | \`${item.toBlockId}\` | \`${item.tool}\` | ${item.count} |`);
+    }
+  }
+  lines.push("", "## 3. Blocks To Demolish / Salvage", "");
+  if (bom.demolish.length === 0) {
+    lines.push("_None._");
+  } else {
+    lines.push("| Block | Count | Hazard |");
+    lines.push("|---|---:|---|");
+    for (const item of bom.demolish) {
+      lines.push(`| \`${item.blockId}\` | ${item.count} | ${item.hazard ?? "-"} |`);
+    }
+  }
+  lines.push("");
+  return lines.join("\n");
+}
+
+function slugifyFileSegment(raw: string): string {
+  const clean = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 32);
+  return clean || "panel";
+}
+
+export interface ProjectStoreOptions {
+  readonly homeDir: string;
+  readonly vanillaCacheDir?: string;
+  readonly eventHub?: EventHub;
+  readonly disableBrowserRender?: boolean;
+}
+
+export class ProjectStore {
+  readonly homeDir: string;
+  readonly vanillaCacheDir: string;
+  readonly events: EventHub;
+  private readonly mcSnapshot: McVersionSnapshot;
+  private readonly mutex = new KeyedMutex();
+  private readonly idempotencyByProject = new Map<ProjectId, IdempotencyRing<unknown>>();
+  private readonly cacheByProject = new Map<ProjectId, LoadedProjectCache>();
+  private readonly packStackCache = new Map<string, ResolvedResourceStack>();
+  private renderer: PersistentWebGLRenderer | null = null;
+  private browserUnavailable: boolean;
+
+  constructor(opts: ProjectStoreOptions) {
+    this.homeDir = path.resolve(opts.homeDir);
+    this.vanillaCacheDir = opts.vanillaCacheDir ?? getDefaultVanillaCacheDir();
+    this.events = opts.eventHub ?? new EventHub();
+    this.mcSnapshot = loadMc12111Snapshot();
+    this.browserUnavailable = Boolean(opts.disableBrowserRender);
+    fs.mkdirSync(getProjectsRoot(this.homeDir), { recursive: true });
+  }
+
+  private getIdempotencyRing(projectId: ProjectId): IdempotencyRing<unknown> {
+    let ring = this.idempotencyByProject.get(projectId);
+    if (!ring) {
+      ring = new IdempotencyRing(128);
+      this.idempotencyByProject.set(projectId, ring);
+    }
+    return ring;
+  }
+
+  async close(): Promise<void> {
+    if (this.renderer) {
+      const r = this.renderer;
+      this.renderer = null;
+      await r.close().catch(() => {});
+    }
+    this.events.close();
+  }
+
+  getVanillaAssetsStatus(versionId = "1.21.11"): {
+    readonly cached: boolean;
+    readonly versionId: string;
+    readonly cacheDir: string;
+    readonly cacheZipPath?: string;
+  } {
+    const dir = this.vanillaCacheDir;
+    if (fs.existsSync(dir)) {
+      const files = fs.readdirSync(dir).filter((f) => f.startsWith(`${versionId}_`) && f.endsWith(".zip"));
+      if (files.length > 0) {
+        return { cached: true, versionId, cacheDir: dir, cacheZipPath: path.join(dir, files[0]!) };
+      }
+    }
+    return { cached: false, versionId, cacheDir: dir };
+  }
+
+  async downloadVanillaAssets(opts: {
+    readonly versionId?: string;
+    readonly acceptMojangEula: boolean;
+    readonly mirror?: AssetMirrorMode;
+  }): Promise<{
+    readonly versionId: string;
+    readonly cacheZipPath: string;
+    readonly fromCache: boolean;
+    readonly mirrorUsed: string;
+    readonly extractedEntries: number;
+  }> {
+    const versionId = opts.versionId ?? "1.21.11";
+    const res = await ensureVanillaAssets({
+      versionId,
+      acceptMojangEula: opts.acceptMojangEula,
+      mirror: opts.mirror ?? "auto",
+      cacheDir: this.vanillaCacheDir,
+    });
+    this.packStackCache.clear();
+    this.events.emit("assets.status", { cached: true, versionId, mirrorUsed: res.mirrorUsed });
+    return {
+      versionId: res.versionId,
+      cacheZipPath: res.cacheZipPath,
+      fromCache: res.fromCache,
+      mirrorUsed: res.mirrorUsed,
+      extractedEntries: res.extractedEntries,
+    };
+  }
+
+  private getResourceStack(customPackPaths: readonly string[], versionId = "1.21.11"): {
+    readonly stack: ResolvedResourceStack;
+    readonly vanillaAssetsMissing: boolean;
+  } {
+    const status = this.getVanillaAssetsStatus(versionId);
+    const cacheKey = `${status.cacheZipPath ?? "EMPTY_PROCEDURAL"}||${customPackPaths.join("|")}`;
+    const existing = this.packStackCache.get(cacheKey);
+    if (existing) {
+      return { stack: existing, vanillaAssetsMissing: !status.cached };
+    }
+    const existingPacks = customPackPaths.filter((p) => fs.existsSync(p));
+    let stack: ResolvedResourceStack;
+    if (status.cached && status.cacheZipPath) {
+      stack = createResourceStack(status.cacheZipPath, existingPacks);
+    } else {
+      const vanillaLayer: PackAssetLayer = { label: "procedural-fallback", files: new Map() };
+      const customLayers = existingPacks.map((p) => loadPackLayer(p));
+      const mergedFiles = new Map<string, Uint8Array>();
+      const overriddenPaths = new Set<string>();
+      for (const pack of customLayers) {
+        for (const [k, v] of pack.files.entries()) {
+          mergedFiles.set(k, v);
+          overriddenPaths.add(k);
+        }
+      }
+      stack = { vanilla: vanillaLayer, customPacks: customLayers, mergedFiles, overriddenPaths };
+    }
+    this.packStackCache.set(cacheKey, stack);
+    return { stack, vanillaAssetsMissing: !status.cached };
+  }
+
+  private async getRenderer(forceCpuFallback?: boolean): Promise<PersistentWebGLRenderer | undefined> {
+    if (forceCpuFallback || this.browserUnavailable) return undefined;
+    if (!this.renderer) {
+      const candidate = new PersistentWebGLRenderer();
+      try {
+        await candidate.init();
+        this.renderer = candidate;
+      } catch (err) {
+        await candidate.close().catch(() => {});
+        if (err instanceof BrowserUnavailableError) {
+          this.browserUnavailable = true;
+          return undefined;
+        }
+        throw err;
+      }
+    }
+    return this.renderer ?? undefined;
+  }
+
+  private getProjectJsonPath(projectId: ProjectId): string {
+    return path.join(getProjectDir(this.homeDir, projectId), "project.json");
+  }
+
+  private readPersistedState(projectId: ProjectId): PersistedProjectState {
+    const jsonPath = this.getProjectJsonPath(projectId);
+    if (!fs.existsSync(jsonPath)) {
+      throw new Error(`Project not found: ${projectId}`);
+    }
+    return JSON.parse(fs.readFileSync(jsonPath, "utf8")) as PersistedProjectState;
+  }
+
+  private async writePersistedState(state: PersistedProjectState): Promise<void> {
+    const jsonPath = this.getProjectJsonPath(state.record.projectId);
+    await atomicWriteJson(jsonPath, state);
+  }
+
+  getActivePlan(state: PersistedProjectState): PlanProposal | undefined {
+    if (!state.activePlanId) return undefined;
+    return state.plans.find((p) => p.planId === state.activePlanId);
+  }
+
+  private getAnalysisPaths(projectId: ProjectId): AnalysisArtifactPaths {
+    const dir = path.join(getProjectDir(this.homeDir, projectId), "analysis");
+    return {
+      skeletonJsonPath: path.join(dir, "skeleton.json"),
+      locksFullJsonPath: path.join(dir, "locks_full.json"),
+      elevationsTxtPath: path.join(dir, "elevations_NSEW.txt"),
+    };
+  }
+
+  private async ensureProjectCache(state: PersistedProjectState): Promise<LoadedProjectCache> {
+    const { record } = state;
+    const projectDir = getProjectDir(this.homeDir, record.projectId);
+    if (record.source.mode !== "embedded_schematic") {
+      throw new Error(`Unsupported storage mode "${record.source.mode}" in v0.1a`);
+    }
+    const basePath = assertPathInside(projectDir, path.join(projectDir, record.source.relativeBasePath));
+    const analysisKey = JSON.stringify({
+      buildProfile: record.buildProfile,
+      zoneRules: record.zoneRules,
+      survivalFilter: record.survivalFilter,
+    });
+
+    let existing = this.cacheByProject.get(record.projectId);
+    let cache: LoadedProjectCache;
+    if (!existing) {
+      const baseBytes = new Uint8Array(fs.readFileSync(basePath));
+      const baseIr = await readLitematic(baseBytes);
+      const baseDefectFingerprints = collectBaseDefectFingerprints(baseIr, this.mcSnapshot);
+      const palettePolicy = buildPalettePolicy(record.buildProfile, record.survivalFilter);
+      const baseBuilt = createBaseAnalysisSnapshot(baseIr, {
+        buildProfile: record.buildProfile,
+        palettePolicy,
+        baseDefectFingerprints,
+        snapshot: this.mcSnapshot,
+      });
+      const appliedLocks = applyZoneRulesToLocks(baseIr, baseBuilt.lockResult, record.zoneRules);
+      const effectiveSnapshot: BaseAnalysisSnapshot = {
+        ...baseBuilt.snapshot,
+        permissionMask: appliedLocks.lockResult.permissionMask,
+      };
+      const workerCachePath = path.join(projectDir, "analysis", ".worker_cache.v8");
+      await writeWorkerCache(workerCachePath, {
+        baseIr,
+        baseSnapshot: effectiveSnapshot,
+        lockResult: appliedLocks.lockResult,
+      });
+      cache = {
+        baseIr,
+        baseSnapshot: effectiveSnapshot,
+        lockResult: appliedLocks.lockResult,
+        baseDefectFingerprints,
+        workerCachePath,
+        analysisKey,
+        sharedSymbols: new Map(),
+        activeIterationLoaded: null,
+        disabledKey: "",
+      };
+      this.cacheByProject.set(record.projectId, cache);
+      await this.writeAnalysisDumps(record.projectId, cache);
+    } else {
+      cache = existing;
+      if (cache.analysisKey !== analysisKey) {
+        const palettePolicy = buildPalettePolicy(record.buildProfile, record.survivalFilter);
+        const baseBuilt = createBaseAnalysisSnapshot(cache.baseIr, {
+          buildProfile: record.buildProfile,
+          palettePolicy,
+          baseDefectFingerprints: cache.baseDefectFingerprints,
+          snapshot: this.mcSnapshot,
+        });
+        const appliedLocks = applyZoneRulesToLocks(cache.baseIr, baseBuilt.lockResult, record.zoneRules);
+        cache.lockResult = appliedLocks.lockResult;
+        cache.baseSnapshot = {
+          ...baseBuilt.snapshot,
+          permissionMask: appliedLocks.lockResult.permissionMask,
+        };
+        cache.analysisKey = analysisKey;
+        await writeWorkerCache(cache.workerCachePath, {
+          baseIr: cache.baseIr,
+          baseSnapshot: cache.baseSnapshot,
+          lockResult: cache.lockResult,
+        });
+        await this.writeAnalysisDumps(record.projectId, cache);
+        // Force active iteration re-materialization under updated locks/filters if active
+        cache.activeIterationLoaded = null;
+      }
+    }
+
+    // Rehydrate active iteration cleanly from saved script.mjs on daemon restart (zero redundant result.litematic!)
+    const disabledKey = [...state.disabledGroupIds].sort().join(",");
+    if (state.activeIteration === null) {
+      cache.activeIterationLoaded = null;
+      cache.activeGroups = undefined;
+      cache.activeFullMat = undefined;
+      cache.activeMat = undefined;
+      cache.activeBlockLight = undefined;
+      cache.activeSkyLight = undefined;
+      cache.activeDarkSpots = undefined;
+      cache.activeAudit = undefined;
+      cache.activeBom = undefined;
+      cache.activeDiff = undefined;
+      cache.disabledKey = "";
+    } else if (cache.activeIterationLoaded !== state.activeIteration || cache.disabledKey !== disabledKey) {
+      const iterRec = state.iterations.find((it) => it.iteration === state.activeIteration);
+      if (iterRec) {
+        if (cache.activeIterationLoaded !== state.activeIteration || !cache.activeGroups) {
+          const scriptFullPath = assertPathInside(projectDir, path.join(projectDir, iterRec.scriptRelPath));
+          const workerRes = await runScriptInWorker({
+            cachePath: cache.workerCachePath,
+            scriptPath: scriptFullPath,
+            seed: iterRec.seed,
+            maxExpandBlocks: record.maxExpandBlocks,
+          });
+          if (workerRes.ok) {
+            cache.activeGroups = workerRes.groups;
+            cache.activeFullMat = materialize(
+              cache.baseSnapshot,
+              cache.baseIr,
+              workerRes.groups,
+              undefined,
+              cache.lockResult,
+              this.mcSnapshot,
+            );
+          }
+        }
+        if (cache.activeGroups) {
+          this.recomputeActiveDerivedState(state, cache);
+          cache.activeIterationLoaded = state.activeIteration;
+          cache.disabledKey = disabledKey;
+        }
+      }
+    }
+
+    return cache;
+  }
+
+  private recomputeActiveDerivedState(state: PersistedProjectState, cache: LoadedProjectCache): void {
+    const groups = cache.activeGroups ?? [];
+    const disabledSet = new Set(state.disabledGroupIds);
+    const enabledSet = new Set(groups.map((g) => g.groupId).filter((id) => !disabledSet.has(id)));
+    const mat =
+      disabledSet.size === 0 && cache.activeFullMat
+        ? cache.activeFullMat
+        : materialize(cache.baseSnapshot, cache.baseIr, groups, enabledSet, cache.lockResult, this.mcSnapshot);
+    const blockLight = computeBlockLight3D(mat.ir, this.mcSnapshot);
+    const skyLight = computeSkyColumnLight(mat.ir, this.mcSnapshot);
+    const darkSpots = computeSpawnableDarkSpots(mat.ir, blockLight, skyLight, this.mcSnapshot);
+    const audit = auditSurvival(cache.baseIr, mat.ir, cache.baseSnapshot, mat.editedIndices, this.mcSnapshot, {
+      baseOffset: mat.baseOffset,
+      precomputedBlockLight: blockLight,
+    });
+
+    if (state.record.survivalFilter.enabled && state.record.survivalFilter.bannedBlockIds.length > 0) {
+      const bannedFindings = checkBannedBlocksPlaced(
+        cache.baseIr,
+        mat.ir,
+        mat.baseOffset,
+        state.record.survivalFilter.bannedBlockIds,
+      );
+      if (bannedFindings.length > 0) {
+        const mergedReg = [...audit.offline_checks.new_regressions, ...bannedFindings];
+        cache.activeAudit = {
+          ...audit,
+          offline_checks: {
+            ...audit.offline_checks,
+            passed: false,
+            new_regressions: mergedReg,
+          },
+        };
+      } else {
+        cache.activeAudit = audit;
+      }
+    } else {
+      cache.activeAudit = audit;
+    }
+
+    const recycleFirst = state.record.survivalFilter.recycleFirst ?? (state.record.buildProfile === "survival_base");
+    cache.activeMat = mat;
+    cache.activeBlockLight = blockLight;
+    cache.activeSkyLight = skyLight;
+    cache.activeDarkSpots = darkSpots;
+    cache.activeBom = computeDeliveryBom(cache.baseIr, mat.ir, recycleFirst, mat.baseOffset);
+    cache.activeDiff = computeCompactWriteDiff(cache.baseIr, mat.ir, groups, { baseOffset: mat.baseOffset });
+  }
+
+  private async writeAnalysisDumps(projectId: ProjectId, cache: LoadedProjectCache): Promise<AnalysisArtifactPaths> {
+    const paths = this.getAnalysisPaths(projectId);
+    const locksSummary = findLocks(cache.baseIr, cache.lockResult);
+    const elevs = renderAllFacadeElevations(cache.baseIr, cache.lockResult, {
+      includeDepthMap: true,
+      includeLocks: false,
+      sharedSymbols: cache.sharedSymbols,
+    });
+    const elevLines: string[] = [];
+    for (const dir of ["north", "south", "east", "west"] as const) {
+      const e = elevs.facades[dir];
+      elevLines.push(
+        `=== FACADE ${dir.toUpperCase()} (u=${e.uAxis}[${e.uRange[0]}..${e.uRange[1]}] v=y[${e.vRange[0]}..${e.vRange[1]}] outermost_${e.depthAxis}=${e.outermostPlaneCoord ?? "none"}) ===`,
+      );
+      elevLines.push(`Legend: ${JSON.stringify(e.legend)}`);
+      elevLines.push(e.blocksAscii);
+      if (e.depthAscii) {
+        elevLines.push("--- Depth Map (0=outermost) ---");
+        elevLines.push(e.depthAscii);
+      }
+      elevLines.push("");
+    }
+
+    await Promise.all([
+      atomicWriteJson(paths.skeletonJsonPath, cache.baseSnapshot.skeleton),
+      atomicWriteJson(paths.locksFullJsonPath, locksSummary),
+      atomicWriteText(paths.elevationsTxtPath, elevLines.join("\n")),
+    ]);
+    return paths;
+  }
+
+  private async saveRenderImages(
+    projectId: ProjectId,
+    subDirRel: string,
+    prefix: string,
+    items: readonly FastSeparateImageItem[],
+  ): Promise<SavedImageArtifact[]> {
+    const projectDir = getProjectDir(this.homeDir, projectId);
+    const targetDir = assertPathInside(projectDir, path.join(projectDir, subDirRel));
+    fs.mkdirSync(targetDir, { recursive: true });
+    const out: SavedImageArtifact[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]!;
+      const ext = item.mimeType === "image/png" ? "png" : "jpg";
+      const fileName = `${prefix}_${i + 1}_${slugifyFileSegment(item.label)}.${ext}`;
+      const filePath = path.join(targetDir, fileName);
+      await atomicWriteBytes(filePath, item.bytes);
+      out.push({
+        label: item.label,
+        filePath,
+        relPath: path.posix.join(subDirRel.replace(/\\/g, "/"), fileName),
+        mimeType: item.mimeType,
+        width: item.width,
+        height: item.height,
+        byteLength: item.bytes.byteLength,
+        bytes: item.bytes,
+      });
+    }
+    return out;
+  }
+
+  private checkExpectedRevision(state: PersistedProjectState, expectedRevision: number): void {
+    if (state.record.revision !== expectedRevision) {
+      const changesSinceRevision = state.revisionLog.filter((e) => e.revision > expectedRevision);
+      const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+      throw new ConflictRevisionStaleError({
+        projectId: state.record.projectId,
+        expectedRevision,
+        currentRevision: state.record.revision,
+        changesSinceRevision,
+        syncHeader,
+      });
+    }
+  }
+
+  private appendRevision(
+    state: PersistedProjectState,
+    actor: string,
+    summary: string,
+    changedFields: readonly string[],
+    recordPatch: Partial<ProjectRecord> = {},
+    statePatch: Partial<Omit<PersistedProjectState, "record" | "revisionLog">> = {},
+  ): PersistedProjectState {
+    const now = new Date().toISOString();
+    const nextRev = state.record.revision + 1;
+    const entry: RevisionLogEntry = {
+      revision: nextRev,
+      timestampIso: now,
+      actor,
+      summary,
+      changedFields: [...changedFields],
+    };
+    const nextLog = [...state.revisionLog, entry].slice(-MAX_REVISION_LOG);
+    const nextRecord: ProjectRecord = {
+      ...state.record,
+      ...recordPatch,
+      revision: nextRev,
+      updatedAtIso: now,
+      lastWriter: { client: actor, updatedAtIso: now },
+    };
+    return {
+      ...state,
+      ...statePatch,
+      record: nextRecord,
+      revisionLog: nextLog,
+    };
+  }
+
+  // ==================== Public Operations ====================
+
+  listProjects(): readonly {
+    readonly projectId: ProjectId;
+    readonly displayName: string;
+    readonly buildProfile: BuildProfile;
+    readonly versionId: string;
+    readonly revision: number;
+    readonly activeIteration: number | null;
+    readonly iterationCount: number;
+    readonly updatedAtIso: string;
+    readonly originalFileName?: string;
+    readonly syncHeader: StatelessSyncHeader;
+  }[] {
+    const root = getProjectsRoot(this.homeDir);
+    if (!fs.existsSync(root)) return [];
+    const results = [];
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !isValidProjectId(entry.name)) continue;
+      const pJson = path.join(root, entry.name, "project.json");
+      if (!fs.existsSync(pJson)) continue;
+      try {
+        const state = JSON.parse(fs.readFileSync(pJson, "utf8")) as PersistedProjectState;
+        results.push({
+          projectId: state.record.projectId,
+          displayName: state.record.displayName,
+          buildProfile: state.record.buildProfile,
+          versionId: state.record.versionId,
+          revision: state.record.revision,
+          activeIteration: state.activeIteration,
+          iterationCount: state.iterations.length,
+          updatedAtIso: state.record.updatedAtIso,
+          ...(state.record.source.mode === "embedded_schematic"
+            ? { originalFileName: state.record.source.originalFileName }
+            : {}),
+          syncHeader: buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog),
+        });
+      } catch {
+        // skip corrupted entry
+      }
+    }
+    return results.sort((a, b) => b.updatedAtIso.localeCompare(a.updatedAtIso));
+  }
+
+  getPersistedProject(projectId: ProjectId): PersistedProjectState {
+    return this.readPersistedState(projectId);
+  }
+
+  async createProject(opts: {
+    readonly schematicPath: string;
+    readonly displayName?: string;
+    readonly buildProfile?: BuildProfile;
+    readonly customPackPaths?: readonly string[];
+    readonly actor?: string;
+    readonly renderOverview?: boolean;
+    readonly layout?: "grid" | "separate";
+    readonly forceCpuFallback?: boolean;
+  }): Promise<{
+    readonly state: PersistedProjectState;
+    readonly syncHeader: StatelessSyncHeader;
+    readonly compactSkeleton: string;
+    readonly analysisPaths: AnalysisArtifactPaths;
+    readonly images: readonly SavedImageArtifact[];
+    readonly vanillaAssetsMissing: boolean;
+    readonly is2dFallback: boolean;
+    readonly fallbackNotice?: string;
+  }> {
+    const absPath = path.resolve(opts.schematicPath);
+    if (!fs.existsSync(absPath)) {
+      throw new Error(`Schematic file not found: ${absPath}`);
+    }
+    const stat = fs.statSync(absPath);
+    if (!stat.isFile()) {
+      throw new Error(`Schematic path is not a file: ${absPath}`);
+    }
+    if (stat.size > MAX_EMBEDDED_SCHEMATIC_BYTES) {
+      throw new Error(
+        `Schematic size ${(stat.size / (1024 * 1024)).toFixed(2)} MiB exceeds embedded_schematic 16 MiB limit (D-20).`,
+      );
+    }
+
+    const rawBytes = new Uint8Array(fs.readFileSync(absPath));
+    // Validate Litematic upfront before creating project directory!
+    const parsedIr = await readLitematic(rawBytes);
+    const sha256 = crypto.createHash("sha256").update(rawBytes).digest("hex");
+
+    const projectId = allocateProjectId(this.homeDir);
+    const projectDir = getProjectDir(this.homeDir, projectId);
+    const baseRelPath = "source/base.litematic";
+    const baseDstPath = path.join(projectDir, baseRelPath);
+    await atomicWriteBytes(baseDstPath, rawBytes);
+
+    const now = new Date().toISOString();
+    const origName = path.basename(absPath);
+    const displayName =
+      opts.displayName?.trim() || origName.replace(/\.litematic$/i, "") || projectId;
+    const buildProfile: BuildProfile = opts.buildProfile ?? "survival_base";
+    const actor = opts.actor ?? "mcp:unknown";
+
+    const record: ProjectRecord = {
+      projectId,
+      displayName,
+      createdAtIso: now,
+      updatedAtIso: now,
+      buildProfile,
+      edition: parsedIr.edition,
+      versionId: parsedIr.versionId,
+      dataVersion: parsedIr.dataVersion,
+      source: {
+        mode: "embedded_schematic",
+        originalFileName: origName,
+        relativeBasePath: baseRelPath,
+        sizeBytes: rawBytes.byteLength,
+        sha256,
+      },
+      customPackPaths: opts.customPackPaths ? opts.customPackPaths.map((p) => path.resolve(p)) : [],
+      revision: 1,
+      lastWriter: { client: actor, updatedAtIso: now },
+      zoneRules: [],
+      survivalFilter: { ...DEFAULT_SURVIVAL_FILTER, enabled: buildProfile === "survival_base" },
+    };
+
+    const state: PersistedProjectState = {
+      record,
+      activeIteration: null,
+      disabledGroupIds: [],
+      iterations: [],
+      plans: [],
+      revisionLog: [
+        {
+          revision: 1,
+          timestampIso: now,
+          actor,
+          summary: `Created project "${displayName}" from ${origName} (${parsedIr.size.x}x${parsedIr.size.y}x${parsedIr.size.z})`,
+          changedFields: ["created"],
+        },
+      ],
+    };
+
+    await this.writePersistedState(state);
+    const cache = await this.ensureProjectCache(state);
+    const analysisPaths = this.getAnalysisPaths(projectId);
+
+    let images: SavedImageArtifact[] = [];
+    let vanillaAssetsMissing = !this.getVanillaAssetsStatus(record.versionId).cached;
+    let is2dFallback = false;
+    let fallbackNotice: string | undefined;
+
+    if (opts.renderOverview !== false) {
+      const rendered = await this.renderOverviewForState(state, cache, {
+        layout: opts.layout ?? "separate",
+        forceCpuFallback: opts.forceCpuFallback,
+        subDirRel: "analysis/render",
+        prefix: "base",
+      });
+      images = rendered.images;
+      vanillaAssetsMissing = rendered.vanillaAssetsMissing;
+      is2dFallback = rendered.is2dFallback;
+      fallbackNotice = rendered.fallbackNotice;
+    }
+
+    const syncHeader = buildStatelessSyncHeader(state.record, undefined, state.revisionLog);
+    this.events.emit("project.created", { projectId, displayName, revision: 1 }, projectId);
+
+    return {
+      state,
+      syncHeader,
+      compactSkeleton: formatCompactAgentSkeleton(cache.baseSnapshot.skeleton),
+      analysisPaths,
+      images,
+      vanillaAssetsMissing,
+      is2dFallback,
+      ...(fallbackNotice ? { fallbackNotice } : {}),
+    };
+  }
+
+  private async renderOverviewForState(
+    state: PersistedProjectState,
+    cache: LoadedProjectCache,
+    opts: {
+      readonly layout: "grid" | "separate";
+      readonly forceCpuFallback?: boolean;
+      readonly subDirRel: string;
+      readonly prefix: string;
+      readonly target?: "base" | "current";
+      readonly nightPanel4?: boolean;
+      readonly focusBounds?: Bounds3;
+    },
+  ): Promise<{
+    readonly images: SavedImageArtifact[];
+    readonly result: FastDiagnosticCardResult;
+    readonly vanillaAssetsMissing: boolean;
+    readonly is2dFallback: boolean;
+    readonly fallbackNotice?: string;
+  }> {
+    const useCurrent = opts.target !== "base" && cache.activeMat !== undefined;
+    const ir = useCurrent ? cache.activeMat!.ir : cache.baseIr;
+    const { stack, vanillaAssetsMissing } = this.getResourceStack(state.record.customPackPaths, state.record.versionId);
+    const renderer = await this.getRenderer(opts.forceCpuFallback);
+    const blockLight = useCurrent ? cache.activeBlockLight : computeBlockLight3D(ir, this.mcSnapshot);
+    const skyLight = useCurrent ? cache.activeSkyLight : computeSkyColumnLight(ir, this.mcSnapshot);
+    const darkSpots =
+      useCurrent && cache.activeDarkSpots
+        ? cache.activeDarkSpots
+        : computeSpawnableDarkSpots(ir, blockLight!, skyLight!, this.mcSnapshot);
+
+    const card = await renderFastDiagnosticCard(ir, stack, {
+      buildName: `${state.record.displayName} (${state.record.projectId})`,
+      permissionMask: useCurrent ? undefined : cache.lockResult.permissionMask,
+      blockLight,
+      skyLight,
+      darkSpots,
+      skeleton: useCurrent ? undefined : cache.baseSnapshot.skeleton,
+      layout: opts.layout,
+      nightPanel4: opts.nightPanel4,
+      showDarkSpotsOnPanel4: Boolean(opts.nightPanel4),
+      focusBounds: opts.focusBounds,
+      renderer,
+      forceCpuFallback: opts.forceCpuFallback || !renderer,
+    });
+
+    const images = await this.saveRenderImages(state.record.projectId, opts.subDirRel, opts.prefix, card.images);
+    return {
+      images,
+      result: card,
+      vanillaAssetsMissing,
+      is2dFallback: card.is2dFallback,
+      fallbackNotice: card.fallbackNotice,
+    };
+  }
+
+  async getProjectOverview(opts: {
+    readonly projectId: ProjectId;
+    readonly layout?: "grid" | "separate";
+    readonly target?: "current" | "base";
+    readonly forceCpuFallback?: boolean;
+    readonly skipRender?: boolean;
+  }): Promise<{
+    readonly state: PersistedProjectState;
+    readonly syncHeader: StatelessSyncHeader;
+    readonly compactSkeleton: string;
+    readonly analysisPaths: AnalysisArtifactPaths;
+    readonly images: readonly SavedImageArtifact[];
+    readonly vanillaAssetsMissing: boolean;
+    readonly is2dFallback: boolean;
+    readonly fallbackNotice?: string;
+    readonly latestAuditSummary?: {
+      readonly iteration: number;
+      readonly auditPassed: boolean;
+      readonly newRegressionsCount: number;
+      readonly darkSpotsEnclosed: number;
+      readonly groupIds: readonly string[];
+      readonly disabledGroupIds: readonly string[];
+    };
+  }> {
+    const state = this.readPersistedState(opts.projectId);
+    const cache = await this.ensureProjectCache(state);
+    const analysisPaths = this.getAnalysisPaths(opts.projectId);
+    const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+
+    let images: SavedImageArtifact[] = [];
+    let vanillaAssetsMissing = !this.getVanillaAssetsStatus(state.record.versionId).cached;
+    let is2dFallback = false;
+    let fallbackNotice: string | undefined;
+
+    if (!opts.skipRender) {
+      const target = opts.target ?? (state.activeIteration !== null ? "current" : "base");
+      const rendered = await this.renderOverviewForState(state, cache, {
+        layout: opts.layout ?? "separate",
+        target,
+        forceCpuFallback: opts.forceCpuFallback,
+        subDirRel: "analysis/render",
+        prefix: target === "current" ? `overview_iter${state.activeIteration}` : "overview_base",
+      });
+      images = rendered.images;
+      vanillaAssetsMissing = rendered.vanillaAssetsMissing;
+      is2dFallback = rendered.is2dFallback;
+      fallbackNotice = rendered.fallbackNotice;
+    }
+
+    const activeIter =
+      state.activeIteration !== null
+        ? state.iterations.find((it) => it.iteration === state.activeIteration)
+        : undefined;
+
+    return {
+      state,
+      syncHeader,
+      compactSkeleton: formatCompactAgentSkeleton(cache.baseSnapshot.skeleton),
+      analysisPaths,
+      images,
+      vanillaAssetsMissing,
+      is2dFallback,
+      ...(fallbackNotice ? { fallbackNotice } : {}),
+      ...(activeIter
+        ? {
+            latestAuditSummary: {
+              iteration: activeIter.iteration,
+              auditPassed: cache.activeAudit?.offline_checks.passed ?? activeIter.auditPassed,
+              newRegressionsCount:
+                cache.activeAudit?.offline_checks.new_regressions.length ?? activeIter.newRegressionsCount,
+              darkSpotsEnclosed: cache.activeDarkSpots?.enclosedCount ?? activeIter.darkSpotsEnclosed,
+              groupIds: activeIter.groupIds,
+              disabledGroupIds: state.disabledGroupIds,
+            },
+          }
+        : {}),
+    };
+  }
+
+  async configureProject(opts: {
+    readonly projectId: ProjectId;
+    readonly expectedRevision: number;
+    readonly opId?: string;
+    readonly actor: string;
+    readonly patch: {
+      readonly displayName?: string;
+      readonly buildProfile?: BuildProfile;
+      readonly customPackPaths?: readonly string[];
+      readonly zoneRules?: readonly ZoneIntentRule[];
+      readonly survivalFilter?: Partial<SurvivalPaletteFilter>;
+      readonly maxExpandBlocks?: number | null;
+      readonly requireWebUiApproval?: boolean;
+    };
+  }): Promise<{
+    readonly state: PersistedProjectState;
+    readonly syncHeader: StatelessSyncHeader;
+    readonly warnings: readonly string[];
+    readonly replayedFromOpId?: boolean;
+  }> {
+    return await this.mutex.runExclusive(opts.projectId, async () => {
+      const ring = this.getIdempotencyRing(opts.projectId);
+      if (opts.opId && ring.has(opts.opId)) {
+        const cached = ring.get(opts.opId) as {
+          readonly state: PersistedProjectState;
+          readonly syncHeader: StatelessSyncHeader;
+          readonly warnings: readonly string[];
+        };
+        return { ...cached, replayedFromOpId: true };
+      }
+
+      const state = this.readPersistedState(opts.projectId);
+      this.checkExpectedRevision(state, opts.expectedRevision);
+
+      const changedFields: string[] = [];
+      const summaryParts: string[] = [];
+      const warnings: string[] = [];
+      const recordPatch: { -readonly [K in keyof ProjectRecord]?: ProjectRecord[K] } = {};
+
+      if (opts.patch.displayName !== undefined) {
+        const clean = opts.patch.displayName.trim();
+        if (!clean) throw new Error("displayName cannot be empty");
+        recordPatch.displayName = clean;
+        changedFields.push("displayName");
+        summaryParts.push(`renamed to "${clean}"`);
+      }
+      if (opts.patch.buildProfile !== undefined) {
+        recordPatch.buildProfile = opts.patch.buildProfile;
+        changedFields.push("buildProfile");
+        summaryParts.push(`profile=${opts.patch.buildProfile}`);
+      }
+      if (opts.patch.customPackPaths !== undefined) {
+        recordPatch.customPackPaths = opts.patch.customPackPaths.map((p) => path.resolve(p));
+        changedFields.push("customPackPaths");
+        summaryParts.push(`packs=${recordPatch.customPackPaths.length}`);
+      }
+      if (opts.patch.zoneRules !== undefined) {
+        const normalizedRules: ZoneIntentRule[] = [];
+        for (const r of opts.patch.zoneRules) {
+          const res = resolveZoneIntentRule(r);
+          if (res.downgradedWarning) warnings.push(res.downgradedWarning);
+          normalizedRules.push(res.rule);
+        }
+        recordPatch.zoneRules = normalizedRules;
+        changedFields.push("zoneRules");
+        const lockedCount = normalizedRules.filter((r) => r.intensity === "locked").length;
+        summaryParts.push(`zones=${normalizedRules.length} (${lockedCount} locked)`);
+      }
+      if (opts.patch.survivalFilter !== undefined) {
+        recordPatch.survivalFilter = {
+          ...state.record.survivalFilter,
+          ...opts.patch.survivalFilter,
+        };
+        changedFields.push("survivalFilter");
+        summaryParts.push(
+          `survival=${recordPatch.survivalFilter.enabled ? recordPatch.survivalFilter.preset : "off"} (banned=${recordPatch.survivalFilter.bannedBlockIds.length})`,
+        );
+      }
+      if (opts.patch.maxExpandBlocks !== undefined) {
+        recordPatch.maxExpandBlocks =
+          opts.patch.maxExpandBlocks === null ? undefined : Math.max(0, Math.trunc(opts.patch.maxExpandBlocks));
+        changedFields.push("maxExpandBlocks");
+        summaryParts.push(`maxExpand=${recordPatch.maxExpandBlocks ?? "default"}`);
+      }
+      if (opts.patch.requireWebUiApproval !== undefined) {
+        recordPatch.requireWebUiApproval = opts.patch.requireWebUiApproval;
+        changedFields.push("requireWebUiApproval");
+        summaryParts.push(`strictApproval=${opts.patch.requireWebUiApproval}`);
+      }
+
+      if (changedFields.length === 0) {
+        const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+        return { state, syncHeader, warnings };
+      }
+
+      const nextState = this.appendRevision(
+        state,
+        opts.actor,
+        `Updated ${summaryParts.join(", ")}`,
+        changedFields,
+        recordPatch,
+      );
+      await this.writePersistedState(nextState);
+      await this.ensureProjectCache(nextState);
+
+      const syncHeader = buildStatelessSyncHeader(nextState.record, this.getActivePlan(nextState), nextState.revisionLog);
+      this.events.emit(
+        "project.updated",
+        {
+          projectId: opts.projectId,
+          revision: nextState.record.revision,
+          changedFields,
+          summary: summaryParts.join(", "),
+        },
+        opts.projectId,
+      );
+      const result = { state: nextState, syncHeader, warnings };
+      if (opts.opId) ring.set(opts.opId, result);
+      return result;
+    });
+  }
+
+  /** WebUI-only delete (NEVER exposed as an MCP tool per D-20!). */
+  async deleteProject(projectId: ProjectId, actor = "webui"): Promise<{ readonly deleted: true; readonly projectId: ProjectId }> {
+    return await this.mutex.runExclusive(projectId, async () => {
+      const dir = getProjectDir(this.homeDir, projectId);
+      if (!fs.existsSync(dir)) {
+        throw new Error(`Project not found: ${projectId}`);
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+      this.cacheByProject.delete(projectId);
+      this.idempotencyByProject.delete(projectId);
+      this.events.emit("project.deleted", { projectId, actor }, projectId);
+      return { deleted: true, projectId };
+    });
+  }
+
+  /** WebUI-only clone project into a fresh `proj_<8hex>`. */
+  async cloneProject(projectId: ProjectId, displayName?: string, actor = "webui"): Promise<PersistedProjectState> {
+    const srcState = this.readPersistedState(projectId);
+    if (srcState.record.source.mode !== "embedded_schematic") {
+      throw new Error("Only embedded_schematic projects can be cloned in v0.1a");
+    }
+    const srcDir = getProjectDir(this.homeDir, projectId);
+    const srcBase = assertPathInside(srcDir, path.join(srcDir, srcState.record.source.relativeBasePath));
+    const created = await this.createProject({
+      schematicPath: srcBase,
+      displayName: displayName?.trim() || `${srcState.record.displayName} (Copy)`,
+      buildProfile: srcState.record.buildProfile,
+      customPackPaths: srcState.record.customPackPaths,
+      actor,
+      renderOverview: false,
+    });
+    if (srcState.record.zoneRules.length > 0 || srcState.record.survivalFilter.bannedBlockIds.length > 0) {
+      const updated = await this.configureProject({
+        projectId: created.state.record.projectId,
+        expectedRevision: created.state.record.revision,
+        actor,
+        patch: {
+          zoneRules: srcState.record.zoneRules,
+          survivalFilter: srcState.record.survivalFilter,
+          maxExpandBlocks: srcState.record.maxExpandBlocks,
+          requireWebUiApproval: srcState.record.requireWebUiApproval,
+        },
+      });
+      return updated.state;
+    }
+    return created.state;
+  }
+
+  async inspectSpace(opts: {
+    readonly projectId: ProjectId;
+    readonly mode: "slice" | "elevation" | "locks" | "probe" | "trace" | "pack_blocks";
+    readonly target?: "current" | "base";
+    readonly axis?: "x" | "y" | "z";
+    readonly coord?: number;
+    readonly coords?: readonly number[];
+    readonly sliceMode?: "blocks" | "locks" | "both";
+    readonly facing?: HorizontalDir | "all";
+    readonly includeDepthMap?: boolean;
+    readonly includeLocks?: boolean;
+    readonly skipNatural?: boolean;
+    readonly bbox?: Bounds3;
+    readonly start?: Vec3;
+    readonly networkKind?: NetworkKind;
+    readonly blockIds?: readonly string[];
+    readonly maxSpan?: number;
+  }): Promise<{
+    readonly syncHeader: StatelessSyncHeader;
+    readonly data: Record<string, unknown>;
+    readonly images?: readonly SavedImageArtifact[];
+  }> {
+    const state = this.readPersistedState(opts.projectId);
+    const cache = await this.ensureProjectCache(state);
+    const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+    const useCurrent = opts.target !== "base" && cache.activeMat !== undefined;
+    const ir = useCurrent ? cache.activeMat!.ir : cache.baseIr;
+    const coordOffset = useCurrent ? cache.activeMat!.baseOffset : { x: 0, y: 0, z: 0 };
+    const lockForTarget = useCurrent ? undefined : cache.lockResult;
+
+    if (opts.mode === "slice") {
+      const axis = opts.axis ?? "y";
+      const coordList =
+        opts.coords && opts.coords.length > 0
+          ? opts.coords.slice(0, 6)
+          : [opts.coord ?? Math.floor(cache.baseIr.size[axis] / 2)];
+      const slices = coordList.map((c) =>
+        sliceRegion(ir, lockForTarget, {
+          axis,
+          coord: c,
+          bbox: opts.bbox,
+          mode: opts.sliceMode ?? (useCurrent ? "blocks" : "both"),
+          maxSpan: opts.maxSpan,
+          sharedSymbols: cache.sharedSymbols,
+          coordOffset,
+        }),
+      );
+      return { syncHeader, data: { mode: "slice", target: useCurrent ? "current" : "base", slices } };
+    }
+
+    if (opts.mode === "elevation") {
+      const facing = opts.facing ?? "all";
+      if (facing === "all") {
+        const all = renderAllFacadeElevations(ir, lockForTarget, {
+          bbox: opts.bbox,
+          maxSpan: opts.maxSpan,
+          includeDepthMap: opts.includeDepthMap ?? true,
+          includeLocks: opts.includeLocks ?? false,
+          skipNatural: opts.skipNatural ?? false,
+          sharedSymbols: cache.sharedSymbols,
+          coordOffset,
+        });
+        return { syncHeader, data: { mode: "elevation", target: useCurrent ? "current" : "base", elevations: all } };
+      }
+      const single = facadeElevationSheet(ir, lockForTarget, {
+        facing,
+        bbox: opts.bbox,
+        maxSpan: opts.maxSpan,
+        includeDepthMap: opts.includeDepthMap ?? true,
+        includeLocks: opts.includeLocks ?? false,
+        skipNatural: opts.skipNatural ?? false,
+        sharedSymbols: cache.sharedSymbols,
+        coordOffset,
+      });
+      return { syncHeader, data: { mode: "elevation", target: useCurrent ? "current" : "base", elevation: single } };
+    }
+
+    if (opts.mode === "locks") {
+      const locks = findLocks(cache.baseIr, cache.lockResult, opts.bbox);
+      return {
+        syncHeader,
+        data: {
+          mode: "locks",
+          locksFullJsonPath: this.getAnalysisPaths(opts.projectId).locksFullJsonPath,
+          ...locks,
+        },
+      };
+    }
+
+    if (opts.mode === "probe") {
+      const box: Bounds3 = opts.bbox ?? {
+        min: { x: 0, y: 0, z: 0 },
+        max: { x: ir.size.x - 1, y: ir.size.y - 1, z: ir.size.z - 1 },
+      };
+      const shiftedBox: Bounds3 = {
+        min: {
+          x: Math.max(0, box.min.x + coordOffset.x),
+          y: Math.max(0, box.min.y + coordOffset.y),
+          z: Math.max(0, box.min.z + coordOffset.z),
+        },
+        max: {
+          x: Math.min(ir.size.x - 1, box.max.x + coordOffset.x),
+          y: Math.min(ir.size.y - 1, box.max.y + coordOffset.y),
+          z: Math.min(ir.size.z - 1, box.max.z + coordOffset.z),
+        },
+      };
+      const res = probeRegion(ir, shiftedBox);
+      return { syncHeader, data: { mode: "probe", target: useCurrent ? "current" : "base", ...res } };
+    }
+
+    if (opts.mode === "trace") {
+      if (!opts.start) {
+        throw new Error('inspect_space(mode="trace") requires `start: { x, y, z }`');
+      }
+      const shiftedStart: Vec3 = {
+        x: opts.start.x + coordOffset.x,
+        y: opts.start.y + coordOffset.y,
+        z: opts.start.z + coordOffset.z,
+      };
+      const res = traceNetwork(ir, shiftedStart, opts.networkKind ?? "auto");
+      return { syncHeader, data: { mode: "trace", target: useCurrent ? "current" : "base", ...res } };
+    }
+
+    // mode === "pack_blocks"
+    const blockIds = (opts.blockIds ?? []).slice(0, 16);
+    if (blockIds.length === 0) {
+      throw new Error('inspect_space(mode="pack_blocks") requires non-empty `blockIds[]`');
+    }
+    const { stack, vanillaAssetsMissing } = this.getResourceStack(state.record.customPackPaths, state.record.versionId);
+    const sheet = inspectPackBlocks(stack, blockIds);
+    const saved = await this.saveRenderImages(opts.projectId, "analysis/render", "pack_blocks", [
+      {
+        label: "pack_compare",
+        bytes: sheet.pngBytes,
+        mimeType: "image/png",
+        width: sheet.width,
+        height: sheet.height,
+      },
+    ]);
+    return {
+      syncHeader,
+      data: {
+        mode: "pack_blocks",
+        vanillaAssetsMissing,
+        blocks: sheet.blocks,
+        highDriftBlocks: sheet.highDriftBlocks,
+      },
+      images: saved,
+    };
+  }
+
+  async renderView(opts: {
+    readonly projectId: ProjectId;
+    readonly views?: readonly CustomViewRequest[];
+    readonly target?: "current" | "base";
+    readonly layout?: "grid" | "separate";
+    readonly nightOverview?: boolean;
+    readonly focusBounds?: Bounds3;
+    readonly forceCpuFallback?: boolean;
+  }): Promise<{
+    readonly syncHeader: StatelessSyncHeader;
+    readonly layout: "grid" | "separate";
+    readonly images: readonly SavedImageArtifact[];
+    readonly vanillaAssetsMissing: boolean;
+    readonly totalBytes: number;
+    readonly is2dFallback?: boolean;
+    readonly fallbackNotice?: string;
+  }> {
+    const state = this.readPersistedState(opts.projectId);
+    const cache = await this.ensureProjectCache(state);
+    const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+    const layout = opts.layout ?? "separate";
+    const useCurrent = opts.target !== "base" && cache.activeMat !== undefined;
+
+    if (opts.nightOverview || !opts.views || opts.views.length === 0) {
+      const rendered = await this.renderOverviewForState(state, cache, {
+        layout,
+        target: useCurrent ? "current" : "base",
+        nightPanel4: opts.nightOverview ?? false,
+        focusBounds: opts.focusBounds,
+        forceCpuFallback: opts.forceCpuFallback,
+        subDirRel: "analysis/render",
+        prefix: opts.nightOverview ? "night_overview" : "overview",
+      });
+      return {
+        syncHeader,
+        layout: rendered.result.layout,
+        images: rendered.images,
+        vanillaAssetsMissing: rendered.vanillaAssetsMissing,
+        totalBytes: rendered.result.totalBytes,
+        is2dFallback: rendered.is2dFallback,
+        ...(rendered.fallbackNotice ? { fallbackNotice: rendered.fallbackNotice } : {}),
+      };
+    }
+
+    const ir = useCurrent ? cache.activeMat!.ir : cache.baseIr;
+    const { stack, vanillaAssetsMissing } = this.getResourceStack(state.record.customPackPaths, state.record.versionId);
+    const renderer = await this.getRenderer(opts.forceCpuFallback);
+    const darkSpots =
+      useCurrent && cache.activeDarkSpots
+        ? cache.activeDarkSpots
+        : computeSpawnableDarkSpots(
+            ir,
+            computeBlockLight3D(ir, this.mcSnapshot),
+            computeSkyColumnLight(ir, this.mcSnapshot),
+            this.mcSnapshot,
+          );
+
+    const batch = await renderCustomViewBatch(ir, stack, opts.views.slice(0, 4), {
+      buildName: `${state.record.displayName} (${state.record.projectId})`,
+      permissionMask: useCurrent ? undefined : cache.lockResult.permissionMask,
+      darkSpots,
+      renderer,
+      layout,
+      format: "jpeg",
+      forceCpuFallback: opts.forceCpuFallback || !renderer,
+    });
+
+    const saved = await this.saveRenderImages(
+      opts.projectId,
+      "analysis/render",
+      `custom_${Date.now().toString(36)}`,
+      batch.images,
+    );
+    return {
+      syncHeader,
+      layout,
+      images: saved,
+      vanillaAssetsMissing,
+      totalBytes: batch.totalBytes,
+    };
+  }
+
+  async proposePlan(opts: {
+    readonly projectId: ProjectId;
+    readonly expectedRevision: number;
+    readonly opId?: string;
+    readonly actor: string;
+    readonly summary: string;
+    readonly preserveLineage: boolean;
+    readonly recycledAnchors: readonly string[];
+    readonly contrastTrimBlocks: readonly string[];
+    readonly plannedGroups: readonly { readonly groupId: string; readonly description: string }[];
+    readonly registeredLandmarks?: readonly {
+      readonly label: string;
+      readonly bounds: Bounds3;
+      readonly protection: LandmarkProtectionLevel;
+    }[];
+  }): Promise<{
+    readonly plan: PlanProposal;
+    readonly syncHeader: StatelessSyncHeader;
+    readonly warnings: readonly string[];
+    readonly replayedFromOpId?: boolean;
+  }> {
+    return await this.mutex.runExclusive(opts.projectId, async () => {
+      const ring = this.getIdempotencyRing(opts.projectId);
+      if (opts.opId && ring.has(opts.opId)) {
+        const cached = ring.get(opts.opId) as {
+          readonly plan: PlanProposal;
+          readonly syncHeader: StatelessSyncHeader;
+          readonly warnings: readonly string[];
+        };
+        return { ...cached, replayedFromOpId: true };
+      }
+
+      const state = this.readPersistedState(opts.projectId);
+      this.checkExpectedRevision(state, opts.expectedRevision);
+
+      const now = new Date().toISOString();
+      const planId = `plan_${crypto.randomBytes(4).toString("hex")}`;
+      const approvalMode = state.record.requireWebUiApproval ? "strict_webui" : "chat_or_ui";
+      const plan: PlanProposal = {
+        planId,
+        projectId: opts.projectId,
+        baseRevision: state.record.revision,
+        createdAtIso: now,
+        proposedByClient: opts.actor,
+        summary: opts.summary,
+        preserveLineage: opts.preserveLineage,
+        recycledAnchors: [...opts.recycledAnchors],
+        contrastTrimBlocks: [...opts.contrastTrimBlocks],
+        plannedGroups: opts.plannedGroups.map((g) => ({ groupId: g.groupId, description: g.description })),
+        ...(opts.registeredLandmarks ? { registeredLandmarks: [...opts.registeredLandmarks] } : {}),
+        approvalMode,
+        status: "proposed",
+      };
+
+      const warnings: string[] = [];
+      let nextZoneRules = state.record.zoneRules;
+      if (opts.registeredLandmarks && opts.registeredLandmarks.length > 0) {
+        const added: ZoneIntentRule[] = opts.registeredLandmarks.map((lm, idx) => {
+          const raw: ZoneIntentRule = {
+            id: `landmark_${planId}_${idx + 1}`,
+            label: lm.label,
+            bounds: lm.bounds,
+            intensity: lm.protection === "strict" ? "locked" : "reskin",
+            landmarkProtection: lm.protection,
+            note: `Registered by plan ${planId}`,
+          };
+          const resolved = resolveZoneIntentRule(raw);
+          if (resolved.downgradedWarning) warnings.push(resolved.downgradedWarning);
+          return resolved.rule;
+        });
+        nextZoneRules = [...state.record.zoneRules, ...added];
+      }
+
+      const supersededPlans = state.plans.map((p) =>
+        p.status === "proposed" ? { ...p, status: "superseded" as const } : p,
+      );
+
+      const nextState = this.appendRevision(
+        state,
+        opts.actor,
+        `Proposed plan ${planId}: ${opts.summary.slice(0, 80)}`,
+        ["activePlan", ...(nextZoneRules !== state.record.zoneRules ? ["zoneRules"] : [])],
+        nextZoneRules !== state.record.zoneRules ? { zoneRules: nextZoneRules } : {},
+        {
+          plans: [...supersededPlans, plan],
+          activePlanId: planId,
+        },
+      );
+
+      await this.writePersistedState(nextState);
+      if (nextZoneRules !== state.record.zoneRules) {
+        await this.ensureProjectCache(nextState);
+      }
+
+      const syncHeader = buildStatelessSyncHeader(nextState.record, plan, nextState.revisionLog);
+      this.events.emit("plan.proposed", { plan, revision: nextState.record.revision }, opts.projectId);
+      const res = { plan, syncHeader, warnings };
+      if (opts.opId) ring.set(opts.opId, res);
+      return res;
+    });
+  }
+
+  /** WebUI approval or change-request decision on an active plan. */
+  async decidePlan(opts: {
+    readonly projectId: ProjectId;
+    readonly planId: string;
+    readonly decision: "approved" | "changes_requested";
+    readonly feedback?: string;
+    readonly actor?: string;
+  }): Promise<{ readonly plan: PlanProposal; readonly syncHeader: StatelessSyncHeader }> {
+    return await this.mutex.runExclusive(opts.projectId, async () => {
+      const state = this.readPersistedState(opts.projectId);
+      const idx = state.plans.findIndex((p) => p.planId === opts.planId);
+      if (idx < 0) throw new Error(`Plan not found: ${opts.planId}`);
+      const now = new Date().toISOString();
+      const updatedPlan: PlanProposal = {
+        ...state.plans[idx]!,
+        status: opts.decision,
+        ...(opts.feedback ? { userFeedback: opts.feedback } : {}),
+        decidedAtIso: now,
+      };
+      const nextPlans = state.plans.map((p, i) => (i === idx ? updatedPlan : p));
+      const nextState = this.appendRevision(
+        state,
+        opts.actor ?? "webui",
+        `Plan ${opts.planId} ${opts.decision}${opts.feedback ? `: ${opts.feedback.slice(0, 80)}` : ""}`,
+        ["planDecision"],
+        {},
+        { plans: nextPlans, activePlanId: updatedPlan.planId },
+      );
+      await this.writePersistedState(nextState);
+      const syncHeader = buildStatelessSyncHeader(nextState.record, updatedPlan, nextState.revisionLog);
+      this.events.emit("plan.decided", { plan: updatedPlan, revision: nextState.record.revision }, opts.projectId);
+      return { plan: updatedPlan, syncHeader };
+    });
+  }
+
+  async applyScript(opts: {
+    readonly projectId: ProjectId;
+    readonly expectedRevision: number;
+    readonly opId?: string;
+    readonly actor: string;
+    readonly scriptPath?: string;
+    readonly scriptSource?: string;
+    readonly summary?: string;
+    readonly seed?: number;
+    readonly layout?: "grid" | "separate";
+    readonly nightPanel4?: boolean;
+    readonly forceCpuFallback?: boolean;
+    readonly timeoutMs?: number;
+  }): Promise<{
+    readonly ok: boolean;
+    readonly iteration?: IterationRecord;
+    readonly lint: ScriptLintResult;
+    readonly workerError?: string;
+    readonly diff?: CompactWriteDiff;
+    readonly auditSummary?: {
+      readonly passed: boolean;
+      readonly newRegressions: readonly CheckFinding[];
+      readonly inheritedWarningsCount: number;
+      readonly advisories: readonly CheckFinding[];
+      readonly darkSpotsEnclosed: number;
+      readonly darkSpotsNightOnly: number;
+      readonly darkSpotsTotal: number;
+      readonly auditFullJsonPath: string;
+    };
+    readonly bomSummary?: {
+      readonly recycleSavingsCount: number;
+      readonly netPlaceTop: readonly { readonly blockId: string; readonly count: number; readonly shulkerBoxes: number }[];
+      readonly toolConvertCount: number;
+      readonly demolishCount: number;
+    };
+    readonly expandWarnings?: readonly string[];
+    readonly logs?: readonly string[];
+    readonly images: readonly SavedImageArtifact[];
+    readonly vanillaAssetsMissing?: boolean;
+    readonly is2dFallback?: boolean;
+    readonly fallbackNotice?: string;
+    readonly syncHeader: StatelessSyncHeader;
+    readonly replayedFromOpId?: boolean;
+  }> {
+    return await this.mutex.runExclusive(opts.projectId, async () => {
+      const ring = this.getIdempotencyRing(opts.projectId);
+      if (opts.opId && ring.has(opts.opId)) {
+        const cached = ring.get(opts.opId) as Record<string, unknown>;
+        return { ...cached, replayedFromOpId: true } as unknown as {
+          readonly ok: boolean;
+          readonly lint: ScriptLintResult;
+          readonly images: readonly SavedImageArtifact[];
+          readonly syncHeader: StatelessSyncHeader;
+          readonly replayedFromOpId?: boolean;
+        };
+      }
+
+      const tTotal0 = performance.now();
+      const state = this.readPersistedState(opts.projectId);
+      this.checkExpectedRevision(state, opts.expectedRevision);
+
+      if (state.record.requireWebUiApproval) {
+        const activePlan = this.getActivePlan(state);
+        if (!activePlan || activePlan.status !== "approved") {
+          const syncHeader = buildStatelessSyncHeader(state.record, activePlan, state.revisionLog);
+          return {
+            ok: false,
+            lint: { ok: true, errors: [], warnings: [], lineCount: 0, nonEmptyLineCount: 0, durationMs: 0 },
+            workerError:
+              "Project has `requireWebUiApproval: true`. Propose a plan via `propose_plan` and wait for the user to approve it in WebUI before calling `script_apply`.",
+            images: [],
+            syncHeader,
+          };
+        }
+      }
+
+      let source: string;
+      if (opts.scriptPath) {
+        const abs = path.resolve(opts.scriptPath);
+        if (!fs.existsSync(abs)) {
+          throw new Error(`scriptPath not found: ${abs}`);
+        }
+        source = fs.readFileSync(abs, "utf8");
+      } else if (opts.scriptSource !== undefined) {
+        source = opts.scriptSource;
+      } else {
+        throw new Error("script_apply requires either `scriptPath` (preferred) or `scriptSource`");
+      }
+
+      const projectDir = getProjectDir(this.homeDir, opts.projectId);
+      let previousSource: string | undefined;
+      if (state.activeIteration !== null) {
+        const prevRec = state.iterations.find((it) => it.iteration === state.activeIteration);
+        if (prevRec) {
+          const prevPath = assertPathInside(projectDir, path.join(projectDir, prevRec.scriptRelPath));
+          if (fs.existsSync(prevPath)) previousSource = fs.readFileSync(prevPath, "utf8");
+        }
+      }
+
+      const tLint0 = performance.now();
+      const lint = lintRenovationScript(source, { previousSource });
+      const lintMs = Math.round((performance.now() - tLint0) * 10) / 10;
+      if (!lint.ok) {
+        const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+        return {
+          ok: false,
+          lint,
+          workerError: `Static script linter rejected script (${lint.errors.length} error(s)). Fix lint issues before running.`,
+          images: [],
+          syncHeader,
+        };
+      }
+
+      const cache = await this.ensureProjectCache(state);
+      const nextIterNum =
+        state.iterations.length > 0 ? Math.max(...state.iterations.map((i) => i.iteration)) + 1 : 1;
+      const iterDirRel = `iterations/iter_${String(nextIterNum).padStart(4, "0")}`;
+      const iterDirAbs = path.join(projectDir, iterDirRel);
+      fs.mkdirSync(iterDirAbs, { recursive: true });
+      const savedScriptRel = `${iterDirRel}/script.mjs`;
+      const savedScriptAbs = path.join(projectDir, savedScriptRel);
+      await atomicWriteText(savedScriptAbs, source);
+
+      const seed = opts.seed ?? 42;
+      const workerRes = await runScriptInWorker({
+        cachePath: cache.workerCachePath,
+        scriptPath: savedScriptAbs,
+        seed,
+        maxExpandBlocks: state.record.maxExpandBlocks,
+        timeoutMs: opts.timeoutMs,
+      });
+
+      if (!workerRes.ok) {
+        // Keep failed directory cleaned so failed scripts don't pollute iteration numbers
+        fs.rmSync(iterDirAbs, { recursive: true, force: true });
+        const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+        return {
+          ok: false,
+          lint,
+          workerError: workerRes.error ?? "Unknown worker error",
+          expandWarnings: workerRes.expandWarnings,
+          logs: workerRes.logs,
+          images: [],
+          syncHeader,
+        };
+      }
+
+      const tMat0 = performance.now();
+      const fullMat = materialize(
+        cache.baseSnapshot,
+        cache.baseIr,
+        workerRes.groups,
+        undefined,
+        cache.lockResult,
+        this.mcSnapshot,
+      );
+      const materializeMs = Math.round((performance.now() - tMat0) * 10) / 10;
+
+      const tAudit0 = performance.now();
+      cache.activeGroups = workerRes.groups;
+      cache.activeFullMat = fullMat;
+      const nextStateDraft: PersistedProjectState = {
+        ...state,
+        activeIteration: nextIterNum,
+        disabledGroupIds: [],
+      };
+      this.recomputeActiveDerivedState(nextStateDraft, cache);
+      cache.activeIterationLoaded = nextIterNum;
+      cache.disabledKey = "";
+      const auditMs = Math.round((performance.now() - tAudit0) * 10) / 10;
+
+      const audit = cache.activeAudit!;
+      const darkSpots = cache.activeDarkSpots!;
+      const bom = cache.activeBom!;
+      const diff = cache.activeDiff!;
+
+      const auditRelPath = `${iterDirRel}/audit_full.json`;
+      const auditFullPath = path.join(projectDir, auditRelPath);
+      await atomicWriteJson(auditFullPath, {
+        iteration: nextIterNum,
+        seed,
+        lint,
+        diff,
+        darkSpots: {
+          total: darkSpots.count,
+          enclosedCount: darkSpots.enclosedCount,
+          nightOnlyCount: darkSpots.nightOnlyCount,
+        },
+        bom,
+        report: audit,
+      });
+
+      const tRender0 = performance.now();
+      const rendered = await this.renderOverviewForState(nextStateDraft, cache, {
+        layout: opts.layout ?? "separate",
+        target: "current",
+        nightPanel4: opts.nightPanel4 ?? false,
+        forceCpuFallback: opts.forceCpuFallback,
+        subDirRel: `${iterDirRel}/render`,
+        prefix: `iter${nextIterNum}`,
+      });
+      const renderMs = Math.round((performance.now() - tRender0) * 10) / 10;
+      const totalMs = Math.round((performance.now() - tTotal0) * 10) / 10;
+
+      const iterRec: IterationRecord = {
+        iteration: nextIterNum,
+        createdAtIso: new Date().toISOString(),
+        client: opts.actor,
+        summary: opts.summary?.trim() || `Iteration ${nextIterNum} (${diff.totalChangedVoxels} changed voxels)`,
+        seed,
+        scriptRelPath: savedScriptRel,
+        auditRelPath,
+        renderRelPaths: rendered.images.map((im) => im.relPath),
+        groupIds: workerRes.groups.map((g) => g.groupId),
+        totalChangedVoxels: diff.totalChangedVoxels,
+        changedBounds: diff.changedBounds,
+        blockedOpsCount: workerRes.blockedOpsCount + fullMat.blockedOpsCount,
+        auditPassed: audit.offline_checks.passed,
+        newRegressionsCount: audit.offline_checks.new_regressions.length,
+        inheritedWarningsCount: audit.offline_checks.inherited_warnings.length,
+        advisoriesCount: audit.offline_checks.advisories.length,
+        darkSpotsEnclosed: darkSpots.enclosedCount,
+        darkSpotsTotal: darkSpots.count,
+        recycleSavingsCount: bom.recycleSavingsCount,
+        timingMs: {
+          lintMs,
+          scriptMs: workerRes.scriptMs,
+          materializeMs,
+          auditMs,
+          renderMs,
+          totalMs,
+        },
+      };
+
+      const nextState = this.appendRevision(
+        state,
+        opts.actor,
+        `Applied iter #${nextIterNum}: ${iterRec.summary} (${diff.totalChangedVoxels} voxels, audit=${iterRec.auditPassed ? "PASS" : `FAIL(${iterRec.newRegressionsCount})`})`,
+        ["activeIteration", "iterations"],
+        {},
+        {
+          activeIteration: nextIterNum,
+          disabledGroupIds: [],
+          iterations: [...state.iterations, iterRec],
+        },
+      );
+      await this.writePersistedState(nextState);
+
+      const syncHeader = buildStatelessSyncHeader(nextState.record, this.getActivePlan(nextState), nextState.revisionLog);
+      this.events.emit(
+        "iteration.applied",
+        {
+          projectId: opts.projectId,
+          revision: nextState.record.revision,
+          iteration: iterRec,
+        },
+        opts.projectId,
+      );
+
+      const response = {
+        ok: true,
+        iteration: iterRec,
+        lint,
+        diff,
+        auditSummary: {
+          passed: audit.offline_checks.passed,
+          newRegressions: audit.offline_checks.new_regressions.slice(0, 20),
+          inheritedWarningsCount: audit.offline_checks.inherited_warnings.length,
+          advisories: audit.offline_checks.advisories.slice(0, 12),
+          darkSpotsEnclosed: darkSpots.enclosedCount,
+          darkSpotsNightOnly: darkSpots.nightOnlyCount,
+          darkSpotsTotal: darkSpots.count,
+          auditFullJsonPath: auditFullPath,
+        },
+        bomSummary: {
+          recycleSavingsCount: bom.recycleSavingsCount,
+          netPlaceTop: bom.netPlace.slice(0, 12),
+          toolConvertCount: bom.inPlaceToolConvert.reduce((s, e) => s + e.count, 0),
+          demolishCount: bom.demolish.reduce((s, e) => s + e.count, 0),
+        },
+        expandWarnings: workerRes.expandWarnings,
+        logs: workerRes.logs,
+        images: rendered.images,
+        vanillaAssetsMissing: rendered.vanillaAssetsMissing,
+        is2dFallback: rendered.is2dFallback,
+        ...(rendered.fallbackNotice ? { fallbackNotice: rendered.fallbackNotice } : {}),
+        syncHeader,
+      };
+      if (opts.opId) ring.set(opts.opId, response);
+      return response;
+    });
+  }
+
+  async getScriptHistory(opts: {
+    readonly projectId: ProjectId;
+    readonly action: "list" | "get" | "rollback";
+    readonly iteration?: number;
+    readonly expectedRevision?: number;
+    readonly opId?: string;
+    readonly actor?: string;
+  }): Promise<Record<string, unknown>> {
+    if (opts.action === "list") {
+      const state = this.readPersistedState(opts.projectId);
+      const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+      return {
+        syncHeader,
+        activeIteration: state.activeIteration,
+        iterations: state.iterations,
+      };
+    }
+
+    if (opts.action === "get") {
+      const state = this.readPersistedState(opts.projectId);
+      const targetNum = opts.iteration ?? state.activeIteration;
+      if (targetNum === null || targetNum === undefined) {
+        throw new Error("No active iteration to inspect");
+      }
+      const iter = state.iterations.find((i) => i.iteration === targetNum);
+      if (!iter) throw new Error(`Iteration #${targetNum} not found`);
+      const projectDir = getProjectDir(this.homeDir, opts.projectId);
+      const scriptAbs = assertPathInside(projectDir, path.join(projectDir, iter.scriptRelPath));
+      const auditAbs = assertPathInside(projectDir, path.join(projectDir, iter.auditRelPath));
+      const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+      return {
+        syncHeader,
+        iteration: iter,
+        scriptPath: scriptAbs,
+        auditFullJsonPath: auditAbs,
+        scriptSource: fs.existsSync(scriptAbs) ? fs.readFileSync(scriptAbs, "utf8") : "",
+      };
+    }
+
+    // action === "rollback"
+    return await this.mutex.runExclusive(opts.projectId, async () => {
+      const ring = this.getIdempotencyRing(opts.projectId);
+      if (opts.opId && ring.has(opts.opId)) {
+        return { ...(ring.get(opts.opId) as Record<string, unknown>), replayedFromOpId: true };
+      }
+      const state = this.readPersistedState(opts.projectId);
+      if (opts.expectedRevision === undefined) {
+        throw new Error('script_history(action="rollback") requires `expectedRevision`');
+      }
+      this.checkExpectedRevision(state, opts.expectedRevision);
+
+      let nextActive: number | null;
+      if (opts.iteration === 0 || opts.iteration === undefined) {
+        nextActive = null;
+      } else {
+        const exists = state.iterations.some((i) => i.iteration === opts.iteration);
+        if (!exists) throw new Error(`Iteration #${opts.iteration} not found`);
+        nextActive = opts.iteration;
+      }
+
+      const nextState = this.appendRevision(
+        state,
+        opts.actor ?? "mcp:unknown",
+        nextActive === null ? "Rolled back to unmodified base build" : `Rolled back active iteration to #${nextActive}`,
+        ["activeIteration"],
+        {},
+        { activeIteration: nextActive, disabledGroupIds: [] },
+      );
+      await this.writePersistedState(nextState);
+      await this.ensureProjectCache(nextState);
+      const syncHeader = buildStatelessSyncHeader(nextState.record, this.getActivePlan(nextState), nextState.revisionLog);
+      this.events.emit(
+        "project.updated",
+        { projectId: opts.projectId, revision: nextState.record.revision, activeIteration: nextActive },
+        opts.projectId,
+      );
+      const result = { syncHeader, rolledBackToIteration: nextActive };
+      if (opts.opId) ring.set(opts.opId, result);
+      return result;
+    });
+  }
+
+  async manageGroups(opts: {
+    readonly projectId: ProjectId;
+    readonly action: "list" | "toggle" | "trial_revert";
+    readonly groupId?: string;
+    readonly enabled?: boolean;
+    readonly enabledGroupIds?: readonly string[];
+    readonly expectedRevision?: number;
+    readonly opId?: string;
+    readonly actor?: string;
+  }): Promise<Record<string, unknown>> {
+    if (opts.action === "list") {
+      const state = this.readPersistedState(opts.projectId);
+      const cache = await this.ensureProjectCache(state);
+      const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+      const disabled = new Set(state.disabledGroupIds);
+      const groups = (cache.activeGroups ?? []).map((g) => ({
+        groupId: g.groupId,
+        order: g.order,
+        opCount: g.ops.length,
+        enabled: !disabled.has(g.groupId),
+      }));
+      return {
+        syncHeader,
+        activeIteration: state.activeIteration,
+        groups,
+        disabledGroupIds: state.disabledGroupIds,
+      };
+    }
+
+    if (opts.action === "trial_revert") {
+      if (!opts.groupId) throw new Error('manage_groups(action="trial_revert") requires `groupId`');
+      const state = this.readPersistedState(opts.projectId);
+      const cache = await this.ensureProjectCache(state);
+      const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+      if (!cache.activeGroups || cache.activeGroups.length === 0) {
+        throw new Error("No active renovation groups to trial-revert");
+      }
+      if (!cache.activeGroups.some((g) => g.groupId === opts.groupId)) {
+        throw new Error(`Group not found: ${opts.groupId}`);
+      }
+      const t0 = performance.now();
+      const trial: TrialRevertResult = trialRevertGroup(
+        cache.baseSnapshot,
+        cache.baseIr,
+        cache.activeGroups,
+        opts.groupId,
+        cache.lockResult,
+        this.mcSnapshot,
+        cache.activeFullMat,
+      );
+      return {
+        syncHeader,
+        trialMs: Math.round((performance.now() - t0) * 10) / 10,
+        ...trial,
+      };
+    }
+
+    // action === "toggle"
+    return await this.mutex.runExclusive(opts.projectId, async () => {
+      const ring = this.getIdempotencyRing(opts.projectId);
+      if (opts.opId && ring.has(opts.opId)) {
+        return { ...(ring.get(opts.opId) as Record<string, unknown>), replayedFromOpId: true };
+      }
+      const state = this.readPersistedState(opts.projectId);
+      if (opts.expectedRevision === undefined) {
+        throw new Error('manage_groups(action="toggle") requires `expectedRevision`');
+      }
+      this.checkExpectedRevision(state, opts.expectedRevision);
+      const cache = await this.ensureProjectCache(state);
+      const allGroupIds = (cache.activeGroups ?? []).map((g) => g.groupId);
+      if (allGroupIds.length === 0) {
+        throw new Error("No active renovation groups to toggle");
+      }
+
+      const disabled = new Set(state.disabledGroupIds);
+      if (opts.enabledGroupIds !== undefined) {
+        const keep = new Set(opts.enabledGroupIds);
+        disabled.clear();
+        for (const id of allGroupIds) {
+          if (!keep.has(id)) disabled.add(id);
+        }
+      } else if (opts.groupId) {
+        if (!allGroupIds.includes(opts.groupId)) {
+          throw new Error(`Group not found: ${opts.groupId}`);
+        }
+        const shouldEnable = opts.enabled ?? disabled.has(opts.groupId);
+        if (shouldEnable) disabled.delete(opts.groupId);
+        else disabled.add(opts.groupId);
+      } else {
+        throw new Error('manage_groups(action="toggle") requires `groupId` or `enabledGroupIds`');
+      }
+
+      const nextDisabled = [...disabled].sort();
+      const nextState = this.appendRevision(
+        state,
+        opts.actor ?? "mcp:unknown",
+        `Toggled groups (disabled=${nextDisabled.length}/${allGroupIds.length})`,
+        ["disabledGroupIds"],
+        {},
+        { disabledGroupIds: nextDisabled },
+      );
+      await this.writePersistedState(nextState);
+      this.recomputeActiveDerivedState(nextState, cache);
+      cache.disabledKey = nextDisabled.join(",");
+
+      const syncHeader = buildStatelessSyncHeader(nextState.record, this.getActivePlan(nextState), nextState.revisionLog);
+      this.events.emit(
+        "groups.updated",
+        {
+          projectId: opts.projectId,
+          revision: nextState.record.revision,
+          disabledGroupIds: nextDisabled,
+          auditPassed: cache.activeAudit?.offline_checks.passed ?? true,
+        },
+        opts.projectId,
+      );
+      const result = {
+        syncHeader,
+        enabledGroupIds: allGroupIds.filter((id) => !disabled.has(id)),
+        disabledGroupIds: nextDisabled,
+        auditPassed: cache.activeAudit?.offline_checks.passed ?? true,
+        newRegressionsCount: cache.activeAudit?.offline_checks.new_regressions.length ?? 0,
+        recycleSavingsCount: cache.activeBom?.recycleSavingsCount ?? 0,
+      };
+      if (opts.opId) ring.set(opts.opId, result);
+      return result;
+    });
+  }
+
+  async exportDelivery(opts: {
+    readonly projectId: ProjectId;
+    readonly outputPath?: string;
+    readonly recycleFirst?: boolean;
+  }): Promise<{
+    readonly syncHeader: StatelessSyncHeader;
+    readonly litematicPath: string;
+    readonly bomJsonPath: string;
+    readonly bomMarkdownPath: string;
+    readonly exportedSize: Vec3;
+    readonly baseOffset: Vec3;
+    readonly activeGroupIds: readonly string[];
+    readonly bom: DeliveryBom;
+    readonly auditPassed: boolean;
+  }> {
+    const state = this.readPersistedState(opts.projectId);
+    const cache = await this.ensureProjectCache(state);
+    const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+
+    const ir = cache.activeMat ? cache.activeMat.ir : cache.baseIr;
+    const baseOffset = cache.activeMat ? cache.activeMat.baseOffset : { x: 0, y: 0, z: 0 };
+    const disabled = new Set(state.disabledGroupIds);
+    const activeGroupIds = (cache.activeGroups ?? []).map((g) => g.groupId).filter((id) => !disabled.has(id));
+    const recycleFirst = opts.recycleFirst ?? state.record.survivalFilter.recycleFirst ?? true;
+    const bom = computeDeliveryBom(cache.baseIr, ir, recycleFirst, baseOffset);
+
+    const projectDir = getProjectDir(this.homeDir, opts.projectId);
+    const exportsDir = path.join(projectDir, "exports");
+    fs.mkdirSync(exportsDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const stem = `${state.record.projectId}_r${state.record.revision}_${stamp}`;
+    const litematicPath = opts.outputPath ? path.resolve(opts.outputPath) : path.join(exportsDir, `${stem}.litematic`);
+    const bomJsonPath = path.join(exportsDir, `${stem}_bom.json`);
+    const bomMarkdownPath = path.join(exportsDir, `${stem}_bom.md`);
+
+    const litematicBytes = await writeLitematic(ir, {
+      name: `${state.record.displayName} (Renoblock r${state.record.revision})`,
+      author: "Renoblock",
+    });
+    await Promise.all([
+      atomicWriteBytes(litematicPath, litematicBytes),
+      atomicWriteJson(bomJsonPath, { projectId: opts.projectId, revision: state.record.revision, activeGroupIds, bom }),
+      atomicWriteText(bomMarkdownPath, formatBomMarkdown(state.record, bom, activeGroupIds)),
+    ]);
+
+    return {
+      syncHeader,
+      litematicPath,
+      bomJsonPath,
+      bomMarkdownPath,
+      exportedSize: ir.size,
+      baseOffset,
+      activeGroupIds,
+      bom,
+      auditPassed: cache.activeAudit?.offline_checks.passed ?? true,
+    };
+  }
+
+  /** Lightweight mesh / occupancy summary endpoint for Slice 3 WebUI integration. */
+  async getProjectRenderMeta(projectId: ProjectId, target: "current" | "base" = "current"): Promise<{
+    readonly size: Vec3;
+    readonly baseOffset: Vec3;
+    readonly solidMeshVertices: number;
+    readonly darkSpotsTotal: number;
+    readonly darkSpotsEnclosed: number;
+    readonly vanillaAssetsMissing: boolean;
+  }> {
+    const state = this.readPersistedState(projectId);
+    const cache = await this.ensureProjectCache(state);
+    const useCurrent = target !== "base" && cache.activeMat !== undefined;
+    const ir = useCurrent ? cache.activeMat!.ir : cache.baseIr;
+    const baseOffset = useCurrent ? cache.activeMat!.baseOffset : { x: 0, y: 0, z: 0 };
+    const { stack, vanillaAssetsMissing } = this.getResourceStack(state.record.customPackPaths, state.record.versionId);
+    const scene = buildSceneMeshes(ir, stack, {
+      mode: "textured",
+      blockLight: useCurrent ? cache.activeBlockLight : undefined,
+      skyLight: useCurrent ? cache.activeSkyLight : undefined,
+    });
+    return {
+      size: ir.size,
+      baseOffset,
+      solidMeshVertices: scene.opaque.quadCount * 4,
+      darkSpotsTotal: cache.activeDarkSpots?.count ?? 0,
+      darkSpotsEnclosed: cache.activeDarkSpots?.enclosedCount ?? 0,
+      vanillaAssetsMissing,
+    };
+  }
+}
