@@ -92,7 +92,19 @@ async function cmdStart(flags: Readonly<Record<string, string | boolean>>): Prom
     }
   }
 
-  const webDistDir = typeof flags["web-dist"] === "string" ? flags["web-dist"] : undefined;
+  let webDistDir = typeof flags["web-dist"] === "string" ? flags["web-dist"] : undefined;
+  if (!webDistDir) {
+    const candidates = [
+      path.resolve(import.meta.dirname, "..", "..", "web", "dist"),
+      path.resolve(import.meta.dirname, "..", "web-dist"),
+    ];
+    for (const c of candidates) {
+      if (fs.existsSync(path.join(c, "index.html"))) {
+        webDistDir = c;
+        break;
+      }
+    }
+  }
   let exitResolve!: () => void;
   const stoppedPromise = new Promise<void>((resolve) => {
     exitResolve = resolve;

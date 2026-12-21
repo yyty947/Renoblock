@@ -36,6 +36,7 @@ in vec3 vWorldPos;
 uniform sampler2D uAtlas;
 uniform float uAlphaCutoff;
 uniform float uNightMix;
+uniform vec2 uDiffDim; // x = desaturate [0..1], y = darken [0..1]; defaults (0,0) = pixel-identical no-op!
 uniform vec3 uClipMin;
 uniform vec3 uClipMax;
 out vec4 outColor;
@@ -53,6 +54,10 @@ void main() {
     vec3 warmGlow = vec3(1.00, 0.72, 0.36) * pow(bl, 1.35) * 1.18;
     vec3 lit = rgb * clamp(nightAmbient + warmGlow, 0.04, 1.25);
     rgb = mix(rgb, lit, uNightMix);
+  }
+  if (uDiffDim.x > 0.001 || uDiffDim.y > 0.001) {
+    float luma = dot(rgb, vec3(0.299, 0.587, 0.114));
+    rgb = mix(rgb, vec3(luma), uDiffDim.x) * (1.0 - uDiffDim.y);
   }
   outColor = vec4(rgb, a);
 }`;
@@ -85,6 +90,7 @@ void main() {
 }`;
 
 export const DEFAULT_DAY_BG: readonly [number, number, number] = [0.11, 0.14, 0.20];
+export const DEFAULT_LIGHT_STUDIO_BG: readonly [number, number, number] = [0.85, 0.89, 0.94];
 export const DEFAULT_NIGHT_BG: readonly [number, number, number] = [0.03, 0.04, 0.08];
 export const UNCLIPPED_MIN: readonly [number, number, number] = [-1e6, -1e6, -1e6];
 export const UNCLIPPED_MAX: readonly [number, number, number] = [1e6, 1e6, 1e6];

@@ -1,0 +1,494 @@
+import type {
+  Bounds3,
+  BuildProfile,
+  CheckFinding,
+  DeliveryBom,
+  HabitableStory,
+  PlanProposal,
+  ProjectEdgePolicy,
+  ProjectId,
+  ProjectRecord,
+  Size3,
+  SurvivalPaletteFilter,
+  Vec3,
+  ZoneIntentRule,
+} from "@renoblock/contracts";
+import { decodeBinaryScene, type DecodedBinaryScene } from "@renoblock/render/browser";
+
+export interface VanillaAssetsStatus {
+  readonly cached: boolean;
+  readonly versionId: string;
+  readonly cacheZipPath?: string;
+  readonly cacheDir: string;
+}
+
+export interface ActiveClientInfo {
+  readonly client: string;
+  readonly lastSeenIso: string;
+  readonly projectId?: string;
+}
+
+export interface ProjectListItem {
+  readonly projectId: ProjectId;
+  readonly displayName: string;
+  readonly buildProfile: BuildProfile;
+  readonly versionId: string;
+  readonly updatedAtIso: string;
+  readonly revision: number;
+  readonly activeIteration: number | null;
+  readonly iterationCount: number;
+  readonly lastWriter: { readonly client: string; readonly updatedAtIso: string };
+}
+
+export interface IterationRecord {
+  readonly iteration: number;
+  readonly createdAtIso: string;
+  readonly client: string;
+  readonly summary: string;
+  readonly seed: number;
+  readonly scriptRelPath: string;
+  readonly groupIds: readonly string[];
+  readonly totalChangedVoxels: number;
+  readonly auditPassed: boolean;
+  readonly newRegressionsCount: number;
+  readonly darkSpotsEnclosed: number;
+  readonly recycleSavingsCount: number;
+}
+
+export interface RevisionLogEntry {
+  readonly revision: number;
+  readonly timestampIso: string;
+  readonly actor: string;
+  readonly summary: string;
+  readonly changedFields: readonly string[];
+}
+
+export interface PersistedProjectState {
+  readonly record: ProjectRecord;
+  readonly sourceDir?: string;
+  readonly activeIteration: number | null;
+  readonly disabledGroupIds: readonly string[];
+  readonly iterations: readonly IterationRecord[];
+  readonly plans: readonly PlanProposal[];
+  readonly activePlanId?: string;
+  readonly revisionLog: readonly RevisionLogEntry[];
+}
+
+export interface ProjectDetailData {
+  readonly baseSize: Size3;
+  readonly currentSize: Size3;
+  readonly baseOffset: Vec3;
+  readonly hasActiveIteration: boolean;
+  readonly stories: readonly HabitableStory[];
+  readonly naturalRatio: number;
+  readonly activeBuiltBounds: Bounds3;
+  readonly recycleStock: readonly string[];
+  readonly lockStats: {
+    readonly red: number;
+    readonly yellow: number;
+    readonly orangeReskin: number;
+    readonly customState: number;
+    readonly green: number;
+  };
+  readonly activeGroups: readonly {
+    readonly groupId: string;
+    readonly order: number;
+    readonly opCount: number;
+    readonly enabled: boolean;
+  }[];
+  readonly activeAudit: {
+    readonly passed: boolean;
+    readonly newRegressions: readonly CheckFinding[];
+    readonly inheritedWarnings: readonly CheckFinding[];
+    readonly advisories: readonly CheckFinding[];
+  } | null;
+  readonly activeBom: DeliveryBom | null;
+  readonly activeDiff: {
+    readonly netChanged: number;
+    readonly added: number;
+    readonly removed: number;
+    readonly replaced: number;
+  } | null;
+  readonly darkSpotsSummary: {
+    readonly total: number;
+    readonly enclosed: number;
+    readonly nightOnly: number;
+    readonly coords: readonly (readonly [number, number, number])[];
+  };
+  readonly baseDarkSpotsSummary: {
+    readonly total: number;
+    readonly enclosed: number;
+    readonly nightOnly: number;
+  };
+}
+
+export interface ProjectDetailResponse {
+  readonly project: PersistedProjectState;
+  readonly activePlan?: PlanProposal;
+  readonly vanillaAssetsMissing: boolean;
+  readonly detail: ProjectDetailData;
+}
+
+export interface BootstrapResponse {
+  readonly version: string;
+  readonly port: number;
+  readonly csrfToken: string;
+  readonly vanillaAssets: VanillaAssetsStatus;
+  readonly activeClients: readonly ActiveClientInfo[];
+  readonly projects: readonly ProjectListItem[];
+}
+
+export interface PickVoxelInfo {
+  readonly pos: Vec3;
+  readonly blockId: string | null;
+  readonly properties: Readonly<Record<string, string>>;
+  readonly lock: { readonly code: number; readonly level: string; readonly reason?: string };
+  readonly sameBlockCount: number;
+  readonly isBanned: boolean;
+  readonly isInRecycleStock: boolean;
+}
+
+export interface HostSetupPlan {
+  readonly host: string;
+  readonly mcpUrl: string;
+  readonly configPath: string;
+  readonly configFormat: string;
+  readonly snippet: string;
+  readonly skillTargetDir: string;
+  readonly notes: string;
+}
+
+export interface SetupHostsResponse {
+  readonly port: number;
+  readonly hosts: readonly HostSetupPlan[];
+  readonly copyPastePrompt: string;
+}
+
+export interface ExportDeliveryResponse {
+  readonly outputPath: string;
+  readonly byteLength: number;
+  readonly enabledGroupIds: readonly string[];
+  readonly bom: DeliveryBom;
+}
+
+export interface ExportAnnotationsResponse {
+  readonly markdown: string;
+  readonly filePath: string;
+  readonly projectCount: number;
+  readonly ruleCount: number;
+}
+
+export interface SseEventMessage {
+  readonly event: string;
+  readonly timestampIso: string;
+  readonly projectId?: string;
+  readonly payload: Record<string, unknown>;
+}
+
+export class RevisionConflictError extends Error {
+  readonly currentRevision: number;
+  readonly expectedRevision: number;
+  constructor(message: string, expectedRevision: number, currentRevision: number) {
+    super(message);
+    this.expectedRevision = expectedRevision;
+    this.currentRevision = currentRevision;
+  }
+}
+
+export class RenoblockApiClient {
+  private csrfToken = "";
+  private readonly atlasBitmapCache = new Map<string, ImageBitmap>();
+
+  setCsrfToken(token: string): void {
+    this.csrfToken = token;
+  }
+
+  private mutHeaders(extra?: Record<string, string>): Record<string, string> {
+    return {
+      "X-Renoblock-Csrf": this.csrfToken,
+      ...(extra ?? {}),
+    };
+  }
+
+  private async requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+    const res = await fetch(url, init);
+    if (res.status === 409) {
+      const errBody = (await res.json().catch(() => ({}))) as {
+        message?: string;
+        expectedRevision?: number;
+        currentRevision?: number;
+      };
+      throw new RevisionConflictError(
+        errBody.message ?? "工程版本已被外部 AI 更新，请刷新后重试。",
+        errBody.expectedRevision ?? 0,
+        errBody.currentRevision ?? 0,
+      );
+    }
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { message?: string; error?: string };
+      throw new Error(errBody.message ?? errBody.error ?? `HTTP ${res.status}`);
+    }
+    return (await res.json()) as T;
+  }
+
+  async bootstrap(): Promise<BootstrapResponse> {
+    const data = await this.requestJson<BootstrapResponse>("/api/bootstrap");
+    this.csrfToken = data.csrfToken;
+    return data;
+  }
+
+  async listProjects(): Promise<readonly ProjectListItem[]> {
+    const data = await this.requestJson<{ projects: readonly ProjectListItem[] }>("/api/projects");
+    return data.projects;
+  }
+
+  async getProjectDetail(projectId: ProjectId): Promise<ProjectDetailResponse> {
+    return await this.requestJson<ProjectDetailResponse>(`/api/projects/${projectId}`);
+  }
+
+  async createProjectByPath(opts: {
+    schematicPath: string;
+    displayName?: string;
+    buildProfile?: BuildProfile;
+  }): Promise<{ project: PersistedProjectState; vanillaAssetsMissing: boolean }> {
+    return await this.requestJson("/api/projects", {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ ...opts, renderOverview: false }),
+    });
+  }
+
+  async uploadSchematic(opts: {
+    bytes: Uint8Array;
+    fileName: string;
+    displayName?: string;
+    buildProfile?: BuildProfile;
+  }): Promise<{ project: PersistedProjectState; vanillaAssetsMissing: boolean }> {
+    const bodyBuf = new Uint8Array(opts.bytes);
+    return await this.requestJson("/api/projects/upload", {
+      method: "POST",
+      headers: this.mutHeaders({
+        "Content-Type": "application/octet-stream",
+        "X-Renoblock-Filename": encodeURIComponent(opts.fileName),
+        ...(opts.displayName ? { "X-Renoblock-Display-Name": encodeURIComponent(opts.displayName) } : {}),
+        ...(opts.buildProfile ? { "X-Renoblock-Profile": opts.buildProfile } : {}),
+      }),
+      body: bodyBuf,
+    });
+  }
+
+  async patchProject(
+    projectId: ProjectId,
+    patch: {
+      expectedRevision: number;
+      displayName?: string;
+      buildProfile?: BuildProfile;
+      customPackPaths?: readonly string[];
+      zoneRules?: readonly ZoneIntentRule[];
+      survivalFilter?: Partial<SurvivalPaletteFilter>;
+      maxExpandBlocks?: number | null;
+      requireWebUiApproval?: boolean;
+      edgePolicy?: ProjectEdgePolicy;
+    },
+  ): Promise<{ state: PersistedProjectState; warnings: readonly string[] }> {
+    return await this.requestJson(`/api/projects/${projectId}`, {
+      method: "PATCH",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(patch),
+    });
+  }
+
+  async cloneProject(projectId: ProjectId, displayName?: string): Promise<{ project: PersistedProjectState }> {
+    return await this.requestJson(`/api/projects/${projectId}/clone`, {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(displayName ? { displayName } : {}),
+    });
+  }
+
+  async deleteProject(projectId: ProjectId): Promise<{ deleted: true; projectId: ProjectId }> {
+    return await this.requestJson(`/api/projects/${projectId}`, {
+      method: "DELETE",
+      headers: this.mutHeaders(),
+    });
+  }
+
+  async toggleGroup(
+    projectId: ProjectId,
+    opts: { groupId?: string; enabled?: boolean; enabledGroupIds?: readonly string[]; expectedRevision: number },
+  ): Promise<Record<string, unknown>> {
+    return await this.requestJson(`/api/projects/${projectId}/groups/toggle`, {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(opts),
+    });
+  }
+
+  async rollbackIteration(
+    projectId: ProjectId,
+    iteration: number,
+    expectedRevision: number,
+  ): Promise<{ rolledBackToIteration: number | null }> {
+    return await this.requestJson(`/api/projects/${projectId}/rollback`, {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ iteration, expectedRevision }),
+    });
+  }
+
+  async decidePlan(
+    projectId: ProjectId,
+    planId: string,
+    decision: "approved" | "changes_requested",
+    feedback?: string,
+  ): Promise<Record<string, unknown>> {
+    return await this.requestJson(`/api/projects/${projectId}/plans/${encodeURIComponent(planId)}/decide`, {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ decision, ...(feedback ? { feedback } : {}) }),
+    });
+  }
+
+  async uploadResourcePack(
+    projectId: ProjectId,
+    opts: { bytes: Uint8Array; fileName: string; expectedRevision: number },
+  ): Promise<{ state: PersistedProjectState; uploadedPackPath: string }> {
+    const bodyBuf = new Uint8Array(opts.bytes);
+    return await this.requestJson(`/api/projects/${projectId}/packs/upload`, {
+      method: "POST",
+      headers: this.mutHeaders({
+        "Content-Type": "application/octet-stream",
+        "X-Renoblock-Filename": encodeURIComponent(opts.fileName),
+        "X-Renoblock-Expected-Revision": String(opts.expectedRevision),
+      }),
+      body: bodyBuf,
+    });
+  }
+
+  async exportDelivery(
+    projectId: ProjectId,
+    opts: { outputPath?: string; recycleFirst?: boolean },
+  ): Promise<ExportDeliveryResponse> {
+    return await this.requestJson(`/api/projects/${projectId}/export`, {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(opts),
+    });
+  }
+
+  async exportAnnotationsMd(projectId: ProjectId): Promise<ExportAnnotationsResponse> {
+    return await this.requestJson(`/api/projects/${projectId}/annotations/export-md`, {
+      method: "POST",
+      headers: this.mutHeaders(),
+    });
+  }
+
+  async exportAllAnnotationsMd(): Promise<ExportAnnotationsResponse> {
+    return await this.requestJson("/api/annotations/export-all-md", {
+      method: "POST",
+      headers: this.mutHeaders(),
+    });
+  }
+
+  async downloadVanillaAssets(opts: {
+    versionId?: string;
+    acceptMojangEula: boolean;
+    mirror: "auto" | "mojang" | "bmclapi";
+  }): Promise<{ cached: boolean; mirrorUsed: string; extractedEntries: number }> {
+    return await this.requestJson("/api/assets/download", {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(opts),
+    });
+  }
+
+  async getSetupHosts(): Promise<SetupHostsResponse> {
+    return await this.requestJson<SetupHostsResponse>("/api/setup/hosts");
+  }
+
+  async fetchBinaryScene(
+    projectId: ProjectId,
+    opts: { target: "base" | "current"; iter?: number; mode: "textured" | "manmade" | "clay"; hideFluids: boolean },
+    signal?: AbortSignal,
+  ): Promise<{ scene: DecodedBinaryScene; atlasBitmap: ImageBitmap }> {
+    const qs = new URLSearchParams({
+      target: opts.target,
+      mode: opts.mode,
+      hideFluids: opts.hideFluids ? "1" : "0",
+    });
+    if (opts.iter !== undefined) qs.set("iter", String(opts.iter));
+    const res = await fetch(`/api/projects/${projectId}/scene?${qs.toString()}`, { signal });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => `HTTP ${res.status}`);
+      throw new Error(`加载 3D 场景失败：${txt}`);
+    }
+    const buf = await res.arrayBuffer();
+    const scene = decodeBinaryScene(buf);
+    const atlasBitmap = await this.fetchAtlasBitmap(projectId, scene.header.atlasKey, signal);
+    return { scene, atlasBitmap };
+  }
+
+  private async fetchAtlasBitmap(projectId: ProjectId, atlasKey: string, signal?: AbortSignal): Promise<ImageBitmap> {
+    const cached = this.atlasBitmapCache.get(atlasKey);
+    if (cached) return cached;
+    const res = await fetch(`/api/projects/${projectId}/atlas?key=${encodeURIComponent(atlasKey)}`, { signal });
+    if (!res.ok) throw new Error(`加载贴图图集失败 (HTTP ${res.status})`);
+    const blob = await res.blob();
+    const bitmap = await createImageBitmap(blob);
+    if (this.atlasBitmapCache.size >= 20) {
+      const oldest = this.atlasBitmapCache.keys().next().value;
+      if (oldest !== undefined) {
+        this.atlasBitmapCache.get(oldest)?.close();
+        this.atlasBitmapCache.delete(oldest);
+      }
+    }
+    this.atlasBitmapCache.set(atlasKey, bitmap);
+    return bitmap;
+  }
+
+  async pickVoxelInfo(
+    projectId: ProjectId,
+    opts: { x: number; y: number; z: number; target: "base" | "current"; iter?: number },
+  ): Promise<PickVoxelInfo> {
+    const qs = new URLSearchParams({
+      x: String(opts.x),
+      y: String(opts.y),
+      z: String(opts.z),
+      target: opts.target,
+    });
+    if (opts.iter !== undefined) qs.set("iter", String(opts.iter));
+    return await this.requestJson<PickVoxelInfo>(`/api/projects/${projectId}/pick-info?${qs.toString()}`);
+  }
+
+  subscribeEvents(onEvent: (ev: SseEventMessage) => void, onStatus?: (connected: boolean) => void): () => void {
+    const es = new EventSource("/api/events");
+    const eventNames = [
+      "project.created",
+      "project.updated",
+      "project.deleted",
+      "iteration.applied",
+      "plan.proposed",
+      "plan.decided",
+      "client.seen",
+    ];
+    es.onopen = () => onStatus?.(true);
+    es.onerror = () => onStatus?.(false);
+    const handler = (e: MessageEvent) => {
+      try {
+        const parsed = JSON.parse(String(e.data)) as SseEventMessage;
+        onEvent(parsed);
+      } catch {
+        // Ignore malformed SSE keep-alive
+      }
+    };
+    for (const name of eventNames) {
+      es.addEventListener(name, handler);
+    }
+    return () => {
+      for (const name of eventNames) es.removeEventListener(name, handler);
+      es.close();
+    };
+  }
+}
+
+export const renoblockApi = new RenoblockApiClient();

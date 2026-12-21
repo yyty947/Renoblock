@@ -4,7 +4,13 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import type { BuildProfile, ProjectId, SurvivalPaletteFilter, ZoneIntentRule } from "@renoblock/contracts";
+import type {
+  BuildProfile,
+  ProjectEdgePolicy,
+  ProjectId,
+  SurvivalPaletteFilter,
+  ZoneIntentRule,
+} from "@renoblock/contracts";
 import type { AssetMirrorMode } from "@renoblock/render";
 import { ConflictRevisionStaleError } from "./concurrency.js";
 import { createRenoblockMcpServer, resolveMcpRequestContext } from "./mcp-server.js";
@@ -18,9 +24,12 @@ import {
   type DaemonRuntimeInfo,
 } from "./paths.js";
 import { ProjectStore } from "./project-store.js";
+import { buildCopyPasteAiPrompt, getHostSetupPlan, SUPPORTED_HOSTS } from "./setup.js";
 
 export const DAEMON_VERSION = "0.0.1";
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB JSON cap
+const MAX_SCHEMATIC_UPLOAD_BYTES = 16 * 1024 * 1024; // 16 MiB D-20 embedded_schematic cap
+const MAX_PACK_UPLOAD_BYTES = 64 * 1024 * 1024; // 64 MiB resource pack cap
 
 const MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8",
@@ -31,9 +40,22 @@ const MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
   ".svg": "image/svg+xml",
   ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
+  ".wasm": "application/wasm",
+  ".txt": "text/plain; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
 };
+
+class PayloadTooLargeError extends Error {
+  readonly statusCode = 413 as const;
+  constructor(maxBytes: number) {
+    super(`Request payload exceeded ${(maxBytes / (1024 * 1024)).toFixed(1)} MiB limit`);
+  }
+}
 
 export interface RenoblockDaemonOptions {
   readonly homeDir: string;
@@ -56,6 +78,51 @@ function sendJson(res: ServerResponse, statusCode: number, data: unknown): void 
     "X-Content-Type-Options": "nosniff",
   });
   res.end(body);
+}
+
+async function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Uint8Array> {
+  const clHeader = req.headers["content-length"];
+  if (typeof clHeader === "string") {
+    const declared = Number(clHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      // Drain incoming stream cleanly before rejecting with 413 so browser gets a clean JSON error (never ERR_CONNECTION_RESET)
+      req.resume();
+      throw new PayloadTooLargeError(maxBytes);
+    }
+  }
+  return await new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let exceeded = false;
+    req.on("data", (chunk: Buffer) => {
+      if (exceeded) return;
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        exceeded = true;
+        chunks.length = 0;
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (exceeded) {
+        reject(new PayloadTooLargeError(maxBytes));
+        return;
+      }
+      resolve(new Uint8Array(Buffer.concat(chunks)));
+    });
+    req.on("error", reject);
+  });
+}
+
+function decodeHeaderFilename(raw: string | string[] | undefined, fallback: string): string {
+  const s = Array.isArray(raw) ? raw[0] : raw;
+  if (!s) return fallback;
+  try {
+    return decodeURIComponent(s).trim() || fallback;
+  } catch {
+    return s.trim() || fallback;
+  }
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -326,6 +393,7 @@ export class RenoblockDaemonServer {
     }
 
     if (pathname === "/api/events" && method === "GET") {
+      req.socket.setTimeout(0);
       this.store.events.subscribe(res);
       return;
     }
@@ -433,6 +501,44 @@ export class RenoblockDaemonServer {
         return;
       }
 
+      if (pathname === "/api/setup/hosts" && method === "GET") {
+        sendJson(res, 200, {
+          port: this.actualPort,
+          hosts: SUPPORTED_HOSTS.map((h) => getHostSetupPlan(h, { port: this.actualPort })),
+          copyPastePrompt: buildCopyPasteAiPrompt(this.actualPort),
+        });
+        return;
+      }
+
+      if (pathname === "/api/annotations/export-all-md" && method === "POST") {
+        const exported = await this.store.exportAnnotationsMarkdown({ allProjects: true });
+        sendJson(res, 200, exported);
+        return;
+      }
+
+      if (pathname === "/api/projects/upload" && method === "POST") {
+        const rawBytes = await readRawBody(req, MAX_SCHEMATIC_UPLOAD_BYTES);
+        const fileName = decodeHeaderFilename(req.headers["x-renoblock-filename"], "upload.litematic");
+        const displayName = decodeHeaderFilename(req.headers["x-renoblock-display-name"], "");
+        const profileRaw = req.headers["x-renoblock-profile"];
+        const buildProfile: BuildProfile =
+          profileRaw === "creative_landmark" ? "creative_landmark" : "survival_base";
+        const created = await this.store.createProjectFromBytes({
+          rawBytes,
+          originalFileName: fileName,
+          displayName: displayName || undefined,
+          buildProfile,
+          actor: "webui",
+          renderOverview: false,
+        });
+        sendJson(res, 201, {
+          project: created.state,
+          syncHeader: created.syncHeader,
+          vanillaAssetsMissing: created.vanillaAssetsMissing,
+        });
+        return;
+      }
+
       if (pathname === "/api/projects" && method === "GET") {
         sendJson(res, 200, { projects: this.store.listProjects() });
         return;
@@ -476,8 +582,8 @@ export class RenoblockDaemonServer {
       const sub = match[2] ?? "";
 
       if (sub === "" && method === "GET") {
-        const state = this.store.getPersistedProject(projectId);
-        sendJson(res, 200, { project: state, activePlan: this.store.getActivePlan(state) });
+        const detail = await this.store.getProjectDetail(projectId);
+        sendJson(res, 200, detail);
         return;
       }
 
@@ -492,6 +598,7 @@ export class RenoblockDaemonServer {
           survivalFilter?: Partial<SurvivalPaletteFilter>;
           maxExpandBlocks?: number | null;
           requireWebUiApproval?: boolean;
+          edgePolicy?: ProjectEdgePolicy;
         };
         const current = this.store.getPersistedProject(projectId);
         const expectedRevision = body.expectedRevision ?? current.record.revision;
@@ -508,6 +615,7 @@ export class RenoblockDaemonServer {
             survivalFilter: body.survivalFilter,
             maxExpandBlocks: body.maxExpandBlocks,
             requireWebUiApproval: body.requireWebUiApproval,
+            edgePolicy: body.edgePolicy,
           },
         });
         sendJson(res, 200, updated);
@@ -556,6 +664,108 @@ export class RenoblockDaemonServer {
           recycleFirst: body.recycleFirst,
         });
         sendJson(res, 200, result);
+        return;
+      }
+
+      if (sub === "scene" && method === "GET") {
+        const target = url.searchParams.get("target") === "base" ? "base" : "current";
+        const iterRaw = url.searchParams.get("iter");
+        const iter = iterRaw !== null && iterRaw !== "" ? Number(iterRaw) : undefined;
+        if (iter !== undefined && (!Number.isInteger(iter) || iter < 0)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: `Invalid iter parameter: ${String(iterRaw)}` });
+          return;
+        }
+        const modeRaw = url.searchParams.get("mode");
+        const mode = modeRaw === "manmade" || modeRaw === "clay" ? modeRaw : "textured";
+        const hideFluids = url.searchParams.get("hideFluids") === "1" || url.searchParams.get("hideFluids") === "true";
+        const packed = await this.store.getBinaryScene(projectId, { target, iter, mode, hideFluids });
+        res.writeHead(200, {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(packed.bytes.byteLength),
+          "Cache-Control": "no-store",
+          "X-Renoblock-Atlas-Key": packed.atlasKey,
+        });
+        res.end(Buffer.from(packed.bytes.buffer, packed.bytes.byteOffset, packed.bytes.byteLength));
+        return;
+      }
+
+      if (sub === "atlas" && method === "GET") {
+        const key = url.searchParams.get("key") ?? "";
+        if (!key || !/^[0-9a-f]{16}$/.test(key)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "Valid 16-hex atlas key query parameter is required" });
+          return;
+        }
+        const etag = `"${key}"`;
+        if (req.headers["if-none-match"] === etag) {
+          res.writeHead(304, { ETag: etag, "Cache-Control": "public, max-age=31536000, immutable" });
+          res.end();
+          return;
+        }
+        const png = this.store.getAtlasPngByKey(key);
+        if (!png) {
+          sendJson(res, 404, { error: "ATLAS_NOT_FOUND", message: `Atlas key ${key} expired or not found; reload /scene` });
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": "image/png",
+          "Content-Length": String(png.byteLength),
+          ETag: etag,
+          "Cache-Control": "public, max-age=31536000, immutable",
+        });
+        res.end(Buffer.from(png.buffer, png.byteOffset, png.byteLength));
+        return;
+      }
+
+      if (sub === "pick-info" && method === "GET") {
+        const x = Number(url.searchParams.get("x"));
+        const y = Number(url.searchParams.get("y"));
+        const z = Number(url.searchParams.get("z"));
+        if (!Number.isInteger(x) || !Number.isInteger(y) || !Number.isInteger(z)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "Integer x, y, z query parameters are required" });
+          return;
+        }
+        const target = url.searchParams.get("target") === "base" ? "base" : "current";
+        const iterRaw = url.searchParams.get("iter");
+        const iter = iterRaw !== null && iterRaw !== "" ? Number(iterRaw) : undefined;
+        const info = await this.store.pickVoxelInfo(projectId, { x, y, z, target, iter });
+        sendJson(res, 200, info);
+        return;
+      }
+
+      if (sub === "rollback" && method === "POST") {
+        const body = (await readJsonBody(req)) as { iteration?: number; expectedRevision?: number; opId?: string };
+        const current = this.store.getPersistedProject(projectId);
+        const result = await this.store.getScriptHistory({
+          projectId,
+          action: "rollback",
+          iteration: body.iteration ?? 0,
+          expectedRevision: body.expectedRevision ?? current.record.revision,
+          opId: body.opId,
+          actor: "webui",
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (sub === "packs/upload" && method === "POST") {
+        const rawBytes = await readRawBody(req, MAX_PACK_UPLOAD_BYTES);
+        const fileName = decodeHeaderFilename(req.headers["x-renoblock-filename"], "custom_pack.zip");
+        const revHeader = req.headers["x-renoblock-expected-revision"];
+        const expectedRevision = typeof revHeader === "string" && /^\d+$/.test(revHeader) ? Number(revHeader) : undefined;
+        const updated = await this.store.addUploadedResourcePack({
+          projectId,
+          rawBytes,
+          fileName,
+          expectedRevision,
+          actor: "webui",
+        });
+        sendJson(res, 200, updated);
+        return;
+      }
+
+      if (sub === "annotations/export-md" && method === "POST") {
+        const exported = await this.store.exportAnnotationsMarkdown({ projectId });
+        sendJson(res, 200, exported);
         return;
       }
 
@@ -608,6 +818,10 @@ export class RenoblockDaemonServer {
 
       sendJson(res, 404, { error: "NOT_FOUND", message: `Unknown project route ${method} ${pathname}` });
     } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        sendJson(res, 413, { error: "PAYLOAD_TOO_LARGE", message: err.message });
+        return;
+      }
       if (err instanceof ConflictRevisionStaleError) {
         sendJson(res, 409, err.toPayload());
         return;
@@ -623,17 +837,28 @@ export class RenoblockDaemonServer {
       const cleanRel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
       try {
         let abs = assertPathInside(this.webDistDir, path.join(this.webDistDir, cleanRel));
+        const hasExt = path.extname(cleanRel) !== "";
         if (!fs.existsSync(abs) || fs.statSync(abs).isDirectory()) {
+          if (hasExt) {
+            sendJson(res, 404, { error: "NOT_FOUND", message: `Static asset not found: ${pathname}` });
+            return;
+          }
           abs = path.join(this.webDistDir, "index.html");
         }
         if (fs.existsSync(abs)) {
           const ext = path.extname(abs).toLowerCase();
-          res.writeHead(200, { "Content-Type": MIME_BY_EXT[ext] ?? "application/octet-stream" });
+          const isImmutableAsset = cleanRel.startsWith("assets/") && ext !== ".html";
+          res.writeHead(200, {
+            "Content-Type": MIME_BY_EXT[ext] ?? "application/octet-stream",
+            "Cache-Control": isImmutableAsset ? "public, max-age=31536000, immutable" : "no-cache",
+            "X-Content-Type-Options": "nosniff",
+          });
           fs.createReadStream(abs).pipe(res);
           return;
         }
       } catch {
-        // fall through to 403/404
+        sendJson(res, 403, { error: "FORBIDDEN", message: "Invalid static asset path" });
+        return;
       }
     }
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });

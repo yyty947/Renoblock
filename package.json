@@ -13,7 +13,9 @@
   ],
   "scripts": {
     "build": "tsc -b",
-    "typecheck": "tsc -b --noEmit",
+    "build:web": "tsc -b && npm --workspace @renoblock/web run build",
+    "dev:web": "npm --workspace @renoblock/web run dev",
+    "typecheck": "tsc -b --noEmit && npm --workspace @renoblock/web run typecheck",
     "test": "npm run build && node --test packages/contracts/dist/tests/*.test.js packages/io/dist/tests/*.test.js packages/core/dist/tests/*.test.js packages/render/dist/tests/*.test.js packages/daemon/dist/tests/*.test.js packages/runner/dist/tests/*.test.js",
     "clean": "node -e \"const fs=require('fs'); for (const p of ['packages/contracts/dist','packages/io/dist','packages/core/dist','packages/render/dist','packages/daemon/dist','packages/runner/dist','packages/contracts/tsconfig.tsbuildinfo','packages/io/tsconfig.tsbuildinfo','packages/core/tsconfig.tsbuildinfo','packages/render/tsconfig.tsbuildinfo','packages/daemon/tsconfig.tsbuildinfo','packages/runner/tsconfig.tsbuildinfo']) fs.rmSync(p,{recursive:true,force:true});\""
   },

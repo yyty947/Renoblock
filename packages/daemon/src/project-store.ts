@@ -63,8 +63,12 @@ import {
 } from "@renoblock/core";
 import {
   BrowserUnavailableError,
+  buildLocksOverlayMesh,
+  buildRemovedDiffOverlayMesh,
   buildSceneMeshes,
+  computeChangedVoxelMask,
   createResourceStack,
+  encodeBinaryScene,
   ensureVanillaAssets,
   getDefaultVanillaCacheDir,
   inspectPackBlocks,
@@ -142,6 +146,15 @@ export interface PersistedProjectState {
   readonly revisionLog: readonly RevisionLogEntry[];
 }
 
+interface HistoricalPreviewEntry {
+  readonly mat: MaterializeResult;
+  readonly blockLight: Uint8Array;
+  readonly skyLight: Uint8Array;
+  readonly darkSpots: SpawnableDarkSpotSet;
+  readonly groups: readonly IntentPatchGroup[];
+  readonly analysisKey: string;
+}
+
 interface LoadedProjectCache {
   baseIr: CanonicalVoxelIR;
   baseSnapshot: BaseAnalysisSnapshot;
@@ -161,6 +174,7 @@ interface LoadedProjectCache {
   activeBom?: DeliveryBom;
   activeDiff?: CompactWriteDiff;
   disabledKey: string;
+  previewIterCache?: Map<number, HistoricalPreviewEntry>;
 }
 
 export interface SavedImageArtifact {
@@ -554,6 +568,8 @@ export class ProjectStore {
   private readonly idempotencyByProject = new Map<ProjectId, IdempotencyRing<unknown>>();
   private readonly cacheByProject = new Map<ProjectId, LoadedProjectCache>();
   private readonly packStackCache = new Map<string, ResolvedResourceStack>();
+  private readonly atlasPngCache = new Map<string, Uint8Array>();
+  private readonly binarySceneCache = new Map<string, { readonly bytes: Uint8Array; readonly atlasKey: string }>();
   private renderer: PersistentWebGLRenderer | null = null;
   private browserUnavailable: boolean;
 
@@ -629,17 +645,38 @@ export class ProjectStore {
     };
   }
 
+  private getPackCacheStamp(customPackPaths: readonly string[], versionId = "1.21.11"): {
+    readonly status: ReturnType<ProjectStore["getVanillaAssetsStatus"]>;
+    readonly stamp: string;
+    readonly existingPacks: readonly string[];
+  } {
+    const status = this.getVanillaAssetsStatus(versionId);
+    const existingPacks: string[] = [];
+    const parts: string[] = [status.cacheZipPath ?? "EMPTY_PROCEDURAL"];
+    for (const p of customPackPaths) {
+      try {
+        if (fs.existsSync(p)) {
+          const st = fs.statSync(p);
+          existingPacks.push(p);
+          parts.push(`${p}@${Math.trunc(st.mtimeMs)}:${st.size}`);
+        }
+      } catch {
+        // Ignore vanished external pack
+      }
+    }
+    return { status, stamp: parts.join("||"), existingPacks };
+  }
+
   private getResourceStack(customPackPaths: readonly string[], versionId = "1.21.11"): {
     readonly stack: ResolvedResourceStack;
     readonly vanillaAssetsMissing: boolean;
+    readonly packStamp: string;
   } {
-    const status = this.getVanillaAssetsStatus(versionId);
-    const cacheKey = `${status.cacheZipPath ?? "EMPTY_PROCEDURAL"}||${customPackPaths.join("|")}`;
+    const { status, stamp: cacheKey, existingPacks } = this.getPackCacheStamp(customPackPaths, versionId);
     const existing = this.packStackCache.get(cacheKey);
     if (existing) {
-      return { stack: existing, vanillaAssetsMissing: !status.cached };
+      return { stack: existing, vanillaAssetsMissing: !status.cached, packStamp: cacheKey };
     }
-    const existingPacks = customPackPaths.filter((p) => fs.existsSync(p));
     let stack: ResolvedResourceStack;
     if (status.cached && status.cacheZipPath) {
       stack = createResourceStack(status.cacheZipPath, existingPacks);
@@ -656,8 +693,12 @@ export class ProjectStore {
       }
       stack = { vanilla: vanillaLayer, customPacks: customLayers, mergedFiles, overriddenPaths };
     }
+    if (this.packStackCache.size >= 16) {
+      const oldest = this.packStackCache.keys().next().value;
+      if (oldest !== undefined) this.packStackCache.delete(oldest);
+    }
     this.packStackCache.set(cacheKey, stack);
-    return { stack, vanillaAssetsMissing: !status.cached };
+    return { stack, vanillaAssetsMissing: !status.cached, packStamp: cacheKey };
   }
 
   private async getRenderer(forceCpuFallback?: boolean): Promise<PersistentWebGLRenderer | undefined> {
@@ -1075,8 +1116,54 @@ export class ProjectStore {
         `Schematic size ${(stat.size / (1024 * 1024)).toFixed(2)} MiB exceeds embedded_schematic 16 MiB limit (D-20).`,
       );
     }
-
     const rawBytes = new Uint8Array(fs.readFileSync(absPath));
+    return await this.createProjectFromBytes({
+      rawBytes,
+      originalFileName: path.basename(absPath),
+      sourceDir: path.dirname(absPath),
+      displayName: opts.displayName,
+      buildProfile: opts.buildProfile,
+      customPackPaths: opts.customPackPaths,
+      actor: opts.actor,
+      renderOverview: opts.renderOverview,
+      layout: opts.layout,
+      forceCpuFallback: opts.forceCpuFallback,
+    });
+  }
+
+  /** Creates a project directly from uploaded raw `.litematic` bytes (zero temp-file leaks; 16 MiB cap). */
+  async createProjectFromBytes(opts: {
+    readonly rawBytes: Uint8Array;
+    readonly originalFileName: string;
+    readonly sourceDir?: string;
+    readonly displayName?: string;
+    readonly buildProfile?: BuildProfile;
+    readonly customPackPaths?: readonly string[];
+    readonly actor?: string;
+    readonly renderOverview?: boolean;
+    readonly layout?: "grid" | "separate";
+    readonly forceCpuFallback?: boolean;
+  }): Promise<{
+    readonly state: PersistedProjectState;
+    readonly syncHeader: StatelessSyncHeader;
+    readonly compactSkeleton: string;
+    readonly analysisPaths: AnalysisArtifactPaths;
+    readonly images: readonly SavedImageArtifact[];
+    readonly vanillaAssetsMissing: boolean;
+    readonly is2dFallback: boolean;
+    readonly fallbackNotice?: string;
+    readonly renderError?: string;
+  }> {
+    const rawBytes = opts.rawBytes;
+    if (rawBytes.byteLength === 0) {
+      throw new Error("Uploaded schematic is empty.");
+    }
+    if (rawBytes.byteLength > MAX_EMBEDDED_SCHEMATIC_BYTES) {
+      throw new Error(
+        `Schematic size ${(rawBytes.byteLength / (1024 * 1024)).toFixed(2)} MiB exceeds embedded_schematic 16 MiB limit (D-20).`,
+      );
+    }
+
     // Validate Litematic upfront before creating project directory!
     const parsedIr = await readLitematic(rawBytes);
     const sha256 = crypto.createHash("sha256").update(rawBytes).digest("hex");
@@ -1088,7 +1175,7 @@ export class ProjectStore {
     await atomicWriteBytes(baseDstPath, rawBytes);
 
     const now = new Date().toISOString();
-    const origName = path.basename(absPath);
+    const origName = path.basename(opts.originalFileName || `${projectId}.litematic`);
     const displayName =
       opts.displayName?.trim() || origName.replace(/\.litematic$/i, "") || projectId;
     const buildProfile: BuildProfile = opts.buildProfile ?? "survival_base";
@@ -1119,7 +1206,7 @@ export class ProjectStore {
 
     const state: PersistedProjectState = {
       record,
-      sourceDir: path.dirname(absPath),
+      ...(opts.sourceDir ? { sourceDir: opts.sourceDir } : {}),
       activeIteration: null,
       disabledGroupIds: [],
       iterations: [],
@@ -1523,6 +1610,9 @@ export class ProjectStore {
       fs.rmSync(dir, { recursive: true, force: true });
       this.cacheByProject.delete(projectId);
       this.idempotencyByProject.delete(projectId);
+      for (const key of [...this.binarySceneCache.keys()]) {
+        if (key.startsWith(`${projectId}|`)) this.binarySceneCache.delete(key);
+      }
       this.events.emit("project.deleted", { projectId, actor }, projectId);
       return { deleted: true, projectId };
     });
@@ -2795,5 +2885,494 @@ export class ProjectStore {
       darkSpotsEnclosed: cache.activeDarkSpots?.enclosedCount ?? 0,
       vanillaAssetsMissing,
     };
+  }
+
+  /** Resolves a historical iteration read-only without mutating `cache.active*` (safe under concurrent MCP!). */
+  private async resolveReadOnlyIterationPreview(
+    state: PersistedProjectState,
+    cache: LoadedProjectCache,
+    iteration: number,
+  ): Promise<HistoricalPreviewEntry> {
+    if (!cache.previewIterCache) cache.previewIterCache = new Map();
+    const existing = cache.previewIterCache.get(iteration);
+    if (existing && existing.analysisKey === cache.analysisKey) {
+      return existing;
+    }
+    const iterRec = state.iterations.find((it) => it.iteration === iteration);
+    if (!iterRec) {
+      throw new Error(`Iteration #${iteration} not found`);
+    }
+    const projectDir = getProjectDir(this.homeDir, state.record.projectId);
+    const scriptFullPath = assertPathInside(projectDir, path.join(projectDir, iterRec.scriptRelPath));
+    const workerRes = await runScriptInWorker({
+      cachePath: cache.workerCachePath,
+      scriptPath: scriptFullPath,
+      seed: iterRec.seed,
+      maxExpandBlocks: state.record.maxExpandBlocks,
+    });
+    if (!workerRes.ok) {
+      throw new Error(`Failed to materialize preview for iteration #${iteration}: ${workerRes.error ?? "worker failed"}`);
+    }
+    const mat = materialize(
+      cache.baseSnapshot,
+      cache.baseIr,
+      workerRes.groups,
+      undefined,
+      cache.lockResult,
+      this.mcSnapshot,
+    );
+    const blockLight = computeBlockLight3D(mat.ir, this.mcSnapshot);
+    const skyLight = computeSkyColumnLight(mat.ir, this.mcSnapshot);
+    const darkSpots = computeSpawnableDarkSpots(mat.ir, blockLight, skyLight, this.mcSnapshot);
+    const entry: HistoricalPreviewEntry = {
+      mat,
+      blockLight,
+      skyLight,
+      darkSpots,
+      groups: workerRes.groups,
+      analysisKey: cache.analysisKey,
+    };
+    if (cache.previewIterCache.size >= 3) {
+      const oldest = cache.previewIterCache.keys().next().value;
+      if (oldest !== undefined) cache.previewIterCache.delete(oldest);
+    }
+    cache.previewIterCache.set(iteration, entry);
+    return entry;
+  }
+
+  /** Rich single-call project detail payload for WebUI tab switch (zero request waterfall). */
+  async getProjectDetail(projectId: ProjectId): Promise<Record<string, unknown>> {
+    const state = this.readPersistedState(projectId);
+    const cache = await this.ensureProjectCache(state);
+    const activePlan = this.getActivePlan(state);
+    const syncHeader = buildStatelessSyncHeader(state.record, activePlan, state.revisionLog);
+    const vanillaAssetsMissing = !this.getVanillaAssetsStatus(state.record.versionId).cached;
+
+    const disabledSet = new Set(state.disabledGroupIds);
+    const activeGroups = (cache.activeGroups ?? []).map((g) => ({
+      groupId: g.groupId,
+      order: g.order,
+      opCount: g.ops.length,
+      enabled: !disabledSet.has(g.groupId),
+    }));
+
+    const baseBl = computeBlockLight3D(cache.baseIr, this.mcSnapshot);
+    const baseSl = computeSkyColumnLight(cache.baseIr, this.mcSnapshot);
+    const baseDs = computeSpawnableDarkSpots(cache.baseIr, baseBl, baseSl, this.mcSnapshot);
+    const activeDs = cache.activeDarkSpots ?? baseDs;
+    const baseOffset = cache.activeMat?.baseOffset ?? { x: 0, y: 0, z: 0 };
+
+    const darkSpotSamples = queryDarkSpots(activeDs, {
+      baseOffset,
+      limit: 60,
+    });
+
+    const skel = cache.baseSnapshot.skeleton;
+    return {
+      project: state,
+      activePlan,
+      syncHeader,
+      vanillaAssetsMissing,
+      detail: {
+        baseSize: cache.baseIr.size,
+        currentSize: cache.activeMat?.ir.size ?? cache.baseIr.size,
+        baseOffset,
+        hasActiveIteration: state.activeIteration !== null && cache.activeMat !== undefined,
+        stories: skel.stories ?? [],
+        clusters: skel.clusters ?? [],
+        boundaryContext: skel.boundaryContext,
+        naturalRatio: skel.naturalRatio ?? 0,
+        activeBuiltBounds: skel.activeBuiltBounds,
+        recycleStock: skel.styleDna?.recycleStock ?? [],
+        lockStats: cache.lockResult.stats,
+        activeGroups,
+        activeAudit: cache.activeAudit
+          ? {
+              passed: cache.activeAudit.offline_checks.passed,
+              newRegressions: cache.activeAudit.offline_checks.new_regressions.slice(0, 60),
+              inheritedWarnings: cache.activeAudit.offline_checks.inherited_warnings.slice(0, 40),
+              advisories: cache.activeAudit.offline_checks.advisories.slice(0, 30),
+            }
+          : null,
+        activeBom: cache.activeBom ?? null,
+        activeDiff: cache.activeDiff ?? null,
+        darkSpotsSummary: {
+          total: activeDs.count,
+          enclosed: activeDs.enclosedCount,
+          nightOnly: activeDs.nightOnlyCount,
+          coords: darkSpotSamples.coords,
+        },
+        baseDarkSpotsSummary: {
+          total: baseDs.count,
+          enclosed: baseDs.enclosedCount,
+          nightOnly: baseDs.nightOnlyCount,
+        },
+      },
+    };
+  }
+
+  /**
+   * Builds and caches a 4-byte-aligned `RBS3` binary WebGL2 scene + content-addressed atlas PNG.
+   * - Supports `base`, `current`, and read-only historical `iter=<n>` previews.
+   * - Always anchors `locksOverlay` to `baseIr` (`uOffset=[0,0,0]`) so expanded builds never misalign.
+   * - Partitions `opaque`/`transparent` into unchanged vs changed indices for 0-VRAM Diff Overlay.
+   */
+  async getBinaryScene(
+    projectId: ProjectId,
+    opts?: {
+      readonly target?: "base" | "current";
+      readonly iter?: number;
+      readonly mode?: "textured" | "manmade" | "clay";
+      readonly hideFluids?: boolean;
+    },
+  ): Promise<{ readonly bytes: Uint8Array; readonly atlasKey: string }> {
+    const state = this.readPersistedState(projectId);
+    const cache = await this.ensureProjectCache(state);
+    const mode = opts?.mode ?? "textured";
+    const hideFluids = Boolean(opts?.hideFluids);
+
+    let effectiveTarget: "base" | "current" = opts?.target === "base" ? "base" : "current";
+    let requestedIter: number | null = null;
+    let isHistoricalPreview = false;
+
+    if (opts?.iter !== undefined) {
+      if (opts.iter === 0) {
+        effectiveTarget = "base";
+        requestedIter = null;
+      } else if (opts.iter === state.activeIteration) {
+        effectiveTarget = "current";
+        requestedIter = state.activeIteration;
+      } else {
+        effectiveTarget = "current";
+        requestedIter = opts.iter;
+        isHistoricalPreview = true;
+      }
+    } else if (effectiveTarget === "current") {
+      if (state.activeIteration === null || !cache.activeMat) {
+        effectiveTarget = "base";
+        requestedIter = null;
+      } else {
+        requestedIter = state.activeIteration;
+      }
+    }
+
+    const { stack, vanillaAssetsMissing, packStamp } = this.getResourceStack(
+      state.record.customPackPaths,
+      state.record.versionId,
+    );
+    const disabledPart = isHistoricalPreview || effectiveTarget === "base" ? "" : cache.disabledKey;
+    const sceneCacheKey = `${projectId}|${effectiveTarget}|${requestedIter ?? 0}|${disabledPart}|${mode}|${hideFluids ? 1 : 0}|${cache.analysisKey}|${packStamp}`;
+    const cached = this.binarySceneCache.get(sceneCacheKey);
+    if (cached && this.atlasPngCache.has(cached.atlasKey)) {
+      return cached;
+    }
+
+    let ir: CanonicalVoxelIR;
+    let baseOffset: Vec3;
+    let blockLight: Uint8Array | undefined;
+    let skyLight: Uint8Array | undefined;
+    let darkSpots: SpawnableDarkSpotSet | undefined;
+
+    if (effectiveTarget === "base") {
+      ir = cache.baseIr;
+      baseOffset = { x: 0, y: 0, z: 0 };
+      blockLight = computeBlockLight3D(ir, this.mcSnapshot);
+      skyLight = computeSkyColumnLight(ir, this.mcSnapshot);
+      darkSpots = computeSpawnableDarkSpots(ir, blockLight, skyLight, this.mcSnapshot);
+    } else if (isHistoricalPreview && requestedIter !== null) {
+      const prev = await this.resolveReadOnlyIterationPreview(state, cache, requestedIter);
+      ir = prev.mat.ir;
+      baseOffset = prev.mat.baseOffset;
+      blockLight = prev.blockLight;
+      skyLight = prev.skyLight;
+      darkSpots = prev.darkSpots;
+    } else {
+      ir = cache.activeMat!.ir;
+      baseOffset = cache.activeMat!.baseOffset;
+      blockLight = cache.activeBlockLight;
+      skyLight = cache.activeSkyLight;
+      darkSpots = cache.activeDarkSpots;
+    }
+
+    let changedMask: Uint8Array | undefined;
+    let diffChangedBlocks = 0;
+    let diffRemovedBlocks = 0;
+    if (effectiveTarget === "current") {
+      const diffRes = computeChangedVoxelMask(cache.baseIr, ir, baseOffset);
+      changedMask = diffRes.changedMask;
+      diffChangedBlocks = diffRes.changedCount;
+      diffRemovedBlocks = diffRes.removedCount;
+    }
+
+    const scene = buildSceneMeshes(ir, stack, {
+      mode: mode === "clay" ? "semantic_clay" : "textured",
+      stripNatural: mode === "manmade",
+      ...(hideFluids ? { hideFluids: true } : {}),
+      ...(changedMask ? { changedMask } : {}),
+      blockLight,
+      skyLight,
+      darkSpots,
+      showEntityOverlays: true,
+      detachOverlays: true,
+    });
+
+    // Locks overlay ALWAYS built in baseIr coordinates (uOffset = [0,0,0]) so negative expansion never misaligns!
+    const locksOverlay = buildLocksOverlayMesh(cache.baseIr, cache.lockResult.permissionMask, scene.whiteUv);
+    const diffRemovedOverlay =
+      effectiveTarget === "current" && diffRemovedBlocks > 0
+        ? buildRemovedDiffOverlayMesh(cache.baseIr, ir, baseOffset, scene.whiteUv)
+        : undefined;
+
+    const atlasKey = crypto.createHash("sha256").update(scene.atlasPng).digest("hex").slice(0, 16);
+    if (!this.atlasPngCache.has(atlasKey)) {
+      if (this.atlasPngCache.size >= 24) {
+        const oldest = this.atlasPngCache.keys().next().value;
+        if (oldest !== undefined) this.atlasPngCache.delete(oldest);
+      }
+      this.atlasPngCache.set(atlasKey, scene.atlasPng);
+    }
+
+    const bytes = encodeBinaryScene({
+      target: effectiveTarget,
+      iteration: requestedIter,
+      isHistoricalPreview,
+      mode,
+      hideFluids,
+      vanillaAssetsMissing,
+      atlasKey,
+      atlasWidth: scene.atlasWidth,
+      atlasHeight: scene.atlasHeight,
+      whiteUv: scene.whiteUv,
+      size: ir.size,
+      baseSize: cache.baseIr.size,
+      baseOffset,
+      boundsMin: scene.boundsMin,
+      boundsMax: scene.boundsMax,
+      opaqueUnchangedIdxCount: scene.opaqueUnchangedIdxCount,
+      transparentUnchangedIdxCount: scene.transparentUnchangedIdxCount,
+      darkSpotsCount: darkSpots?.count ?? 0,
+      diffChangedBlocks,
+      diffRemovedBlocks,
+      opaque: scene.opaque,
+      transparent: scene.transparent,
+      locks: locksOverlay,
+      entities: scene.entitiesOverlay,
+      darkQuads: scene.darkSpotsOverlay?.quads,
+      darkLines: scene.darkSpotsOverlay?.lines,
+      diffRemoved: diffRemovedOverlay,
+      occBits: scene.occupancyBits.bits,
+      occOccupiedCount: scene.occupancyBits.occupiedCount,
+      occNaturalBits: scene.occupancyBits.naturalBits,
+    });
+
+    const packed = { bytes, atlasKey };
+    if (this.binarySceneCache.size >= 8) {
+      const oldest = this.binarySceneCache.keys().next().value;
+      if (oldest !== undefined) this.binarySceneCache.delete(oldest);
+    }
+    this.binarySceneCache.set(sceneCacheKey, packed);
+    return packed;
+  }
+
+  getAtlasPngByKey(atlasKey: string): Uint8Array | undefined {
+    return this.atlasPngCache.get(atlasKey);
+  }
+
+  /** Fast voxel detail lookup for WebUI 3D click inspect & Eyedropper Block Ban. */
+  async pickVoxelInfo(
+    projectId: ProjectId,
+    opts: {
+      readonly x: number;
+      readonly y: number;
+      readonly z: number;
+      readonly target?: "base" | "current";
+      readonly iter?: number;
+    },
+  ): Promise<Record<string, unknown>> {
+    const state = this.readPersistedState(projectId);
+    const cache = await this.ensureProjectCache(state);
+
+    let ir = cache.baseIr;
+    let baseOffset: Vec3 = { x: 0, y: 0, z: 0 };
+    if (opts.iter !== undefined && opts.iter > 0 && opts.iter !== state.activeIteration) {
+      const prev = await this.resolveReadOnlyIterationPreview(state, cache, opts.iter);
+      ir = prev.mat.ir;
+      baseOffset = prev.mat.baseOffset;
+    } else if (opts.target !== "base" && cache.activeMat) {
+      ir = cache.activeMat.ir;
+      baseOffset = cache.activeMat.baseOffset;
+    }
+
+    const pt = inspectPoints(
+      ir,
+      cache.lockResult,
+      [{ x: opts.x, y: opts.y, z: opts.z }],
+      baseOffset,
+      cache.baseIr.size,
+    )[0]!;
+
+    let sameBlockCount = 0;
+    if (pt.blockId && pt.blockId !== "minecraft:air") {
+      const vol = ir.size.x * ir.size.y * ir.size.z;
+      for (let i = 0; i < vol; i++) {
+        if (ir.presence[i] === VoxelPresence.BLOCK && ir.palette[ir.paletteIndices[i]!]!.blockId === pt.blockId) {
+          sameBlockCount++;
+        }
+      }
+    }
+
+    const recycleStockList = cache.baseSnapshot.skeleton.styleDna?.recycleStock ?? [];
+    const blockIdStr = pt.blockId ?? "";
+    const isInRecycleStock =
+      blockIdStr.length > 0 &&
+      recycleStockList.some((entry) => entry === blockIdStr || entry.startsWith(`${blockIdStr} `) || entry.startsWith(`${blockIdStr}:`));
+    const isBanned = blockIdStr.length > 0 && state.record.survivalFilter.bannedBlockIds.includes(blockIdStr);
+    return {
+      ...pt,
+      sameBlockCount,
+      isBanned,
+      isInRecycleStock,
+    };
+  }
+
+  /** Validates and stores an uploaded `.zip` custom resource pack (<= 64 MiB, Zip-Slip safe) and mounts it on the project. */
+  async addUploadedResourcePack(opts: {
+    readonly projectId: ProjectId;
+    readonly rawBytes: Uint8Array;
+    readonly fileName: string;
+    readonly expectedRevision?: number;
+    readonly actor?: string;
+  }): Promise<Record<string, unknown>> {
+    const MAX_PACK_BYTES = 64 * 1024 * 1024;
+    if (opts.rawBytes.byteLength === 0) {
+      throw new Error("Uploaded resource pack is empty.");
+    }
+    if (opts.rawBytes.byteLength > MAX_PACK_BYTES) {
+      throw new Error("Resource pack exceeds 64 MiB limit.");
+    }
+    const projectDir = getProjectDir(this.homeDir, opts.projectId);
+    const packsDir = path.join(projectDir, "packs");
+    fs.mkdirSync(packsDir, { recursive: true });
+    const hash8 = crypto.createHash("sha256").update(opts.rawBytes).digest("hex").slice(0, 8);
+    const safeSlug =
+      path
+        .basename(opts.fileName || "pack.zip", ".zip")
+        .replace(/[^a-zA-Z0-9._-]+/g, "_")
+        .replace(/^_+|_+$/g, "")
+        .slice(0, 40) || "pack";
+    const dstPath = assertPathInside(packsDir, path.join(packsDir, `${safeSlug}_${hash8}.zip`));
+    await atomicWriteBytes(dstPath, opts.rawBytes);
+    try {
+      // Validates zip structure, Zip-Slip paths, and 64 MiB decompressed fuse immediately!
+      loadPackLayer(dstPath);
+    } catch (err) {
+      fs.rmSync(dstPath, { force: true });
+      throw err;
+    }
+
+    const current = this.readPersistedState(opts.projectId);
+    const nextPacks = current.record.customPackPaths.includes(dstPath)
+      ? [...current.record.customPackPaths]
+      : [...current.record.customPackPaths, dstPath];
+
+    const updated = await this.configureProject({
+      projectId: opts.projectId,
+      expectedRevision: opts.expectedRevision ?? current.record.revision,
+      actor: opts.actor ?? "webui",
+      patch: { customPackPaths: nextPacks },
+    });
+    return { ...updated, uploadedPackPath: dstPath };
+  }
+
+  /** Exports structured Chinese review & rule annotations to a daemon-controlled `.md` file for AI handoff. */
+  async exportAnnotationsMarkdown(opts: {
+    readonly projectId?: ProjectId;
+    readonly allProjects?: boolean;
+  }): Promise<{
+    readonly markdown: string;
+    readonly filePath: string;
+    readonly projectCount: number;
+    readonly ruleCount: number;
+  }> {
+    const intensityLabel: Record<string, string> = {
+      locked: "严格锁定（禁止改动）",
+      reskin: "仅换皮（保结构）",
+      light_remodel: "轻度改建",
+      deep_rebuild: "深度翻新",
+    };
+    const edgeLabel: Record<string, string> = {
+      preserve_seamless: "无缝衔接外部环境",
+      standalone_framed: "独立成景/允许外围收边",
+      ask_if_cut: "遇到切断接口先询问",
+    };
+
+    const projectIds: ProjectId[] = opts.allProjects
+      ? this.listProjects().map((p) => p.projectId)
+      : opts.projectId
+        ? [opts.projectId]
+        : [];
+    const lines: string[] = [
+      "# Renoblock 3D 工作台批注与规则交卷单",
+      "",
+      `- 生成时间：${new Date().toISOString()}`,
+      "",
+    ];
+
+    let projectCount = 0;
+    let ruleCount = 0;
+    for (const pid of projectIds) {
+      let state: PersistedProjectState;
+      try {
+        state = this.readPersistedState(pid);
+      } catch {
+        continue;
+      }
+      const r = state.record;
+      const hasRules = r.zoneRules.length > 0;
+      const hasBanned = r.survivalFilter.bannedBlockIds.length > 0;
+      if (opts.allProjects && !hasRules && !hasBanned) continue;
+
+      projectCount++;
+      lines.push(`## 工程：${r.displayName}（\`${r.projectId}\` · Rev ${r.revision}）`);
+      lines.push(`- 档案模式：\`${r.buildProfile}\` | 选区边界策略：${edgeLabel[r.edgePolicy ?? "ask_if_cut"] ?? r.edgePolicy ?? "默认"}`);
+      if (r.survivalFilter.enabled) {
+        lines.push(`- 生存选材预设：\`${r.survivalFilter.preset}\``);
+      }
+      if (hasBanned) {
+        lines.push(`- 禁用方块黑名单（${r.survivalFilter.bannedBlockIds.length}）：${r.survivalFilter.bannedBlockIds.map((b) => `\`${b}\``).join("、")}`);
+      }
+      if (hasRules) {
+        lines.push("");
+        lines.push("### 3D 区域规则与批注");
+        r.zoneRules.forEach((z, idx) => {
+          ruleCount++;
+          const b = z.bounds;
+          const box = b
+            ? `[${b.min.x}..${b.max.x}, Y=${b.min.y}..${b.max.y}, ${b.min.z}..${b.max.z}]`
+            : z.clusterId
+              ? `cluster:${z.clusterId}`
+              : "全区";
+          const lm = z.landmarkProtection && z.landmarkProtection !== "none" ? ` · 地标保护:${z.landmarkProtection}` : "";
+          const note = z.note?.trim() ? `：${z.note.trim()}` : "";
+          lines.push(`${idx + 1}. **[${intensityLabel[z.intensity] ?? z.intensity}${lm}]** \`${box}\`（${z.label}）${note}`);
+        });
+      }
+      lines.push("");
+    }
+
+    if (projectCount === 0) {
+      lines.push("_当前没有已登记的 3D 区域批注或禁用材质规则。_");
+      lines.push("");
+    }
+
+    const markdown = lines.join("\n");
+    const targetDir = opts.allProjects || !opts.projectId
+      ? path.join(this.homeDir, "annotations")
+      : path.join(getProjectDir(this.homeDir, opts.projectId), "annotations");
+    fs.mkdirSync(targetDir, { recursive: true });
+    const fileName = opts.allProjects ? "all_projects_review_latest.md" : "review_latest.md";
+    const filePath = assertPathInside(targetDir, path.join(targetDir, fileName));
+    await atomicWriteText(filePath, markdown);
+    return { markdown, filePath, projectCount, ruleCount };
   }
 }
