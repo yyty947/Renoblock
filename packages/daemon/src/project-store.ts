@@ -19,6 +19,7 @@ import {
   type LandmarkProtectionLevel,
   type PalettePolicy,
   type PlanProposal,
+  type ProjectEdgePolicy,
   type ProjectId,
   type ProjectRecord,
   type SurvivalPaletteFilter,
@@ -35,19 +36,24 @@ import {
   computeBlockLight3D,
   computeCompactWriteDiff,
   computeDeliveryBom,
+  computeNaturalHeightmap,
   computeSkyColumnLight,
   computeSpawnableDarkSpots,
   createBaseAnalysisSnapshot,
   facadeElevationSheet,
   findLocks,
   formatCompactAgentSkeleton,
+  inspectPoints,
   lintRenovationScript,
   materialize,
   probeRegion,
+  queryBlocks,
+  queryDarkSpots,
   renderAllFacadeElevations,
   sliceRegion,
   traceNetwork,
   trialRevertGroup,
+  type AutoLightDiagnostics,
   type CompactWriteDiff,
   type LockComputationResult,
   type MaterializeResult,
@@ -367,6 +373,169 @@ function slugifyFileSegment(raw: string): string {
     .replace(/^_+|_+$/g, "")
     .slice(0, 32);
   return clean || "panel";
+}
+
+/**
+ * Replaces JS comments and string-literal interiors with spaces while keeping exact string length
+ * and `\n` positions intact, so regex matching and `{`/`}` counting never trip on comments or strings.
+ */
+function maskJsCommentsAndStrings(src: string): string {
+  const out = new Array<string>(src.length);
+  let state: "normal" | "single" | "double" | "template" | "line" | "block" = "normal";
+  const templateExprDepths: number[] = [];
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i]!;
+    const next = src[i + 1];
+    if (state === "normal") {
+      if (ch === "/" && next === "/") {
+        out[i] = " ";
+        out[i + 1] = " ";
+        i++;
+        state = "line";
+      } else if (ch === "/" && next === "*") {
+        out[i] = " ";
+        out[i + 1] = " ";
+        i++;
+        state = "block";
+      } else if (ch === "'") {
+        out[i] = ch;
+        state = "single";
+      } else if (ch === '"') {
+        out[i] = ch;
+        state = "double";
+      } else if (ch === "`") {
+        out[i] = ch;
+        state = "template";
+      } else {
+        if (templateExprDepths.length > 0) {
+          if (ch === "{") {
+            templateExprDepths[templateExprDepths.length - 1]!++;
+            out[i] = " ";
+          } else if (ch === "}") {
+            const top = templateExprDepths[templateExprDepths.length - 1]! - 1;
+            if (top <= 0) {
+              templateExprDepths.pop();
+              out[i] = " ";
+              state = "template";
+            } else {
+              templateExprDepths[templateExprDepths.length - 1] = top;
+              out[i] = " ";
+            }
+          } else {
+            out[i] = ch;
+          }
+        } else {
+          out[i] = ch;
+        }
+      }
+    } else if (state === "line") {
+      if (ch === "\n") {
+        out[i] = "\n";
+        state = "normal";
+      } else {
+        out[i] = " ";
+      }
+    } else if (state === "block") {
+      if (ch === "*" && next === "/") {
+        out[i] = " ";
+        out[i + 1] = " ";
+        i++;
+        state = "normal";
+      } else {
+        out[i] = ch === "\n" ? "\n" : " ";
+      }
+    } else if (state === "single" || state === "double") {
+      const quote = state === "single" ? "'" : '"';
+      if (ch === "\\" && i + 1 < src.length) {
+        out[i] = " ";
+        out[i + 1] = next === "\n" ? "\n" : " ";
+        i++;
+      } else if (ch === quote) {
+        out[i] = ch;
+        state = "normal";
+      } else {
+        out[i] = ch === "\n" ? "\n" : " ";
+      }
+    } else {
+      // template literal
+      if (ch === "\\" && i + 1 < src.length) {
+        out[i] = " ";
+        out[i + 1] = next === "\n" ? "\n" : " ";
+        i++;
+      } else if (ch === "$" && next === "{") {
+        out[i] = " ";
+        out[i + 1] = " ";
+        i++;
+        templateExprDepths.push(1);
+        state = "normal";
+      } else if (ch === "`") {
+        out[i] = ch;
+        state = "normal";
+      } else {
+        out[i] = ch === "\n" ? "\n" : " ";
+      }
+    }
+  }
+  return out.join("");
+}
+
+function parseScriptGroupLineRanges(
+  scriptSource: string,
+): readonly { readonly groupId: string; readonly startLine: number; readonly endLine: number }[] {
+  const masked = maskJsCommentsAndStrings(scriptSource);
+  const lineStarts: number[] = [0];
+  for (let i = 0; i < scriptSource.length; i++) {
+    if (scriptSource[i] === "\n") lineStarts.push(i + 1);
+  }
+  const offsetToLine = (offset: number): number => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStarts[mid]! <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+
+  const merged = new Map<string, { groupId: string; startLine: number; endLine: number }>();
+  const re = /\bctx\.inGroup\s*\(\s*(["'`])/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(masked)) !== null) {
+    const quote = m[1]!;
+    const qStart = m.index + m[0].length - 1;
+    const qEnd = masked.indexOf(quote, qStart + 1);
+    if (qEnd < 0) continue;
+    const groupId = scriptSource.slice(qStart + 1, qEnd).trim();
+    if (!groupId || groupId.includes("${")) continue;
+    const startLine = offsetToLine(m.index);
+    let depth = 0;
+    let sawOpen = false;
+    let endOffset = qEnd;
+    for (let j = qEnd + 1; j < masked.length; j++) {
+      const ch = masked[j]!;
+      if (ch === "{") {
+        depth++;
+        sawOpen = true;
+      } else if (ch === "}") {
+        depth--;
+        if (sawOpen && depth <= 0) {
+          endOffset = j;
+          break;
+        }
+      }
+      endOffset = j;
+    }
+    const endLine = offsetToLine(endOffset);
+    const prev = merged.get(groupId);
+    if (prev) {
+      prev.startLine = Math.min(prev.startLine, startLine);
+      prev.endLine = Math.max(prev.endLine, endLine);
+    } else {
+      merged.set(groupId, { groupId, startLine, endLine });
+    }
+  }
+  return [...merged.values()];
 }
 
 export interface ProjectStoreOptions {
@@ -722,6 +891,7 @@ export class ProjectStore {
     const elevs = renderAllFacadeElevations(cache.baseIr, cache.lockResult, {
       includeDepthMap: true,
       includeLocks: false,
+      allowFullSpan: true,
       sharedSymbols: cache.sharedSymbols,
     });
     const elevLines: string[] = [];
@@ -1019,6 +1189,7 @@ export class ProjectStore {
       readonly prefix: string;
       readonly target?: "base" | "current";
       readonly nightPanel4?: boolean;
+      readonly hideFluids?: boolean;
       readonly focusBounds?: Bounds3;
     },
   ): Promise<{
@@ -1068,6 +1239,7 @@ export class ProjectStore {
       readonly prefix: string;
       readonly target?: "base" | "current";
       readonly nightPanel4?: boolean;
+      readonly hideFluids?: boolean;
       readonly focusBounds?: Bounds3;
     },
   ): Promise<{
@@ -1099,6 +1271,7 @@ export class ProjectStore {
         layout: opts.layout,
         nightPanel4: opts.nightPanel4,
         showDarkSpotsOnPanel4: Boolean(opts.nightPanel4),
+        hideFluids: opts.hideFluids,
         focusBounds: opts.focusBounds,
         renderer,
         forceCpuFallback: opts.forceCpuFallback || !renderer,
@@ -1131,6 +1304,7 @@ export class ProjectStore {
     readonly is2dFallback: boolean;
     readonly fallbackNotice?: string;
     readonly renderError?: string;
+    readonly activeGroups?: readonly { readonly groupId: string; readonly startLine?: number; readonly endLine?: number }[];
     readonly latestAuditSummary?: {
       readonly iteration: number;
       readonly auditPassed: boolean;
@@ -1172,6 +1346,18 @@ export class ProjectStore {
         ? state.iterations.find((it) => it.iteration === state.activeIteration)
         : undefined;
 
+    let activeGroups: Array<{ groupId: string; startLine?: number; endLine?: number }> | undefined;
+    if (activeIter) {
+      const projectDir = getProjectDir(this.homeDir, opts.projectId);
+      const scriptAbs = assertPathInside(projectDir, path.join(projectDir, activeIter.scriptRelPath));
+      const parsed = fs.existsSync(scriptAbs) ? parseScriptGroupLineRanges(fs.readFileSync(scriptAbs, "utf8")) : [];
+      const rangeByGroup = new Map(parsed.map((p) => [p.groupId, p]));
+      activeGroups = activeIter.groupIds.map((gid) => {
+        const r = rangeByGroup.get(gid);
+        return r ? { groupId: gid, startLine: r.startLine, endLine: r.endLine } : { groupId: gid };
+      });
+    }
+
     return {
       state,
       syncHeader,
@@ -1182,6 +1368,7 @@ export class ProjectStore {
       is2dFallback,
       ...(fallbackNotice ? { fallbackNotice } : {}),
       ...(renderError ? { renderError } : {}),
+      ...(activeGroups ? { activeGroups } : {}),
       ...(activeIter
         ? {
             latestAuditSummary: {
@@ -1211,6 +1398,7 @@ export class ProjectStore {
       readonly survivalFilter?: Partial<SurvivalPaletteFilter>;
       readonly maxExpandBlocks?: number | null;
       readonly requireWebUiApproval?: boolean;
+      readonly edgePolicy?: ProjectEdgePolicy;
     };
   }): Promise<{
     readonly state: PersistedProjectState;
@@ -1286,6 +1474,11 @@ export class ProjectStore {
         recordPatch.requireWebUiApproval = opts.patch.requireWebUiApproval;
         changedFields.push("requireWebUiApproval");
         summaryParts.push(`strictApproval=${opts.patch.requireWebUiApproval}`);
+      }
+      if (opts.patch.edgePolicy !== undefined) {
+        recordPatch.edgePolicy = opts.patch.edgePolicy;
+        changedFields.push("edgePolicy");
+        summaryParts.push(`edgePolicy=${opts.patch.edgePolicy}`);
       }
 
       if (changedFields.length === 0) {
@@ -1370,7 +1563,17 @@ export class ProjectStore {
 
   async inspectSpace(opts: {
     readonly projectId: ProjectId;
-    readonly mode: "slice" | "elevation" | "locks" | "probe" | "trace" | "pack_blocks";
+    readonly mode:
+      | "slice"
+      | "elevation"
+      | "locks"
+      | "probe"
+      | "trace"
+      | "pack_blocks"
+      | "query"
+      | "point"
+      | "dark_spots"
+      | "heightmap";
     readonly target?: "current" | "base";
     readonly axis?: "x" | "y" | "z";
     readonly coord?: number;
@@ -1385,6 +1588,13 @@ export class ProjectStore {
     readonly networkKind?: NetworkKind;
     readonly blockIds?: readonly string[];
     readonly maxSpan?: number;
+    readonly points?: readonly Vec3[];
+    readonly minY?: number;
+    readonly maxY?: number;
+    readonly darkSpotKind?: "enclosed" | "night_only" | "all";
+    readonly skipFoliage?: boolean;
+    readonly skipManmade?: boolean;
+    readonly maxCoordsPerBlock?: number;
   }): Promise<{
     readonly syncHeader: StatelessSyncHeader;
     readonly data: Record<string, unknown>;
@@ -1447,35 +1657,138 @@ export class ProjectStore {
 
     if (opts.mode === "locks") {
       const locks = findLocks(cache.baseIr, cache.lockResult, opts.bbox);
+      const compactByReason: Record<
+        string,
+        { level: string; count: number; bbox: readonly [number, number, number, number, number, number]; samples: readonly (readonly [number, number, number])[] }
+      > = {};
+      for (const [k, v] of Object.entries(locks.byReason)) {
+        compactByReason[k] = {
+          level: v.level,
+          count: v.count,
+          bbox: [v.bbox.min.x, v.bbox.min.y, v.bbox.min.z, v.bbox.max.x, v.bbox.max.y, v.bbox.max.z],
+          samples: v.sampleCoords.map((p) => [p.x, p.y, p.z]),
+        };
+      }
       return {
         syncHeader,
         data: {
           mode: "locks",
           locksFullJsonPath: this.getAnalysisPaths(opts.projectId).locksFullJsonPath,
-          ...locks,
+          bounds: locks.bounds,
+          counts: locks.counts,
+          byReason: compactByReason,
         },
       };
     }
 
     if (opts.mode === "probe") {
-      const box: Bounds3 = opts.bbox ?? {
-        min: { x: 0, y: 0, z: 0 },
-        max: { x: ir.size.x - 1, y: ir.size.y - 1, z: ir.size.z - 1 },
-      };
-      const shiftedBox: Bounds3 = {
-        min: {
-          x: Math.max(0, box.min.x + coordOffset.x),
-          y: Math.max(0, box.min.y + coordOffset.y),
-          z: Math.max(0, box.min.z + coordOffset.z),
-        },
-        max: {
-          x: Math.min(ir.size.x - 1, box.max.x + coordOffset.x),
-          y: Math.min(ir.size.y - 1, box.max.y + coordOffset.y),
-          z: Math.min(ir.size.z - 1, box.max.z + coordOffset.z),
-        },
-      };
+      const shiftedBox: Bounds3 = opts.bbox
+        ? {
+            min: {
+              x: Math.max(0, opts.bbox.min.x + coordOffset.x),
+              y: Math.max(0, opts.bbox.min.y + coordOffset.y),
+              z: Math.max(0, opts.bbox.min.z + coordOffset.z),
+            },
+            max: {
+              x: Math.min(ir.size.x - 1, opts.bbox.max.x + coordOffset.x),
+              y: Math.min(ir.size.y - 1, opts.bbox.max.y + coordOffset.y),
+              z: Math.min(ir.size.z - 1, opts.bbox.max.z + coordOffset.z),
+            },
+          }
+        : {
+            min: { x: 0, y: 0, z: 0 },
+            max: { x: ir.size.x - 1, y: ir.size.y - 1, z: ir.size.z - 1 },
+          };
       const res = probeRegion(ir, shiftedBox);
-      return { syncHeader, data: { mode: "probe", target: useCurrent ? "current" : "base", ...res } };
+      const yLayerNonAirBase: Record<string, number> = {};
+      for (const [yk, cnt] of Object.entries(res.yLayerNonAir)) {
+        yLayerNonAirBase[String(Number(yk) - coordOffset.y)] = cnt;
+      }
+      return {
+        syncHeader,
+        data: {
+          mode: "probe",
+          target: useCurrent ? "current" : "base",
+          bounds: {
+            min: {
+              x: res.bounds.min.x - coordOffset.x,
+              y: res.bounds.min.y - coordOffset.y,
+              z: res.bounds.min.z - coordOffset.z,
+            },
+            max: {
+              x: res.bounds.max.x - coordOffset.x,
+              y: res.bounds.max.y - coordOffset.y,
+              z: res.bounds.max.z - coordOffset.z,
+            },
+          },
+          totalVoxels: res.totalVoxels,
+          solidCount: res.solidCount,
+          allBlocks: res.allBlocks,
+          yLayerNonAir: yLayerNonAirBase,
+          doorCoords: res.doorCoords.slice(0, 32).map((d) => [d.x - coordOffset.x, d.y - coordOffset.y, d.z - coordOffset.z]),
+          stairYRange: res.stairYRange
+            ? [res.stairYRange[0] - coordOffset.y, res.stairYRange[1] - coordOffset.y]
+            : null,
+          redstoneCount: res.redstoneCount,
+          containerCount: res.containers.length,
+          containersByType: res.containersByType,
+          containerSamples: res.containers.slice(0, 12).map((c) => ({
+            ...c,
+            pos: {
+              x: c.pos.x - coordOffset.x,
+              y: c.pos.y - coordOffset.y,
+              z: c.pos.z - coordOffset.z,
+            },
+          })),
+          entityCount: res.entities.length,
+          entitiesByType: res.entitiesByType,
+        },
+      };
+    }
+
+    if (opts.mode === "query") {
+      const res = queryBlocks(ir, {
+        bbox: opts.bbox,
+        blockIds: opts.blockIds,
+        maxCoordsPerBlock: opts.maxCoordsPerBlock,
+        coordOffset,
+      });
+      return { syncHeader, data: { mode: "query", target: useCurrent ? "current" : "base", ...res } };
+    }
+
+    if (opts.mode === "point") {
+      if (!opts.points || opts.points.length === 0) {
+        throw new Error('inspect_space(mode="point") requires non-empty `points` (1..32 [x,y,z] or {x,y,z})');
+      }
+      const res = inspectPoints(ir, lockForTarget ?? cache.lockResult, opts.points, coordOffset, cache.baseIr.size);
+      return { syncHeader, data: { mode: "point", target: useCurrent ? "current" : "base", points: res } };
+    }
+
+    if (opts.mode === "heightmap") {
+      const res = computeNaturalHeightmap(ir, {
+        bbox: opts.bbox,
+        skipFoliage: opts.skipFoliage ?? true,
+        skipManmade: opts.skipManmade ?? true,
+        coordOffset,
+      });
+      return { syncHeader, data: { mode: "heightmap", target: useCurrent ? "current" : "base", ...res } };
+    }
+
+    if (opts.mode === "dark_spots") {
+      const bl = useCurrent && cache.activeBlockLight ? cache.activeBlockLight : computeBlockLight3D(ir, this.mcSnapshot);
+      const sl = useCurrent && cache.activeSkyLight ? cache.activeSkyLight : computeSkyColumnLight(ir, this.mcSnapshot);
+      const ds =
+        useCurrent && cache.activeDarkSpots
+          ? cache.activeDarkSpots
+          : computeSpawnableDarkSpots(ir, bl, sl, this.mcSnapshot);
+      const res = queryDarkSpots(ds, {
+        bbox: opts.bbox,
+        minY: opts.minY,
+        maxY: opts.maxY,
+        kind: opts.darkSpotKind ?? "all",
+        baseOffset: coordOffset,
+      });
+      return { syncHeader, data: { mode: "dark_spots", target: useCurrent ? "current" : "base", ...res } };
     }
 
     if (opts.mode === "trace") {
@@ -1521,10 +1834,11 @@ export class ProjectStore {
 
   async renderView(opts: {
     readonly projectId: ProjectId;
-    readonly views?: readonly CustomViewRequest[];
+    readonly views?: readonly (CustomViewRequest & { readonly storyId?: string })[];
     readonly target?: "current" | "base";
     readonly layout?: "grid" | "separate";
     readonly nightOverview?: boolean;
+    readonly hideFluids?: boolean;
     readonly focusBounds?: Bounds3;
     readonly forceCpuFallback?: boolean;
   }): Promise<{
@@ -1547,6 +1861,7 @@ export class ProjectStore {
         layout,
         target: useCurrent ? "current" : "base",
         nightPanel4: opts.nightOverview ?? false,
+        hideFluids: opts.hideFluids,
         focusBounds: opts.focusBounds,
         forceCpuFallback: opts.forceCpuFallback,
         subDirRel: "analysis/render",
@@ -1573,24 +1888,51 @@ export class ProjectStore {
         ? cache.activeDarkSpots
         : computeSpawnableDarkSpots(ir, blockLight, skyLight, this.mcSnapshot);
 
-    const shiftedViews: CustomViewRequest[] = opts.views.slice(0, 4).map((v) => {
+    const stories = cache.baseSnapshot.skeleton.stories ?? [];
+    const shiftedViews: CustomViewRequest[] = opts.views.slice(0, 4).map((rawV) => {
+      let target = rawV.target;
+      let cutY = rawV.cutY;
+      let label = rawV.label;
+      if (rawV.storyId) {
+        const story = stories.find((s) => s.storyId === rawV.storyId);
+        if (!story) {
+          const valid = stories.map((s) => s.storyId);
+          throw new Error(
+            valid.length > 0
+              ? `Unknown storyId "${rawV.storyId}". Available storyIds: ${valid.join(", ")}`
+              : `Unknown storyId "${rawV.storyId}": this build has no detected habitable stories.`,
+          );
+        }
+        if (!target) target = story.bounds;
+        if (!cutY) cutY = { min: story.yFloor, max: Math.max(story.yFloor, story.ceilingY - 1) };
+        if (!label) label = `Story ${story.storyId} (Y=${cutY.min}..${cutY.max})`;
+      }
       const shiftedTarget =
-        v.target && v.target !== "full"
+        target && target !== "full"
           ? {
-              min: { x: v.target.min.x + baseOff.x, y: v.target.min.y + baseOff.y, z: v.target.min.z + baseOff.z },
-              max: { x: v.target.max.x + baseOff.x, y: v.target.max.y + baseOff.y, z: v.target.max.z + baseOff.z },
+              min: { x: target.min.x + baseOff.x, y: target.min.y + baseOff.y, z: target.min.z + baseOff.z },
+              max: { x: target.max.x + baseOff.x, y: target.max.y + baseOff.y, z: target.max.z + baseOff.z },
             }
-          : v.target;
-      const shiftedCutY = v.cutY
+          : target;
+      const shiftedCutY = cutY
         ? {
-            ...(v.cutY.min !== undefined ? { min: v.cutY.min + baseOff.y } : {}),
-            ...(v.cutY.max !== undefined ? { max: v.cutY.max + baseOff.y } : {}),
+            ...(cutY.min !== undefined ? { min: cutY.min + baseOff.y } : {}),
+            ...(cutY.max !== undefined ? { max: cutY.max + baseOff.y } : {}),
           }
         : undefined;
+      const shiftedEye = rawV.eye
+        ? { x: rawV.eye.x + baseOff.x, y: rawV.eye.y + baseOff.y, z: rawV.eye.z + baseOff.z }
+        : undefined;
+      const shiftedLookAt = rawV.lookAt
+        ? { x: rawV.lookAt.x + baseOff.x, y: rawV.lookAt.y + baseOff.y, z: rawV.lookAt.z + baseOff.z }
+        : undefined;
       return {
-        ...v,
+        ...rawV,
+        ...(label ? { label } : {}),
         ...(shiftedTarget ? { target: shiftedTarget } : {}),
         ...(shiftedCutY ? { cutY: shiftedCutY } : {}),
+        ...(shiftedEye ? { eye: shiftedEye } : {}),
+        ...(shiftedLookAt ? { lookAt: shiftedLookAt } : {}),
       };
     });
 
@@ -1602,6 +1944,7 @@ export class ProjectStore {
         blockLight,
         skyLight,
         darkSpots,
+        hideFluids: opts.hideFluids,
         renderer,
         layout,
         format: "jpeg",
@@ -1789,6 +2132,8 @@ export class ProjectStore {
       readonly darkSpotsEnclosed: number;
       readonly darkSpotsNightOnly: number;
       readonly darkSpotsTotal: number;
+      readonly builtAreaDarkSpots: { readonly enclosed: number; readonly nightOnly: number; readonly total: number };
+      readonly inheritedUndergroundDarkSpots: number;
       readonly auditFullJsonPath: string;
     };
     readonly bomSummary?: {
@@ -1797,6 +2142,7 @@ export class ProjectStore {
       readonly toolConvertCount: number;
       readonly demolishCount: number;
     };
+    readonly lightDiag?: AutoLightDiagnostics;
     readonly expandWarnings?: readonly string[];
     readonly logs?: readonly string[];
     readonly images: readonly SavedImageArtifact[];
@@ -1981,7 +2327,7 @@ export class ProjectStore {
       if (!opts.skipRender) {
         const tRender0 = performance.now();
         const rendered = await this.renderOverviewSafe(nextStateDraft, cache, {
-          layout: opts.layout ?? "separate",
+          layout: opts.layout ?? "grid",
           target: "current",
           nightPanel4: opts.nightPanel4 ?? false,
           forceCpuFallback: opts.forceCpuFallback,
@@ -2052,6 +2398,26 @@ export class ProjectStore {
         opts.projectId,
       );
 
+      const ab = cache.baseSnapshot.skeleton.activeBuiltBounds;
+      const cb = diff.changedBounds;
+      const builtCheckBox: Bounds3 = {
+        min: {
+          x: Math.min(ab.min.x, cb ? cb.min.x : ab.min.x) - 2,
+          y: Math.min(ab.min.y, cb ? cb.min.y : ab.min.y) - 2,
+          z: Math.min(ab.min.z, cb ? cb.min.z : ab.min.z) - 2,
+        },
+        max: {
+          x: Math.max(ab.max.x, cb ? cb.max.x : ab.max.x) + 2,
+          y: Math.max(ab.max.y, cb ? cb.max.y : ab.max.y) + 2,
+          z: Math.max(ab.max.z, cb ? cb.max.z : ab.max.z) + 2,
+        },
+      };
+      const builtDs = queryDarkSpots(darkSpots, {
+        bbox: builtCheckBox,
+        baseOffset: cache.activeMat!.baseOffset,
+        limit: 1,
+      });
+
       const response = {
         ok: true,
         iteration: iterRec,
@@ -2065,6 +2431,12 @@ export class ProjectStore {
           darkSpotsEnclosed: darkSpots.enclosedCount,
           darkSpotsNightOnly: darkSpots.nightOnlyCount,
           darkSpotsTotal: darkSpots.count,
+          builtAreaDarkSpots: {
+            enclosed: builtDs.enclosedMatched,
+            nightOnly: builtDs.nightOnlyMatched,
+            total: builtDs.totalMatched,
+          },
+          inheritedUndergroundDarkSpots: Math.max(0, darkSpots.enclosedCount - builtDs.enclosedMatched),
           auditFullJsonPath: auditFullPath,
         },
         bomSummary: {
@@ -2073,6 +2445,12 @@ export class ProjectStore {
           toolConvertCount: bom.inPlaceToolConvert.reduce((s, e) => s + e.count, 0),
           demolishCount: bom.demolish.reduce((s, e) => s + e.count, 0),
         },
+        ...(workerRes.lastLightDiag &&
+        (workerRes.lastLightDiag.placed > 0 ||
+          workerRes.lastLightDiag.darkSpotsFound > 0 ||
+          Object.keys(workerRes.lastLightDiag.skippedReasons).length > 0)
+          ? { lightDiag: workerRes.lastLightDiag }
+          : {}),
         expandWarnings: workerRes.expandWarnings,
         logs: workerRes.logs,
         images,
@@ -2171,7 +2549,7 @@ export class ProjectStore {
 
   async manageGroups(opts: {
     readonly projectId: ProjectId;
-    readonly action: "list" | "toggle" | "trial_revert";
+    readonly action: "list" | "toggle" | "trial_revert" | "trial_revert_all";
     readonly groupId?: string;
     readonly enabled?: boolean;
     readonly enabledGroupIds?: readonly string[];
@@ -2195,6 +2573,39 @@ export class ProjectStore {
         activeIteration: state.activeIteration,
         groups,
         disabledGroupIds: state.disabledGroupIds,
+      };
+    }
+
+    if (opts.action === "trial_revert_all") {
+      const state = this.readPersistedState(opts.projectId);
+      const cache = await this.ensureProjectCache(state);
+      const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+      if (!cache.activeGroups || cache.activeGroups.length === 0) {
+        throw new Error("No active renovation groups to trial-revert");
+      }
+      const t0 = performance.now();
+      const results = cache.activeGroups.map((g) =>
+        trialRevertGroup(
+          cache.baseSnapshot,
+          cache.baseIr,
+          cache.activeGroups!,
+          g.groupId,
+          cache.lockResult,
+          this.mcSnapshot,
+          cache.activeFullMat,
+        ),
+      );
+      const allPassed = results.every((r) => r.newRegressions.length === 0);
+      return {
+        syncHeader,
+        allPassed,
+        totalMs: Math.round((performance.now() - t0) * 10) / 10,
+        results: results.map((r) => ({
+          removedGroupId: r.removedGroupId,
+          impactedRemainingVoxels: r.impactedRemainingVoxels,
+          newRegressionsCount: r.newRegressions.length,
+          ...(r.newRegressions.length > 0 ? { newRegressions: r.newRegressions.slice(0, 6) } : {}),
+        })),
       };
     }
 

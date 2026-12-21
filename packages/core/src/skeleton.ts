@@ -1296,8 +1296,8 @@ export function extractHardFactSkeleton(
 
   let natTerrMinY = 1e9, natTerrMaxY = -1e9, natTerrCount = 0;
   const natTerrEdges = new Set<HorizontalDir>();
-  const cutMap = new Map<string, { edge: HorizontalDir; kind: "rail" | "water" | "cavity" | "manmade"; minY: number; maxY: number; count: number }>();
-  const addCut = (edge: HorizontalDir, kind: "rail" | "water" | "cavity" | "manmade", y: number) => {
+  const cutMap = new Map<string, { edge: HorizontalDir; kind: "rail" | "path_or_road" | "water" | "cavity" | "manmade"; minY: number; maxY: number; count: number }>();
+  const addCut = (edge: HorizontalDir, kind: "rail" | "path_or_road" | "water" | "cavity" | "manmade", y: number) => {
     const k = `${edge}:${kind}`;
     const cur = cutMap.get(k) ?? { edge, kind, minY: y, maxY: y, count: 0 };
     if (y < cur.minY) cur.minY = y;
@@ -1330,7 +1330,11 @@ export function extractHardFactSkeleton(
 
         if (presence[idx] === VoxelPresence.BLOCK) {
           const bid = palette[paletteIndices[idx]!]!.blockId;
+          const aboveAir = y + 1 >= size.y || presence[voxelIndex(x, y + 1, z, size)] !== VoxelPresence.BLOCK;
           if (isRail(bid)) { for (const e of edgesHere) addCut(e, "rail", y); }
+          else if ((bid === "minecraft:dirt_path" || bid === "minecraft:grass_path" || bid === "minecraft:gravel" || bid === "minecraft:coarse_dirt") && aboveAir) {
+            for (const e of edgesHere) addCut(e, "path_or_road", y);
+          }
           else if (bid === "minecraft:water" || bid === "minecraft:lava") { for (const e of edgesHere) addCut(e, "water", y); }
           else if (isArchMask[idx] === 1 && !isPassableCavityBlock(bid)) { for (const e of edgesHere) addCut(e, "manmade", y); }
         } else if (interiorClass[idx]! > 0 || visitedAir[idx] === 1) {

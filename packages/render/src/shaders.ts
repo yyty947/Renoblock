@@ -11,6 +11,7 @@ layout(location=0) in vec3 aPos;
 layout(location=1) in vec2 aUv;
 layout(location=2) in vec4 aCol;
 layout(location=3) in vec2 aLight; // x = blockLight [0..1], y = skyLight [0..1]
+layout(location=4) in vec3 aNorm;  // unit outward face normal (pulls clip test 0.002 inward so coplanar ceiling/floor boundaries clip cleanly!)
 uniform mat4 uMvp;
 uniform vec3 uOffset;
 out vec2 vUv;
@@ -22,7 +23,7 @@ void main() {
   vUv = aUv;
   vCol = aCol;
   vLight = aLight;
-  vWorldPos = wp;
+  vWorldPos = wp - aNorm * 0.002;
   gl_Position = uMvp * vec4(wp, 1.0);
 }`;
 

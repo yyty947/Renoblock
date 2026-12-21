@@ -391,8 +391,13 @@ export function auditSurvival(
   };
 
   // --- CHECK 1: 26-Adjacency Floating Island Guard (grounded at y===0 or original ground y===oy!) ---
+  // Note: natural tree leaves (`*_leaves[persistent="false"]`) do NOT propagate structural support to non-leaf blocks
+  // (catches stairs/fences/walls mistakenly built onto tree canopies while keeping base trees grounded!).
   if (editedIndices.size > 0 || opts.scanAllFloating) {
-    const anchored = new Uint8Array(vol);
+    const isNaturalLeafPal = palette.map(
+      (spec) => spec.blockId.endsWith("_leaves") && spec.properties.persistent !== "true",
+    );
+    const anchored = new Uint8Array(vol); // 1 = structural anchor (propagates to all), 2 = leaf-only anchor (propagates only to leaves)
     const q = new Int32Array(vol);
     let qh = 0, qt = 0;
 
@@ -400,12 +405,13 @@ export function auditSurvival(
       if (presence[i] !== VoxelPresence.BLOCK) continue;
       const py = coordsFromIndex(i, size).y;
       if (py === 0 || py === oy) {
-        anchored[i] = 1;
+        anchored[i] = isNaturalLeafPal[paletteIndices[i]!] ? 2 : 1;
         q[qt++] = i;
       }
     }
     while (qh < qt) {
       const cur = q[qh++]!;
+      const curState = anchored[cur]!;
       const { x, y, z } = coordsFromIndex(cur, size);
       for (let dy = -1; dy <= 1; dy++) {
         for (let dz = -1; dz <= 1; dz++) {
@@ -414,8 +420,13 @@ export function auditSurvival(
             const nx = x + dx, ny = y + dy, nz = z + dz;
             if (nx < 0 || ny < 0 || nz < 0 || nx >= size.x || ny >= size.y || nz >= size.z) continue;
             const ni = voxelIndex(nx, ny, nz, size);
-            if (presence[ni] === VoxelPresence.BLOCK && !anchored[ni]) {
-              anchored[ni] = 1;
+            if (presence[ni] !== VoxelPresence.BLOCK) continue;
+            const nbIsNatLeaf = isNaturalLeafPal[paletteIndices[ni]!]!;
+            // A leaf-only anchor (state 2) can ONLY anchor other leaves, never man-made stairs/fences/walls!
+            if (curState === 2 && !nbIsNatLeaf) continue;
+            const nextState = nbIsNatLeaf ? 2 : 1;
+            if (anchored[ni] === 0 || (anchored[ni] === 2 && nextState === 1)) {
+              anchored[ni] = nextState;
               q[qt++] = ni;
             }
           }
@@ -711,6 +722,25 @@ export function auditSurvival(
       "minecraft:stone", "minecraft:deepslate", "minecraft:tuff", "minecraft:granite",
       "minecraft:diorite", "minecraft:andesite", "minecraft:water", "minecraft:lava",
     ]);
+    const INTERIOR_FUNC_SKIP = new Set([
+      "minecraft:bookshelf", "minecraft:chiseled_bookshelf", "minecraft:crafting_table",
+      "minecraft:furnace", "minecraft:blast_furnace", "minecraft:smoker", "minecraft:enchanting_table",
+      "minecraft:anvil", "minecraft:chipped_anvil", "minecraft:damaged_anvil", "minecraft:lectern",
+      "minecraft:loom", "minecraft:smithing_table", "minecraft:cartography_table", "minecraft:grindstone",
+      "minecraft:stonecutter", "minecraft:brewing_stand", "minecraft:ladder", "minecraft:scaffolding",
+      "minecraft:jukebox", "minecraft:note_block", "minecraft:cauldron", "minecraft:composter",
+    ]);
+    const hasCeilingDirectlyAbove = (x: number, y: number, z: number): boolean => {
+      const topY = Math.min(size.y - 1, y + 6);
+      for (let cy = y + 2; cy <= topY; cy++) {
+        const ci = voxelIndex(x, cy, z, size);
+        if (presence[ci] !== VoxelPresence.BLOCK) continue;
+        const cid = palette[paletteIndices[ci]!]!.blockId;
+        if (cid.endsWith("_leaves")) continue;
+        if (getBlockPhysics(snapshot, palette[paletteIndices[ci]!]!).occludes) return true;
+      }
+      return false;
+    };
     const isImmutableBaseLock = (x: number, y: number, z: number): boolean => {
       const bx = x - ox, by = y - oy, bz = z - oz;
       if (bx < 0 || by < 0 || bz < 0 || bx >= baseIr.size.x || by >= baseIr.size.y || bz >= baseIr.size.z) return false;
@@ -726,11 +756,18 @@ export function auditSurvival(
     for (let i = 0; i < vol && patchCount < 12; i++) {
       if (editedIndices.has(i) || presence[i] !== VoxelPresence.BLOCK) continue;
       const spec = palette[paletteIndices[i]!]!;
-      if (NATURAL_TERRAIN_SKIP.has(spec.blockId) || spec.blockId.endsWith("_ore") || spec.blockId.endsWith("_leaves")) continue;
+      if (
+        NATURAL_TERRAIN_SKIP.has(spec.blockId) ||
+        INTERIOR_FUNC_SKIP.has(spec.blockId) ||
+        spec.blockId.endsWith("_ore") ||
+        spec.blockId.endsWith("_leaves")
+      ) continue;
       if (isRedstoneComponent(spec.blockId) || isProtectedFunctionalBlock(spec.blockId)) continue;
       if (!getBlockPhysics(snapshot, spec).occludes) continue;
       const { x, y, z } = coordsFromIndex(i, size);
       if (isImmutableBaseLock(x, y, z)) continue;
+      // Skip indoor stairs / sheltered interior wall/floor patches under a roof ceiling
+      if (spec.blockId.endsWith("_stairs") && hasCeilingDirectlyAbove(x, y, z)) continue;
       let exposedHoriz = false;
       for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
         const ax = x + dx, az = z + dz;

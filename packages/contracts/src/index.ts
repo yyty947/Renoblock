@@ -198,7 +198,7 @@ export interface BoundaryContextSummary {
   readonly croppedEdges: readonly HorizontalDir[];
   readonly boundaryNaturalTerrain?: { readonly yRange: readonly [number, number]; readonly count: number; readonly edges: readonly HorizontalDir[] };
   readonly doorElevations: readonly { readonly y: number; readonly count: number; readonly facings: readonly HorizontalDir[] }[];
-  readonly boundaryCutInterfaces: readonly { readonly edge: HorizontalDir; readonly kind: "rail" | "water" | "cavity" | "manmade"; readonly yRange: readonly [number, number]; readonly count: number }[];
+  readonly boundaryCutInterfaces: readonly { readonly edge: HorizontalDir; readonly kind: "rail" | "path_or_road" | "water" | "cavity" | "manmade"; readonly yRange: readonly [number, number]; readonly count: number }[];
 }
 
 export interface StyleDnaSummary {
@@ -326,6 +326,7 @@ export type ProjectId = string; // Pure ASCII slug: `proj_<8hex>`
 export type ProjectStorageMode = "embedded_schematic" | "readonly_world_ref";
 export type PlanApprovalMode = "chat_or_ui" | "strict_webui";
 export type PlanProposalStatus = "proposed" | "approved" | "changes_requested" | "superseded";
+export type ProjectEdgePolicy = "preserve_seamless" | "standalone_framed" | "ask_if_cut";
 
 export const PROJECT_ID_RE = /^proj_[0-9a-f]{8}$/;
 export function isValidProjectId(id: string): boolean { return PROJECT_ID_RE.test(id); }
@@ -402,6 +403,7 @@ export interface ProjectRecord {
   readonly survivalFilter: SurvivalPaletteFilter;
   readonly maxExpandBlocks?: number;
   readonly requireWebUiApproval?: boolean;
+  readonly edgePolicy?: ProjectEdgePolicy;
 }
 
 export interface PlanProposal {

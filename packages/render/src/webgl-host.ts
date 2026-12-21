@@ -29,6 +29,9 @@ export interface CameraSpec {
   readonly eyeLevelMeters?: number; // When set (e.g. 1.62), anchors eye height to (eyeAnchorY ?? activeBounds.min.y) + eyeLevelMeters
   readonly eyeAnchorY?: number;
   readonly fovDeg?: number;
+  /** Optional explicit 1st-person / interior free camera position (paired with `lookAt`, bypasses orbit auto-framing). */
+  readonly eye?: Vec3;
+  readonly lookAt?: Vec3;
 }
 
 export interface RenderShotOptions {
@@ -272,6 +275,19 @@ function uploadMesh(m) {
   } else {
     gl.disableVertexAttribArray(3);
     gl.vertexAttrib2f(3, 0.0, 1.0);
+  }
+
+  if (m.normB64) {
+    const normBytes = decodeB64Bytes(m.normB64);
+    const bNorm = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, bNorm);
+    gl.bufferData(gl.ARRAY_BUFFER, new Int8Array(normBytes.buffer, normBytes.byteOffset, normBytes.byteLength), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(4);
+    gl.vertexAttribPointer(4, 3, gl.BYTE, true, 0, 0);
+    buffers.push(bNorm);
+  } else {
+    gl.disableVertexAttribArray(4);
+    gl.vertexAttrib3f(4, 0.0, 0.0, 0.0);
   }
 
   const bIdx = gl.createBuffer();
@@ -520,6 +536,7 @@ function bComputeCameraBasis(p) {
   return { right: { x: rx, y: 0, z: rz }, up: { x: ux, y: uy, z: uz } };
 }
 function bRefineFraming(p, rounds) {
+  if (p.fixedMvp) return p.fixedMvp;
   let dist = p.initialDist;
   let pulledBack = false;
   const center = { x: p.center.x, y: p.center.y, z: p.center.z };
@@ -922,12 +939,20 @@ function mat4Perspective(fovRad: number, aspect: number, near: number, far: numb
 
 function mat4LookAt(eye: Vec3, center: Vec3): number[] {
   let zx = eye.x - center.x, zy = eye.y - center.y, zz = eye.z - center.z;
-  const zLen = Math.hypot(zx, zy, zz) || 1;
+  let zLen = Math.hypot(zx, zy, zz);
+  if (zLen < 1e-5) {
+    zz = 1;
+    zLen = 1;
+  }
   zx /= zLen; zy /= zLen; zz /= zLen;
 
-  // up = (0, 1, 0); x = normalize(cross(up, z))
+  // up = (0, 1, 0), falling back to (0, 0, 1) when looking straight up/down so cross(up, z) never degenerates!
   let xx = zz, xy = 0, xz = -zx;
-  const xLen = Math.hypot(xx, xy, xz) || 1;
+  let xLen = Math.hypot(xx, xy, xz);
+  if (xLen < 1e-5) {
+    xx = -zy; xy = zx; xz = 0;
+    xLen = Math.hypot(xx, xy, xz) || 1;
+  }
   xx /= xLen; xy /= xLen; xz /= xLen;
 
   // y = cross(z, x)
@@ -988,6 +1013,14 @@ function compute8CornerDistance(bounds: Bounds3, camDir: Vec3, fovRad: number, a
 
 function packMeshForTransfer(m: PackedMeshBuffers | undefined) {
   if (!m || m.indices.length === 0) return { indexCount: 0, posB64: "", uvB64: "", colB64: "", idxB64: "" };
+  let normB64: string | undefined;
+  if (m.normals && m.normals.length > 0) {
+    const q = new Int8Array(m.normals.length);
+    for (let i = 0; i < m.normals.length; i++) {
+      q[i] = Math.max(-127, Math.min(127, Math.round(m.normals[i]! * 127)));
+    }
+    normB64 = Buffer.from(q.buffer, q.byteOffset, q.byteLength).toString("base64");
+  }
   return {
     indexCount: m.indices.length,
     posB64: Buffer.from(m.positions.buffer, m.positions.byteOffset, m.positions.byteLength).toString("base64"),
@@ -996,6 +1029,7 @@ function packMeshForTransfer(m: PackedMeshBuffers | undefined) {
     ...(m.lights && m.lights.byteLength > 0
       ? { lightB64: Buffer.from(m.lights.buffer, m.lights.byteOffset, m.lights.byteLength).toString("base64") }
       : {}),
+    ...(normB64 ? { normB64 } : {}),
     idxB64: Buffer.from(m.indices.buffer, m.indices.byteOffset, m.indices.byteLength).toString("base64"),
   };
 }
@@ -1016,10 +1050,13 @@ function toClipUniforms(clipBounds?: Bounds3): { clipMin: [number, number, numbe
       clipMax: [UNCLIPPED_MAX[0], UNCLIPPED_MAX[1], UNCLIPPED_MAX[2]],
     };
   }
-  // Inclusive voxel range [min..max] occupies world space [min, max+1] with tiny 0.001 margin
+  // Inclusive voxel range [min..max] occupies world space [min, max+1].
+  // Because VOXEL_VERTEX_SHADER pulls `vWorldPos = wp - aNorm * 0.002` inward along each face normal,
+  // exact [min, max+1] keeps voxel `max`'s top face (max+0.998) AND voxel `min`'s bottom face (min+0.002),
+  // while cleanly discarding ceiling `max+1`'s bottom face (max+1.002) and sub-floor `min-1`'s top face (min-0.002)!
   return {
-    clipMin: [clipBounds.min.x - 0.001, clipBounds.min.y - 0.001, clipBounds.min.z - 0.001],
-    clipMax: [clipBounds.max.x + 1.001, clipBounds.max.y + 1.001, clipBounds.max.z + 1.001],
+    clipMin: [clipBounds.min.x, clipBounds.min.y, clipBounds.min.z],
+    clipMax: [clipBounds.max.x + 1, clipBounds.max.y + 1, clipBounds.max.z + 1],
   };
 }
 
@@ -1182,44 +1219,51 @@ export class PersistentWebGLRenderer {
       return mat4Mul(proj, view);
     };
 
-    // 2–6 round low-res contour probe refinement: NEVER clip any roof/chimney edge, stably fill ~80–88% of viewport!
+    // 2–6 round low-res contour probe refinement (bypassed cleanly for explicit 1st-person free camera eye+lookAt!)
     let dist = initialDist;
     let fillRatio = 0;
-    for (let round = 0; round < 6; round++) {
-      const mvpProbe = buildMvp(dist);
-      const probeRes = (await this.page!.evaluate(
-        (opts) => (globalThis as unknown as { __renderShot(arg: unknown): { fillRatio: number; nonBg: number; touchesEdge: boolean } }).__renderShot(opts),
-        {
-          width: 160,
-          height: 120,
-          mvp: mvpProbe,
-          bg: bgColor,
-          clipMin,
-          clipMax,
-          offset,
-          nightMix: 0,
-          showLocks: shotOpts.showLocks,
-          showEntities: shotOpts.showEntities,
-          showDarkSpots: false,
-          probeOnly: true,
-        },
-      )) as { fillRatio: number; nonBg: number; touchesEdge: boolean };
-      fillRatio = probeRes.fillRatio;
-      if (probeRes.nonBg < 10) break;
-      if (probeRes.touchesEdge) {
-        dist *= 1.18;
-        continue;
+    let mvpFinal: number[];
+    if (camera.eye && camera.lookAt) {
+      const freeFov = (Math.max(20, Math.min(110, camera.fovDeg ?? 62)) * Math.PI) / 180;
+      const far = Math.max(256, radius * 6 + 64);
+      mvpFinal = mat4Mul(mat4Perspective(freeFov, aspect, 0.12, far), mat4LookAt(camera.eye, camera.lookAt));
+    } else {
+      for (let round = 0; round < 6; round++) {
+        const mvpProbe = buildMvp(dist);
+        const probeRes = (await this.page!.evaluate(
+          (opts) => (globalThis as unknown as { __renderShot(arg: unknown): { fillRatio: number; nonBg: number; touchesEdge: boolean } }).__renderShot(opts),
+          {
+            width: 160,
+            height: 120,
+            mvp: mvpProbe,
+            bg: bgColor,
+            clipMin,
+            clipMax,
+            offset,
+            nightMix: 0,
+            showLocks: shotOpts.showLocks,
+            showEntities: shotOpts.showEntities,
+            showDarkSpots: false,
+            probeOnly: true,
+          },
+        )) as { fillRatio: number; nonBg: number; touchesEdge: boolean };
+        fillRatio = probeRes.fillRatio;
+        if (probeRes.nonBg < 10) break;
+        if (probeRes.touchesEdge) {
+          dist *= 1.18;
+          continue;
+        }
+        if (fillRatio >= 0.87 && fillRatio <= 0.94) break;
+        const targetFill = 0.91;
+        const factor = Math.max(0.70, Math.min(1.35, fillRatio / targetFill));
+        dist *= factor;
       }
-      if (fillRatio >= 0.87 && fillRatio <= 0.94) break;
-      const targetFill = 0.91;
-      const factor = Math.max(0.70, Math.min(1.35, fillRatio / targetFill));
-      dist *= factor;
+      mvpFinal = buildMvp(dist);
     }
 
     // Final 2x supersampled render -> crisp 2x2 downsample
     const ssW = outWidth * 2;
     const ssH = outHeight * 2;
-    const mvpFinal = buildMvp(dist);
     const res = (await this.page!.evaluate(
       (opts) => (globalThis as unknown as { __renderShot(arg: unknown): { dataUrl: string } }).__renderShot(opts),
       {
@@ -1292,6 +1336,12 @@ export class PersistentWebGLRenderer {
       };
       const { center, dist: initialDist, radius } = compute8CornerDistance(p.bounds, camDir, fovRad, aspect);
       const { clipMin, clipMax } = toClipUniforms(p.clipBounds);
+      let fixedMvp: number[] | undefined;
+      if (p.camera.eye && p.camera.lookAt) {
+        const far = Math.max(256, radius * 6 + 64);
+        const freeFov = (Math.max(20, Math.min(110, p.camera.fovDeg ?? 62)) * Math.PI) / 180;
+        fixedMvp = mat4Mul(mat4Perspective(freeFov, aspect, 0.12, far), mat4LookAt(p.camera.eye, p.camera.lookAt));
+      }
       return {
         label: p.label,
         center,
@@ -1301,6 +1351,7 @@ export class PersistentWebGLRenderer {
         fovRad,
         aspect,
         azRad,
+        ...(fixedMvp ? { fixedMvp } : {}),
         eyeLevelMeters: p.camera.eyeLevelMeters,
         eyeAnchorY: p.camera.eyeAnchorY ?? p.bounds.min.y,
         boundsMaxY: p.bounds.max.y,
@@ -1394,6 +1445,12 @@ export class PersistentWebGLRenderer {
       };
       const { center, dist: initialDist, radius } = compute8CornerDistance(p.bounds, camDir, fovRad, aspect);
       const { clipMin, clipMax } = toClipUniforms(p.clipBounds);
+      let fixedMvp: number[] | undefined;
+      if (p.camera.eye && p.camera.lookAt) {
+        const far = Math.max(256, radius * 6 + 64);
+        const freeFov = (Math.max(20, Math.min(110, p.camera.fovDeg ?? 62)) * Math.PI) / 180;
+        fixedMvp = mat4Mul(mat4Perspective(freeFov, aspect, 0.12, far), mat4LookAt(p.camera.eye, p.camera.lookAt));
+      }
       return {
         label: p.label,
         center,
@@ -1403,6 +1460,7 @@ export class PersistentWebGLRenderer {
         fovRad,
         aspect,
         azRad,
+        ...(fixedMvp ? { fixedMvp } : {}),
         eyeLevelMeters: p.camera.eyeLevelMeters,
         eyeAnchorY: p.camera.eyeAnchorY ?? p.bounds.min.y,
         boundsMaxY: p.bounds.max.y,

@@ -91,21 +91,36 @@ const CustomViewRequestSchema = z.object({
       "southeast",
       "southwest",
     ])
-    .describe("Camera compass direction: N, S, E, W, NE, NW, SE, SW, or top"),
+    .optional()
+    .describe("Camera compass direction: N, S, E, W, NE, NW, SE, SW, or top (optional when eye+lookAt free camera is set)"),
   pitch: z.union([z.enum(["eye", "iso", "high"]), z.number()]).optional(),
   mode: z.enum(["textured", "locks", "clay", "manmade"]).optional(),
+  storyId: z.string().optional().describe("Auto-cutaway to a specific compactSkeleton.stories[].storyId with ceiling hidden"),
   cutY: z
     .union([
       z.number().int(),
       z.object({ min: z.number().int().optional(), max: z.number().int().optional() }),
     ])
-    .optional(),
+    .optional()
+    .describe("Inclusive Y cutaway [min..max]; blocks at max+1 (ceiling) are cleanly clipped away"),
   bbox: Bounds3Schema.optional(),
   target: z.union([z.literal("full"), Bounds3Schema]).optional(),
   label: z.string().optional(),
   nightMix: z.number().min(0).max(1).optional(),
   showDarkSpots: z.boolean().optional(),
+  hideFluids: z.boolean().optional().describe("Hide water/lava while preserving underwater terrain and glass"),
+  eye: Vec3Schema.optional().describe("Free 1st-person/interior camera eye position (base-anchored, paired with lookAt)"),
+  lookAt: Vec3Schema.optional().describe("Free 1st-person/interior camera look-at target (paired with eye)"),
+  fovDeg: z.number().min(20).max(110).optional().describe("Optional camera vertical FOV in degrees (default 62 for free cam)"),
 });
+
+/** Compact JSON serializer that keeps numeric coordinate tuples `[x,y,z]` on single lines (cuts ~70% token bloat!). */
+function compactJson(value: unknown): string {
+  return JSON.stringify(value, null, 2).replace(
+    /\[\n\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?))?\s*\]/g,
+    (_, a, b, c, d, e, f) => (d !== undefined ? `[${a},${b},${c},${d},${e},${f}]` : `[${a},${b},${c}]`),
+  );
+}
 
 function formatToolResponse(
   payload: Record<string, unknown>,
@@ -132,7 +147,7 @@ function formatToolResponse(
   };
 
   const content: CallToolResult["content"] = [
-    { type: "text", text: JSON.stringify(enriched, null, 2) },
+    { type: "text", text: compactJson(enriched) },
   ];
 
   if (ctx.imagesMode === "inline" && images && images.length > 0) {
@@ -192,6 +207,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         survivalFilter: SurvivalFilterPatchSchema.optional(),
         maxExpandBlocks: z.number().int().min(0).max(48).nullable().optional(),
         requireWebUiApproval: z.boolean().optional(),
+        edgePolicy: z.enum(["preserve_seamless", "standalone_framed", "ask_if_cut"]).optional(),
         expectedRevision: z.number().int().min(1).optional(),
         opId: z.string().optional(),
         layout: z.enum(["separate", "grid"]).optional(),
@@ -255,7 +271,9 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
               versionId: ov.state.record.versionId,
               zoneRules: ov.state.record.zoneRules,
               survivalFilter: ov.state.record.survivalFilter,
+              ...(ov.state.record.edgePolicy ? { edgePolicy: ov.state.record.edgePolicy } : {}),
               activePlan: store.getActivePlan(ov.state),
+              ...(ov.activeGroups ? { activeGroups: ov.activeGroups } : {}),
               latestAuditSummary: ov.latestAuditSummary,
               compactSkeleton: ov.compactSkeleton,
               analysisPaths: ov.analysisPaths,
@@ -285,6 +303,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
             survivalFilter: args.survivalFilter,
             maxExpandBlocks: args.maxExpandBlocks,
             requireWebUiApproval: args.requireWebUiApproval,
+            edgePolicy: args.edgePolicy,
           },
         });
         return formatToolResponse(
@@ -304,16 +323,27 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     },
   );
 
-  // 2. inspect_space (slice | elevation | locks | probe | trace | pack_blocks)
+  // 2. inspect_space (slice | elevation | locks | probe | trace | pack_blocks | query | point | dark_spots | heightmap)
   server.registerTool(
     "inspect_space",
     {
-      title: "Inspect Build Geometry, Locks, Elevations, and Pack Textures",
+      title: "Inspect Build Geometry, Blocks, Points, Dark Spots, Heightmap & Locks",
       description:
-        "Deterministic spatial probes: ruled 2D slice (batch coords[]), orthogonal N/S/E/W facade elevation sheets with depth map, exact coordinate locks, region block/container probe, redstone/rail/waterway/stair network trace, or nearest-neighbor vanilla-vs-pack texture comparison.",
+        "Deterministic spatial probes: ruled 2D slice (batch coords[]), orthogonal N/S/E/W facade elevation sheets, compact locks summary, aggregated region probe, network trace, pack texture compare, untruncated block histogram + coord lookup (query), batch 1..32 voxel properties/lock lookup (point), filtered spawnable dark-spot coords (dark_spots), or natural terrain 2D heightmap (heightmap).",
       inputSchema: {
         projectId: z.string().min(1),
-        mode: z.enum(["slice", "elevation", "locks", "probe", "trace", "pack_blocks"]),
+        mode: z.enum([
+          "slice",
+          "elevation",
+          "locks",
+          "probe",
+          "trace",
+          "pack_blocks",
+          "query",
+          "point",
+          "dark_spots",
+          "heightmap",
+        ]),
         target: z.enum(["current", "base"]).optional(),
         axis: z.enum(["x", "y", "z"]).optional(),
         coord: z.number().int().optional(),
@@ -326,13 +356,27 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         bbox: Bounds3Schema.optional(),
         start: Vec3Schema.optional(),
         networkKind: z.enum(["auto", "rail", "redstone", "waterway", "stair_shaft"]).optional(),
-        blockIds: z.array(z.string()).max(16).optional(),
+        blockIds: z.array(z.string()).max(24).optional(),
         maxSpan: z.number().int().min(8).max(48).optional(),
+        points: z
+          .array(z.union([Vec3Schema, z.tuple([z.number().int(), z.number().int(), z.number().int()])]))
+          .max(32)
+          .optional()
+          .describe("For mode='point': 1..32 base-anchored [x,y,z] or {x,y,z} coordinates"),
+        minY: z.number().int().optional().describe("For mode='dark_spots': minimum Y filter"),
+        maxY: z.number().int().optional().describe("For mode='dark_spots': maximum Y filter"),
+        darkSpotKind: z.enum(["enclosed", "night_only", "all"]).optional(),
+        skipFoliage: z.boolean().optional().describe("For mode='heightmap': skip leaves/grass/flowers (default true)"),
+        skipManmade: z.boolean().optional().describe("For mode='heightmap': skip manmade roofs/bridges (default true)"),
+        maxCoordsPerBlock: z.number().int().min(1).max(512).optional(),
       },
     },
     async (args) => {
       try {
         store.events.recordClientSeen(reqCtx.client, `inspect_space:${args.mode}`, args.projectId);
+        const normPoints = args.points?.map((p) =>
+          Array.isArray(p) ? { x: p[0], y: p[1], z: p[2] } : p,
+        );
         const res = await store.inspectSpace({
           projectId: args.projectId,
           mode: args.mode,
@@ -350,6 +394,13 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
           networkKind: args.networkKind,
           blockIds: args.blockIds,
           maxSpan: args.maxSpan,
+          points: normPoints,
+          minY: args.minY,
+          maxY: args.maxY,
+          darkSpotKind: args.darkSpotKind,
+          skipFoliage: args.skipFoliage,
+          skipManmade: args.skipManmade,
+          maxCoordsPerBlock: args.maxCoordsPerBlock,
         });
         return formatToolResponse({ syncHeader: res.syncHeader, ...res.data }, res.images, reqCtx);
       } catch (err) {
@@ -358,18 +409,19 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     },
   );
 
-  // 3. render_view (strongly-typed panels + night/darkspots + separate/grid layout)
+  // 3. render_view (strongly-typed panels + storyId cutaway + hideFluids + free 1st-person camera + night/darkspots)
   server.registerTool(
     "render_view",
     {
-      title: "Render Custom 3D Views & Close-Ups",
+      title: "Render Custom 3D Views, Cutaways, Underwater X-Ray & Free 1st-Person Camera",
       description:
-        "Render 1..4 custom 3D camera views (with 2x GPU SSAA, optional bbox zoom, cutY interior cutaway, nightMix warm lighting, or darkSpots red highlights) or a full night overview.",
+        "Render 1..4 custom 3D camera views (2x GPU SSAA, bbox zoom, storyId or inclusive cutY [min..max] cleanly clipping ceiling max+1, hideFluids to see underwater builds clearly, free 1st-person eye+lookAt camera for interiors/courtyards, nightMix warm lighting, or darkSpots highlights).",
       inputSchema: {
         projectId: z.string().min(1),
         target: z.enum(["current", "base"]).optional(),
         layout: z.enum(["separate", "grid"]).optional(),
         nightOverview: z.boolean().optional(),
+        hideFluids: z.boolean().optional().describe("Hide water/lava while keeping underwater terrain & glass visible"),
         focusBounds: Bounds3Schema.optional(),
         views: z.array(CustomViewRequestSchema).min(1).max(4).optional(),
       },
@@ -377,7 +429,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     async (args) => {
       try {
         store.events.recordClientSeen(reqCtx.client, "render_view", args.projectId);
-        const normalizedViews: CustomViewRequest[] | undefined = args.views?.map((v) => {
+        const normalizedViews: (CustomViewRequest & { readonly storyId?: string })[] | undefined = args.views?.map((v) => {
           const cutObj =
             typeof v.cutY === "number"
               ? { max: v.cutY }
@@ -389,14 +441,18 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
                 : undefined;
           const targetBox = v.bbox ?? v.target;
           return {
-            angle: normalizeViewAngle(v.angle),
+            angle: normalizeViewAngle(v.angle ?? "SE"),
             ...(v.pitch !== undefined ? { pitch: normalizeViewPitch(v.pitch) } : {}),
             ...(v.mode !== undefined ? { mode: normalizeViewMode(v.mode) } : {}),
+            ...(v.storyId ? { storyId: v.storyId } : {}),
             ...(cutObj ? { cutY: cutObj } : {}),
             ...(targetBox ? { target: targetBox as "full" | Bounds3 } : {}),
             ...(v.label ? { label: v.label } : {}),
             ...(v.nightMix !== undefined ? { nightMix: v.nightMix } : {}),
             ...(v.showDarkSpots !== undefined ? { showDarkSpots: v.showDarkSpots } : {}),
+            ...(v.hideFluids !== undefined ? { hideFluids: v.hideFluids } : {}),
+            ...(v.eye && v.lookAt ? { eye: v.eye, lookAt: v.lookAt } : {}),
+            ...(v.fovDeg !== undefined ? { fovDeg: v.fovDeg } : {}),
           };
         });
         const rendered = await store.renderView({
@@ -404,6 +460,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
           target: args.target,
           layout: args.layout ?? reqCtx.defaultLayout,
           nightOverview: args.nightOverview,
+          hideFluids: args.hideFluids,
           focusBounds: args.focusBounds as Bounds3 | undefined,
           views: normalizedViews,
         });
@@ -514,7 +571,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
           scriptSource: args.scriptSource,
           summary: args.summary,
           seed: args.seed,
-          layout: args.layout ?? reqCtx.defaultLayout,
+          layout: args.layout ?? "grid",
           nightPanel4: args.nightPanel4,
           skipRender: args.skipRender,
         });
@@ -529,6 +586,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
             ...(res.diff ? { diff: res.diff } : {}),
             ...(res.auditSummary ? { auditSummary: res.auditSummary } : {}),
             ...(res.bomSummary ? { bomSummary: res.bomSummary } : {}),
+            ...(res.lightDiag ? { lightDiag: res.lightDiag } : {}),
             ...(res.expandWarnings && res.expandWarnings.length > 0 ? { expandWarnings: res.expandWarnings } : {}),
             ...(res.logs && res.logs.length > 0 ? { logs: res.logs } : {}),
             ...(res.vanillaAssetsMissing !== undefined ? { vanillaAssetsMissing: res.vanillaAssetsMissing } : {}),
@@ -577,16 +635,16 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     },
   );
 
-  // 7. manage_groups (list | toggle | trial_revert)
+  // 7. manage_groups (list | toggle | trial_revert | trial_revert_all)
   server.registerTool(
     "manage_groups",
     {
-      title: "Toggle Groups or Trial-Revert a Group",
+      title: "Toggle Groups or Trial-Revert Groups",
       description:
-        "List renovation groups, enable/disable groups independently, or run `trial_revert` on a specific groupId to verify zero regressions when removed.",
+        "List renovation groups, enable/disable groups independently, run `trial_revert` on a specific groupId, or run `trial_revert_all` to verify every group in one call.",
       inputSchema: {
         projectId: z.string().min(1),
-        action: z.enum(["list", "toggle", "trial_revert"]),
+        action: z.enum(["list", "toggle", "trial_revert", "trial_revert_all"]),
         groupId: z.string().optional(),
         enabled: z.boolean().optional(),
         enabledGroupIds: z.array(z.string()).optional(),

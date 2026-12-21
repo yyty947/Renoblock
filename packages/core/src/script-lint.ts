@@ -223,17 +223,29 @@ export function lintRenovationScript(source: string, opts: ScriptLintOptions = {
   }
 
   // 6. `.props` misuse (`BlockStateSpec` uses `.properties`, NEVER `.props`)
-  // Allow legitimate `const p = ctx.pick(...); ctx.set(x,y,z, p.blockId, p.props)` while catching all BlockStateSpec `.props` bugs.
+  // Allow legitimate `ctx.pick(...)` items AND user-authored helper objects `{ id, props }` without sub-property access,
+  // while still catching `ctx.baseAt(...).props`, `ctx.currentAt(...).props`, or `.props.facing` / `.props[...]` bugs!
   const pickVars = new Set<string>();
   const pickAssignRe = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*ctx\.pick\s*\(/g;
   while ((m = pickAssignRe.exec(stripped)) !== null) {
     pickVars.add(m[1]!);
   }
+  const blockSpecVars = new Set<string>();
+  const specAssignRe = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:ctx\.(?:baseAt|currentAt)|[A-Za-z_$][\w$]*\.(?:baseAt|at))\s*\(/g;
+  while ((m = specAssignRe.exec(stripped)) !== null) {
+    blockSpecVars.add(m[1]!);
+  }
   const propsRe = /([A-Za-z_$][\w$]*|\)\s*|\])\s*(\?\.|\.)props(?![\w$])(\s*(?:\?\.|\.|\[))?/g;
   while ((m = propsRe.exec(stripped)) !== null) {
     const receiver = m[1]!.trim();
     const hasSubAccess = Boolean(m[3]);
-    if (pickVars.has(receiver) && !hasSubAccess) continue;
+    // Always allow `ctx.pick(...)` result variables (both `p.props` and `p.props?.axis`)!
+    if (pickVars.has(receiver)) continue;
+    // Direct call receiver like `ctx.baseAt(Math.floor(x), y, z)?.props` (supports nested parens!)
+    const prefixWindow = stripped.slice(Math.max(0, m.index - 80), m.index + receiver.length);
+    const isDirectVoxelCall = receiver.endsWith(")") && /\b(?:baseAt|currentAt|\.at)\s*\(/.test(prefixWindow);
+    const isKnownBlockSpecVar = blockSpecVars.has(receiver);
+    if (!isDirectVoxelCall && !isKnownBlockSpecVar && !hasSubAccess) continue;
     errors.push({
       code: "WRONG_PROPS_ACCESS",
       severity: "ERROR",

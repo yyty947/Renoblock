@@ -1,5 +1,5 @@
 import type { ServerResponse } from "node:http";
-import type { PlanProposal, ProjectId, ProjectRecord } from "@renoblock/contracts";
+import type { PlanProposal, ProjectEdgePolicy, ProjectId, ProjectRecord } from "@renoblock/contracts";
 
 /**
  * Per-project FIFO async mutex (D-20): serializes state mutations per projectId
@@ -81,6 +81,7 @@ export interface StatelessSyncHeader {
     readonly survivalPreset: string;
     readonly bannedBlocksCount: number;
     readonly maxExpandBlocks?: number;
+    readonly edgePolicy?: ProjectEdgePolicy;
     readonly requireWebUiApproval: boolean;
     readonly activePlanId?: string;
     readonly activePlanStatus?: string;
@@ -128,6 +129,7 @@ export function buildStatelessSyncHeader(
       survivalPreset: record.survivalFilter.preset,
       bannedBlocksCount: record.survivalFilter.bannedBlockIds.length,
       ...(record.maxExpandBlocks !== undefined ? { maxExpandBlocks: record.maxExpandBlocks } : {}),
+      ...(record.edgePolicy ? { edgePolicy: record.edgePolicy } : {}),
       requireWebUiApproval: Boolean(record.requireWebUiApproval),
       ...(activePlan ? { activePlanId: activePlan.planId, activePlanStatus: activePlan.status } : {}),
     },

@@ -465,6 +465,129 @@ export function computeTopologicalPermissionMask(
     }
   }
 
+  // Pre-classify open ambient ocean water vs functional water (D-23):
+  // Large perimeter-connected sea water at/below modal sea surface stays GREEN (buildable for struts/arches),
+  // while waterfalls above sea level, farm canals, bubble columns, indoor pools, entity cells & dry-side retaining walls stay strictly protected!
+  const isFluidBlock = (bid: string) =>
+    bid === "minecraft:water" || bid === "minecraft:lava" || bid === "minecraft:bubble_column";
+  const openAmbientOcean = new Uint8Array(vol);
+  {
+    const colTopWaterY = new Map<number, number>();
+    let perimWaterCols = 0;
+    for (let z = 0; z < size.z; z++) {
+      for (let x = 0; x < size.x; x++) {
+        if (x !== 0 && x !== size.x - 1 && z !== 0 && z !== size.z - 1) continue;
+        for (let y = size.y - 1; y >= 0; y--) {
+          const b = blockAt(x, y, z);
+          if (!b) continue;
+          if (b.blockId === "minecraft:water") {
+            colTopWaterY.set(y, (colTopWaterY.get(y) ?? 0) + 1);
+            perimWaterCols++;
+          }
+          break;
+        }
+      }
+    }
+    if (perimWaterCols >= 16) {
+      let seaSurfaceY = -1;
+      let bestCount = 0;
+      for (const [yVal, cnt] of colTopWaterY.entries()) {
+        if (cnt > bestCount || (cnt === bestCount && yVal > seaSurfaceY)) {
+          bestCount = cnt;
+          seaSurfaceY = yVal;
+        }
+      }
+      if (seaSurfaceY >= 0) {
+        const isFunctionalWaterCell = (wx: number, wy: number, wz: number, wIdx: number): boolean => {
+          if (wy > seaSurfaceY) return true;
+          if (mask[wIdx]! >= PermissionCode.YELLOW) return true; // entity / mob / redstone cell
+          for (const [dx, dy, dz] of DIRS6) {
+            const nb = blockAt(wx + dx, wy + dy, wz + dz);
+            if (!nb) continue;
+            const nid = nb.blockId;
+            if (
+              nid === "minecraft:farmland" ||
+              nid === "minecraft:soul_sand" ||
+              nid === "minecraft:magma_block" ||
+              nid === "minecraft:bubble_column" ||
+              nid === "minecraft:packed_ice" ||
+              nid === "minecraft:blue_ice" ||
+              isRedstoneComponent(nid) ||
+              isProtectedFunctionalBlock(nid)
+            ) {
+              return true;
+            }
+          }
+          return false;
+        };
+
+        const seen = new Uint8Array(vol);
+        const queue = new Int32Array(vol);
+        let qh = 0, qt = 0;
+        for (let y = 0; y <= seaSurfaceY; y++) {
+          for (let z = 0; z < size.z; z++) {
+            for (let x = 0; x < size.x; x++) {
+              if (x !== 0 && x !== size.x - 1 && z !== 0 && z !== size.z - 1) continue;
+              const idx = voxelIndex(x, y, z, size);
+              if (seen[idx] || presence[idx] !== VoxelPresence.BLOCK) continue;
+              if (palette[paletteIndices[idx]!]!.blockId !== "minecraft:water") continue;
+              if (isFunctionalWaterCell(x, y, z, idx)) continue;
+              seen[idx] = 1;
+              queue[qt++] = idx;
+            }
+          }
+        }
+        while (qh < qt) {
+          const cur = queue[qh++]!;
+          const { x: cx, y: cy, z: cz } = coordsFromIndex(cur, size);
+          for (const [dx, dy, dz] of DIRS6) {
+            const nx = cx + dx, ny = cy + dy, nz = cz + dz;
+            if (nx < 0 || ny < 0 || nz < 0 || nx >= size.x || ny > seaSurfaceY || nz >= size.z) continue;
+            const ni = voxelIndex(nx, ny, nz, size);
+            if (seen[ni] || presence[ni] !== VoxelPresence.BLOCK) continue;
+            if (palette[paletteIndices[ni]!]!.blockId !== "minecraft:water") continue;
+            if (isFunctionalWaterCell(nx, ny, nz, ni)) continue;
+            seen[ni] = 1;
+            queue[qt++] = ni;
+          }
+        }
+        if (qt >= 64) {
+          for (let k = 0; k < qt; k++) openAmbientOcean[queue[k]!] = 1;
+        }
+      }
+    }
+  }
+
+  const isAquaticSubmergedBlock = (bid: string): boolean =>
+    bid === "minecraft:seagrass" ||
+    bid === "minecraft:tall_seagrass" ||
+    bid === "minecraft:kelp" ||
+    bid === "minecraft:kelp_plant" ||
+    bid === "minecraft:sea_pickle" ||
+    bid.includes("coral");
+  const NATURAL_SEABED_IDS = new Set([
+    "minecraft:stone", "minecraft:deepslate", "minecraft:dirt", "minecraft:coarse_dirt",
+    "minecraft:grass_block", "minecraft:sand", "minecraft:red_sand", "minecraft:gravel",
+    "minecraft:clay", "minecraft:mud", "minecraft:sandstone", "minecraft:tuff",
+    "minecraft:granite", "minecraft:diorite", "minecraft:andesite", "minecraft:bedrock",
+  ]);
+  const isNaturalSeabedBlock = (bid: string): boolean =>
+    NATURAL_SEABED_IDS.has(bid) || bid.endsWith("_ore");
+
+  const hasDryCavityNeighbor = (wx: number, wy: number, wz: number): boolean => {
+    for (const [dx, dy, dz] of DIRS6) {
+      const nx = wx + dx, ny = wy + dy, nz = wz + dz;
+      if (nx < 0 || ny < 0 || nz < 0 || nx >= size.x || ny >= size.y || nz >= size.z) continue;
+      const nb = blockAt(nx, ny, nz);
+      if (!nb) return true; // dry air pocket behind this wall/floor!
+      if (isFluidBlock(nb.blockId) || nb.properties.waterlogged === "true" || isAquaticSubmergedBlock(nb.blockId)) {
+        continue;
+      }
+      if (!getBlockPhysics(snapshot, nb).occludes) return true;
+    }
+    return false;
+  };
+
   // Main voxel topological scan
   for (let i = 0; i < vol; i++) {
     if (presence[i] !== VoxelPresence.BLOCK) continue;
@@ -529,23 +652,28 @@ export function computeTopologicalPermissionMask(
       }
     }
 
-    // 4. Fluids (water/lava/waterlogged): inert retaining walls ORANGE_RESKIN; soul_sand/magma & water-stop fixtures stay strict!
-    const isFluidBlock = (bid: string) =>
-      bid === "minecraft:water" || bid === "minecraft:lava" || bid === "minecraft:bubble_column";
+    // 4. Fluids (water/lava/waterlogged): functional water locked YELLOW; open ambient ocean stays GREEN while still locking dry-side hull retaining walls!
     if (isFluidBlock(id) || spec.properties.waterlogged === "true") {
-      setPerm(x, y, z, PermissionCode.YELLOW, `fluid:${id}`);
+      const isOpenOcean = id === "minecraft:water" && openAmbientOcean[i] === 1;
+      if (!isOpenOcean) {
+        setPerm(x, y, z, PermissionCode.YELLOW, `fluid:${id}`);
+      }
       const below = blockAt(x, y - 1, z);
-      if (below && !isFluidBlock(below.blockId)) {
-        setReskinOrStrict(x, y - 1, z, PermissionCode.YELLOW, "fluid_floor", true);
+      if (below && !isFluidBlock(below.blockId) && !isAquaticSubmergedBlock(below.blockId)) {
+        // Lock dry-side hull floors AND any manmade underwater roof/hull touching open ocean (protects 2-thick hulls!),
+        // while leaving pure natural ocean floor (stone/sand/dirt with no dry cavity behind) GREEN for strut footings!
+        if (!isOpenOcean || !isNaturalSeabedBlock(below.blockId) || hasDryCavityNeighbor(x, y - 1, z)) {
+          setReskinOrStrict(x, y - 1, z, PermissionCode.YELLOW, "fluid_floor", true);
+        }
       }
       for (const [dx, dz] of HORIZ4) {
         const nb = blockAt(x + dx, y, z + dz);
-        if (nb && !isFluidBlock(nb.blockId)) {
+        if (nb && !isFluidBlock(nb.blockId) && !isAquaticSubmergedBlock(nb.blockId)) {
           if (nb.blockId.endsWith("_sign") || nb.blockId.endsWith("_button") || nb.blockId.endsWith("_fence_gate")) {
             setPerm(x + dx, y, z + dz, PermissionCode.RED, "water_stop_fixture");
           } else if (isWoodenDoorBlock(nb.blockId)) {
             setPerm(x + dx, y, z + dz, PermissionCode.YELLOW, "fluid_wooden_door");
-          } else {
+          } else if (!isOpenOcean || !isNaturalSeabedBlock(nb.blockId) || hasDryCavityNeighbor(x + dx, y, z + dz)) {
             setReskinOrStrict(x + dx, y, z + dz, PermissionCode.YELLOW, "fluid_retaining_wall", true);
           }
         }

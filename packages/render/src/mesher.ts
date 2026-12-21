@@ -81,6 +81,8 @@ export interface BuildSceneMeshOptions {
   readonly clipBounds?: Bounds3;
   /** Strips natural terrain, persistent=false leaves, tree trunks, and sky-exposed grass torches (keeps building & underground torches!). */
   readonly stripNatural?: boolean;
+  /** Hides water/lava/bubble_column voxels while keeping underwater terrain & glass intact (D-23). */
+  readonly hideFluids?: boolean;
   readonly permissionMask?: Uint8Array;
   readonly showEntityOverlays?: boolean;
   /** Optional uncapped spawnable dark-spot set to build detached MiniHUD 3D overlay. */
@@ -947,16 +949,73 @@ export function buildSceneMeshes(
   const whiteMidU = (whiteUv[0] + whiteUv[2]) * 0.5;
   const whiteMidV = (whiteUv[1] + whiteUv[3]) * 0.5;
 
+  // Reusable scratch arrays for coplanar opposite-normal Z-fighting detection (zero per-block allocation GC!)
+  let scratchCap = 32;
+  let centroidsX = new Float32Array(scratchCap);
+  let centroidsY = new Float32Array(scratchCap);
+  let centroidsZ = new Float32Array(scratchCap);
+  let normalsX = new Float32Array(scratchCap);
+  let normalsY = new Float32Array(scratchCap);
+  let normalsZ = new Float32Array(scratchCap);
+  let needsNudge = new Uint8Array(scratchCap);
+
   const emitDeepslateQuads = (
     mesh: Mesh,
     bx: number, by: number, bz: number, sIdx: number,
     target: MeshAccumulator,
     overrideColor?: readonly [number, number, number, number],
   ) => {
-    for (const q of mesh.quads) {
+    // Detect zero-thickness / ultra-thin coplanar opposite-normal quad pairs (e.g. template_azalea top, cross grass, vines)
+    // and nudge each outward along its own normal by 0.0012 blocks to eliminate double-sided Z-fighting completely!
+    const quads = mesh.quads;
+    const qCount = quads.length;
+    if (qCount > scratchCap) {
+      scratchCap = Math.max(qCount, scratchCap * 2);
+      centroidsX = new Float32Array(scratchCap);
+      centroidsY = new Float32Array(scratchCap);
+      centroidsZ = new Float32Array(scratchCap);
+      normalsX = new Float32Array(scratchCap);
+      normalsY = new Float32Array(scratchCap);
+      normalsZ = new Float32Array(scratchCap);
+      needsNudge = new Uint8Array(scratchCap);
+    }
+    if (qCount >= 2) {
+      needsNudge.fill(0, 0, qCount);
+      for (let qi = 0; qi < qCount; qi++) {
+        const q = quads[qi]!;
+        const vs = q.vertices();
+        const nv = q.normal();
+        centroidsX[qi] = (vs[0]!.pos.x + vs[1]!.pos.x + vs[2]!.pos.x + vs[3]!.pos.x) * 0.25;
+        centroidsY[qi] = (vs[0]!.pos.y + vs[1]!.pos.y + vs[2]!.pos.y + vs[3]!.pos.y) * 0.25;
+        centroidsZ[qi] = (vs[0]!.pos.z + vs[1]!.pos.z + vs[2]!.pos.z + vs[3]!.pos.z) * 0.25;
+        normalsX[qi] = nv.x;
+        normalsY[qi] = nv.y;
+        normalsZ[qi] = nv.z;
+      }
+      for (let a = 0; a < qCount; a++) {
+        for (let b = a + 1; b < qCount; b++) {
+          const dot = normalsX[a]! * normalsX[b]! + normalsY[a]! * normalsY[b]! + normalsZ[a]! * normalsZ[b]!;
+          if (dot > -0.95) continue;
+          if (
+            Math.abs(centroidsX[a]! - centroidsX[b]!) < 0.004 &&
+            Math.abs(centroidsY[a]! - centroidsY[b]!) < 0.004 &&
+            Math.abs(centroidsZ[a]! - centroidsZ[b]!) < 0.004
+          ) {
+            needsNudge[a] = 1;
+            needsNudge[b] = 1;
+          }
+        }
+      }
+    } else if (qCount === 1) {
+      needsNudge[0] = 0;
+    }
+
+    for (let qi = 0; qi < qCount; qi++) {
+      const q = quads[qi]!;
       const verts = q.vertices();
       const nVec = q.normal();
       const n: Vec3 = { x: nVec.x, y: nVec.y, z: nVec.z };
+      const nudge = needsNudge[qi] === 1 ? 0.0012 : 0;
       const shade = directionalShade(n);
       const lightPair = sampleFaceLight(bx, by, bz, sIdx, n.x, n.y, n.z);
       const pts: Vec3[] = [];
@@ -966,7 +1025,11 @@ export function buildSceneMeshes(
 
       for (let vi = 0; vi < 4; vi++) {
         const v = verts[vi]!;
-        const p: Vec3 = { x: v.pos.x + bx, y: v.pos.y + by, z: v.pos.z + bz };
+        const p: Vec3 = {
+          x: v.pos.x + bx + n.x * nudge,
+          y: v.pos.y + by + n.y * nudge,
+          z: v.pos.z + bz + n.z * nudge,
+        };
         pts.push(p);
         const ao = computeVertexAo4(isOpaqueAt, bx, by, bz, p, n);
         aos.push(ao);
@@ -1003,6 +1066,20 @@ export function buildSceneMeshes(
     }
   }
 
+  const hideFluids = Boolean(options.hideFluids);
+  const isFluidId = (bid: string): boolean =>
+    bid === "minecraft:water" || bid === "minecraft:lava" || bid === "minecraft:bubble_column";
+  const sameFluidAt = (x: number, y: number, z: number, blockId: string): boolean => {
+    if (x < minXClip || y < minYClip || z < minZClip || x > maxXClip || y > maxY || z > maxZClip) return false;
+    const ni = y * layer + z * sx + x;
+    if (presence[ni] !== VoxelPresence.BLOCK || isSkippedNatural(ni)) return false;
+    const nb = palette[paletteIndices[ni]!]!.blockId;
+    if (blockId === "minecraft:water" || blockId === "minecraft:bubble_column") {
+      return nb === "minecraft:water" || nb === "minecraft:bubble_column";
+    }
+    return nb === blockId;
+  };
+
   // Main block meshing loop (static geometry only; dynamic locks/entities/darkspots built detached!)
   for (let y = minYClip; y <= maxY; y++) {
     const yOff = y * layer;
@@ -1014,6 +1091,7 @@ export function buildSceneMeshes(
         const pEntry = palCache[paletteIndices[i]!]!;
         if (pEntry.isAir) continue;
         const { spec, blockId, isSemi } = pEntry;
+        if (hideFluids && isFluidId(blockId)) continue;
         trackBounds(x, y, z);
 
         const target = isSemi ? transAcc : opaqueAcc;
@@ -1122,13 +1200,14 @@ export function buildSceneMeshes(
         const resolvedMoving = blockId === "minecraft:moving_piston" ? movingPistonStateByPos.get(`${x},${y},${z}`) : undefined;
         const effBlockId = resolvedMoving?.blockId ?? blockId;
         const def = resolvedMoving ? definitions.get(effBlockId) : pEntry.def;
+        const selfCull = isSemi || effBlockId === "minecraft:glass";
         const cull: Cull = {
-          up: isOpaqueAt(x, y + 1, z) || (isSemi && sameSelfCull(x, y + 1, z, effBlockId)),
-          down: isOpaqueAt(x, y - 1, z) || (isSemi && sameSelfCull(x, y - 1, z, effBlockId)),
-          north: isOpaqueAt(x, y, z - 1) || (isSemi && sameSelfCull(x, y, z - 1, effBlockId)),
-          south: isOpaqueAt(x, y, z + 1) || (isSemi && sameSelfCull(x, y, z + 1, effBlockId)),
-          west: isOpaqueAt(x - 1, y, z) || (isSemi && sameSelfCull(x - 1, y, z, effBlockId)),
-          east: isOpaqueAt(x + 1, y, z) || (isSemi && sameSelfCull(x + 1, y, z, effBlockId)),
+          up: isOpaqueAt(x, y + 1, z) || (selfCull && sameSelfCull(x, y + 1, z, effBlockId)),
+          down: isOpaqueAt(x, y - 1, z) || (selfCull && sameSelfCull(x, y - 1, z, effBlockId)),
+          north: isOpaqueAt(x, y, z - 1) || (selfCull && sameSelfCull(x, y, z - 1, effBlockId)),
+          south: isOpaqueAt(x, y, z + 1) || (selfCull && sameSelfCull(x, y, z + 1, effBlockId)),
+          west: isOpaqueAt(x - 1, y, z) || (selfCull && sameSelfCull(x - 1, y, z, effBlockId)),
+          east: isOpaqueAt(x + 1, y, z) || (selfCull && sameSelfCull(x + 1, y, z, effBlockId)),
         };
 
         if (cull.up && cull.down && cull.north && cull.south && cull.west && cull.east) continue;
@@ -1161,11 +1240,24 @@ export function buildSceneMeshes(
           }
         }
 
-        // Fallback box (water/lava/rare blocks with empty JSON model)
-        if (blockId === "minecraft:water") {
-          transAcc.pushBox(x, y, z, x + 1, y + 0.875, z + 1, whiteUv, [0.22, 0.48, 0.86, 0.55], sampleCellLight(i));
-        } else if (blockId === "minecraft:lava") {
-          opaqueAcc.pushBox(x, y, z, x + 1, y + 0.875, z + 1, whiteUv, [0.96, 0.44, 0.12, 1.0], [255, 255]);
+        // Fallback box (water/lava/bubble_column: full-height submerged + 6-neighbor fluid/opaque culling!)
+        if (blockId === "minecraft:water" || blockId === "minecraft:bubble_column" || blockId === "minecraft:lava") {
+          const hasAboveSame = sameFluidAt(x, y + 1, z, blockId);
+          const topY = hasAboveSame ? y + 1.0 : y + 0.875;
+          let fMask = 0;
+          if (!hasAboveSame && (topY < y + 1.0 || !isOpaqueAt(x, y + 1, z))) fMask |= 1;
+          if (!sameFluidAt(x, y - 1, z, blockId) && !isOpaqueAt(x, y - 1, z)) fMask |= 2;
+          if (!sameFluidAt(x, y, z + 1, blockId) && !isOpaqueAt(x, y, z + 1)) fMask |= 4;
+          if (!sameFluidAt(x, y, z - 1, blockId) && !isOpaqueAt(x, y, z - 1)) fMask |= 8;
+          if (!sameFluidAt(x + 1, y, z, blockId) && !isOpaqueAt(x + 1, y, z)) fMask |= 16;
+          if (!sameFluidAt(x - 1, y, z, blockId) && !isOpaqueAt(x - 1, y, z)) fMask |= 32;
+          if (fMask !== 0) {
+            if (blockId === "minecraft:lava") {
+              opaqueAcc.pushBox(x, y, z, x + 1, topY, z + 1, whiteUv, [0.96, 0.44, 0.12, 1.0], [255, 255], fMask);
+            } else {
+              transAcc.pushBox(x, y, z, x + 1, topY, z + 1, whiteUv, [0.22, 0.48, 0.86, 0.52], sampleCellLight(i), fMask);
+            }
+          }
         }
       }
     }

@@ -405,6 +405,7 @@ export class RenoblockScriptContext {
   private readonly overlay = new Map<string, BlockStateSpec | null>();
   private readonly groups: Array<{ groupId: string; order: number; ops: VoxelEditOp[] }> = [];
   private activeGroup: { groupId: string; order: number; ops: VoxelEditOp[] } | null = null;
+  private readonly userProtectedBlocks = new Set<string>();
   private readonly seed: number;
   private boundsMin: Vec3;
   private boundsMax: Vec3;
@@ -572,6 +573,191 @@ export class RenoblockScriptContext {
     return -1;
   }
 
+  /** Penetrates tree leaves, foliage, bridges, and manmade roofs to find the true natural terrain ground Y (or -1). */
+  naturalSurfaceY(x: number, z: number, maxY?: number, minY?: number): number {
+    const NATURAL_GROUND = new Set([
+      "minecraft:grass_block", "minecraft:dirt", "minecraft:coarse_dirt", "minecraft:podzol",
+      "minecraft:rooted_dirt", "minecraft:mud", "minecraft:mycelium", "minecraft:sand",
+      "minecraft:red_sand", "minecraft:gravel", "minecraft:clay", "minecraft:snow_block",
+      "minecraft:stone", "minecraft:deepslate", "minecraft:tuff", "minecraft:granite",
+      "minecraft:diorite", "minecraft:andesite", "minecraft:sandstone", "minecraft:red_sandstone",
+      "minecraft:dirt_path", "minecraft:grass_path",
+    ]);
+    const yHi = Math.min(this.boundsMax.y, maxY ?? this.boundsMax.y);
+    const yLo = Math.max(this.boundsMin.y, minY ?? this.boundsMin.y);
+    for (let y = yHi; y >= yLo; y--) {
+      const b = this.baseAt(x, y, z);
+      if (!b) continue;
+      if (NATURAL_GROUND.has(b.blockId) || b.blockId.endsWith("_ore")) return y;
+    }
+    return -1;
+  }
+
+  /** Declares script-level soft write protection for non-RED functional blocks (e.g. crafting_table, bookshelf). */
+  protectBlocks(blockIds: readonly string[]): void {
+    for (const id of blockIds) this.userProtectedBlocks.add(normId(id));
+  }
+
+  /** True if current voxel matches any block declared via `ctx.protectBlocks(...)`. */
+  isProtectedBlock(x: number, y: number, z: number): boolean {
+    if (this.userProtectedBlocks.size === 0) return false;
+    const b = this.currentAt(x, y, z);
+    return b !== null && this.userProtectedBlocks.has(b.blockId);
+  }
+
+  /** True if `(x, y - 1, z)` is currently a chest / trapped_chest / ender_chest / shulker_box that needs lid clearance. */
+  isChestLid(x: number, y: number, z: number): boolean {
+    const below = this.currentAt(x, y - 1, z);
+    if (!below) return false;
+    return (
+      below.blockId === "minecraft:chest" ||
+      below.blockId === "minecraft:trapped_chest" ||
+      below.blockId === "minecraft:ender_chest" ||
+      below.blockId.endsWith("shulker_box")
+    );
+  }
+
+  /**
+   * Exact parity with `auditSurvival` CHECK 8 (`LAVA_FIRE_HAZARD`):
+   * Returns true if placing a flammable block at `(x, y, z)` touches any ignition air cell inside vanilla
+   * `LavaFluid.randomTick` (dy=0 4-adj, dy=+1 3x3, dy=+2 5x5 when dy=+1 isn't sealed) OR active `minecraft:fire`.
+   */
+  isNearLava(x: number, y: number, z: number): boolean {
+    const atId = (lx: number, ly: number, lz: number): string | null => this.currentAt(lx, ly, lz)?.blockId ?? null;
+    const isAirIgnitable = (ax: number, ay: number, az: number): boolean => {
+      if (!this.inBounds(ax, ay, az)) return false;
+      return this.currentAt(ax, ay, az) === null;
+    };
+    const isLavaIgnitionAir = (ax: number, ay: number, az: number): boolean => {
+      if (!isAirIgnitable(ax, ay, az)) return false;
+      // 1. Lava at same Y (4-adj)
+      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+        if (atId(ax + dx, ay, az + dz) === "minecraft:lava") return true;
+      }
+      // 2. Lava at ay - 1 (3x3)
+      for (let dz = -1; dz <= 1; dz++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (atId(ax + dx, ay - 1, az + dz) === "minecraft:lava") return true;
+        }
+      }
+      // 3. Lava at ay - 2 (5x5), only if column (ax, ay - 1, az) does NOT occlude (exact audit.ts CHECK 8 rule!)
+      const midSpec = this.currentAt(ax, ay - 1, az);
+      if (!midSpec || !getBlockPhysics(this.mcSnapshot, midSpec).occludes) {
+        for (let dz = -2; dz <= 2; dz++) {
+          for (let dx = -2; dx <= 2; dx++) {
+            if (atId(ax + dx, ay - 2, az + dz) === "minecraft:lava") return true;
+          }
+        }
+      }
+      // 4. Active fire nearby (3x4x3 around fire -> fire at dx in [-1..1], dz in [-1..1], dy in [-2..+1])
+      for (let dy = -2; dy <= 1; dy++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const fid = atId(ax + dx, ay + dy, az + dz);
+            if (fid === "minecraft:fire" || fid === "minecraft:soul_fire") return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    // Check if `(x, y, z)` itself or any of its 6 neighbors is an ignition air cell (mirrors audit.ts CHECK 8 100%)
+    if (isLavaIgnitionAir(x, y, z)) return true;
+    for (const [dx, dy, dz] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const) {
+      if (isLavaIgnitionAir(x + dx, y + dy, z + dz)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Lock-aware safe write wrapper: honors `ctx.protectBlocks(...)`, routes GREEN -> `swap` (when replacing solid) or `set` (on air),
+   * ORANGE_RESKIN & reskinnable YELLOW -> `swap`, and silently skips RED/protected voxels.
+   */
+  safeSet(
+    x: number, y: number, z: number,
+    targetOrWeighted: string | readonly WeightedBlockEntry[],
+    extraProps?: BlockProperties,
+    opts?: { readonly writePolicy?: WritePolicy; readonly allowReskin?: boolean; readonly scale?: number },
+  ): boolean {
+    if (!this.inBounds(x, y, z) || this.isProtectedBlock(x, y, z)) return false;
+    const writePolicy = opts?.writePolicy ?? "green_replace";
+    const scale = opts?.scale ?? 0.28;
+    if (this.isGreen(x, y, z)) {
+      if (typeof targetOrWeighted === "string" && (this.currentAt(x, y, z) === null || extraProps !== undefined)) {
+        return this.set(x, y, z, targetOrWeighted, extraProps, writePolicy);
+      }
+      return this.swap(x, y, z, targetOrWeighted, extraProps, writePolicy, scale);
+    }
+    if (opts?.allowReskin !== false && this.isReskinnable(x, y, z)) {
+      return this.swap(x, y, z, targetOrWeighted, extraProps, writePolicy, scale);
+    }
+    return false;
+  }
+
+  /**
+   * Support-verified attachment helper: checks required vertical/side sturdy face BEFORE placing hanging lanterns,
+   * chains, torches, carpets, wall signs/hanging signs, buttons/levers, etc. (prevents UNSUPPORTED_ATTACHMENT regressions!).
+   */
+  placeAttached(
+    x: number, y: number, z: number,
+    blockId: string,
+    props?: BlockProperties,
+    writePolicy: WritePolicy = "air_only",
+  ): boolean {
+    if (!this.inBounds(x, y, z) || !this.isGreen(x, y, z) || this.isProtectedBlock(x, y, z)) return false;
+    const id = normId(blockId);
+    const p = props ?? {};
+    const isWallHangingSign = id.includes("_wall_hanging_sign");
+    const isWallOnly = !isWallHangingSign && (id.includes("_wall_sign") || id.includes("_wall_torch") || id.includes("_wall_banner"));
+    const isFaceAttachable = id.endsWith("_button") || id === "minecraft:lever";
+    const isChain = id === "minecraft:iron_chain" || id === "minecraft:chain";
+    const isHanging =
+      p.hanging === "true" ||
+      (id.includes("hanging_sign") && !isWallHangingSign) ||
+      (isChain && (p.axis === undefined || p.axis === "y")) ||
+      (isFaceAttachable && p.face === "ceiling");
+
+    const hasSideSupport = (dx: number, dz: number): boolean => {
+      const nb = this.currentAt(x + dx, y, z + dz);
+      return nb !== null && getBlockPhysics(this.mcSnapshot, nb).isFaceSturdySide;
+    };
+
+    if (isWallHangingSign) {
+      // Wall hanging signs suspend from horizontal bar attached to left/right perpendicular wall!
+      const f = p.facing;
+      if (!f) return false;
+      const valid = f === "north" || f === "south" ? (hasSideSupport(1, 0) || hasSideSupport(-1, 0)) : (hasSideSupport(0, 1) || hasSideSupport(0, -1));
+      if (!valid) return false;
+    } else if (isWallOnly || (isFaceAttachable && (p.face === undefined || p.face === "wall"))) {
+      const f = p.facing;
+      if (!f) return false;
+      const dx = f === "east" ? -1 : f === "west" ? 1 : 0;
+      const dz = f === "south" ? -1 : f === "north" ? 1 : 0;
+      if (!hasSideSupport(dx, dz)) return false;
+    } else if (isChain && (p.axis === "x" || p.axis === "z")) {
+      const valid =
+        p.axis === "x"
+          ? hasSideSupport(1, 0) || hasSideSupport(-1, 0) || this.currentAt(x + 1, y, z)?.blockId === id || this.currentAt(x - 1, y, z)?.blockId === id
+          : hasSideSupport(0, 1) || hasSideSupport(0, -1) || this.currentAt(x, y, z + 1)?.blockId === id || this.currentAt(x, y, z - 1)?.blockId === id;
+      if (!valid) return false;
+    } else if (isHanging) {
+      const up = this.currentAt(x, y + 1, z);
+      if (!up) return false;
+      const upPhys = getBlockPhysics(this.mcSnapshot, up);
+      const validCeiling =
+        upPhys.isFaceSturdyDown ||
+        up.blockId === "minecraft:iron_chain" ||
+        up.blockId === "minecraft:chain" ||
+        up.blockId.endsWith("_fence") ||
+        up.blockId.endsWith("_wall");
+      if (!validCeiling) return false;
+    } else {
+      const down = this.currentAt(x, y - 1, z);
+      if (!down || !getBlockPhysics(this.mcSnapshot, down).isFaceSturdyUp) return false;
+    }
+    return this.set(x, y, z, id, props, writePolicy);
+  }
+
   /** Checks if any voxel within (rx, ry, rz) has a strict RED or non-reskinnable YELLOW lock. */
   hasLockedNeighbor(x: number, y: number, z: number, rx = 1, ry = 1, rz = 1): boolean {
     for (let dy = -ry; dy <= ry; dy++) {
@@ -588,8 +774,8 @@ export class RenoblockScriptContext {
     return false;
   }
 
-  /** Collects matching coordinates inside `bounds` (bounded by `limit`, default 256). */
-  findBlocks(bounds: Bounds3, maskFn: VoxelMask, limit = 256): Vec3[] {
+  /** Collects matching coordinates inside `bounds` (bounded by `limit`, default 4096). */
+  findBlocks(bounds: Bounds3, maskFn: VoxelMask, limit = 4096): Vec3[] {
     const out: Vec3[] = [];
     for (let y = Math.max(this.boundsMin.y, bounds.min.y); y <= Math.min(this.boundsMax.y, bounds.max.y); y++) {
       for (let z = Math.max(this.boundsMin.z, bounds.min.z); z <= Math.min(this.boundsMax.z, bounds.max.z); z++) {
@@ -634,6 +820,7 @@ export class RenoblockScriptContext {
     expectedBlockId?: string,
   ): boolean {
     if (!this.inBounds(x, y, z)) return false;
+    if (this.isProtectedBlock(x, y, z)) return false;
     const prevSpec = this.currentAt(x, y, z);
     const prevBlockId = prevSpec?.blockId;
     if (writePolicy === "air_only" && prevBlockId !== undefined) return false;
@@ -718,6 +905,7 @@ export class RenoblockScriptContext {
 
   clear(x: number, y: number, z: number): boolean {
     if (!this.inBounds(x, y, z)) return false;
+    if (this.isProtectedBlock(x, y, z)) return false;
     if (!this.isGreen(x, y, z)) {
       this.blockedOpsCount++;
       return false;

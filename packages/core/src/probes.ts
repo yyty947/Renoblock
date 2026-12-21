@@ -8,8 +8,10 @@ import {
   type DesensitizedBlockEntityMeta,
   type DesensitizedEntityMeta,
   type HorizontalDir,
+  type Size3,
   type Vec3,
 } from "@renoblock/contracts";
+import type { SpawnableDarkSpotSet } from "./audit.js";
 import type { LockComputationResult } from "./locks.js";
 import { computeNaturalMasks } from "./skeleton.js";
 
@@ -18,12 +20,16 @@ export interface ProbeRegionResult {
   readonly totalVoxels: number;
   readonly solidCount: number;
   readonly topBlocks: readonly { readonly blockId: string; readonly count: number }[];
+  /** Full untruncated block histogram inside `bounds` (sorted descending by count). */
+  readonly allBlocks: readonly { readonly blockId: string; readonly count: number }[];
   readonly yLayerNonAir: Readonly<Record<string, number>>;
   readonly doorCoords: readonly Vec3[];
   readonly stairYRange: readonly [number, number] | null;
   readonly redstoneCount: number;
   readonly containers: readonly DesensitizedBlockEntityMeta[];
+  readonly containersByType: Readonly<Record<string, { readonly count: number; readonly nonEmpty: number; readonly hasSignText: number }>>;
   readonly entities: readonly DesensitizedEntityMeta[];
+  readonly entitiesByType: Readonly<Record<string, number>>;
 }
 
 export type NetworkKind = "auto" | "rail" | "redstone" | "waterway" | "stair_shaft";
@@ -92,22 +98,37 @@ export function probeRegion(ir: CanonicalVoxelIR, bounds: Bounds3): ProbeRegionR
 
   const containers = ir.sidecar.blockEntities.map((b) => b.meta).filter((m) => inBox(m.pos));
   const entities = ir.sidecar.entities.map((e) => e.meta).filter((m) => inBox(m.anchor.pos));
-  const topBlocks = [...counts.entries()]
+  const containersByType: Record<string, { count: number; nonEmpty: number; hasSignText: number }> = {};
+  for (const c of containers) {
+    const entry = containersByType[c.id] ?? { count: 0, nonEmpty: 0, hasSignText: 0 };
+    entry.count++;
+    if (c.isNonEmpty) entry.nonEmpty++;
+    if (c.hasSignText) entry.hasSignText++;
+    containersByType[c.id] = entry;
+  }
+  const entitiesByType: Record<string, number> = {};
+  for (const e of entities) {
+    entitiesByType[e.id] = (entitiesByType[e.id] ?? 0) + 1;
+  }
+  const allBlocks = [...counts.entries()]
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-    .slice(0, 10)
     .map(([blockId, count]) => ({ blockId, count }));
+  const topBlocks = allBlocks.slice(0, 10);
 
   return {
     bounds: { min: { x: minX, y: minY, z: minZ }, max: { x: maxX, y: maxY, z: maxZ } },
     totalVoxels: Math.max(0, (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1)),
     solidCount,
     topBlocks,
+    allBlocks,
     yLayerNonAir,
     doorCoords,
     stairYRange: stairMinY <= stairMaxY ? [stairMinY, stairMaxY] : null,
     redstoneCount,
     containers,
+    containersByType,
     entities,
+    entitiesByType,
   };
 }
 
@@ -487,7 +508,8 @@ export interface FacadeElevationOptions {
   /** Outward facade direction being viewed (looking from outside inward). */
   readonly facing: HorizontalDir;
   readonly bbox?: Bounds3;
-  readonly maxSpan?: number; // hard-capped <= 48 to protect agent context
+  readonly maxSpan?: number; // default <= 48 for compact MCP responses (pass allowFullSpan=true for full-bounds disk dumps)
+  readonly allowFullSpan?: boolean;
   readonly maxDepth?: number; // inward raycast depth limit (default: full bbox depth)
   readonly includeDepthMap?: boolean; // default true
   readonly includeLocks?: boolean; // default false unless lockResult passed and true
@@ -533,7 +555,8 @@ export function facadeElevationSheet(
 ): FacadeElevationResult {
   const { size, presence, palette, paletteIndices } = ir;
   const facing = opts.facing;
-  const maxSpan = Math.min(48, Math.max(8, opts.maxSpan ?? 48));
+  const spanCap = opts.allowFullSpan ? 256 : 48;
+  const maxSpan = Math.min(spanCap, Math.max(8, opts.maxSpan ?? (opts.allowFullSpan ? 256 : 48)));
   const off = opts.coordOffset ?? { x: 0, y: 0, z: 0 };
   const nat = opts.skipNatural ? computeNaturalMasks(ir) : null;
 
@@ -692,4 +715,362 @@ export function renderAllFacadeElevations(
     west: facadeElevationSheet(ir, lockResult, { ...opts, facing: "west", sharedSymbols }),
   };
   return { sharedSymbols, facades };
+}
+
+// --- Slice 2.5 Targeted High-Signal Spatial Query Engines (eliminates external Python/Node detours!) ---
+
+export interface QueryBlocksResult {
+  readonly bounds: Bounds3;
+  readonly totalNonAir: number;
+  readonly uniqueBlockTypes: number;
+  readonly blockHistogram: readonly { readonly blockId: string; readonly count: number }[];
+  readonly matchesByBlock: Readonly<
+    Record<
+      string,
+      {
+        readonly totalCount: number;
+        readonly truncated: boolean;
+        readonly coords: readonly (readonly [number, number, number])[];
+      }
+    >
+  >;
+}
+
+/**
+ * Full untruncated block histogram + exact base-anchored `[x,y,z]` coordinate lookup for specific `blockIds[]`.
+ */
+export function queryBlocks(
+  ir: CanonicalVoxelIR,
+  opts: {
+    readonly bbox?: Bounds3;
+    readonly blockIds?: readonly string[];
+    readonly maxCoordsPerBlock?: number;
+    readonly coordOffset?: Vec3;
+  } = {},
+): QueryBlocksResult {
+  const { size, presence, palette, paletteIndices } = ir;
+  const off = opts.coordOffset ?? { x: 0, y: 0, z: 0 };
+  const minX = opts.bbox ? Math.max(0, opts.bbox.min.x + off.x) : 0;
+  const minY = opts.bbox ? Math.max(0, opts.bbox.min.y + off.y) : 0;
+  const minZ = opts.bbox ? Math.max(0, opts.bbox.min.z + off.z) : 0;
+  const maxX = opts.bbox ? Math.min(size.x - 1, opts.bbox.max.x + off.x) : size.x - 1;
+  const maxY = opts.bbox ? Math.min(size.y - 1, opts.bbox.max.y + off.y) : size.y - 1;
+  const maxZ = opts.bbox ? Math.min(size.z - 1, opts.bbox.max.z + off.z) : size.z - 1;
+
+  const targetIds = new Set(
+    (opts.blockIds ?? []).map((id) => (id.includes(":") ? id.trim().toLowerCase() : `minecraft:${id.trim().toLowerCase()}`)),
+  );
+  const cap = Math.max(1, Math.min(512, opts.maxCoordsPerBlock ?? 256));
+  const counts = new Map<string, number>();
+  const coordsMap = new Map<string, Array<[number, number, number]>>();
+  for (const tid of targetIds) coordsMap.set(tid, []);
+
+  let totalNonAir = 0;
+  for (let y = minY; y <= maxY; y++) {
+    for (let z = minZ; z <= maxZ; z++) {
+      for (let x = minX; x <= maxX; x++) {
+        const idx = voxelIndex(x, y, z, size);
+        if (presence[idx] !== VoxelPresence.BLOCK) continue;
+        const bid = palette[paletteIndices[idx]!]!.blockId;
+        if (bid === "minecraft:air" || bid === "minecraft:cave_air" || bid === "minecraft:void_air") continue;
+        totalNonAir++;
+        counts.set(bid, (counts.get(bid) ?? 0) + 1);
+        if (targetIds.has(bid)) {
+          const arr = coordsMap.get(bid)!;
+          if (arr.length < cap) arr.push([x - off.x, y - off.y, z - off.z]);
+        }
+      }
+    }
+  }
+
+  const blockHistogram = [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([blockId, count]) => ({ blockId, count }));
+
+  const matchesByBlock: Record<string, { totalCount: number; truncated: boolean; coords: Array<[number, number, number]> }> = {};
+  for (const [tid, coords] of coordsMap.entries()) {
+    const totalCount = counts.get(tid) ?? 0;
+    matchesByBlock[tid] = {
+      totalCount,
+      truncated: totalCount > coords.length,
+      coords,
+    };
+  }
+
+  return {
+    bounds: {
+      min: { x: minX - off.x, y: minY - off.y, z: minZ - off.z },
+      max: { x: maxX - off.x, y: maxY - off.y, z: maxZ - off.z },
+    },
+    totalNonAir,
+    uniqueBlockTypes: blockHistogram.length,
+    blockHistogram,
+    matchesByBlock,
+  };
+}
+
+export interface PointInspectionItem {
+  readonly pos: readonly [number, number, number];
+  readonly inBounds: boolean;
+  readonly blockId: string | null;
+  readonly properties: Readonly<Record<string, string>>;
+  readonly lock?: { readonly code: number; readonly level: string; readonly reason?: string };
+  readonly aboveBlockId: string | null;
+  readonly belowBlockId: string | null;
+}
+
+/**
+ * Batch exact single-voxel inspection (1..32 base-anchored coords) returning exact `properties`,
+ * lock level/reason, and vertical neighbors (eliminates guessing stair facing/half on locked walls!).
+ */
+export function inspectPoints(
+  ir: CanonicalVoxelIR,
+  lockResult: LockComputationResult | undefined,
+  coords: readonly Vec3[],
+  coordOffset: Vec3 = { x: 0, y: 0, z: 0 },
+  baseSize?: Size3,
+): readonly PointInspectionItem[] {
+  const { size, presence, palette, paletteIndices } = ir;
+  const lockSize = baseSize ?? size;
+  const levelName = (code: number): string =>
+    code === PermissionCode.RED ? "RED"
+      : code === PermissionCode.YELLOW ? "YELLOW"
+        : code === PermissionCode.ORANGE_RESKIN ? "ORANGE_RESKIN"
+          : code === PermissionCode.READONLY ? "READONLY"
+            : code === PermissionCode.CUSTOM_STATE ? "CUSTOM_STATE" : "GREEN";
+
+  const idAt = (ix: number, iy: number, iz: number): string | null => {
+    if (ix < 0 || iy < 0 || iz < 0 || ix >= size.x || iy >= size.y || iz >= size.z) return null;
+    const idx = voxelIndex(ix, iy, iz, size);
+    if (presence[idx] !== VoxelPresence.BLOCK) return null;
+    const bid = palette[paletteIndices[idx]!]!.blockId;
+    return bid === "minecraft:air" || bid === "minecraft:cave_air" || bid === "minecraft:void_air" ? null : bid;
+  };
+
+  return coords.slice(0, 32).map((p) => {
+    const bx = Math.trunc(p.x);
+    const by = Math.trunc(p.y);
+    const bz = Math.trunc(p.z);
+    const ix = bx + coordOffset.x;
+    const iy = by + coordOffset.y;
+    const iz = bz + coordOffset.z;
+    if (ix < 0 || iy < 0 || iz < 0 || ix >= size.x || iy >= size.y || iz >= size.z) {
+      return {
+        pos: [bx, by, bz],
+        inBounds: false,
+        blockId: null,
+        properties: {},
+        aboveBlockId: idAt(ix, iy + 1, iz),
+        belowBlockId: idAt(ix, iy - 1, iz),
+      };
+    }
+    const idx = voxelIndex(ix, iy, iz, size);
+    const spec = presence[idx] === VoxelPresence.BLOCK ? palette[paletteIndices[idx]!]! : null;
+    const isAir = !spec || spec.blockId === "minecraft:air" || spec.blockId === "minecraft:cave_air" || spec.blockId === "minecraft:void_air";
+    let lock: { code: number; level: string; reason?: string } | undefined;
+    if (lockResult) {
+      if (bx >= 0 && by >= 0 && bz >= 0 && bx < lockSize.x && by < lockSize.y && bz < lockSize.z) {
+        const bIdx = voxelIndex(bx, by, bz, lockSize);
+        if (bIdx < lockResult.permissionMask.length) {
+          const code = lockResult.permissionMask[bIdx]!;
+          const reason = lockResult.lockReasons.get(bIdx);
+          lock = { code, level: levelName(code), ...(reason ? { reason } : {}) };
+        }
+      } else {
+        lock = { code: PermissionCode.GREEN, level: "GREEN" };
+      }
+    }
+    return {
+      pos: [bx, by, bz],
+      inBounds: true,
+      blockId: isAir ? null : spec.blockId,
+      properties: isAir ? {} : spec.properties,
+      ...(lock ? { lock } : {}),
+      aboveBlockId: idAt(ix, iy + 1, iz),
+      belowBlockId: idAt(ix, iy - 1, iz),
+    };
+  });
+}
+
+const NATURAL_GROUND_IDS = new Set([
+  "minecraft:grass_block", "minecraft:dirt", "minecraft:coarse_dirt", "minecraft:podzol",
+  "minecraft:rooted_dirt", "minecraft:mud", "minecraft:mycelium", "minecraft:sand",
+  "minecraft:red_sand", "minecraft:gravel", "minecraft:clay", "minecraft:snow_block",
+  "minecraft:stone", "minecraft:deepslate", "minecraft:tuff", "minecraft:granite",
+  "minecraft:diorite", "minecraft:andesite", "minecraft:sandstone", "minecraft:red_sandstone",
+  "minecraft:calcite", "minecraft:dripstone_block", "minecraft:dirt_path", "minecraft:grass_path",
+]);
+
+export interface NaturalHeightmapResult {
+  readonly xRange: readonly [number, number];
+  readonly zRange: readonly [number, number];
+  readonly stride: number;
+  readonly minGroundY: number | null;
+  readonly maxGroundY: number | null;
+  readonly legendNote: string;
+  readonly gridText: string;
+}
+
+/**
+ * Compact 2D natural terrain heightmap skipping foliage/canopies and optionally manmade structures.
+ * Auto-strides when span > 36 so even 150x150 hilly terrains stay compact and legible.
+ */
+export function computeNaturalHeightmap(
+  ir: CanonicalVoxelIR,
+  opts: {
+    readonly bbox?: Bounds3;
+    readonly skipFoliage?: boolean;
+    readonly skipManmade?: boolean;
+    readonly coordOffset?: Vec3;
+  } = {},
+): NaturalHeightmapResult {
+  const { size, presence, palette, paletteIndices } = ir;
+  const off = opts.coordOffset ?? { x: 0, y: 0, z: 0 };
+  const skipFoliage = opts.skipFoliage ?? true;
+  const skipManmade = opts.skipManmade ?? true;
+
+  const minX = opts.bbox ? Math.max(0, opts.bbox.min.x + off.x) : 0;
+  const maxX = opts.bbox ? Math.min(size.x - 1, opts.bbox.max.x + off.x) : size.x - 1;
+  const minZ = opts.bbox ? Math.max(0, opts.bbox.min.z + off.z) : 0;
+  const maxZ = opts.bbox ? Math.min(size.z - 1, opts.bbox.max.z + off.z) : size.z - 1;
+  const minY = opts.bbox ? Math.max(0, opts.bbox.min.y + off.y) : 0;
+  const maxY = opts.bbox ? Math.min(size.y - 1, opts.bbox.max.y + off.y) : size.y - 1;
+
+  const spanX = Math.max(1, maxX - minX + 1);
+  const spanZ = Math.max(1, maxZ - minZ + 1);
+  const stride = Math.max(1, Math.ceil(Math.max(spanX, spanZ) / 36));
+
+  let minGroundY = 1e9;
+  let maxGroundY = -1e9;
+  const rows: string[] = [];
+
+  const xs: number[] = [];
+  for (let x = minX; x <= maxX; x += stride) xs.push(x);
+  rows.push(`x=     ${xs.map((x) => String(x - off.x).padStart(4, " ")).join(" ")}`);
+
+  for (let z = minZ; z <= maxZ; z += stride) {
+    const cells: string[] = [];
+    for (const x of xs) {
+      let groundY: number | null = null;
+      let hasWater = false;
+      let hasTrunk = false;
+      for (let y = maxY; y >= minY; y--) {
+        const idx = voxelIndex(x, y, z, size);
+        if (presence[idx] !== VoxelPresence.BLOCK) continue;
+        const bid = palette[paletteIndices[idx]!]!.blockId;
+        if (bid === "minecraft:air" || bid === "minecraft:cave_air" || bid === "minecraft:void_air") continue;
+        if (bid === "minecraft:water") { hasWater = true; continue; }
+        if (
+          skipFoliage &&
+          (bid.endsWith("_leaves") ||
+            bid === "minecraft:short_grass" ||
+            bid === "minecraft:tall_grass" ||
+            bid === "minecraft:grass" ||
+            bid === "minecraft:seagrass" ||
+            bid === "minecraft:tall_seagrass" ||
+            bid.includes("fern") ||
+            bid.endsWith("vine") ||
+            bid.endsWith("flower") ||
+            bid === "minecraft:dandelion" ||
+            bid === "minecraft:poppy")
+        ) {
+          continue;
+        }
+        if (bid.endsWith("_log") && !NATURAL_GROUND_IDS.has(bid)) {
+          hasTrunk = true;
+          if (skipManmade) continue;
+        }
+        if (skipManmade && !NATURAL_GROUND_IDS.has(bid) && !bid.endsWith("_ore")) {
+          continue;
+        }
+        groundY = y - off.y;
+        break;
+      }
+      if (groundY !== null) {
+        if (groundY < minGroundY) minGroundY = groundY;
+        if (groundY > maxGroundY) maxGroundY = groundY;
+        const suffix = hasWater ? "w" : hasTrunk ? "t" : " ";
+        cells.push(`${String(groundY).padStart(3, " ")}${suffix}`);
+      } else {
+        cells.push(hasWater ? "  WW" : "   .");
+      }
+    }
+    rows.push(`z=${String(z - off.z).padStart(3, " ")} |${cells.join(" ")}`);
+  }
+
+  return {
+    xRange: [minX - off.x, maxX - off.x],
+    zRange: [minZ - off.z, maxZ - off.z],
+    stride,
+    minGroundY: minGroundY <= maxGroundY ? minGroundY : null,
+    maxGroundY: minGroundY <= maxGroundY ? maxGroundY : null,
+    legendNote: "Cell format: <groundY>[w=water above | t=tree trunk above | .=no natural ground]",
+    gridText: rows.join("\n"),
+  };
+}
+
+export interface QueryDarkSpotsResult {
+  readonly totalInBuild: number;
+  readonly totalMatched: number;
+  readonly enclosedMatched: number;
+  readonly nightOnlyMatched: number;
+  readonly truncated: boolean;
+  readonly coords: readonly (readonly [number, number, number])[];
+}
+
+/**
+ * Spatial dark-spot query filter (`bbox` / `minY` / `maxY` / `kind`), returning compact `[x,y,z]` air spawn coords
+ * (y+1 above spawnable floor) in base-anchored coordinates.
+ */
+export function queryDarkSpots(
+  darkSpots: SpawnableDarkSpotSet,
+  opts: {
+    readonly bbox?: Bounds3;
+    readonly minY?: number;
+    readonly maxY?: number;
+    readonly kind?: "enclosed" | "night_only" | "all";
+    readonly baseOffset?: Vec3;
+    readonly limit?: number;
+  } = {},
+): QueryDarkSpotsResult {
+  const off = opts.baseOffset ?? { x: 0, y: 0, z: 0 };
+  const kind = opts.kind ?? "all";
+  const limit = Math.max(1, Math.min(256, opts.limit ?? 128));
+  const coords: Array<[number, number, number]> = [];
+  let totalMatched = 0;
+  let enclosedMatched = 0;
+  let nightOnlyMatched = 0;
+
+  for (let i = 0; i < darkSpots.count; i++) {
+    const bx = darkSpots.coords[i * 3]! - off.x;
+    const by = darkSpots.coords[i * 3 + 1]! - off.y;
+    const bz = darkSpots.coords[i * 3 + 2]! - off.z;
+    const isSky = darkSpots.skyExposed[i]! === 1;
+    if (kind === "enclosed" && isSky) continue;
+    if (kind === "night_only" && !isSky) continue;
+    if (opts.minY !== undefined && by < opts.minY) continue;
+    if (opts.maxY !== undefined && by > opts.maxY) continue;
+    if (opts.bbox) {
+      if (
+        bx < opts.bbox.min.x || bx > opts.bbox.max.x ||
+        by < opts.bbox.min.y || by > opts.bbox.max.y ||
+        bz < opts.bbox.min.z || bz > opts.bbox.max.z
+      ) {
+        continue;
+      }
+    }
+    totalMatched++;
+    if (isSky) nightOnlyMatched++;
+    else enclosedMatched++;
+    if (coords.length < limit) coords.push([bx, by, bz]);
+  }
+
+  return {
+    totalInBuild: darkSpots.count,
+    totalMatched,
+    enclosedMatched,
+    nightOnlyMatched,
+    truncated: totalMatched > coords.length,
+    coords,
+  };
 }

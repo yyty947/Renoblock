@@ -6,6 +6,7 @@ import {
   type CanonicalVoxelIR,
   type HorizontalDir,
   type TopologySkeletonJSON,
+  type Vec3,
 } from "@renoblock/contracts";
 import { extractHardFactSkeleton, type SpawnableDarkSpotSet } from "@renoblock/core";
 import { drawBitmapText, drawRect, measureBitmapText } from "./bitmap-font.js";
@@ -63,6 +64,10 @@ export interface CustomViewRequest {
   readonly mode?: SemanticViewMode;
   readonly nightMix?: number;
   readonly showDarkSpots?: boolean;
+  readonly hideFluids?: boolean;
+  readonly eye?: Vec3;
+  readonly lookAt?: Vec3;
+  readonly fovDeg?: number;
 }
 
 const ANGLE_ALIAS_MAP: Readonly<Record<string, SemanticViewAngle>> = {
@@ -432,6 +437,7 @@ export interface FastDiagnosticCardOptions {
   readonly nightPanel4?: boolean; // render Panel 4 as Night Warm-Light (+ optional dark spots) instead of Cutaway
   readonly showLocksOnPanel2?: boolean;
   readonly showDarkSpotsOnPanel4?: boolean;
+  readonly hideFluids?: boolean;
   readonly forceCpuFallback?: boolean; // test/headless pure-CPU 2D fallback explicitly
   readonly renderer?: PersistentWebGLRenderer;
 }
@@ -688,6 +694,7 @@ export async function renderFastDiagnosticCard(
     const tMesh0 = performance.now();
     const scene = options.prebuiltScene ?? buildSceneMeshes(ir, stack, {
       mode: "textured",
+      ...(options.hideFluids ? { hideFluids: true } : {}),
       permissionMask: options.permissionMask,
       darkSpots: options.darkSpots,
       blockLight: options.blockLight,
@@ -946,6 +953,7 @@ export interface RenderCustomViewsOptions {
   readonly supersample?: number | "auto";
   readonly nightMix?: number;
   readonly showDarkSpots?: boolean;
+  readonly hideFluids?: boolean;
   readonly forceCpuFallback?: boolean;
 }
 
@@ -986,8 +994,9 @@ export async function renderCustomViewBatch(
   const ownedRenderer = !options.renderer;
   const renderer = options.renderer ?? new PersistentWebGLRenderer();
   try {
-    const baseKeyOf = (mode: SemanticViewMode) => (mode === "clay" ? "clay" : mode === "manmade" ? "manmade" : "textured");
-    const uniqueBaseModes = new Set(capped.map((r) => baseKeyOf(r.mode ?? "textured")));
+    const baseKeyOf = (r: CustomViewRequest) =>
+      `${(r.mode ?? "textured") === "clay" ? "clay" : (r.mode ?? "textured") === "manmade" ? "manmade" : "textured"}|${Boolean(options.hideFluids || r.hideFluids) ? "nf" : "f"}`;
+    const uniqueBaseModes = new Set(capped.map((r) => baseKeyOf(r)));
     const pw = options.panelWidth ?? 1280;
     const ph = options.panelHeight ?? 960;
 
@@ -1021,7 +1030,7 @@ export async function renderCustomViewBatch(
         min: { x: targetBounds.min.x, y: cutMin !== undefined ? Math.max(targetBounds.min.y, cutMin) : targetBounds.min.y, z: targetBounds.min.z },
         max: { x: targetBounds.max.x, y: cutMax !== undefined ? Math.min(targetBounds.max.y, cutMax + 1) : targetBounds.max.y, z: targetBounds.max.z },
       };
-      const angle = normalizeViewAngle(String(req.angle));
+      const angle = req.angle ? normalizeViewAngle(String(req.angle)) : "SE";
       const pitch = normalizeViewPitch(req.pitch);
       const az = ANGLE_AZIMUTH[angle];
       const elev =
@@ -1031,12 +1040,21 @@ export async function renderCustomViewBatch(
               : pitch === "high" ? 50 : 28;
       const label =
         req.label ??
-        `${i + 1}. ${angle} ${typeof pitch === "number" ? `${pitch}deg` : pitch} [${mode}]${cutMin !== undefined || cutMax !== undefined ? ` Y=${cutMin ?? 0}..${cutMax ?? ir.size.y - 1}` : ""}`;
+        (req.eye && req.lookAt
+          ? `${i + 1}. FreeCam [${mode}]${cutMin !== undefined || cutMax !== undefined ? ` Y=${cutMin ?? 0}..${cutMax ?? ir.size.y - 1}` : ""}`
+          : `${i + 1}. ${angle} ${typeof pitch === "number" ? `${pitch}deg` : pitch} [${mode}]${cutMin !== undefined || cutMax !== undefined ? ` Y=${cutMin ?? 0}..${cutMax ?? ir.size.y - 1}` : ""}`);
       const nm = req.nightMix ?? options.nightMix ?? 0;
       return {
         label,
         bounds: frameBounds,
-        camera: { label, azimuthDeg: az, elevationDeg: elev, ...(pitch === "eye" ? { eyeLevelMeters: 1.62 } : {}) },
+        camera: {
+          label,
+          azimuthDeg: az,
+          elevationDeg: elev,
+          ...(pitch === "eye" ? { eyeLevelMeters: 1.62 } : {}),
+          ...(req.eye && req.lookAt ? { eye: req.eye, lookAt: req.lookAt } : {}),
+          ...(req.fovDeg !== undefined ? { fovDeg: req.fovDeg } : {}),
+        },
         ...(clipBounds ? { clipBounds } : {}),
         bgColor: nm > 0.5 ? DEFAULT_NIGHT_BG : mode === "clay" ? [0.09, 0.11, 0.16] : DEFAULT_DAY_BG,
         nightMix: nm,
@@ -1048,11 +1066,13 @@ export async function renderCustomViewBatch(
 
     const sub = `${options.buildName} (${ir.size.x}×${ir.size.y}×${ir.size.z})`;
     if (uniqueBaseModes.size === 1) {
-      const onlyBase = [...uniqueBaseModes][0]!;
+      const [onlyBase, fluidTag] = [...uniqueBaseModes][0]!.split("|") as [string, string];
       const anyLocks = capped.some((r) => (r.mode ?? "textured") === "locks");
+      const anyHideFluids = fluidTag === "nf";
       const scene = buildSceneMeshes(ir, stack, {
         mode: onlyBase === "clay" ? "semantic_clay" : "textured",
         stripNatural: onlyBase === "manmade",
+        ...(anyHideFluids ? { hideFluids: true } : {}),
         ...(anyLocks && options.permissionMask ? { permissionMask: options.permissionMask } : {}),
         ...(options.blockLight ? { blockLight: options.blockLight } : {}),
         ...(options.skyLight ? { skyLight: options.skyLight } : {}),
@@ -1088,6 +1108,7 @@ export async function renderCustomViewBatch(
       const scene = buildSceneMeshes(ir, stack, {
         mode: mode === "clay" ? "semantic_clay" : "textured",
         stripNatural: mode === "manmade",
+        ...(options.hideFluids || req.hideFluids ? { hideFluids: true } : {}),
         ...(mode === "locks" && options.permissionMask ? { permissionMask: options.permissionMask } : {}),
         ...(options.blockLight ? { blockLight: options.blockLight } : {}),
         ...(options.skyLight ? { skyLight: options.skyLight } : {}),
@@ -1161,17 +1182,20 @@ export async function renderCustomViews(
   const renderer = options.renderer ?? new PersistentWebGLRenderer();
 
   try {
-    const baseKeyOf = (mode: SemanticViewMode) => (mode === "clay" ? "clay" : mode === "manmade" ? "manmade" : "textured");
-    const uniqueBaseModes = new Set(capped.map((r) => baseKeyOf(r.mode ?? "textured")));
+    const baseKeyOf = (r: CustomViewRequest) =>
+      `${(r.mode ?? "textured") === "clay" ? "clay" : (r.mode ?? "textured") === "manmade" ? "manmade" : "textured"}|${Boolean(options.hideFluids || r.hideFluids) ? "nf" : "f"}`;
+    const uniqueBaseModes = new Set(capped.map((r) => baseKeyOf(r)));
     const wantsFastJpeg = options.format === "jpeg";
 
     // Fast single-load GPU-clipped path whenever all requested panels share 1 base mesh mode!
     if (uniqueBaseModes.size === 1) {
-      const onlyBase = [...uniqueBaseModes][0]!;
+      const [onlyBase, fluidTag] = [...uniqueBaseModes][0]!.split("|") as [string, string];
       const anyLocks = capped.some((r) => (r.mode ?? "textured") === "locks");
+      const anyHideFluids = fluidTag === "nf";
       const scene = buildSceneMeshes(ir, stack, {
         mode: onlyBase === "clay" ? "semantic_clay" : "textured",
         stripNatural: onlyBase === "manmade",
+        ...(anyHideFluids ? { hideFluids: true } : {}),
         ...(anyLocks && options.permissionMask ? { permissionMask: options.permissionMask } : {}),
         ...(options.blockLight ? { blockLight: options.blockLight } : {}),
         ...(options.skyLight ? { skyLight: options.skyLight } : {}),
@@ -1213,7 +1237,7 @@ export async function renderCustomViews(
           min: { x: targetBounds.min.x, y: cutMin !== undefined ? Math.max(targetBounds.min.y, cutMin) : targetBounds.min.y, z: targetBounds.min.z },
           max: { x: targetBounds.max.x, y: cutMax !== undefined ? Math.min(targetBounds.max.y, cutMax + 1) : targetBounds.max.y, z: targetBounds.max.z },
         };
-        const angle = normalizeViewAngle(String(req.angle));
+        const angle = req.angle ? normalizeViewAngle(String(req.angle)) : "SE";
         const pitch = normalizeViewPitch(req.pitch);
         const az = ANGLE_AZIMUTH[angle];
         const elev =
@@ -1223,18 +1247,27 @@ export async function renderCustomViews(
                 : pitch === "high" ? 50 : 28;
         const label =
           req.label ??
-          `${i + 1}. ${angle} ${typeof pitch === "number" ? `${pitch}deg` : pitch} [${mode}]${cutMin !== undefined || cutMax !== undefined ? ` Y=${cutMin ?? 0}..${cutMax ?? ir.size.y - 1}` : ""}`;
-        const nm = options.nightMix ?? 0;
+          (req.eye && req.lookAt
+            ? `${i + 1}. FreeCam [${mode}]${cutMin !== undefined || cutMax !== undefined ? ` Y=${cutMin ?? 0}..${cutMax ?? ir.size.y - 1}` : ""}`
+            : `${i + 1}. ${angle} ${typeof pitch === "number" ? `${pitch}deg` : pitch} [${mode}]${cutMin !== undefined || cutMax !== undefined ? ` Y=${cutMin ?? 0}..${cutMax ?? ir.size.y - 1}` : ""}`);
+        const nm = req.nightMix ?? options.nightMix ?? 0;
         return {
           label,
           bounds: frameBounds,
-          camera: { label, azimuthDeg: az, elevationDeg: elev, ...(pitch === "eye" ? { eyeLevelMeters: 1.62 } : {}) },
+          camera: {
+            label,
+            azimuthDeg: az,
+            elevationDeg: elev,
+            ...(pitch === "eye" ? { eyeLevelMeters: 1.62 } : {}),
+            ...(req.eye && req.lookAt ? { eye: req.eye, lookAt: req.lookAt } : {}),
+            ...(req.fovDeg !== undefined ? { fovDeg: req.fovDeg } : {}),
+          },
           ...(clipBounds ? { clipBounds } : {}),
           bgColor: nm > 0.5 ? DEFAULT_NIGHT_BG : mode === "clay" ? [0.09, 0.11, 0.16] : DEFAULT_DAY_BG,
           nightMix: nm,
           showLocks: mode === "locks",
           showEntities: true,
-          showDarkSpots: Boolean(options.showDarkSpots && scene.darkSpotsOverlay),
+          showDarkSpots: Boolean((req.showDarkSpots ?? options.showDarkSpots) && scene.darkSpotsOverlay),
         };
       });
 
@@ -1276,10 +1309,13 @@ export async function renderCustomViews(
       const scene = buildSceneMeshes(ir, stack, {
         mode: mode === "clay" ? "semantic_clay" : "textured",
         stripNatural: mode === "manmade",
+        ...(options.hideFluids || req.hideFluids ? { hideFluids: true } : {}),
         ...(cutMin !== undefined ? { cutYMin: cutMin } : {}),
         ...(cutMax !== undefined ? { cutYMax: cutMax } : {}),
         ...(clipB ? { clipBounds: clipB } : {}),
         ...(mode === "locks" && options.permissionMask ? { permissionMask: options.permissionMask } : {}),
+        ...(options.blockLight ? { blockLight: options.blockLight } : {}),
+        ...(options.skyLight ? { skyLight: options.skyLight } : {}),
         ...(options.darkSpots ? { darkSpots: options.darkSpots } : {}),
         showEntityOverlays: true,
         detachOverlays: true,
@@ -1290,7 +1326,7 @@ export async function renderCustomViews(
         min: { x: targetBounds.min.x, y: cutMin !== undefined ? Math.max(targetBounds.min.y, cutMin) : targetBounds.min.y, z: targetBounds.min.z },
         max: { x: targetBounds.max.x, y: cutMax !== undefined ? Math.min(targetBounds.max.y, cutMax + 1) : targetBounds.max.y, z: targetBounds.max.z },
       };
-      const angle = normalizeViewAngle(String(req.angle));
+      const angle = req.angle ? normalizeViewAngle(String(req.angle)) : "SE";
       const pitch = normalizeViewPitch(req.pitch);
       const az = ANGLE_AZIMUTH[angle];
       const elev =
@@ -1306,13 +1342,26 @@ export async function renderCustomViews(
       const label =
         req.label ??
         `${i + 1}. ${angle} ${typeof pitch === "number" ? `${pitch}deg` : pitch} [${mode}]${cutMin !== undefined || cutMax !== undefined ? ` Y=${cutMin ?? 0}..${cutMax ?? ir.size.y - 1}` : ""}`;
+      const nm = req.nightMix ?? options.nightMix ?? 0;
       const view = await renderer.renderCamera(
         frameBounds,
-        { label, azimuthDeg: az, elevationDeg: elev, ...(pitch === "eye" ? { eyeLevelMeters: 1.62 } : {}) },
+        {
+          label,
+          azimuthDeg: az,
+          elevationDeg: elev,
+          ...(pitch === "eye" ? { eyeLevelMeters: 1.62 } : {}),
+          ...(req.eye && req.lookAt ? { eye: req.eye, lookAt: req.lookAt } : {}),
+          ...(req.fovDeg !== undefined ? { fovDeg: req.fovDeg } : {}),
+        },
         pw,
         ph,
-        mode === "clay" ? [0.09, 0.11, 0.16] : [0.11, 0.14, 0.20],
-        { nightMix: options.nightMix ?? 0, showLocks: mode === "locks", showEntities: true, showDarkSpots: Boolean(options.showDarkSpots) },
+        nm > 0.5 ? DEFAULT_NIGHT_BG : mode === "clay" ? [0.09, 0.11, 0.16] : [0.11, 0.14, 0.20],
+        {
+          nightMix: nm,
+          showLocks: mode === "locks",
+          showEntities: true,
+          showDarkSpots: Boolean(req.showDarkSpots ?? options.showDarkSpots),
+        },
       );
       rendered.push(view);
     }
