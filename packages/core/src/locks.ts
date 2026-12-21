@@ -530,12 +530,17 @@ export function computeTopologicalPermissionMask(
     }
 
     // 4. Fluids (water/lava/waterlogged): inert retaining walls ORANGE_RESKIN; soul_sand/magma & water-stop fixtures stay strict!
-    if (id === "minecraft:water" || id === "minecraft:lava" || id === "minecraft:bubble_column" || spec.properties.waterlogged === "true") {
+    const isFluidBlock = (bid: string) =>
+      bid === "minecraft:water" || bid === "minecraft:lava" || bid === "minecraft:bubble_column";
+    if (isFluidBlock(id) || spec.properties.waterlogged === "true") {
       setPerm(x, y, z, PermissionCode.YELLOW, `fluid:${id}`);
-      setReskinOrStrict(x, y - 1, z, PermissionCode.YELLOW, "fluid_floor", true);
+      const below = blockAt(x, y - 1, z);
+      if (below && !isFluidBlock(below.blockId)) {
+        setReskinOrStrict(x, y - 1, z, PermissionCode.YELLOW, "fluid_floor", true);
+      }
       for (const [dx, dz] of HORIZ4) {
         const nb = blockAt(x + dx, y, z + dz);
-        if (nb) {
+        if (nb && !isFluidBlock(nb.blockId)) {
           if (nb.blockId.endsWith("_sign") || nb.blockId.endsWith("_button") || nb.blockId.endsWith("_fence_gate")) {
             setPerm(x + dx, y, z + dz, PermissionCode.RED, "water_stop_fixture");
           } else if (isWoodenDoorBlock(nb.blockId)) {

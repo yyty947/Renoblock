@@ -1,3 +1,4 @@
+import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
@@ -70,9 +71,29 @@ const SurvivalFilterPatchSchema = z.object({
 });
 
 const CustomViewRequestSchema = z.object({
-  angle: z.string().min(1),
-  pitch: z.union([z.string(), z.number()]).optional(),
-  mode: z.string().optional(),
+  angle: z
+    .enum([
+      "N",
+      "S",
+      "E",
+      "W",
+      "NE",
+      "NW",
+      "SE",
+      "SW",
+      "top",
+      "north",
+      "south",
+      "east",
+      "west",
+      "northeast",
+      "northwest",
+      "southeast",
+      "southwest",
+    ])
+    .describe("Camera compass direction: N, S, E, W, NE, NW, SE, SW, or top"),
+  pitch: z.union([z.enum(["eye", "iso", "high"]), z.number()]).optional(),
+  mode: z.enum(["textured", "locks", "clay", "manmade"]).optional(),
   cutY: z
     .union([
       z.number().int(),
@@ -195,6 +216,9 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
             renderOverview: !args.skipRender,
             layout: args.layout ?? reqCtx.defaultLayout,
           });
+          const recScript = created.state.sourceDir
+            ? path.join(created.state.sourceDir, `renoblock_${created.state.record.projectId}.mjs`)
+            : `./renoblock_${created.state.record.projectId}.mjs`;
           return formatToolResponse(
             {
               projectId: created.state.record.projectId,
@@ -204,7 +228,8 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
               analysisPaths: created.analysisPaths,
               vanillaAssetsMissing: created.vanillaAssetsMissing,
               ...(created.is2dFallback ? { is2dFallback: true, fallbackNotice: created.fallbackNotice } : {}),
-              recommendedScriptPath: `./renoblock_${created.state.record.projectId}.mjs`,
+              ...(created.renderError ? { renderError: created.renderError } : {}),
+              recommendedScriptPath: recScript,
             },
             created.images,
             reqCtx,
@@ -220,6 +245,9 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
             target: args.target,
             skipRender: args.skipRender,
           });
+          const recScript = ov.state.sourceDir
+            ? path.join(ov.state.sourceDir, `renoblock_${args.projectId}.mjs`)
+            : `./renoblock_${args.projectId}.mjs`;
           return formatToolResponse(
             {
               syncHeader: ov.syncHeader,
@@ -233,7 +261,8 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
               analysisPaths: ov.analysisPaths,
               vanillaAssetsMissing: ov.vanillaAssetsMissing,
               ...(ov.is2dFallback ? { is2dFallback: true, fallbackNotice: ov.fallbackNotice } : {}),
-              recommendedScriptPath: `./renoblock_${args.projectId}.mjs`,
+              ...(ov.renderError ? { renderError: ov.renderError } : {}),
+              recommendedScriptPath: recScript,
             },
             ov.images,
             reqCtx,
@@ -470,6 +499,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         seed: z.number().int().optional(),
         layout: z.enum(["separate", "grid"]).optional(),
         nightPanel4: z.boolean().optional(),
+        skipRender: z.boolean().optional().describe("Skip 3D render for fast (<1s) compile + diff + audit iteration"),
       },
     },
     async (args) => {
@@ -486,6 +516,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
           seed: args.seed,
           layout: args.layout ?? reqCtx.defaultLayout,
           nightPanel4: args.nightPanel4,
+          skipRender: args.skipRender,
         });
         return formatToolResponse(
           {
@@ -502,6 +533,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
             ...(res.logs && res.logs.length > 0 ? { logs: res.logs } : {}),
             ...(res.vanillaAssetsMissing !== undefined ? { vanillaAssetsMissing: res.vanillaAssetsMissing } : {}),
             ...(res.is2dFallback ? { is2dFallback: true, fallbackNotice: res.fallbackNotice } : {}),
+            ...(res.renderError ? { renderError: res.renderError } : {}),
           },
           res.images,
           reqCtx,

@@ -20,7 +20,7 @@ Renoblock 用于**改造既有建筑**，绝不破坏红石、箱库、村民、
    - 加载自定义资源包时，先核 `packVisualDrifts`，对高偏移方块调 `inspect_space(mode="pack_blocks", blockIds=[...])`。
 3. **登记方案 `propose_plan`**：传 `expectedRevision`、`preserveLineage`（默认 `true`）、分离的 `recycledAnchors` 与 `contrastTrimBlocks`、`plannedGroups` 及可选 `registeredLandmarks`。默认 `chat_or_ui` 非阻塞，仅当 `syncHeader.activeConstraints.requireWebUiApproval === true` 时需等待 WebUI 批准后再执行脚本。
 4. **原生编辑完整脚本 + `script_apply`**：
-   - 用宿主原生文件工具编辑当前工作区 **`./renoblock_<projectId>.mjs`**，再仅传 `scriptPath` 调用 `script_apply`（严禁把几百行脚本塞进 JSON）。
+   - 用宿主原生文件工具编辑 `recommendedScriptPath`（当前工作区 **`./renoblock_<projectId>.mjs`**），再仅传 `scriptPath` 调用 `script_apply`（前几轮快速调脚本可传 **`skipRender: true`** 秒拿 Diff 与审计，定稿再出图）。
    - 每次执行都从原始底座**全量重编译**，始终维护完整可运行文件（误删 >50% 非空行会被 `SCRIPT_TRUNCATED_SHRINK` 拦下）。
    - 按部位拆分 `ctx.inGroup("<部位>", () => { ... })`（如墙体/屋顶/门窗/装饰/照明/场地），方便玩家独立开关或一键试退。
 5. **双重验收与交付**：

@@ -126,6 +126,8 @@ export interface IterationRecord {
 
 export interface PersistedProjectState {
   readonly record: ProjectRecord;
+  /** Original schematic directory (for resolving workspace-relative `scriptPath` without colliding with daemon install cwd). */
+  readonly sourceDir?: string;
   readonly activeIteration: number | null;
   readonly disabledGroupIds: readonly string[];
   readonly iterations: readonly IterationRecord[];
@@ -888,6 +890,7 @@ export class ProjectStore {
     readonly vanillaAssetsMissing: boolean;
     readonly is2dFallback: boolean;
     readonly fallbackNotice?: string;
+    readonly renderError?: string;
   }> {
     const absPath = path.resolve(opts.schematicPath);
     if (!fs.existsSync(absPath)) {
@@ -946,6 +949,7 @@ export class ProjectStore {
 
     const state: PersistedProjectState = {
       record,
+      sourceDir: path.dirname(absPath),
       activeIteration: null,
       disabledGroupIds: [],
       iterations: [],
@@ -969,9 +973,10 @@ export class ProjectStore {
     let vanillaAssetsMissing = !this.getVanillaAssetsStatus(record.versionId).cached;
     let is2dFallback = false;
     let fallbackNotice: string | undefined;
+    let renderError: string | undefined;
 
     if (opts.renderOverview !== false) {
-      const rendered = await this.renderOverviewForState(state, cache, {
+      const rendered = await this.renderOverviewSafe(state, cache, {
         layout: opts.layout ?? "separate",
         forceCpuFallback: opts.forceCpuFallback,
         subDirRel: "analysis/render",
@@ -981,6 +986,7 @@ export class ProjectStore {
       vanillaAssetsMissing = rendered.vanillaAssetsMissing;
       is2dFallback = rendered.is2dFallback;
       fallbackNotice = rendered.fallbackNotice;
+      renderError = rendered.renderError;
     }
 
     const syncHeader = buildStatelessSyncHeader(state.record, undefined, state.revisionLog);
@@ -995,7 +1001,61 @@ export class ProjectStore {
       vanillaAssetsMissing,
       is2dFallback,
       ...(fallbackNotice ? { fallbackNotice } : {}),
+      ...(renderError ? { renderError } : {}),
     };
+  }
+
+  /**
+   * Non-blocking render wrapper: if WebGL2 fails after self-healing, automatically degrades to pure-CPU 2D PNG;
+   * NEVER throws away a created project or committed script iteration.
+   */
+  private async renderOverviewSafe(
+    state: PersistedProjectState,
+    cache: LoadedProjectCache,
+    opts: {
+      readonly layout: "grid" | "separate";
+      readonly forceCpuFallback?: boolean;
+      readonly subDirRel: string;
+      readonly prefix: string;
+      readonly target?: "base" | "current";
+      readonly nightPanel4?: boolean;
+      readonly focusBounds?: Bounds3;
+    },
+  ): Promise<{
+    readonly images: SavedImageArtifact[];
+    readonly vanillaAssetsMissing: boolean;
+    readonly is2dFallback: boolean;
+    readonly fallbackNotice?: string;
+    readonly renderError?: string;
+  }> {
+    try {
+      const res = await this.renderOverviewForState(state, cache, opts);
+      return {
+        images: res.images,
+        vanillaAssetsMissing: res.vanillaAssetsMissing,
+        is2dFallback: res.is2dFallback,
+        fallbackNotice: res.fallbackNotice,
+      };
+    } catch (primaryErr) {
+      const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+      try {
+        const fb = await this.renderOverviewForState(state, cache, { ...opts, forceCpuFallback: true });
+        return {
+          images: fb.images,
+          vanillaAssetsMissing: fb.vanillaAssetsMissing,
+          is2dFallback: true,
+          fallbackNotice: `WebGL2 render failed (${primaryMsg}); degraded cleanly to pure-CPU 2D fallback.`,
+          renderError: primaryMsg,
+        };
+      } catch (fbErr) {
+        return {
+          images: [],
+          vanillaAssetsMissing: !this.getVanillaAssetsStatus(state.record.versionId).cached,
+          is2dFallback: true,
+          renderError: `WebGL2 render failed (${primaryMsg}); 2D fallback also failed (${fbErr instanceof Error ? fbErr.message : String(fbErr)}).`,
+        };
+      }
+    }
   }
 
   private async renderOverviewForState(
@@ -1070,6 +1130,7 @@ export class ProjectStore {
     readonly vanillaAssetsMissing: boolean;
     readonly is2dFallback: boolean;
     readonly fallbackNotice?: string;
+    readonly renderError?: string;
     readonly latestAuditSummary?: {
       readonly iteration: number;
       readonly auditPassed: boolean;
@@ -1088,10 +1149,11 @@ export class ProjectStore {
     let vanillaAssetsMissing = !this.getVanillaAssetsStatus(state.record.versionId).cached;
     let is2dFallback = false;
     let fallbackNotice: string | undefined;
+    let renderError: string | undefined;
 
     if (!opts.skipRender) {
       const target = opts.target ?? (state.activeIteration !== null ? "current" : "base");
-      const rendered = await this.renderOverviewForState(state, cache, {
+      const rendered = await this.renderOverviewSafe(state, cache, {
         layout: opts.layout ?? "separate",
         target,
         forceCpuFallback: opts.forceCpuFallback,
@@ -1102,6 +1164,7 @@ export class ProjectStore {
       vanillaAssetsMissing = rendered.vanillaAssetsMissing;
       is2dFallback = rendered.is2dFallback;
       fallbackNotice = rendered.fallbackNotice;
+      renderError = rendered.renderError;
     }
 
     const activeIter =
@@ -1118,6 +1181,7 @@ export class ProjectStore {
       vanillaAssetsMissing,
       is2dFallback,
       ...(fallbackNotice ? { fallbackNotice } : {}),
+      ...(renderError ? { renderError } : {}),
       ...(activeIter
         ? {
             latestAuditSummary: {
@@ -1708,6 +1772,7 @@ export class ProjectStore {
     readonly seed?: number;
     readonly layout?: "grid" | "separate";
     readonly nightPanel4?: boolean;
+    readonly skipRender?: boolean;
     readonly forceCpuFallback?: boolean;
     readonly timeoutMs?: number;
   }): Promise<{
@@ -1738,6 +1803,7 @@ export class ProjectStore {
     readonly vanillaAssetsMissing?: boolean;
     readonly is2dFallback?: boolean;
     readonly fallbackNotice?: string;
+    readonly renderError?: string;
     readonly syncHeader: StatelessSyncHeader;
     readonly replayedFromOpId?: boolean;
   }> {
@@ -1775,11 +1841,26 @@ export class ProjectStore {
 
       let source: string;
       if (opts.scriptPath) {
-        const abs = path.resolve(opts.scriptPath);
-        if (!fs.existsSync(abs)) {
-          throw new Error(`scriptPath not found: ${abs}`);
+        const candidates: string[] = [];
+        if (path.isAbsolute(opts.scriptPath)) {
+          candidates.push(path.resolve(opts.scriptPath));
+        } else {
+          if (state.sourceDir) {
+            candidates.push(path.resolve(state.sourceDir, opts.scriptPath));
+            const parentDir = path.dirname(state.sourceDir);
+            if (parentDir && parentDir !== state.sourceDir) {
+              candidates.push(path.resolve(parentDir, opts.scriptPath));
+            }
+          }
+          candidates.push(path.resolve(opts.scriptPath));
         }
-        source = fs.readFileSync(abs, "utf8");
+        const resolvedPath = candidates.find((p) => fs.existsSync(p));
+        if (!resolvedPath) {
+          throw new Error(
+            `scriptPath not found: "${opts.scriptPath}". Searched: ${candidates.join(" | ")}. Tip: pass the absolute path (e.g. recommendedScriptPath from projects.overview).`,
+          );
+        }
+        source = fs.readFileSync(resolvedPath, "utf8");
       } else if (opts.scriptSource !== undefined) {
         source = opts.scriptSource;
       } else {
@@ -1889,16 +1970,31 @@ export class ProjectStore {
         report: audit,
       });
 
-      const tRender0 = performance.now();
-      const rendered = await this.renderOverviewForState(nextStateDraft, cache, {
-        layout: opts.layout ?? "separate",
-        target: "current",
-        nightPanel4: opts.nightPanel4 ?? false,
-        forceCpuFallback: opts.forceCpuFallback,
-        subDirRel: `${iterDirRel}/render`,
-        prefix: `iter${nextIterNum}`,
-      });
-      const renderMs = Math.round((performance.now() - tRender0) * 10) / 10;
+      // Render is strictly decoupled from iteration commit: never lose a valid iteration on render crash!
+      let images: SavedImageArtifact[] = [];
+      let vanillaAssetsMissing = !this.getVanillaAssetsStatus(state.record.versionId).cached;
+      let is2dFallback = false;
+      let fallbackNotice: string | undefined;
+      let renderError: string | undefined;
+      let renderMs = 0;
+
+      if (!opts.skipRender) {
+        const tRender0 = performance.now();
+        const rendered = await this.renderOverviewSafe(nextStateDraft, cache, {
+          layout: opts.layout ?? "separate",
+          target: "current",
+          nightPanel4: opts.nightPanel4 ?? false,
+          forceCpuFallback: opts.forceCpuFallback,
+          subDirRel: `${iterDirRel}/render`,
+          prefix: `iter${nextIterNum}`,
+        });
+        renderMs = Math.round((performance.now() - tRender0) * 10) / 10;
+        images = rendered.images;
+        vanillaAssetsMissing = rendered.vanillaAssetsMissing;
+        is2dFallback = rendered.is2dFallback;
+        fallbackNotice = rendered.fallbackNotice;
+        renderError = rendered.renderError;
+      }
       const totalMs = Math.round((performance.now() - tTotal0) * 10) / 10;
 
       const iterRec: IterationRecord = {
@@ -1909,7 +2005,7 @@ export class ProjectStore {
         seed,
         scriptRelPath: savedScriptRel,
         auditRelPath,
-        renderRelPaths: rendered.images.map((im) => im.relPath),
+        renderRelPaths: images.map((im) => im.relPath),
         groupIds: workerRes.groups.map((g) => g.groupId),
         totalChangedVoxels: diff.totalChangedVoxels,
         changedBounds: diff.changedBounds,
@@ -1979,10 +2075,11 @@ export class ProjectStore {
         },
         expandWarnings: workerRes.expandWarnings,
         logs: workerRes.logs,
-        images: rendered.images,
-        vanillaAssetsMissing: rendered.vanillaAssetsMissing,
-        is2dFallback: rendered.is2dFallback,
-        ...(rendered.fallbackNotice ? { fallbackNotice: rendered.fallbackNotice } : {}),
+        images,
+        vanillaAssetsMissing,
+        is2dFallback,
+        ...(fallbackNotice ? { fallbackNotice } : {}),
+        ...(renderError ? { renderError } : {}),
         syncHeader,
       };
       if (opts.opId) ring.set(opts.opId, response);

@@ -1049,7 +1049,8 @@ export class PersistentWebGLRenderer {
   private page: Page | null = null;
 
   async init(): Promise<void> {
-    if (this.page) return;
+    if (this.page && !this.page.isClosed() && this.browser?.isConnected()) return;
+    await this.close().catch(() => {});
     const launchArgs = [
       "--enable-unsafe-swiftshader",
       "--ignore-gpu-blocklist",
@@ -1082,20 +1083,58 @@ export class PersistentWebGLRenderer {
   }
 
   async loadScene(scene: BuiltSceneMeshes): Promise<void> {
-    await this.init();
-    const hasDetached =
-      (scene.locksOverlay?.indices.length ?? 0) > 0 || (scene.entitiesOverlay?.indices.length ?? 0) > 0;
-    const payload = {
-      atlasPngB64: Buffer.from(scene.atlasPng).toString("base64"),
-      opaque: packMeshForTransfer(scene.opaque),
-      transparent: packMeshForTransfer(scene.transparent),
-      locks: packMeshForTransfer(scene.locksOverlay),
-      entities: packMeshForTransfer(scene.entitiesOverlay),
-      darkSpotsQuads: packMeshForTransfer(scene.darkSpotsOverlay?.quads),
-      darkSpotsLines: packLinesForTransfer(scene.darkSpotsOverlay?.lines),
-      legacyOverlay: hasDetached ? { indexCount: 0, posB64: "", uvB64: "", colB64: "", idxB64: "" } : packMeshForTransfer(scene.overlay),
+    const buildPayload = (includeLocks: boolean) => {
+      const hasDetached =
+        (includeLocks && (scene.locksOverlay?.indices.length ?? 0) > 0) ||
+        (scene.entitiesOverlay?.indices.length ?? 0) > 0;
+      return {
+        atlasPngB64: Buffer.from(scene.atlasPng).toString("base64"),
+        opaque: packMeshForTransfer(scene.opaque),
+        transparent: packMeshForTransfer(scene.transparent),
+        locks: includeLocks ? packMeshForTransfer(scene.locksOverlay) : packMeshForTransfer(undefined),
+        entities: packMeshForTransfer(scene.entitiesOverlay),
+        darkSpotsQuads: packMeshForTransfer(scene.darkSpotsOverlay?.quads),
+        darkSpotsLines: packLinesForTransfer(scene.darkSpotsOverlay?.lines),
+        legacyOverlay: hasDetached
+          ? { indexCount: 0, posB64: "", uvB64: "", colB64: "", idxB64: "" }
+          : packMeshForTransfer(scene.overlay),
+      };
     };
-    await this.page!.evaluate((p) => (globalThis as unknown as { __loadScene(arg: unknown): Promise<boolean> }).__loadScene(p), payload);
+
+    // Guard Chromium CDP single-message limit (~64 MiB): drop massive locks overlay only if needed
+    let payload = buildPayload(true);
+    const estBytes =
+      payload.opaque.posB64.length * 3 +
+      payload.transparent.posB64.length * 3 +
+      payload.locks.posB64.length * 3;
+    if (estBytes > 56 * 1024 * 1024) {
+      payload = buildPayload(false);
+    }
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await this.init();
+      try {
+        await this.page!.evaluate(
+          (p) => (globalThis as unknown as { __loadScene(arg: unknown): Promise<boolean> }).__loadScene(p),
+          payload,
+        );
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const isClosedCrash =
+          msg.includes("has been closed") ||
+          msg.includes("Target crashed") ||
+          msg.includes("Protocol error") ||
+          this.page?.isClosed() ||
+          !this.browser?.isConnected();
+        if (attempt === 0 && isClosedCrash) {
+          await this.close().catch(() => {});
+          payload = buildPayload(false); // retry cleanly without oversized locks buffer
+          continue;
+        }
+        throw err;
+      }
+    }
   }
 
   async renderCamera(

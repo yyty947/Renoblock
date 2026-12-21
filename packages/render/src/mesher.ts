@@ -344,20 +344,23 @@ export class MeshAccumulator {
     uvRect: UV,
     color: readonly [number, number, number, number],
     lightPair: readonly [number, number] = [0, 255],
+    faceMask = 0b111111,
   ): void {
+    if (faceMask === 0) return;
     const [u0, v0, u1, v1] = uvRect;
     const uvQuad: readonly [readonly [number, number], readonly [number, number], readonly [number, number], readonly [number, number]] = [
       [u0, v1], [u1, v1], [u1, v0], [u0, v0],
     ];
-    const faces: Array<{ pts: [Vec3, Vec3, Vec3, Vec3]; n: Vec3; shade: number }> = [
-      { pts: [{ x: x0, y: y1, z: z1 }, { x: x1, y: y1, z: z1 }, { x: x1, y: y1, z: z0 }, { x: x0, y: y1, z: z0 }], n: { x: 0, y: 1, z: 0 }, shade: 1.0 },
-      { pts: [{ x: x0, y: y0, z: z0 }, { x: x1, y: y0, z: z0 }, { x: x1, y: y0, z: z1 }, { x: x0, y: y0, z: z1 }], n: { x: 0, y: -1, z: 0 }, shade: 0.58 },
-      { pts: [{ x: x0, y: y0, z: z1 }, { x: x1, y: y0, z: z1 }, { x: x1, y: y1, z: z1 }, { x: x0, y: y1, z: z1 }], n: { x: 0, y: 0, z: 1 }, shade: 0.86 },
-      { pts: [{ x: x1, y: y0, z: z0 }, { x: x0, y: y0, z: z0 }, { x: x0, y: y1, z: z0 }, { x: x1, y: y1, z: z0 }], n: { x: 0, y: 0, z: -1 }, shade: 0.86 },
-      { pts: [{ x: x1, y: y0, z: z1 }, { x: x1, y: y0, z: z0 }, { x: x1, y: y1, z: z0 }, { x: x1, y: y1, z: z1 }], n: { x: 1, y: 0, z: 0 }, shade: 0.76 },
-      { pts: [{ x: x0, y: y0, z: z0 }, { x: x0, y: y0, z: z1 }, { x: x0, y: y1, z: z1 }, { x: x0, y: y1, z: z0 }], n: { x: -1, y: 0, z: 0 }, shade: 0.76 },
+    const faces: Array<{ bit: number; pts: [Vec3, Vec3, Vec3, Vec3]; n: Vec3; shade: number }> = [
+      { bit: 1, pts: [{ x: x0, y: y1, z: z1 }, { x: x1, y: y1, z: z1 }, { x: x1, y: y1, z: z0 }, { x: x0, y: y1, z: z0 }], n: { x: 0, y: 1, z: 0 }, shade: 1.0 },
+      { bit: 2, pts: [{ x: x0, y: y0, z: z0 }, { x: x1, y: y0, z: z0 }, { x: x1, y: y0, z: z1 }, { x: x0, y: y0, z: z1 }], n: { x: 0, y: -1, z: 0 }, shade: 0.58 },
+      { bit: 4, pts: [{ x: x0, y: y0, z: z1 }, { x: x1, y: y0, z: z1 }, { x: x1, y: y1, z: z1 }, { x: x0, y: y1, z: z1 }], n: { x: 0, y: 0, z: 1 }, shade: 0.86 },
+      { bit: 8, pts: [{ x: x1, y: y0, z: z0 }, { x: x0, y: y0, z: z0 }, { x: x0, y: y1, z: z0 }, { x: x1, y: y1, z: z0 }], n: { x: 0, y: 0, z: -1 }, shade: 0.86 },
+      { bit: 16, pts: [{ x: x1, y: y0, z: z1 }, { x: x1, y: y0, z: z0 }, { x: x1, y: y1, z: z0 }, { x: x1, y: y1, z: z1 }], n: { x: 1, y: 0, z: 0 }, shade: 0.76 },
+      { bit: 32, pts: [{ x: x0, y: y0, z: z0 }, { x: x0, y: y0, z: z1 }, { x: x0, y: y1, z: z1 }, { x: x0, y: y1, z: z0 }], n: { x: -1, y: 0, z: 0 }, shade: 0.76 },
     ];
     for (const f of faces) {
+      if ((faceMask & f.bit) === 0) continue;
       const c: readonly [number, number, number, number] = [
         color[0] * f.shade, color[1] * f.shade, color[2] * f.shade, color[3],
       ];
@@ -586,21 +589,43 @@ export function buildLocksOverlayMesh(
   const skipNat = opts?.isSkippedNatural;
   const acc = new MeshAccumulator(256);
 
+  const isAirId = (bid: string) =>
+    bid === "minecraft:air" || bid === "minecraft:cave_air" || bid === "minecraft:void_air";
+  const sameLockAt = (nx: number, ny: number, nz: number, perm: number): boolean => {
+    if (nx < minXClip || nx > maxXClip || ny < minYClip || ny > maxYClip || nz < minZClip || nz > maxZClip) {
+      return false;
+    }
+    const ni = voxelIndex(nx, ny, nz, size);
+    if (presence[ni] !== VoxelPresence.BLOCK || (skipNat && skipNat(ni))) return false;
+    if (permissionMask[ni]! !== perm) return false;
+    return !isAirId(palette[paletteIndices[ni]!]!.blockId);
+  };
+
   for (let y = minYClip; y <= maxYClip; y++) {
     for (let z = minZClip; z <= maxZClip; z++) {
       for (let x = minXClip; x <= maxXClip; x++) {
         const i = voxelIndex(x, y, z, size);
         if (presence[i] !== VoxelPresence.BLOCK || (skipNat && skipNat(i))) continue;
         const bid = palette[paletteIndices[i]!]!.blockId;
-        if (bid === "minecraft:air" || bid === "minecraft:cave_air" || bid === "minecraft:void_air") continue;
+        if (isAirId(bid)) continue;
         const perm = permissionMask[i]!;
-        if (perm === PermissionCode.RED) {
-          acc.pushBox(x - 0.015, y - 0.015, z - 0.015, x + 1.015, y + 1.015, z + 1.015, whiteUv, [0.95, 0.2, 0.2, 0.34]);
-        } else if (perm === PermissionCode.ORANGE_RESKIN) {
-          acc.pushBox(x - 0.015, y - 0.015, z - 0.015, x + 1.015, y + 1.015, z + 1.015, whiteUv, [1.0, 0.44, 0.04, 0.44]);
-        } else if (perm === PermissionCode.YELLOW) {
-          acc.pushBox(x - 0.015, y - 0.015, z - 0.015, x + 1.015, y + 1.015, z + 1.015, whiteUv, [0.96, 0.78, 0.14, 0.28]);
-        }
+        let color: readonly [number, number, number, number] | null = null;
+        if (perm === PermissionCode.RED) color = [0.95, 0.2, 0.2, 0.34];
+        else if (perm === PermissionCode.ORANGE_RESKIN) color = [1.0, 0.44, 0.04, 0.44];
+        else if (perm === PermissionCode.YELLOW) color = [0.96, 0.78, 0.14, 0.28];
+        if (!color) continue;
+
+        // 6-neighbor same-level culling: eliminates ~95% interior lock quads on oceans / massive redstone volumes
+        let mask = 0;
+        if (!sameLockAt(x, y + 1, z, perm)) mask |= 1;
+        if (!sameLockAt(x, y - 1, z, perm)) mask |= 2;
+        if (!sameLockAt(x, y, z + 1, perm)) mask |= 4;
+        if (!sameLockAt(x, y, z - 1, perm)) mask |= 8;
+        if (!sameLockAt(x + 1, y, z, perm)) mask |= 16;
+        if (!sameLockAt(x - 1, y, z, perm)) mask |= 32;
+        if (mask === 0) continue;
+
+        acc.pushBox(x - 0.015, y - 0.015, z - 0.015, x + 1.015, y + 1.015, z + 1.015, whiteUv, color, [0, 255], mask);
       }
     }
   }

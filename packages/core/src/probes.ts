@@ -409,7 +409,7 @@ export function findLocks(
   const maxZ = bbox ? Math.min(size.z - 1, bbox.max.z) : size.z - 1;
 
   const counts = { RED: 0, YELLOW: 0, ORANGE_RESKIN: 0, READONLY: 0, CUSTOM_STATE: 0, GREEN: 0 };
-  const groups = new Map<string, { level: string; count: number; minX: number; minY: number; minZ: number; maxX: number; maxY: number; maxZ: number; samples: Vec3[] }>();
+  const groups = new Map<string, { level: string; reason: string; count: number; minX: number; minY: number; minZ: number; maxX: number; maxY: number; maxZ: number; samples: Vec3[] }>();
 
   for (let y = minY; y <= maxY; y++) {
     for (let z = minZ; z <= maxZ; z++) {
@@ -429,13 +429,25 @@ export function findLocks(
               : code === PermissionCode.ORANGE_RESKIN ? "ORANGE_RESKIN"
                 : code === PermissionCode.READONLY ? "READONLY" : "CUSTOM_STATE";
         const reason = lockResult.lockReasons.get(idx) ?? level;
-        const g = groups.get(reason) ?? { level, count: 0, minX: x, minY: y, minZ: z, maxX: x, maxY: y, maxZ: z, samples: [] };
+        const groupKey = `${level}::${reason}`;
+        const g = groups.get(groupKey) ?? {
+          level,
+          reason,
+          count: 0,
+          minX: x,
+          minY: y,
+          minZ: z,
+          maxX: x,
+          maxY: y,
+          maxZ: z,
+          samples: [],
+        };
         g.count++;
         if (x < g.minX) g.minX = x; if (x > g.maxX) g.maxX = x;
         if (y < g.minY) g.minY = y; if (y > g.maxY) g.maxY = y;
         if (z < g.minZ) g.minZ = z; if (z > g.maxZ) g.maxZ = z;
         if (g.samples.length < maxSamplesPerReason) g.samples.push({ x, y, z });
-        groups.set(reason, g);
+        groups.set(groupKey, g);
       }
     }
   }
@@ -447,11 +459,16 @@ export function findLocks(
     ORANGE_RESKIN: 3,
     CUSTOM_STATE: 4,
   };
+  const reasonOccurrences = new Map<string, number>();
+  for (const g of groups.values()) {
+    reasonOccurrences.set(g.reason, (reasonOccurrences.get(g.reason) ?? 0) + 1);
+  }
   const byReason: Record<string, { level: string; count: number; bbox: Bounds3; sampleCoords: Vec3[] }> = {};
-  for (const [reason, g] of [...groups.entries()].sort(
+  for (const [, g] of [...groups.entries()].sort(
     (a, b) => (LEVEL_PRIORITY[a[1].level] ?? 9) - (LEVEL_PRIORITY[b[1].level] ?? 9) || b[1].count - a[1].count,
   )) {
-    byReason[reason] = {
+    const outKey = (reasonOccurrences.get(g.reason) ?? 1) > 1 ? `${g.reason} [${g.level}]` : g.reason;
+    byReason[outKey] = {
       level: g.level,
       count: g.count,
       bbox: { min: { x: g.minX, y: g.minY, z: g.minZ }, max: { x: g.maxX, y: g.maxY, z: g.maxZ } },
