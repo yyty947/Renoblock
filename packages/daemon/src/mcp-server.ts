@@ -1,7 +1,12 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import type { CustomViewRequest } from "@renoblock/render";
+import {
+  normalizeViewAngle,
+  normalizeViewMode,
+  normalizeViewPitch,
+  type CustomViewRequest,
+} from "@renoblock/render";
 import type { Bounds3, HorizontalDir, ZoneIntentRule } from "@renoblock/contracts";
 import { ConflictRevisionStaleError } from "./concurrency.js";
 import { loadGuideContent, type GuideTopic } from "./guides.js";
@@ -68,8 +73,14 @@ const CustomViewRequestSchema = z.object({
   angle: z.string().min(1),
   pitch: z.union([z.string(), z.number()]).optional(),
   mode: z.string().optional(),
-  cutY: z.number().int().optional(),
+  cutY: z
+    .union([
+      z.number().int(),
+      z.object({ min: z.number().int().optional(), max: z.number().int().optional() }),
+    ])
+    .optional(),
   bbox: Bounds3Schema.optional(),
+  target: z.union([z.literal("full"), Bounds3Schema]).optional(),
   label: z.string().optional(),
   nightMix: z.number().min(0).max(1).optional(),
   showDarkSpots: z.boolean().optional(),
@@ -337,13 +348,35 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     async (args) => {
       try {
         store.events.recordClientSeen(reqCtx.client, "render_view", args.projectId);
+        const normalizedViews: CustomViewRequest[] | undefined = args.views?.map((v) => {
+          const cutObj =
+            typeof v.cutY === "number"
+              ? { max: v.cutY }
+              : v.cutY && typeof v.cutY === "object"
+                ? {
+                    ...(v.cutY.min !== undefined ? { min: v.cutY.min } : {}),
+                    ...(v.cutY.max !== undefined ? { max: v.cutY.max } : {}),
+                  }
+                : undefined;
+          const targetBox = v.bbox ?? v.target;
+          return {
+            angle: normalizeViewAngle(v.angle),
+            ...(v.pitch !== undefined ? { pitch: normalizeViewPitch(v.pitch) } : {}),
+            ...(v.mode !== undefined ? { mode: normalizeViewMode(v.mode) } : {}),
+            ...(cutObj ? { cutY: cutObj } : {}),
+            ...(targetBox ? { target: targetBox as "full" | Bounds3 } : {}),
+            ...(v.label ? { label: v.label } : {}),
+            ...(v.nightMix !== undefined ? { nightMix: v.nightMix } : {}),
+            ...(v.showDarkSpots !== undefined ? { showDarkSpots: v.showDarkSpots } : {}),
+          };
+        });
         const rendered = await store.renderView({
           projectId: args.projectId,
           target: args.target,
           layout: args.layout ?? reqCtx.defaultLayout,
           nightOverview: args.nightOverview,
           focusBounds: args.focusBounds as Bounds3 | undefined,
-          views: args.views as readonly CustomViewRequest[] | undefined,
+          views: normalizedViews,
         });
         return formatToolResponse(
           {

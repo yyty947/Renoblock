@@ -1498,21 +1498,42 @@ export class ProjectStore {
     }
 
     const ir = useCurrent ? cache.activeMat!.ir : cache.baseIr;
+    const baseOff = useCurrent ? cache.activeMat!.baseOffset : { x: 0, y: 0, z: 0 };
     const { stack, vanillaAssetsMissing } = this.getResourceStack(state.record.customPackPaths, state.record.versionId);
     const renderer = await this.getRenderer(opts.forceCpuFallback);
+    const blockLight = useCurrent && cache.activeBlockLight ? cache.activeBlockLight : computeBlockLight3D(ir, this.mcSnapshot);
+    const skyLight = useCurrent && cache.activeSkyLight ? cache.activeSkyLight : computeSkyColumnLight(ir, this.mcSnapshot);
     const darkSpots =
       useCurrent && cache.activeDarkSpots
         ? cache.activeDarkSpots
-        : computeSpawnableDarkSpots(
-            ir,
-            computeBlockLight3D(ir, this.mcSnapshot),
-            computeSkyColumnLight(ir, this.mcSnapshot),
-            this.mcSnapshot,
-          );
+        : computeSpawnableDarkSpots(ir, blockLight, skyLight, this.mcSnapshot);
 
-    const batch = await renderCustomViewBatch(ir, stack, opts.views.slice(0, 4), {
+    const shiftedViews: CustomViewRequest[] = opts.views.slice(0, 4).map((v) => {
+      const shiftedTarget =
+        v.target && v.target !== "full"
+          ? {
+              min: { x: v.target.min.x + baseOff.x, y: v.target.min.y + baseOff.y, z: v.target.min.z + baseOff.z },
+              max: { x: v.target.max.x + baseOff.x, y: v.target.max.y + baseOff.y, z: v.target.max.z + baseOff.z },
+            }
+          : v.target;
+      const shiftedCutY = v.cutY
+        ? {
+            ...(v.cutY.min !== undefined ? { min: v.cutY.min + baseOff.y } : {}),
+            ...(v.cutY.max !== undefined ? { max: v.cutY.max + baseOff.y } : {}),
+          }
+        : undefined;
+      return {
+        ...v,
+        ...(shiftedTarget ? { target: shiftedTarget } : {}),
+        ...(shiftedCutY ? { cutY: shiftedCutY } : {}),
+      };
+    });
+
+    const batch = await renderCustomViewBatch(ir, stack, shiftedViews, {
       buildName: `${state.record.displayName} (${state.record.projectId})`,
       permissionMask: useCurrent ? undefined : cache.lockResult.permissionMask,
+      blockLight,
+      skyLight,
       darkSpots,
       renderer,
       layout,

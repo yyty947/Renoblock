@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import v8 from "node:v8";
-import type { BaseAnalysisSnapshot, Bounds3, BoundsPad, CanonicalVoxelIR, IntentPatchGroup } from "@renoblock/contracts";
+import { makeBlockState, type BaseAnalysisSnapshot, type Bounds3, type BoundsPad, type CanonicalVoxelIR, type IntentPatchGroup } from "@renoblock/contracts";
 import { loadMc12111Snapshot } from "@renoblock/io";
 import { RenoblockScriptContext, type AutoLightDiagnostics, type LockComputationResult } from "@renoblock/core";
 
@@ -90,15 +90,15 @@ async function main(): Promise<void> {
     const mod = (await import(modUrl)) as { renovate?: unknown; default?: unknown };
     const fn =
       typeof mod.renovate === "function"
-        ? (mod.renovate as (c: RenoblockScriptContext) => unknown)
+        ? (mod.renovate as (c: RenoblockScriptContext, helpers?: { makeBlockState: typeof makeBlockState }) => unknown)
         : typeof mod.default === "function"
-          ? (mod.default as (c: RenoblockScriptContext) => unknown)
+          ? (mod.default as (c: RenoblockScriptContext, helpers?: { makeBlockState: typeof makeBlockState }) => unknown)
           : null;
     if (!fn) {
       throw new Error("Script must export `export function renovate(ctx) { ... }` (or default function)");
     }
 
-    const ret = fn(ctx);
+    const ret = fn(ctx, { makeBlockState });
     if (ret && typeof (ret as Promise<unknown>).then === "function") {
       throw new Error("`renovate(ctx)` must be synchronous (async renovate is unsupported)");
     }

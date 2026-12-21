@@ -1,24 +1,28 @@
-# Renoblock Craft Guide: Roofs, Skylights & Openings
+# Renoblock 原创技法卡：屋顶、天窗与门窗净空
 
-## 1. Roof Proportions, Orientation & Solid Backing
+## 一、屋顶比例、裁边保护与实心底衬
 
-- **Ridge orientation**: On rectangular footprints, run the primary ridge along the **long axis** so gable ends stay proportionate instead of becoming overly wide, squat triangles.
-- **Height ratio**: Aim for roof height around **1/3 to 1/2** of total facade height (flat modern slabs and multi-story towers excepted).
-- **Odd vs even frontage**: Odd widths (7, 9, 11) center single doors and sharp gable peaks cleanly; even widths (6, 8, 10) work best with double doors, twin-block flat ridges, or deliberate asymmetry.
-- **Zero sky-gap rafters**: Always place solid backing blocks beneath diagonal roof stairs (`ctx.recladAndExtendRoof` or `ctx.distanceFieldRoof`) so corners and ridges never leak diagonal daylight slits.
-- **Overhangs outside base bounds**: Call `ctx.expandBounds({ negX, posX, negZ, posZ, posY })` before extending eaves beyond `0..base.size-1`. Never clip eaves abruptly at the bounding box edge.
-- **Eave undersides**: Finish the underside of overhanging stairs with inverted stairs, slabs, or beams so upward views from eye level look solid and intentional.
+- **长边走脊**：长方形建筑主屋脊沿**长边**走，避免正面山墙过宽发蠢；非平顶/非高塔建筑的屋顶高度宜占总高 **1/3–1/2**。
+- **奇偶面宽对齐**：奇数面宽（7/9/11）天然适配单开门与尖脊；偶数面宽（6/8/10）优先用双开门、双格平脊或有意的不对称构图。
+- **楼梯下强制垫实心底衬**：斜坡屋顶每格楼梯下方应有实心底块（`ctx.recladAndExtendRoof` 或 `ctx.distanceFieldRoof` 均支持 `backingBlock`），彻底封死斜脊和转角的 45° 透天细缝。
+- **出檐先扩界 + 檐底收口**：向外挑檐前先调 `ctx.expandBounds(...)`，绝不在包围盒边缘硬切断屋檐；挑檐底面补倒楼梯、半砖或托梁，保证玩家仰视视角扎实完整。
+- **裁边屋顶 / 不对称老房禁忌**：如果蓝图某一侧紧贴裁切边缘导致屋顶原本就不完整，**切勿盲目用 `recladAndExtendRoof(..., { extendEaves: true })` 硬推越界**，改用 `ctx.copyState` 只延展完整一侧的檐口，避开破损裁面。
 
-## 2. Respecting Glazed Roof Decks (`skylight_deck`)
+## 二、严禁铺死玻璃天窗（`skylight_deck`）
 
-- Check `compactSkeleton.stories` for `floorTag: "skylight_deck"` (and `skylightRatio`).
-- A story floor that is `>= 40%` glass is typically an intentional glass atrium, observatory deck, or skylight ceiling — **never blindly pave it over with solid planks or stone** unless the user explicitly asked to replace the glass.
-- When upgrading framing around a skylight deck, keep the glazing transparent and refine only the perimeter mullions or supporting beams.
+- 看房时先核对 `compactSkeleton.stories` 中是否存在 `floorTag: "skylight_deck"`（该层地板玻璃占比 `>= 40%` 且 ≥4 格）。
+- 这通常是原建筑刻意设计的采光中庭、玻璃观景台或天窗顶板，**未经玩家要求严禁铺成实心木板/石板**；翻新时只优化外圈框梁、扶手和承重肋，保住原有采光通透感。
 
-## 3. Openings, Interior Clearance & Diagonal Pane Sealing
+## 三、门窗开洞、内侧净空与斜角玻璃缝
 
-- **Check interior clearance before recessing**: Before pushing a window or door inward by 1 block, inspect the slice immediately behind the wall (`inspect_space(mode="slice")`). If stairs, beds, chests, or functional stations occupy the 1–2 blocks behind the wall, **do not carve inward** — keep the glass flush and add an outward 1-block trim surround (`ctx.recessedOpening` handles this fallback automatically).
-- **Margins around openings**: Keep at least 1 block of solid wall between window/door edges and structural corners, floor lines, or overhanging eaves.
-- **Seal 45° diagonal pane gaps**: Thin `glass_pane` blocks placed on an outer diagonal step leave visible vertical slits (`UNSEALED_PANE_DIAGONAL_GAP`). Either place a corner post/pillar at the junction, use full `glass` blocks on diagonal corners, or run panes strictly along orthogonal faces.
-- **True interior transparency**: Windows must reveal genuine interior rooms, floor slabs, and practical lamps — never back transparent windows with solid walls of `glowstone` / `sea_lantern` to fake brightness.
-- **Door & entrance thresholds**: Keep at least 2-block vertical headroom above doorways and add clean steps or a small landing when the doorway sits above surrounding ground.
+- **先查墙后净空再决定内凹还是外凸**：准备内凹开窗/门前，必须用 `inspect_space(mode="slice", axis="y", coords=[...])` 连查窗台层与窗高层的墙后 1–2 格。只要贴墙内侧存在楼梯、箱子、床、熔炉或红石，**严禁往里凿墙**——保持玻璃齐平并改向外贴 1 格窗套（`ctx.recessedOpening` 会自动处理该降级）。
+- **门窗边距与竖贴活板门方向**：门窗边离墙角、楼板线、屋檐至少留 1 格实墙缓冲。若在外墙竖贴活板门做百叶，需设 `open: "true"` 且 `facing` 朝**墙外**才会紧贴外墙。
+- **注意无配套楼梯/半砖的方块族**：`*_concrete` 与 `*_terracotta` 没有对应楼梯、半砖或墙，`iron_trapdoor` 需红石供电才能竖立；需要细部收边时应顺应风格搭配合法伴生材——例如现代/浅色风配 `smooth_quartz` / `smooth_stone_slab` / `polished_andesite` / `polished_diorite` / `cut_sandstone` / `prismarine_brick` / `iron_bars` / `birch_trapdoor`；木石风配同色系木/石砖/凝灰岩楼梯半砖。
+- **封死 45° 薄玻璃对角漏缝**：薄 `*_glass_pane` / `iron_bars` 在 45° 斜角步进时会留出肉眼难察的垂直透风缝（审计会报 `UNSEALED_PANE_DIAGONAL_GAP`）。应在转角立实心角柱、改用整格玻璃块，或让玻璃板严格沿正交平墙铺设。
+- **真内透，禁假发光窗**：透明窗户后必须露出真实室内地板与独立灯具，严禁在窗后整片砌 `glowstone` / `sea_lantern` 伪造“满窗发光”。
+
+## 四、地下/水下埋层、楼梯净空与斜向连接
+
+- **地下室与水下墙面禁盲开外窗**：面对山体埋藏或水下建筑，先用 `inspect_space(mode="elevation", facing="all", skipNatural=true)` 区分真正露空立面与埋土/浸水段——绝不把地下室墙洞凿通到泥土里，也绝不把水下防水外壳凿成非全实心块导致灌水。
+- **室内楼梯与入口动线净空**：玩家疾跑跳上楼梯需要 **≥2.5–3 格**头顶净空（只留 2 格会频繁撞头）；门洞净高至少 2 格，勿把门做成 8 格厚墙里抠 1 格洞，门口与地面有高差时补迎宾踏步。
+- **斜向构件必须 6 邻接面贴面**：使用 `ctx.geo.arch3D` / `bezier3D` / `catenary` 搭斜撑、拱肋或桥拱时，核查相邻块做到面贴面相连，避免只角对角虚空搭着。

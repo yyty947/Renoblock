@@ -1,37 +1,41 @@
-# Renoblock Craft Guide: Aesthetics, Proportion & Style Lineage
+# Renoblock 原创技法卡：美学比例、层次与风格保魂
 
-## 1. Three-Plane Depth & Quiet Negative Space
+## 一、三平面进深与 40%–60% 素面留白
 
-- **Three readable depth planes**: Separate facades into (1) **Structural frame** (outer pillars, stone plinth, horizontal floor bands/cornices), (2) **Wall body** (recessed 1 block behind the frame), and (3) **Focal detail** (recessed windows/doors, shutters, brackets, chimney). Flat single-plane walls look papery even with rich textures.
-- **40%–60% quiet negative space**: Keep at least half of each wall calm and uncluttered. Concentrate ornament on 1–2 focal areas (main entrance, feature window, gable peak, chimney) instead of plastering trapdoors and stairs across every block.
-- **Accountable trim**: Every stair, slab, wall, or trapdoor must have an architectural job (sill, lintel, corbel bracket, shutter, eave trim). Remove decorative clutter that exists only to fill empty air.
+- **三层可读进深**：把外立面拆成清晰的三层——① **结构骨架**（外凸角柱、底座石基/勒脚、楼层腰线与挑檐）、② **主体墙面**（相对骨架内退 1 格）、③ **焦点细部**（门窗洞口、窗台/过梁、托架、烟囱）。整面砌平的单平面墙再怎么换材质也会显“纸片感”。
+- **40%–60% 素面留白**：每面外墙至少保留一半安静干净的墙面，把细节预算集中在 **1–2 个主视觉焦点**（主入口门廊、主窗、山墙或烟囱），绝不把活板门、按钮、楼梯糊满整面墙。
+- **零件用途问责制**：每个楼梯、半砖、石墙或活板门都必须能说出明确的结构理由（窗台、过梁、托梁、百叶、檐口收边）；纯为了“填空格”粘上去的杂碎一律删掉。
+- **杜绝“头重脚轻 / 蘑菇失稳”**：当上层体量悬挑在细柱或通透玻璃筒之上时，必须通过实体底座、腰线收分、牛腿或斜撑托架建立视觉受力传递，避免像“插在玻璃管上的方盒子”。
 
-## 2. Strict 6-Step Renovation Order
+## 二、不可颠倒的 6 步翻新工序
 
-Reversing these steps causes cascading rework:
-1. **Massing & silhouette**: Verify height/width balance, roof height ratio, and primary vs secondary wings before detailing bricks.
-2. **Plinth & roof envelope (overhangs first)**: Ground floating bases with a stone foundation skirt and establish roof pitch + eaves before cutting upper windows.
-3. **Structural frame & depth**: Set corner posts, bay columns (prefer odd 3- or 5-block bays for centered windows), and floor stringcourses.
-4. **Interior-verified openings**: Confirm interior clearance behind each wall, then recess doors and windows with clean framing.
-5. **Zoned palette & clustered texture**: Apply primary/secondary/accent materials in coherent structural zones with subtle seeded clustering.
-6. **Practical lighting & subtle grounding**: Hang practical lights, clear dark spots, and blend the immediate entrance threshold into the terrain.
+顺序颠倒必然返工：
+1. **调体量与轮廓**：先核对长宽比例、层高净空与主从体量，未定轮廓前绝不急着抠砖面纹理。
+2. **垫底座 + 定屋顶大壳（先出檐）**：先把悬空或半埋墙脚用勒脚/石基稳稳落回地形，并确定屋顶坡度与挑檐，避免先开高窗后被屋檐压死。
+3. **立外框柱网与进深**：立出角柱、开间柱（优先 3 格或 5 格奇数开间，方便窗户居中）与楼层腰线；用 `inspect_space(mode="elevation", includeDepthMap=true)` 在正交立面图上把韵律排齐再动工。
+4. **核对室内净空后再开洞凹窗**：先查墙后 1–2 格有没有楼梯、箱子、红石或床，确认净空再开窗设门。
+5. **分区定色与成簇肌理**：按结构分区施色并用低频噪声成簇变化，远看块面清楚、近看自然。
+6. **最后补光、小件与庭院衔接**：装实用灯具、清暗点，并用踏步、花坛或短路径把门前过渡回地面。
 
-## 3. Preserving Original Style Lineage (`styleDna`)
+## 三、尊重原建筑风格血统（`styleDna` 反偏置铁律）
 
-Always honor the original build's architectural DNA instead of imposing a generic template. Never blanket-ban legitimate materials (e.g., quartz, polished granite/diorite, copper, concrete, terracotta) when they match the build's lineage:
+**严禁把一套通用模板硬套给所有建筑！** 绝不盲目贬低原建筑合法的现代/复古方块（如石英、混凝土、磨制花岗岩/闪长岩、陶瓦、铜、原版木石），一切升级必须顺着原建筑的 `styleDna` 往上拔高：
 
-| Build Lineage | Core Soul to Preserve | Cross-Style Pitfalls to Avoid |
+| 建筑风格血统 | 必须保住的“魂” | 严禁犯的跨风格错位 |
 |---|---|---|
-| **Survival Starter / Classic Wood-Stone** | Compact footprint, recognizable outline, approachable wood + stone palette, sentimental landmarks (porch, tree, shed) | Inflating a starter hut into a mansion; smothering every wall in heavy grime or identical spruce trapdoors |
-| **Medieval / Rural Timber-Frame** | Heavy stone plinth supporting lighter upper walls, projecting dark timber frame, pitched overhanging roof & chimney, bracketed overhangs | Unsupported floating 2nd-floor overhangs; flush pillars & walls; replacing pitched roofs with flat modern slabs |
-| **Modern / Minimalist (Concrete, Quartz, Glass)** | Crisp 90° edges, cantilevered thin roof slabs, clean asymmetric volumes, large glazing, restrained neutral + wood accents | Adding 45° medieval gables, mossy rubble weathering on clean white walls, or rustic wooden shutters on glass facades |
-| **East Asian Traditional** | Clear 3-tier hierarchy (raised stone podium, column-beam frame, deep sweeping eaves), centered main bay, gently curving roof & upturned corners, calm courtyard walls | Rustic European shutters/flowerboxes on white plaster walls; noisy mottled stains across plaster; dropping the stone podium |
-| **Monumental Keep / Landmark** | Dominant skyline hierarchy (main keep > corner towers > curtain wall), rhythmic buttresses breaking long walls, human-scale entrance, cliff-anchored base | Detailing one corner before fixing overall silhouette; featureless 40-block flat walls; giant oversized player doors |
+| **生存火柴盒 / 复古木石屋** | 紧凑占地与原有轮廓、朴素易得的木石基调、房主记忆锚点（老树/门廊/小棚）；复古风克制使用全块玻璃与简朴配色 | 硬扩成巨型豪宅；强行刷成重度做旧废墟或满墙云杉活板门网红样板房 |
+| **欧式中世纪 / 田园木构** | 下重上轻（厚石基托浅色上墙）、深色木框架凸于墙身、陡坡出檐与烟囱、二楼出挑配倒楼梯/托架 | 改成石英现代平顶；重石块压在细木墙顶；二楼虚空挑出不加支撑；柱墙砌平 |
+| **现代极简 / 科幻高层** | 利落 90° 折角、薄板悬挑平顶、错落体块、大片落地窗与洁净浅色/中性色配少许木或金属强调 | 强加 45° 斜顶；往干净白/灰墙掺苔石泥巴做旧；窗旁贴木活板门假装欧式百叶 |
+| **东亚 / 中式古建** | 台基 + 梁柱斗拱 + 深出檐大屋顶三段分明、奇数开间正中大门略宽、屋面柔和变陡与翼角微翘、素雅墙面留白 | 给白墙乱掺杂色斑块或贴欧式花箱百叶；删掉台基让柱子直接插泥地；把屋顶做成死板 45° 三角锥 |
+| **大型地标 / 要塞城堡 / 复合街区** | 先立天际线主从（主塔 > 边塔 > 墙段），长墙用扶壁/小塔分段，保留正常玩家尺度的入口与邻里尺度 | 没定全局轮廓先死抠一角；50 格长墙一平到底；把玩家门做成 10 格巨人门或把街区改得与周边割裂 |
 
-## 4. Five Stop-Editing Criteria & Back/Underside Discipline
+## 四、主次立面、旧家具升级与收手 5 判据
 
-1. **Squint test at 20–30 blocks**: Roof, wall body, structural frame, and openings read clearly without turning into visual static.
-2. **No vanilla-daylight mess**: Up close without shaders, material transitions look intentional rather than noisy.
-3. **Inspect the back and undersides**: Always check back/side elevations and eave undersides via `render_view` — unskinned rear patches (`UNSKINNED_EXTERIOR_PATCH`), exposed stair backs, and unlit rear alcoves are the #1 giveaway of rushed renovations.
-4. **Recognizable home**: The owner immediately recognizes their original build, elevated cleanly.
-5. **Modular rollback**: Keep each visual layer in its own `ctx.inGroup(...)` so any bold ornament can be toggled off independently.
+- **区分主次立面，但不丢弃背面**：主入口强化雨棚、迎宾踏步与门厅采光，避免四面机械复制粘贴；次立面和背面仍须完整收口，消灭 `UNSKINNED_EXTERIOR_PATCH` 破疤和裸露土角。对不明用途的孤立小构造（如庭院玻璃罩、独立海晶灯）先查清或归入独立分组，勿擅自铲平。
+- **老式复古内饰安全升级对照**：栅栏+压力板漏缝桌 → 栅栏+地毯/活板门；楼梯+木牌椅 → 活板门/讲台扶手；**明火地狱岩壁炉 → 砖炉膛+营火**（防失火）；栅栏+萤石 → 铁链+灯笼（仅在契合风格时选用）。
+- **在哪里收手（5 条实操判据）**：
+  1. **退后 20–30 格眯眼测**：屋顶、骨架、墙面、门窗层次一眼分明即止；糊成麻点立刻删掉一半外挂小件。
+  2. **关光影原版近看验货**：原版日光贴脸看显得碎乱脏污就回退。
+  3. **必查背面与屋檐底**：主动用 `render_view` 看背面、侧面和低仰角檐底，修掉露馅楼梯背和未换皮死角。
+  4. **房主一眼认得出老家**：保留原建筑独特怪趣味与不对称亮点，不搞“无菌量产感”。
+  5. **可拆可退**：把拿不准的大胆装饰放进独立 `ctx.inGroup(...)`，方便玩家按组关掉。

@@ -61,6 +61,8 @@ export interface CustomViewRequest {
   readonly pitch?: SemanticViewPitch;
   readonly cutY?: { readonly min?: number; readonly max?: number };
   readonly mode?: SemanticViewMode;
+  readonly nightMix?: number;
+  readonly showDarkSpots?: boolean;
 }
 
 const ANGLE_ALIAS_MAP: Readonly<Record<string, SemanticViewAngle>> = {
@@ -930,6 +932,8 @@ const ANGLE_AZIMUTH: Readonly<Record<SemanticViewAngle, number>> = {
 export interface RenderCustomViewsOptions {
   readonly buildName: string;
   readonly permissionMask?: Uint8Array;
+  readonly blockLight?: Uint8Array;
+  readonly skyLight?: Uint8Array;
   readonly darkSpots?: SpawnableDarkSpotSet;
   readonly renderer?: PersistentWebGLRenderer;
   readonly layout?: "grid" | "separate";
@@ -1028,7 +1032,7 @@ export async function renderCustomViewBatch(
       const label =
         req.label ??
         `${i + 1}. ${angle} ${typeof pitch === "number" ? `${pitch}deg` : pitch} [${mode}]${cutMin !== undefined || cutMax !== undefined ? ` Y=${cutMin ?? 0}..${cutMax ?? ir.size.y - 1}` : ""}`;
-      const nm = options.nightMix ?? 0;
+      const nm = req.nightMix ?? options.nightMix ?? 0;
       return {
         label,
         bounds: frameBounds,
@@ -1038,7 +1042,7 @@ export async function renderCustomViewBatch(
         nightMix: nm,
         showLocks: mode === "locks",
         showEntities: true,
-        showDarkSpots: Boolean(options.showDarkSpots && hasDarkOverlay),
+        showDarkSpots: Boolean((req.showDarkSpots ?? options.showDarkSpots) && hasDarkOverlay),
       };
     };
 
@@ -1050,6 +1054,8 @@ export async function renderCustomViewBatch(
         mode: onlyBase === "clay" ? "semantic_clay" : "textured",
         stripNatural: onlyBase === "manmade",
         ...(anyLocks && options.permissionMask ? { permissionMask: options.permissionMask } : {}),
+        ...(options.blockLight ? { blockLight: options.blockLight } : {}),
+        ...(options.skyLight ? { skyLight: options.skyLight } : {}),
         ...(options.darkSpots ? { darkSpots: options.darkSpots } : {}),
         showEntityOverlays: true,
         detachOverlays: true,
@@ -1083,6 +1089,8 @@ export async function renderCustomViewBatch(
         mode: mode === "clay" ? "semantic_clay" : "textured",
         stripNatural: mode === "manmade",
         ...(mode === "locks" && options.permissionMask ? { permissionMask: options.permissionMask } : {}),
+        ...(options.blockLight ? { blockLight: options.blockLight } : {}),
+        ...(options.skyLight ? { skyLight: options.skyLight } : {}),
         ...(options.darkSpots ? { darkSpots: options.darkSpots } : {}),
         showEntityOverlays: true,
         detachOverlays: true,
@@ -1165,6 +1173,8 @@ export async function renderCustomViews(
         mode: onlyBase === "clay" ? "semantic_clay" : "textured",
         stripNatural: onlyBase === "manmade",
         ...(anyLocks && options.permissionMask ? { permissionMask: options.permissionMask } : {}),
+        ...(options.blockLight ? { blockLight: options.blockLight } : {}),
+        ...(options.skyLight ? { skyLight: options.skyLight } : {}),
         ...(options.darkSpots ? { darkSpots: options.darkSpots } : {}),
         showEntityOverlays: true,
         detachOverlays: true,

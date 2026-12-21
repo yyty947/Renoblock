@@ -1,33 +1,37 @@
-# Renoblock Craft Guide: Palette, Texture & Practical Lighting
+# Renoblock 原创技法卡：配色体系、材质肌理与实用照明
 
-## 1. Dual-Axis Contrast (Lightness + Hue Separation)
+## 一、双轴对比原则（明度 + 色相分离，严禁偏置模板）
 
-- **Separate major masses clearly**: A build reads cleanly when its **foundation/plinth**, **wall body**, **structural frame/trim**, and **roof** differ distinctly in **lightness** (dark-to-light value) and/or **hue** (warm wood vs cool slate/stone/copper).
-- **Avoid low-contrast mud**: Blending five mid-gray stones across both walls and roof makes the entire silhouette flatten out from a distance. Anchor one clear value contrast (e.g., dark deepslate/spruce roof over lighter stone/plaster/oak walls, or crisp dark framing against bright concrete/quartz).
+- **让结构块面一眼分层**：把建筑拆成**底座/勒脚、主体墙身、结构框架/线条、屋顶**四大视觉域，通过**明度反差**（深浅拉开）或**色相对比**（冷暖呼应）区分层次，避免全身糊成一片同灰度的中灰泥团。
+- **对称双风格示例（一切服从原建筑 `styleDna`，无默认偏好）**：
+  - *现代/洁净高明度方向*：白石英/平滑石/浅混凝土墙身 + 中灰/青灰/磨制安山岩窗框线脚 + 少许浅木或彩玻点缀；
+  - *木石/田园/古建方向*：浅石/白灰或温暖木墙身 + 对比色木构/石砖/陶瓦屋顶 + 局部暖色或氧化铜点缀。
 
-## 2. The 60 / 30 / 10 Budget & Natural Clustering
+## 二、60 / 30 / 10 预算、噪点频段与反“千层糕”
 
-- **Material budget**:
-  - **~60% Primary field**: Calm dominant wall or roof family (1 main block + 1–2 subtle close-value variants).
-  - **~30% Secondary structural mass**: Contrasting roof, plinth, or timber frame.
-  - **~10% Focal accents**: Trim, shutters, oxidized copper highlights, flower boxes, lanterns.
-- **Clustered variation, never random static**: Use low-frequency seeded 3D noise (`ctx.noise3D(x, y, z, 0.22)` via `ctx.pick` or `ctx.preserveReplace({ autoshade: true })`) so weathering and subtle brick swaps form organic patches rather than per-voxel checkerboard static ("block vomit").
-- **Avoid "layer-cake" stripes**: Do not paint rigid uniform horizontal bands purely by `y` coordinate. Ground weathering should hug plinths, damp corners, and under-eave shadow lines organically.
+- **主次辅配比**：约 **60%** 冷静主体墙/屋面（1 主材 + 1–2 个近似明度微变体）+ **30%** 对比结构大面（屋顶、底座或框架）+ **10%** 焦点点缀（窗套、檐边、招牌、灯具）。
+- **低频成簇，杜绝随机“块呕”**：小面积墙面（宽 <15 格）每面只选 **2–3 种近似明度同色系方块**（兼顾色盲可读性），用低频种子 3D 噪声（`ctx.noise3D(x, y, z, 0.20~0.28)` / `ctx.pat.cluster` / `ctx.pat.autoshade`）形成自然团块，严禁单格高频随机乱撒。
+- **同面纹理噪声频段必须匹配**：不要把极度光滑的纯色 `terracotta` / `concrete` 直接散拼进高噪点粗糙的 `cobblestone` / `planks` 中，即便色相接近也会在近看时产生刺眼撕裂。
+- **顺结构渐变，严禁“等高千层糕”**：不要机械按 `y` 坐标刷出一圈圈笔直的水平色带；潮气与阴影过渡应自然依附勒脚、背阴墙角和挑檐下方。干净现代建筑无需强行做旧。
+- **物理与纹理朝向合法性**：不要为凑色往石墙里随机塞泥土、木头、TNT、切石机或铁门；注意熔炉顶面、织布机侧面等带方向纹理不要混拼乱朝向；生存道路保持平整易辨，别在路心混高反差黑块或凹凸绊脚块。
 
-## 3. Survival Obtainability & Recycle-First Discipline
+## 三、生存可获取性、就地回收与版本细节
 
-- **Respect `survivalFilter`**: When `survivalFilter.enabled` is true, match the user's progress tier (`early`, `mid_nether`, `late_end`) and **never place any block listed in `bannedBlockIds`** (audit rejects banned blocks as errors).
-- **Recycle-First anchors**: Keep existing high-volume base materials as `recycledAnchors` where they look good, and spend new materials on high-impact `contrastTrimBlocks` (roof edges, frames, sills).
-- **Zero-cost in-place tool upgrades**: In survival builds, stripping existing logs (`*_log` -> `stripped_*_log`), waxing copper (`copper` -> `waxed_*`), and converting dirt/grass to `dirt_path` save massive demolition work and are tracked cleanly in the BOM.
+- **严格遵守 `survivalFilter`**：开启生存过滤时，匹配用户进度档（`early` / `mid_nether` / `late_end`），**绝对禁止放置 `bannedBlockIds` 中的方块**（审计会以 `USER_BANNED_BLOCK` 硬拦）。
+- **就地回收优先（`Recycle-First`）**：把原建筑现存的大宗材料保留升级为 `recycledAnchors`，把新采购预算花在最出效果的 `contrastTrimBlocks` 上；善用**零拆毁原地工具升级**（原木去皮 `axe_strip`、铜块涂蜡 `honeycomb_wax`、草/土变泥径 `shovel_path`）。
+- **涂蜡铜、活板门造价与版本别名**：
+  - 凡使用未涂蜡铜块，审计会报 `UNWAXED_COPPER` 提醒——除非刻意等氧化，否则默认直接用 `waxed_*`；
+  - 生存模式节制活板门堆砌（6 木板仅合成 2 个活板门，极费木料）；
+  - 严格对齐工程 `versionId`（例如 `1.21.9+` 用 `iron_chain` 而非旧名 `chain`）。
 
-## 4. Custom Resource-Pack Awareness
+## 四、自定义资源包视觉核对
 
-- When a project loads custom resource packs, inspect `packVisualDrifts` in the overview and call `inspect_space(mode="pack_blocks", blockIds=[...])` for any high-drift candidate blocks.
-- A block that looks subtle in vanilla (e.g., polished granite or acacia planks) can be completely recolored in a custom pack — always verify against the actual pack comparison sheet before committing a palette.
+- 当工程挂载了自定义资源包，先查看 `overview` 中的 `packVisualDrifts`，对所有标记为高视觉偏移的候选方块调 `inspect_space(mode="pack_blocks", blockIds=[...])` 查看无模糊最近邻对比图，确认在该资源包下的真实长相再定配色。
 
-## 5. Practical Lighting & Spawn-Proof Coverage
+## 五、顺应风格的实用照明与零暗点验收
 
-- **Target zero enclosed dark spots**: In Minecraft 1.18–26.x, hostile mobs spawn on full solid blocks where `blockLight === 0`.
-- **Inspect night view**: Run `render_view({ projectId, nightOverview: true })` (or `script_apply(..., nightPanel4: true)`) to check warm lighting balance and red/amber dark-spot markers.
-- **Practical fixtures**: Prefer believable hanging lanterns (`hanging="true"` under sturdy ceiling blocks), wall sconces, recessed cove lights behind trapdoors/slabs, and courtyard path lanterns — avoid spamming bare floor torches across finished interiors.
-- **Safe helper**: `ctx.autoSpawnProofLight(bounds)` places hanging lanterns only under sturdy ceilings with clear headroom and skips locked slots.
+- **照明流派继承 `styleDna`**：现代/科幻/洁净建筑优先延续 `sea_lantern`、`end_rod`、亮 `redstone_lamp` 或用地毯/半砖/铜格栅遮蔽的内嵌灯带（不要见房就挂黑色铁灯笼）；田园/中世纪/古建优先灯笼、营火、壁灯或蜡烛。
+- **看懂暗点坐标与亮度阈值**：
+  - `SPAWN_DARK_SPOT.pos` 报的是**地板上方可刷怪空气格 `y+1`**（不是地板本身！）；
+  - `1.18+`（`DataVersion >= 2860`）需 `blockLight >= 1`（仅 `0` 级刷怪），`<= 1.17` 需 `>= 8`；注意**灵魂灯笼/灵魂火把亮度仅 10**（普通灯笼 15），在旧版或大空间极易留暗角。
+- **善用 `ctx.autoSpawnProofLight` 与夜景复查**：该函数支持 3 格/4 格室内层高（仅扫 `0..base.size-1`），若返回 `0` 请立刻读 `ctx.lastLightDiag.skippedReasons` 查原因；定稿前务必调 `render_view(nightOverview=true)` 确认室内外无封闭暗点（`auditSummary.darkSpotsEnclosed === 0`）且光色自然。

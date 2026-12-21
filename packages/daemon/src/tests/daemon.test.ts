@@ -163,6 +163,24 @@ test("Step 5a Slice 2: 9 stateless HTTP MCP tools, scriptPath workflow, zero-red
     assert.equal(dshRender.json.layout, "grid");
     assert.equal(dshRender.imageCount, 1);
 
+    // Verify custom render_view accepts bbox, integer cutY, range cutY, mode="manmade", nightMix & showDarkSpots
+    const customViewRes = await callMcpTool(agyUrl, "render_view", {
+      projectId,
+      views: [
+        {
+          angle: "south",
+          pitch: "iso",
+          mode: "manmade",
+          bbox: { min: { x: 0, y: 0, z: 0 }, max: { x: 8, y: 6, z: 8 } },
+          cutY: 4,
+          nightMix: 0.9,
+          showDarkSpots: true,
+        },
+      ],
+    });
+    assert.equal(customViewRes.isError, false, customViewRes.rawText);
+    assert.ok(customViewRes.imageCount >= 1);
+
     // 4. Inspect space (slice + elevation + locks + probe)
     const sliceRes = await callMcpTool(agyUrl, "inspect_space", {
       projectId,

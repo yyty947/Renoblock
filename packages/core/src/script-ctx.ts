@@ -546,7 +546,9 @@ export class RenoblockScriptContext {
         reason === "armor_stand_floor" ||
         reason === "piston_push_chain_stair" ||
         reason === "qc_stair_reskin" ||
-        reason === "fluid_wooden_door"
+        reason === "fluid_wooden_door" ||
+        reason.startsWith("villager_stall_y1:") ||
+        reason.startsWith("villager_stall_ceiling:")
       );
     }
     return false;

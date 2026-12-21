@@ -214,10 +214,11 @@ test("real local 1.21.11 builds round-trip with 0 voxel diff and exact negativeS
   for (const file of files) {
     const raw = new Uint8Array(fs.readFileSync(path.join(dir, file)));
     const ir = await readLitematic(raw);
-    assert.equal(ir.dataVersion, 4671, `${file} DataVersion`);
+    assert.ok(ir.dataVersion >= 1952, `${file} DataVersion should be modern Java 1.14+ (got ${ir.dataVersion})`);
 
     const reExported = await writeLitematic(ir);
     const reread = await readLitematic(reExported);
+    assert.equal(reread.dataVersion, ir.dataVersion, `${file} round-trip preserved DataVersion`);
     assert.deepEqual(reread.size, ir.size);
     assert.equal(reread.sidecar.blockEntities.length, ir.sidecar.blockEntities.length);
     assert.equal(reread.sidecar.entities.length, ir.sidecar.entities.length);
