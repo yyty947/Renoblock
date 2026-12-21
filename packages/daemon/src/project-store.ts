@@ -1020,7 +1020,6 @@ export class ProjectStore {
     const useCurrent = opts.target !== "base" && cache.activeMat !== undefined;
     const ir = useCurrent ? cache.activeMat!.ir : cache.baseIr;
     const { stack, vanillaAssetsMissing } = this.getResourceStack(state.record.customPackPaths, state.record.versionId);
-    const renderer = await this.getRenderer(opts.forceCpuFallback);
     const blockLight = useCurrent ? cache.activeBlockLight : computeBlockLight3D(ir, this.mcSnapshot);
     const skyLight = useCurrent ? cache.activeSkyLight : computeSkyColumnLight(ir, this.mcSnapshot);
     const darkSpots =
@@ -1028,19 +1027,22 @@ export class ProjectStore {
         ? cache.activeDarkSpots
         : computeSpawnableDarkSpots(ir, blockLight!, skyLight!, this.mcSnapshot);
 
-    const card = await renderFastDiagnosticCard(ir, stack, {
-      buildName: `${state.record.displayName} (${state.record.projectId})`,
-      permissionMask: useCurrent ? undefined : cache.lockResult.permissionMask,
-      blockLight,
-      skyLight,
-      darkSpots,
-      skeleton: useCurrent ? undefined : cache.baseSnapshot.skeleton,
-      layout: opts.layout,
-      nightPanel4: opts.nightPanel4,
-      showDarkSpotsOnPanel4: Boolean(opts.nightPanel4),
-      focusBounds: opts.focusBounds,
-      renderer,
-      forceCpuFallback: opts.forceCpuFallback || !renderer,
+    const card = await this.mutex.runExclusive("__webgl_renderer__", async () => {
+      const renderer = await this.getRenderer(opts.forceCpuFallback);
+      return await renderFastDiagnosticCard(ir, stack, {
+        buildName: `${state.record.displayName} (${state.record.projectId})`,
+        permissionMask: useCurrent ? undefined : cache.lockResult.permissionMask,
+        blockLight,
+        skyLight,
+        darkSpots,
+        skeleton: useCurrent ? undefined : cache.baseSnapshot.skeleton,
+        layout: opts.layout,
+        nightPanel4: opts.nightPanel4,
+        showDarkSpotsOnPanel4: Boolean(opts.nightPanel4),
+        focusBounds: opts.focusBounds,
+        renderer,
+        forceCpuFallback: opts.forceCpuFallback || !renderer,
+      });
     });
 
     const images = await this.saveRenderImages(state.record.projectId, opts.subDirRel, opts.prefix, card.images);
@@ -1500,7 +1502,6 @@ export class ProjectStore {
     const ir = useCurrent ? cache.activeMat!.ir : cache.baseIr;
     const baseOff = useCurrent ? cache.activeMat!.baseOffset : { x: 0, y: 0, z: 0 };
     const { stack, vanillaAssetsMissing } = this.getResourceStack(state.record.customPackPaths, state.record.versionId);
-    const renderer = await this.getRenderer(opts.forceCpuFallback);
     const blockLight = useCurrent && cache.activeBlockLight ? cache.activeBlockLight : computeBlockLight3D(ir, this.mcSnapshot);
     const skyLight = useCurrent && cache.activeSkyLight ? cache.activeSkyLight : computeSkyColumnLight(ir, this.mcSnapshot);
     const darkSpots =
@@ -1529,16 +1530,19 @@ export class ProjectStore {
       };
     });
 
-    const batch = await renderCustomViewBatch(ir, stack, shiftedViews, {
-      buildName: `${state.record.displayName} (${state.record.projectId})`,
-      permissionMask: useCurrent ? undefined : cache.lockResult.permissionMask,
-      blockLight,
-      skyLight,
-      darkSpots,
-      renderer,
-      layout,
-      format: "jpeg",
-      forceCpuFallback: opts.forceCpuFallback || !renderer,
+    const batch = await this.mutex.runExclusive("__webgl_renderer__", async () => {
+      const renderer = await this.getRenderer(opts.forceCpuFallback);
+      return await renderCustomViewBatch(ir, stack, shiftedViews, {
+        buildName: `${state.record.displayName} (${state.record.projectId})`,
+        permissionMask: useCurrent ? undefined : cache.lockResult.permissionMask,
+        blockLight,
+        skyLight,
+        darkSpots,
+        renderer,
+        layout,
+        format: "jpeg",
+        forceCpuFallback: opts.forceCpuFallback || !renderer,
+      });
     });
 
     const saved = await this.saveRenderImages(
