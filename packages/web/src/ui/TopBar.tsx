@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Badge,
   Body1,
@@ -67,6 +67,59 @@ export function TopBar({ wb }: TopBarProps) {
   const aiOnline = wb.activeClients.length > 0;
   const isAiBusy = Boolean(wb.activeAiBusy?.active);
 
+  // WinUI 3 / Fluent 2 sliding active-tab underline indicator (scroll-safe via offsetLeft inside .rb-tabs-strip!)
+  const tabsStripRef = useRef<HTMLDivElement | null>(null);
+  const tabElsRef = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const [indicator, setIndicator] = useState<{ left: number; width: number; visible: boolean }>({
+    left: 0,
+    width: 0,
+    visible: false,
+  });
+  const [indicatorAnimated, setIndicatorAnimated] = useState(false);
+
+  const measureIndicator = useCallback(() => {
+    const pid = wb.activeProjectId;
+    if (!pid) {
+      setIndicator((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+      return;
+    }
+    const el = tabElsRef.current.get(pid);
+    if (!el) {
+      setIndicator((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+      return;
+    }
+    const inset = 10;
+    const nextLeft = el.offsetLeft + inset;
+    const nextWidth = Math.max(16, el.offsetWidth - inset * 2);
+    setIndicator((prev) =>
+      prev.visible && prev.left === nextLeft && prev.width === nextWidth
+        ? prev
+        : { left: nextLeft, width: nextWidth, visible: true },
+    );
+  }, [wb.activeProjectId]);
+
+  useLayoutEffect(() => {
+    measureIndicator();
+    const pid = wb.activeProjectId;
+    if (pid) {
+      tabElsRef.current.get(pid)?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+    }
+  }, [measureIndicator, wb.activeProjectId, wb.projects]);
+
+  useEffect(() => {
+    if (!indicator.visible || indicatorAnimated) return;
+    const id = requestAnimationFrame(() => setIndicatorAnimated(true));
+    return () => cancelAnimationFrame(id);
+  }, [indicator.visible, indicatorAnimated]);
+
+  useEffect(() => {
+    const strip = tabsStripRef.current;
+    if (!strip || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => measureIndicator());
+    ro.observe(strip);
+    return () => ro.disconnect();
+  }, [measureIndicator]);
+
   const openRename = () => {
     if (!activeProject) return;
     setRenameText(activeProject.displayName);
@@ -89,12 +142,16 @@ export function TopBar({ wb }: TopBarProps) {
         <span>{t("app.title")}</span>
       </div>
 
-      <div className="rb-tabs-strip" role="tablist" aria-label="工程标签栏">
+      <div ref={tabsStripRef} className="rb-tabs-strip" role="tablist" aria-label="工程标签栏">
         {wb.projects.map((proj) => {
           const isActive = proj.projectId === wb.activeProjectId;
           return (
             <button
               key={proj.projectId}
+              ref={(node) => {
+                if (node) tabElsRef.current.set(proj.projectId, node);
+                else tabElsRef.current.delete(proj.projectId);
+              }}
               type="button"
               role="tab"
               aria-selected={isActive}
@@ -111,6 +168,15 @@ export function TopBar({ wb }: TopBarProps) {
             </button>
           );
         })}
+        <span
+          aria-hidden="true"
+          className={`rb-tabs-indicator ${indicatorAnimated ? "animated" : ""}`}
+          style={{
+            transform: `translate3d(${indicator.left}px, 0, 0)`,
+            width: `${indicator.width}px`,
+            opacity: indicator.visible ? 1 : 0,
+          }}
+        />
       </div>
 
       {/* Pinned outside scroll fade mask so "+ 新建" is NEVER clipped on multi-project overflow! */}
