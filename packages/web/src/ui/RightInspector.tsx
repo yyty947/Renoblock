@@ -94,9 +94,15 @@ const EDGE_POLICY_LABELS: Record<ProjectEdgePolicy, string> = {
 };
 
 const SURVIVAL_PRESET_LABELS: Record<SurvivalProgressPreset, string> = {
-  early: "前期生存（木/圆石/常见建材）",
+  early: "前期生存（木头/圆石/常见石砖）",
   mid_nether: "中期生存（含下界/深板岩/铜）",
   late_end: "后期生存（含末地/全生存可获取）",
+};
+
+const SURVIVAL_PRESET_SUMMARY: Record<SurvivalProgressPreset, string> = {
+  early: "硬拦基岩/命令方块等创造独占块；要求 AI 优先选用木头、圆石、砖石等前期易得建材，避开下界、铜矿与末地稀有材。",
+  mid_nether: "硬拦创造独占块；允许下界石材、深板岩与铜块，要求 AI 避开末地紫珀、信标、下界合金等后期昂贵材。",
+  late_end: "硬拦基岩/命令方块等创造独占块；放开全部生存可获取方块（含末地与下界高阶材），仍严格遵守下方禁用清单。",
 };
 
 const PROFILE_LABELS: Record<BuildProfile, string> = {
@@ -138,9 +144,11 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
   const [expPaletteOpen, setExpPaletteOpen] = useState(true);
   const [expPacksOpen, setExpPacksOpen] = useState(true);
   const [packDragOver, setPackDragOver] = useState(false);
+  const [expandedPlanGroupId, setExpandedPlanGroupId] = useState<string | null>(null);
 
   const profile = detail?.project.record.buildProfile ?? "survival_base";
   const isCreative = profile === "creative_landmark";
+  const isAiBusy = Boolean(wb.activeAiBusy?.active);
 
   useEffect(() => {
     setRecycleFirst(profile === "survival_base");
@@ -373,6 +381,11 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                 {record.zoneRules.length}
               </Badge>
             )}
+            {wb.pendingSyncChangesCount > 0 && (
+              <Tooltip content={`有 ${wb.pendingSyncChangesCount} 项最新修改待 AI 读取同步`} relationship="label">
+                <Badge size="extra-small" color="warning" appearance="filled" style={{ marginLeft: 4 }} />
+              </Tooltip>
+            )}
           </Tab>
           <Tab value="export">{t("tab.export")}</Tab>
         </TabList>
@@ -429,6 +442,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                 </div>
                 <Dropdown
                   size="small"
+                  disabled={isAiBusy}
                   aria-label="建筑模式"
                   value={PROFILE_LABELS[record.buildProfile]}
                   selectedOptions={[record.buildProfile]}
@@ -511,29 +525,72 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                 {activePlan.plannedGroups.length > 0 && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                     <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
-                      计划改造区域（点击透视定位）：
+                      计划改造区域（已施工组点按透视定位，待施工组点按看说明）：
                     </Caption1>
                     <div className="rb-row" style={{ flexWrap: "wrap", gap: 4 }}>
                       {activePlan.plannedGroups.map((g) => {
                         const matched = activeGroups.find((ag) => ag.groupId === g.groupId);
                         const label = formatGroupLabel(g.groupId);
+                        const exactBounds = matched?.bounds ?? g.bounds ?? null;
+                        const isExpanded = expandedPlanGroupId === g.groupId;
                         return (
                           <Tooltip
                             key={g.groupId}
-                            content={`${label}：${g.description}${matched?.bounds ? "\n点击即可在 3D 中透视定位该区域" : "\n批准施工后将按此范围生成"}`}
+                            content={`${label}：${g.description}${exactBounds ? "\n点击即可在 3D 中透视定位该区域" : "\n点击展开施工范围说明（批准施工后可精准透视定位）"}`}
                             relationship="description"
                           >
                             <button
                               type="button"
-                              className="rb-plan-chip-btn"
+                              className={`rb-plan-chip-btn ${isExpanded ? "selected" : ""}`}
                               onClick={() => {
                                 if (matched?.bounds) {
+                                  setExpandedPlanGroupId(null);
                                   wb.setHighlightedGroupId(matched.groupId);
                                   wb.setHighlightedGroupBounds(matched.bounds);
                                   focusBox(matched.bounds, `方案区域：${label}`);
-                                } else if (builtBounds) {
-                                  focusBox(builtBounds, `待施工区域：${label}`);
-                                  wb.pushToast("info", `「${label}」将在 AI 施工后定位到精确改动块`);
+                                  return;
+                                }
+                                if (g.bounds) {
+                                  setExpandedPlanGroupId(g.groupId);
+                                  focusBox(g.bounds, `待施工区域：${label}`);
+                                  return;
+                                }
+                                // Pending group without explicit bounds: NEVER box the whole building in orange!
+                                // Try gently flying camera to a matching landmark or story if clearly named, and toggle inline detail card.
+                                setExpandedPlanGroupId((prev) => (prev === g.groupId ? null : g.groupId));
+                                const haystack = `${g.groupId} ${label} ${g.description}`.toLowerCase();
+                                const matchedRule = record.zoneRules.find(
+                                  (r) =>
+                                    r.bounds &&
+                                    r.label &&
+                                    (haystack.includes(r.label.toLowerCase()) || r.label.toLowerCase().includes(label.toLowerCase())),
+                                );
+                                if (matchedRule?.bounds) {
+                                  wb.ensureBoundsVisible(matchedRule.bounds);
+                                  viewportApiRef.current?.flyToBounds(matchedRule.bounds);
+                                  return;
+                                }
+                                if (stories.length > 0 && builtBounds) {
+                                  const sortedStories = [...stories].sort((a, b) => a.yFloor - b.yFloor);
+                                  let hitStory = null;
+                                  if (/roof|penthouse|skylight|屋顶|天窗|顶层/.test(haystack)) {
+                                    hitStory =
+                                      sortedStories.find((s) => {
+                                        const tag = s.floorTag as string | undefined;
+                                        return tag === "rooftop" || tag === "skylight_deck";
+                                      }) ?? sortedStories[sortedStories.length - 1]!;
+                                  } else if (/basement|underground|地下/.test(haystack)) {
+                                    hitStory =
+                                      sortedStories.find((s) => (s.floorTag as string | undefined) === "basement") ??
+                                      sortedStories[0]!;
+                                  }
+                                  if (hitStory) {
+                                    const sb: Bounds3 = {
+                                      min: { x: builtBounds.min.x, y: hitStory.yFloor, z: builtBounds.min.z },
+                                      max: { x: builtBounds.max.x, y: Math.max(hitStory.yFloor, hitStory.ceilingY), z: builtBounds.max.z },
+                                    };
+                                    viewportApiRef.current?.flyToBounds(sb);
+                                  }
                                 }
                               }}
                             >
@@ -544,6 +601,29 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                         );
                       })}
                     </div>
+                    {expandedPlanGroupId && (() => {
+                      const pg = activePlan.plannedGroups.find((item) => item.groupId === expandedPlanGroupId);
+                      if (!pg) return null;
+                      const label = formatGroupLabel(pg.groupId);
+                      return (
+                        <div className="rb-plan-detail-card">
+                          <div className="rb-row-between">
+                            <strong style={{ fontSize: 12.5 }}>{label}</strong>
+                            <Badge size="small" appearance="tint" color={pg.bounds ? "brand" : "informative"}>
+                              {pg.bounds ? "已标定范围" : "待施工细化"}
+                            </Badge>
+                          </div>
+                          <Caption1 style={{ color: "var(--colorNeutralForeground1)", lineHeight: 1.45 }}>
+                            {pg.description}
+                          </Caption1>
+                          {!pg.bounds && (
+                            <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+                              AI 施工生成方块后，点此即可透视聚焦到实际改动区域。
+                            </Caption1>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
                 {activePlan.status === "proposed" && (
@@ -555,6 +635,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                       <Textarea
                         size="small"
                         rows={2}
+                        disabled={isAiBusy}
                         aria-label="审批补充意见"
                         value={planFeedback}
                         onChange={(_, d) => {
@@ -568,6 +649,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                       <Button
                         size="medium"
                         appearance="primary"
+                        disabled={isAiBusy}
                         style={{ flex: 1 }}
                         onClick={() => void wb.decideActivePlan("approved", planFeedback.trim() || undefined)}
                       >
@@ -576,6 +658,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                       <Button
                         size="medium"
                         appearance="secondary"
+                        disabled={isAiBusy}
                         style={{ flex: 1 }}
                         onClick={() => {
                           if (!planFeedback.trim()) {
@@ -876,7 +959,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                       </Caption1>
                     </div>
                     <span className="rb-timing-tag ai" style={{ alignSelf: "flex-start" }}>
-                      物理锁定即时生效 · 改建要求下次施工生效
+                      草稿未保存 · 点下方保存后 AI 才可见
                     </span>
 
                     <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
@@ -989,7 +1072,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                       placeholder="给 AI 的说明（如：此处外墙留有缺口，请补齐深板岩包边）"
                     />
                     <div className="rb-row">
-                      <Button size="small" appearance="primary" onClick={() => void saveBoxRule()}>
+                      <Button size="small" appearance="primary" disabled={isAiBusy} onClick={() => void saveBoxRule()}>
                         {wb.editingRuleId ? "保存修改" : "保存规则"}
                       </Button>
                       <Button size="small" appearance="secondary" onClick={cancelDraft}>
@@ -1008,7 +1091,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                 <div className="rb-row" style={{ gap: 4 }}>
                   {record.zoneRules.length > 0 && (
                     <Tooltip content="清空全部已保存的 3D 区域规则（支持 7 秒内一键撤销）" relationship="label">
-                      <Button size="small" appearance="subtle" onClick={() => void wb.clearAllZoneRules()}>
+                      <Button size="small" appearance="subtle" disabled={isAiBusy} onClick={() => void wb.clearAllZoneRules()}>
                         清空全部
                       </Button>
                     </Tooltip>
@@ -1103,6 +1186,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                               <Button
                                 size="small"
                                 appearance="subtle"
+                                disabled={isAiBusy}
                                 icon={<DeleteRegular />}
                                 aria-label={`删除规则 ${z.label ?? z.id}`}
                                 onClick={(e) => {
@@ -1155,6 +1239,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                     </div>
                     <Switch
                       aria-label="施工前要求在工作台点确认"
+                      disabled={isAiBusy}
                       checked={Boolean(record.requireWebUiApproval)}
                       onChange={(_, d) =>
                         void wb.patchActiveProject(
@@ -1172,6 +1257,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                   >
                     <Dropdown
                       size="small"
+                      disabled={isAiBusy}
                       value={EDGE_POLICY_LABELS[record.edgePolicy ?? "ask_if_cut"]}
                       selectedOptions={[record.edgePolicy ?? "ask_if_cut"]}
                       onOptionSelect={(_, d) =>
@@ -1214,14 +1300,15 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                   ) : (
                     <>
                       <div className="rb-row-between">
-                        <Caption1 style={{ fontWeight: 600 }}>过滤后期稀有与创造方块</Caption1>
+                        <Caption1 style={{ fontWeight: 600 }}>按生存阶段限制 AI 选材</Caption1>
                         <Switch
-                          aria-label="开启或关闭生存选材过滤"
+                          aria-label="开启或关闭按生存阶段限制 AI 选材"
+                          disabled={isAiBusy}
                           checked={record.survivalFilter.enabled}
                           onChange={(_, d) =>
                             void wb.patchActiveProject(
                               { survivalFilter: { enabled: d.checked } },
-                              d.checked ? "已开启生存选材过滤" : "已放开生存稀有方块限制",
+                              d.checked ? "已开启按生存阶段限制 AI 选材" : "已放开生存阶段选材限制",
                             )
                           }
                         />
@@ -1229,7 +1316,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                       <Dropdown
                         size="small"
                         aria-label="生存进度档位"
-                        disabled={!record.survivalFilter.enabled}
+                        disabled={isAiBusy || !record.survivalFilter.enabled}
                         value={SURVIVAL_PRESET_LABELS[record.survivalFilter.preset]}
                         selectedOptions={[record.survivalFilter.preset]}
                         onOptionSelect={(_, d) =>
@@ -1245,23 +1332,29 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                           </Option>
                         ))}
                       </Dropdown>
+                      <Caption1 style={{ color: "var(--colorNeutralForeground3)", lineHeight: 1.45 }}>
+                        {record.survivalFilter.enabled
+                          ? SURVIVAL_PRESET_SUMMARY[record.survivalFilter.preset]
+                          : "已关闭阶段限制：AI 可自由选用原版建材，仅严格遵守下方「禁用方块清单」。"}
+                      </Caption1>
                     </>
                   )}
 
                   <div className="rb-row">
                     <Input
                       size="small"
+                      disabled={isAiBusy}
                       style={{ flex: 1 }}
                       aria-label="输入方块 ID 加入禁用清单"
                       value={banInput}
                       onChange={(_, d) => setBanInput(d.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter") void addBanManually();
+                        if (e.key === "Enter" && !isAiBusy) void addBanManually();
                       }}
                       placeholder="输入方块 ID 禁用（如 diamond_block）"
                     />
                     <Tooltip content="添加到禁用清单" relationship="label">
-                      <Button size="small" appearance="outline" icon={<AddRegular />} aria-label="添加禁用方块" onClick={() => void addBanManually()} />
+                      <Button size="small" appearance="outline" disabled={isAiBusy} icon={<AddRegular />} aria-label="添加禁用方块" onClick={() => void addBanManually()} />
                     </Tooltip>
                     <Tooltip content="切到吸管禁材模式（快捷键 3）：在 3D 画面上点方块直接禁用" relationship="description">
                       <Button
@@ -1281,6 +1374,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                           key={bid}
                           size="small"
                           appearance="subtle"
+                          disabled={isAiBusy}
                           icon={<ProhibitedRegular />}
                           onClick={() => void wb.toggleBlockBan(bid)}
                           title={`点击将 ${formatMcBlockName(bid)} (${bid}) 移出禁用清单`}
@@ -1316,6 +1410,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                     <Button
                       size="small"
                       appearance="outline"
+                      disabled={isAiBusy}
                       icon={<FolderOpenRegular />}
                       style={{ flex: 1 }}
                       onClick={() => void wb.importResourcePackFolder()}
@@ -1325,6 +1420,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                     <Button
                       size="small"
                       appearance="outline"
+                      disabled={isAiBusy}
                       icon={<ArrowUploadRegular />}
                       style={{ flex: 1 }}
                       onClick={async () => {
@@ -1361,6 +1457,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                           <div className="rb-row" style={{ minWidth: 0, flex: 1 }}>
                             <Switch
                               aria-label={`启用或停用资源包 ${pack.name}`}
+                              disabled={isAiBusy}
                               checked={pack.enabled}
                               onChange={(_, d) => void wb.toggleGlobalPack(pack.id, d.checked)}
                             />
@@ -1385,6 +1482,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                               <Button
                                 size="small"
                                 appearance="subtle"
+                                disabled={isAiBusy}
                                 icon={<DeleteRegular />}
                                 aria-label={`移除资源包 ${pack.name}`}
                                 onClick={() => void wb.removeGlobalPack(pack.id)}
@@ -1563,6 +1661,21 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
       {/* Sticky Footer on Rules tab */}
       {wb.inspectorTab === "rules" && (
         <div className="rb-inspector-footer">
+          {wb.pendingSyncChangesCount > 0 && (
+            <Tooltip
+              content={
+                wb.pendingSyncSummaries.length > 0
+                  ? `待 AI 读取的最新改动：\n${wb.pendingSyncSummaries.join("\n")}\n\n下次通知 AI 时会自动拉取，也可点下方按钮立即发单。`
+                  : "下次通知 AI 时会自动同步这些最新改动"
+              }
+              relationship="description"
+            >
+              <div className="rb-sync-pending-bar" role="status">
+                <span>有 {wb.pendingSyncChangesCount} 项新修改待 AI 同步</span>
+                <span style={{ fontWeight: 500, opacity: 0.85 }}>通知 AI 即自动读取</span>
+              </div>
+            </Tooltip>
+          )}
           <Tooltip content="将当前工程的全部 3D 区域规则、说明与禁用清单写入本地文件，并自动复制给 AI" relationship="description">
             <Button
               size="medium"

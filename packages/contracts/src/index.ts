@@ -427,7 +427,11 @@ export interface PlanProposal {
   readonly preserveLineage: boolean;
   readonly recycledAnchors: readonly string[];
   readonly contrastTrimBlocks: readonly string[];
-  readonly plannedGroups: readonly { readonly groupId: string; readonly description: string }[];
+  readonly plannedGroups: readonly {
+    readonly groupId: string;
+    readonly description: string;
+    readonly bounds?: Bounds3;
+  }[];
   readonly registeredLandmarks?: readonly { readonly label: string; readonly bounds: Bounds3; readonly protection: LandmarkProtectionLevel }[];
   readonly approvalMode: PlanApprovalMode;
   readonly status: PlanProposalStatus;

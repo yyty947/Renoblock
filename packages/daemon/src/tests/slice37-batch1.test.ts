@@ -292,6 +292,78 @@ test("Batch 1 daemon: global packs add/toggle/remove, creative bannedBlockIds en
     });
     assert.equal(delRes.status, 200);
     assert.equal(daemon.store.listGlobalPacks().length, 0);
+
+    // Slice 3.7.1: PlanProposal.plannedGroups[].bounds + syncHeader.disabledGroupIds/globalPacksStamp + ai.busy + aiSyncStatus
+    const curRev = daemon.store.getPersistedProject(pid).record.revision;
+    const planRes = await daemon.store.proposePlan({
+      projectId: pid,
+      expectedRevision: curRev,
+      actor: "mcp:agy",
+      summary: "测试计划分组坐标与同步头",
+      preserveLineage: true,
+      recycledAnchors: ["minecraft:stone"],
+      contrastTrimBlocks: ["minecraft:deepslate_bricks"],
+      plannedGroups: [
+        {
+          groupId: "roof/penthouse",
+          description: "顶层阁楼收边",
+          bounds: { min: { x: 1, y: 2, z: 1 }, max: { x: 3, y: 3, z: 3 } },
+        },
+      ],
+    });
+    assert.deepEqual(planRes.plan.plannedGroups[0]?.bounds, {
+      min: { x: 1, y: 2, z: 1 },
+      max: { x: 3, y: 3, z: 3 },
+    });
+    assert.equal(planRes.syncHeader.globalPacksStamp, "vanilla");
+    assert.deepEqual(planRes.syncHeader.activeConstraints.disabledGroupIds, []);
+
+    // Record AI sync at current revision, then mutate via WebUI -> pendingWebUiChangesCount must rise and drop back to 0 on next AI sync!
+    daemon.store.recordAiSync(pid, "agy", planRes.syncHeader.currentRevision);
+    const detailClean = (await daemon.store.getProjectDetail(pid)) as {
+      aiSyncStatus: { pendingWebUiChangesCount: number; globalPacksChangedSinceAi: boolean };
+    };
+    assert.equal(detailClean.aiSyncStatus.pendingWebUiChangesCount, 0);
+
+    // Toggle off the group from WebUI -> appears in syncHeader.activeConstraints.disabledGroupIds AND bumps pendingWebUiChangesCount!
+    const togGrpRes = await fetch(`${baseUrl}/api/projects/${pid}/groups/toggle`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        groupId: "test_ban",
+        enabled: false,
+        expectedRevision: planRes.syncHeader.currentRevision,
+      }),
+    });
+    assert.equal(togGrpRes.status, 200);
+    const detailDirty = (await daemon.store.getProjectDetail(pid)) as {
+      syncHeader: { activeConstraints: { disabledGroupIds: string[] } };
+      aiSyncStatus: { pendingWebUiChangesCount: number };
+    };
+    assert.deepEqual(detailDirty.syncHeader.activeConstraints.disabledGroupIds, ["test_ban"]);
+    assert.equal(detailDirty.aiSyncStatus.pendingWebUiChangesCount, 1);
+
+    // AI syncs again -> pending count resets to 0
+    daemon.store.recordAiSync(pid, "agy");
+    const detailResynced = (await daemon.store.getProjectDetail(pid)) as {
+      aiSyncStatus: { pendingWebUiChangesCount: number };
+    };
+    assert.equal(detailResynced.aiSyncStatus.pendingWebUiChangesCount, 0);
+
+    // AI busy lock + REST force-clear override
+    const busyStart = daemon.store.beginAiBusy(pid, "agy", "script_apply", 60_000);
+    assert.equal(busyStart.active, true);
+    assert.equal(daemon.store.getAiBusyState(pid).active, true);
+    const clearRes = await fetch(`${baseUrl}/api/projects/${pid}/ai-busy/clear`, {
+      method: "POST",
+      headers: { "X-Renoblock-Csrf": boot.csrfToken },
+    });
+    assert.equal(clearRes.status, 200);
+    const cleared = (await clearRes.json()) as { ok: boolean; aiBusy: { active: boolean; reason: string } };
+    assert.equal(cleared.ok, true);
+    assert.equal(cleared.aiBusy.active, false);
+    assert.equal(cleared.aiBusy.reason, "manual_override");
+    assert.equal(daemon.store.getAiBusyState(pid).active, false);
   } finally {
     await daemon.stop();
     fs.rmSync(tmpRoot, { recursive: true, force: true });

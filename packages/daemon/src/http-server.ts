@@ -389,6 +389,7 @@ export class RenoblockDaemonServer {
         vanillaAssets: this.store.getVanillaAssetsStatus(),
         activeClients: this.store.events.getActiveClients(),
         globalPacks: this.store.listGlobalPacks(),
+        aiBusyByProject: this.store.getAllAiBusyStates(),
         projects: this.store.listProjects(),
       });
       return;
@@ -701,6 +702,12 @@ export class RenoblockDaemonServer {
       if (sub === "" && method === "DELETE") {
         const deleted = await this.store.deleteProject(projectId, "webui");
         sendJson(res, 200, deleted);
+        return;
+      }
+
+      if (sub === "ai-busy/clear" && method === "POST") {
+        const aiBusy = this.store.endAiBusy(projectId, "manual_override");
+        sendJson(res, 200, { ok: true, aiBusy });
         return;
       }
 

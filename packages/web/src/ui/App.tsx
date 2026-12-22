@@ -15,6 +15,7 @@ import {
 } from "@fluentui/react-components";
 import { DismissRegular, HistoryRegular, PlugDisconnectedRegular } from "@fluentui/react-icons";
 import { t } from "../i18n/index.js";
+import { formatActorLabel } from "../i18n/mcLabels.js";
 import { useWorkbench } from "../state/useWorkbench.js";
 import {
   applySurfaceCssVars,
@@ -149,11 +150,26 @@ export function App() {
   };
 
   const showHistStrip = wb.previewIter !== null && wb.previewIter > 0;
+  const showAiBusyStrip = Boolean(wb.activeAiBusy?.active);
   const showSseOffline = !wb.bootLoading && !wb.sseConnected;
+  const aiBusyToolLabel =
+    wb.activeAiBusy?.tool === "script_apply"
+      ? "编译并应用翻新脚本"
+      : wb.activeAiBusy?.tool === "propose_plan"
+        ? "整理并提交改建方案"
+        : wb.activeAiBusy?.tool === "projects:configure"
+          ? "同步工程配置"
+          : "更新工程状态";
+
+  const hasWorkspace = !wb.bootLoading && Boolean(wb.activeProjectId);
+  const toastBottomPx = !hasWorkspace
+    ? 24
+    : (wb.dockOpen && wb.detail !== null ? panelSizes.dockHeight : 0) + 58;
 
   const shellStyle = {
     "--rb-inspector-w": `${panelSizes.inspectorWidth}px`,
     "--rb-dock-h": `${panelSizes.dockHeight}px`,
+    "--rb-toast-bottom": `${toastBottomPx}px`,
   } as CSSProperties;
 
   return (
@@ -190,8 +206,32 @@ export function App() {
         ) : (
           <div className="rb-workspace">
             <div className="rb-center-col">
+              {/* Smooth collapsible in-flow AI construction guard bar (blocks config edits only; 3D viewport stays 100% live!) */}
+              <div className={`rb-strip-collapse ${showAiBusyStrip ? "open" : ""}`} aria-hidden={!showAiBusyStrip}>
+                <div>
+                  {showAiBusyStrip && (
+                    <div className="rb-ai-busy-strip" role="status">
+                      <div className="rb-hist-strip-text">
+                        <Spinner size="extra-tiny" />
+                        <span>
+                          {formatActorLabel(wb.activeAiBusy?.client)} 正在{aiBusyToolLabel}…已临时暂停配置修改防冲突（3D 旋转/漫游/拉帘不受影响）
+                        </span>
+                      </div>
+                      <Button
+                        size="small"
+                        appearance="subtle"
+                        style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+                        onClick={() => void wb.clearActiveAiBusy()}
+                      >
+                        强制解除
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
               {/* Smooth collapsible in-flow historical read-only preview bar (F10!) */}
-              <div className={`rb-strip-collapse ${showHistStrip ? "open" : ""}`}>
+              <div className={`rb-strip-collapse ${showHistStrip ? "open" : ""}`} aria-hidden={!showHistStrip}>
                 <div>
                   {showHistStrip && (
                     <div className="rb-hist-strip" role="status">

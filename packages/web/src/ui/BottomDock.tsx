@@ -38,6 +38,7 @@ export function BottomDock({ wb, viewportApiRef, onRequestRollback }: BottomDock
   if (!detail) return null;
 
   const isHistoricalPreview = wb.previewIter !== null && wb.previewIter > 0 && wb.previewIter !== activeIter;
+  const isAiBusy = Boolean(wb.activeAiBusy?.active);
   const previewIterRec = isHistoricalPreview
     ? iterations.find((it) => it.iteration === wb.previewIter)
     : undefined;
@@ -99,6 +100,7 @@ export function BottomDock({ wb, viewportApiRef, onRequestRollback }: BottomDock
                 <Button
                   size="small"
                   appearance="subtle"
+                  disabled={isAiBusy}
                   icon={<ArrowUndoRegular />}
                   style={{ alignSelf: "flex-start", marginTop: 2 }}
                   onClick={(e) => {
@@ -166,6 +168,7 @@ export function BottomDock({ wb, viewportApiRef, onRequestRollback }: BottomDock
                     <Button
                       size="small"
                       appearance="subtle"
+                      disabled={isAiBusy}
                       icon={<ArrowUndoRegular />}
                       style={{ alignSelf: "flex-start", marginTop: 2 }}
                       onClick={(e) => {
@@ -190,7 +193,7 @@ export function BottomDock({ wb, viewportApiRef, onRequestRollback }: BottomDock
                 </Caption1>
               </Tooltip>
               {!isHistoricalPreview && disabledSet.size > 0 && (
-                <Button size="small" appearance="subtle" onClick={() => void wb.enableAllGroups()}>
+                <Button size="small" appearance="subtle" disabled={isAiBusy} onClick={() => void wb.enableAllGroups()}>
                   恢复全部（已关 {disabledSet.size} 组）
                 </Button>
               )}
@@ -252,7 +255,10 @@ export function BottomDock({ wb, viewportApiRef, onRequestRollback }: BottomDock
                           onMouseLeave={() => {
                             if (!isHighlighted) wb.setHighlightedGroupBounds(null);
                           }}
-                          onClick={() => void wb.toggleGroupEnabled(g.groupId, !g.enabled)}
+                          onClick={() => {
+                            if (isAiBusy) return;
+                            void wb.toggleGroupEnabled(g.groupId, !g.enabled);
+                          }}
                           onContextMenu={(e) => {
                             e.preventDefault();
                             if (!g.bounds) {

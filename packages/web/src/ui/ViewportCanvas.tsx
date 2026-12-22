@@ -129,6 +129,7 @@ export function ViewportCanvas({
     skyGradient: themeConfig.skyGradient,
     smoothDayLight: themeConfig.smoothDayLight,
     dprScale: dprScaleForQuality(themeConfig.renderQuality),
+    mipmapAniso: themeConfig.renderQuality !== "low",
     showLocks: wb.showLocks,
     showDarkSpots: wb.showDarkSpots,
     showEntities: wb.showEntities,
@@ -212,6 +213,9 @@ export function ViewportCanvas({
         onFlySpeedChange: (speed) => {
           wbRef.current.setFlySpeed(speed);
         },
+        onFlySprintChange: (sprinting) => {
+          wbRef.current.setFlySprinting(sprinting);
+        },
         onCameraAnglesChange: (yaw, pitch) => {
           setCamAngles({ yaw, pitch });
         },
@@ -252,7 +256,11 @@ export function ViewportCanvas({
               const normalized = { ...info, pos: info.pos ?? pos };
               cur.setPickedInfo(normalized);
               if (cur.toolMode === "eyedropper" && normalized.blockId && normalized.blockId !== "minecraft:air") {
-                await cur.toggleBlockBan(normalized.blockId);
+                if (cur.activeAiBusy?.active) {
+                  cur.pushToast("info", "AI 正在施工中，暂不可修改禁用清单", "可等待施工完成或点击顶部「强制解除」");
+                } else {
+                  await cur.toggleBlockBan(normalized.blockId);
+                }
               }
             })
             .catch(() => {
@@ -658,34 +666,20 @@ export function ViewportCanvas({
       {/* Free-Fly center crosshair when Pointer Lock is active */}
       {wb.cameraMode === "fly" && wb.flyPointerLocked && <div className="rb-fly-crosshair" aria-hidden="true" />}
 
-      {/* Top-center X-Ray Focus or Free-Fly status pill */}
+      {/* Top-center X-Ray Focus pill (Free-Fly uses 3.5s auto-dismiss Toast + bottom-right speed readout, ZERO overlap!) */}
       {wb.focusBounds && (
         <div className="rb-hud rb-viewport-banner" role="status">
           <EyeRegular fontSize={15} style={{ color: "var(--colorBrandForeground1)", flexShrink: 0 }} />
-          <span>
-            <strong>透视聚焦</strong>：{wb.focusLabel ?? "目标区域"}（周边方块已半透明淡化）
-          </span>
-          <Button size="small" appearance="primary" onClick={() => wb.clearXrayFocus()}>
-            退出透视 (Esc)
-          </Button>
-        </div>
-      )}
-      {!wb.focusBounds && wb.cameraMode === "fly" && (
-        <div className="rb-hud rb-viewport-banner" role="status">
-          <NavigationRegular fontSize={15} style={{ color: "var(--colorBrandForeground1)", flexShrink: 0 }} />
-          <span style={{ whiteSpace: "nowrap" }}>
-            <strong>自由漫游</strong> ·{" "}
-            {wb.flyPointerLocked
-              ? `WASD / 空格 / Shift · 滚轮调速 (${wb.flySpeed}格/秒) · Esc 释放鼠标`
-              : "点画面锁视角 · WASD 移动 · 空格/Shift 升降"}
+          <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            <strong>透视聚焦</strong>：{wb.focusLabel ?? "目标区域"}（周边方块已淡化）
           </span>
           <Button
             size="small"
-            appearance="secondary"
+            appearance="primary"
             style={{ whiteSpace: "nowrap", flexShrink: 0 }}
-            onClick={() => wb.setCameraMode("orbit")}
+            onClick={() => wb.clearXrayFocus()}
           >
-            切回轨道 (F)
+            退出透视 (Esc)
           </Button>
         </div>
       )}
@@ -837,11 +831,14 @@ export function ViewportCanvas({
           <div className="rb-hud" style={{ padding: "5px 10px", fontSize: 12 }}>
             <div className="rb-row" style={{ gap: 6 }}>
               <strong>
-                {wb.editingRuleId ? "编辑区域选框" : "当前 3D 选框"}
+                {wb.editingRuleId ? "编辑区域选框" : "草稿未保存"}
                 {wb.boxDraft
                   ? ` · ${wb.boxDraft.max.x - wb.boxDraft.min.x + 1}×${wb.boxDraft.max.y - wb.boxDraft.min.y + 1}×${wb.boxDraft.max.z - wb.boxDraft.min.z + 1}`
                   : ""}
               </strong>
+              <Caption1 style={{ color: "var(--colorBrandForeground1)", whiteSpace: "nowrap" }}>
+                点右侧保存后 AI 才可见
+              </Caption1>
               <Button
                 size="small"
                 appearance="subtle"
@@ -1197,8 +1194,8 @@ export function ViewportCanvas({
           <Tooltip
             content={
               wb.cameraMode === "fly"
-                ? "当前为游戏内自由漫游（WASD + 空格/Shift + 鼠标转视角），点击或按 F 切回轨道环绕"
-                : "切换到游戏内自由漫游（鼠标转视角 + WASD 飞进房间，快捷键 F）"
+                ? "当前为自由漫游（WASD 移动 · 双击 W 疾跑加速 · 空格/Shift 升降 · 滚轮调飞行速度），点击或按 F 切回轨道"
+                : "切换到游戏内自由漫游（鼠标转视角 · WASD + 双击 W 加速 · 滚轮调速，快捷键 F）"
             }
             relationship="description"
           >
@@ -1206,9 +1203,17 @@ export function ViewportCanvas({
               size="small"
               appearance={wb.cameraMode === "fly" ? "primary" : "subtle"}
               icon={<NavigationRegular />}
-              onClick={() => wb.setCameraMode((m) => (m === "fly" ? "orbit" : "fly"))}
+              style={{ whiteSpace: "nowrap" }}
+              onClick={(e) => {
+                (e.currentTarget as HTMLButtonElement).blur();
+                wb.setCameraMode((m) => (m === "fly" ? "orbit" : "fly"));
+              }}
             >
-              {wb.cameraMode === "fly" ? "漫游中" : "漫游"}
+              {wb.cameraMode === "fly"
+                ? wb.flySprinting
+                  ? `疾跑中 · ${Math.round(wb.flySpeed * 1.85)}格/秒`
+                  : `漫游中 · ${wb.flySpeed}格/秒`
+                : "漫游"}
             </Button>
           </Tooltip>
           <Divider vertical style={{ height: 16, margin: "0 2px" }} />

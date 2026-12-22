@@ -90,6 +90,7 @@ import {
   EventHub,
   IdempotencyRing,
   KeyedMutex,
+  type AiBusyState,
   type RevisionLogEntry,
   type StatelessSyncHeader,
 } from "./concurrency.js";
@@ -604,6 +605,25 @@ export class ProjectStore {
   private browserUnavailable: boolean;
   private activeWebUiProjectId: ProjectId | null = null;
   private globalPacks: GlobalResourcePackEntry[] = [];
+  private readonly aiBusyByProject = new Map<
+    ProjectId,
+    {
+      readonly client: string;
+      readonly tool: string;
+      readonly startedAtMs: number;
+      readonly expiresAtMs: number;
+      readonly timer: NodeJS.Timeout;
+    }
+  >();
+  private readonly lastAiSyncByProject = new Map<
+    ProjectId,
+    {
+      readonly revision: number;
+      readonly globalPacksStamp: string;
+      readonly syncedAtIso: string;
+      readonly client: string;
+    }
+  >();
 
   constructor(opts: ProjectStoreOptions) {
     this.homeDir = path.resolve(opts.homeDir);
@@ -613,6 +633,164 @@ export class ProjectStore {
     this.browserUnavailable = Boolean(opts.disableBrowserRender);
     fs.mkdirSync(getProjectsRoot(this.homeDir), { recursive: true });
     this.globalPacks = this.readGlobalPacksFromDisk();
+  }
+
+  getGlobalPacksStamp(): string {
+    const enabled = this.globalPacks
+      .filter((p) => p.enabled)
+      .map((p) => `${p.id}|${path.resolve(p.sourcePath)}|${p.name}`)
+      .sort();
+    if (enabled.length === 0) return "vanilla";
+    return crypto.createHash("sha256").update(enabled.join("\n")).digest("hex").slice(0, 8);
+  }
+
+  private buildSyncHeader(state: PersistedProjectState, activePlanOverride?: PlanProposal): StatelessSyncHeader {
+    return buildStatelessSyncHeader(
+      state.record,
+      activePlanOverride ?? this.getActivePlan(state),
+      state.revisionLog,
+      {
+        disabledGroupIds: state.disabledGroupIds,
+        globalPacksStamp: this.getGlobalPacksStamp(),
+        enabledGlobalPacksCount: this.globalPacks.filter((p) => p.enabled).length,
+      },
+    );
+  }
+
+  beginAiBusy(projectId: ProjectId, client: string, tool: string, ttlMs = 90_000): AiBusyState {
+    const prev = this.aiBusyByProject.get(projectId);
+    if (prev) clearTimeout(prev.timer);
+    const now = Date.now();
+    const safeTtl = Math.max(2_000, Math.min(300_000, ttlMs));
+    const expiresAtMs = now + safeTtl;
+    const timer = setTimeout(() => {
+      const cur = this.aiBusyByProject.get(projectId);
+      if (cur && cur.expiresAtMs === expiresAtMs) {
+        this.endAiBusy(projectId, "timeout");
+      }
+    }, safeTtl);
+    timer.unref();
+    this.aiBusyByProject.set(projectId, {
+      client,
+      tool,
+      startedAtMs: now,
+      expiresAtMs,
+      timer,
+    });
+    const busy: AiBusyState = {
+      active: true,
+      projectId,
+      client,
+      tool,
+      startedAtIso: new Date(now).toISOString(),
+      expiresAtIso: new Date(expiresAtMs).toISOString(),
+      reason: "active",
+    };
+    this.events.emit("ai.busy", { ...busy }, projectId);
+    return busy;
+  }
+
+  endAiBusy(
+    projectId: ProjectId,
+    reason: "completed" | "timeout" | "manual_override" = "completed",
+  ): AiBusyState {
+    const prev = this.aiBusyByProject.get(projectId);
+    if (prev) {
+      clearTimeout(prev.timer);
+      this.aiBusyByProject.delete(projectId);
+    }
+    const idle: AiBusyState = {
+      active: false,
+      projectId,
+      reason,
+    };
+    if (prev || reason === "manual_override") {
+      this.events.emit("ai.busy", { ...idle }, projectId);
+    }
+    return idle;
+  }
+
+  getAiBusyState(projectId: ProjectId): AiBusyState {
+    const entry = this.aiBusyByProject.get(projectId);
+    if (!entry) return { active: false, projectId };
+    if (Date.now() >= entry.expiresAtMs) {
+      return this.endAiBusy(projectId, "timeout");
+    }
+    return {
+      active: true,
+      projectId,
+      client: entry.client,
+      tool: entry.tool,
+      startedAtIso: new Date(entry.startedAtMs).toISOString(),
+      expiresAtIso: new Date(entry.expiresAtMs).toISOString(),
+      reason: "active",
+    };
+  }
+
+  getAllAiBusyStates(): Record<ProjectId, AiBusyState> {
+    const out: Record<ProjectId, AiBusyState> = {};
+    for (const pid of [...this.aiBusyByProject.keys()]) {
+      const st = this.getAiBusyState(pid);
+      if (st.active) out[pid] = st;
+    }
+    return out;
+  }
+
+  recordAiSync(projectId: ProjectId, client: string, revision?: number): void {
+    if (!isValidProjectId(projectId)) return;
+    let rev = revision;
+    if (rev === undefined) {
+      try {
+        rev = this.readPersistedState(projectId).record.revision;
+      } catch {
+        return;
+      }
+    }
+    this.lastAiSyncByProject.set(projectId, {
+      revision: rev,
+      globalPacksStamp: this.getGlobalPacksStamp(),
+      syncedAtIso: new Date().toISOString(),
+      client,
+    });
+  }
+
+  getAiSyncStatus(state: PersistedProjectState): {
+    readonly lastAiSyncedRevision: number | null;
+    readonly lastAiSyncedClient: string | null;
+    readonly pendingWebUiChangesCount: number;
+    readonly globalPacksChangedSinceAi: boolean;
+    readonly pendingSummaries: readonly string[];
+  } {
+    const mem = this.lastAiSyncByProject.get(state.record.projectId);
+    let lastSyncedRev: number | null = mem ? mem.revision : null;
+    let lastClient: string | null = mem ? mem.client : null;
+    if (lastSyncedRev === null) {
+      for (let i = state.revisionLog.length - 1; i >= 0; i--) {
+        const entry = state.revisionLog[i]!;
+        if (entry.actor !== "webui") {
+          lastSyncedRev = entry.revision;
+          lastClient = entry.actor;
+          break;
+        }
+      }
+    }
+    const baselineRev = lastSyncedRev ?? 1;
+    const pendingEntries = state.revisionLog.filter(
+      (e) => e.actor === "webui" && e.revision > baselineRev,
+    );
+    const globalPacksChangedSinceAi =
+      mem !== undefined && mem.globalPacksStamp !== this.getGlobalPacksStamp();
+    const pendingSummaries = pendingEntries.slice(-4).map((e) => e.summary);
+    if (globalPacksChangedSinceAi) {
+      pendingSummaries.push("全局自定义资源包已变更");
+    }
+    return {
+      lastAiSyncedRevision: lastSyncedRev,
+      lastAiSyncedClient: lastClient,
+      pendingWebUiChangesCount: pendingEntries.length + (globalPacksChangedSinceAi ? 1 : 0),
+      globalPacksChangedSinceAi,
+      pendingSummaries,
+    };
   }
 
   setActiveWebUiProject(projectId: ProjectId | null): void {
@@ -860,6 +1038,10 @@ export class ProjectStore {
   }
 
   async close(): Promise<void> {
+    for (const entry of this.aiBusyByProject.values()) {
+      clearTimeout(entry.timer);
+    }
+    this.aiBusyByProject.clear();
     if (this.renderer) {
       const r = this.renderer;
       this.renderer = null;
@@ -1308,7 +1490,7 @@ export class ProjectStore {
   private checkExpectedRevision(state: PersistedProjectState, expectedRevision: number): void {
     if (state.record.revision !== expectedRevision) {
       const changesSinceRevision = state.revisionLog.filter((e) => e.revision > expectedRevision);
-      const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+      const syncHeader = this.buildSyncHeader(state);
       throw new ConflictRevisionStaleError({
         projectId: state.record.projectId,
         expectedRevision,
@@ -1395,7 +1577,7 @@ export class ProjectStore {
           isActiveInWebUi: state.record.projectId === this.activeWebUiProjectId,
           activePacksCount: this.resolveEffectivePackPaths(state).length,
           edgePolicy: state.record.edgePolicy ?? "ask_if_cut",
-          syncHeader: buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog),
+          syncHeader: this.buildSyncHeader(state),
         });
       } catch {
         // skip corrupted entry
@@ -1571,7 +1753,7 @@ export class ProjectStore {
       renderError = rendered.renderError;
     }
 
-    const syncHeader = buildStatelessSyncHeader(state.record, undefined, state.revisionLog);
+    const syncHeader = this.buildSyncHeader(state);
     this.events.emit("project.created", { projectId, displayName, revision: 1 }, projectId);
 
     return {
@@ -1736,7 +1918,7 @@ export class ProjectStore {
     const state = this.readPersistedState(opts.projectId);
     const cache = await this.ensureProjectCache(state);
     const analysisPaths = this.getAnalysisPaths(opts.projectId);
-    const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+    const syncHeader = this.buildSyncHeader(state);
 
     let images: SavedImageArtifact[] = [];
     let vanillaAssetsMissing = !this.getVanillaAssetsStatus(state.record.versionId).cached;
@@ -1901,7 +2083,7 @@ export class ProjectStore {
       }
 
       if (changedFields.length === 0) {
-        const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+        const syncHeader = this.buildSyncHeader(state);
         return { state, syncHeader, warnings };
       }
 
@@ -1915,7 +2097,7 @@ export class ProjectStore {
       await this.writePersistedState(nextState);
       await this.ensureProjectCache(nextState);
 
-      const syncHeader = buildStatelessSyncHeader(nextState.record, this.getActivePlan(nextState), nextState.revisionLog);
+      const syncHeader = this.buildSyncHeader(nextState);
       this.events.emit(
         "project.updated",
         {
@@ -2027,7 +2209,7 @@ export class ProjectStore {
   }> {
     const state = this.readPersistedState(opts.projectId);
     const cache = await this.ensureProjectCache(state);
-    const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+    const syncHeader = this.buildSyncHeader(state);
     const useCurrent = opts.target !== "base" && cache.activeMat !== undefined;
     const ir = useCurrent ? cache.activeMat!.ir : cache.baseIr;
     const coordOffset = useCurrent ? cache.activeMat!.baseOffset : { x: 0, y: 0, z: 0 };
@@ -2280,7 +2462,7 @@ export class ProjectStore {
   }> {
     const state = this.readPersistedState(opts.projectId);
     const cache = await this.ensureProjectCache(state);
-    const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+    const syncHeader = this.buildSyncHeader(state);
     const layout = opts.layout ?? "separate";
     const useCurrent = opts.target !== "base" && cache.activeMat !== undefined;
 
@@ -2411,7 +2593,11 @@ export class ProjectStore {
     readonly preserveLineage: boolean;
     readonly recycledAnchors: readonly string[];
     readonly contrastTrimBlocks: readonly string[];
-    readonly plannedGroups: readonly { readonly groupId: string; readonly description: string }[];
+    readonly plannedGroups: readonly {
+      readonly groupId: string;
+      readonly description: string;
+      readonly bounds?: Bounds3;
+    }[];
     readonly registeredLandmarks?: readonly {
       readonly label: string;
       readonly bounds: Bounds3;
@@ -2450,7 +2636,11 @@ export class ProjectStore {
         preserveLineage: opts.preserveLineage,
         recycledAnchors: [...opts.recycledAnchors],
         contrastTrimBlocks: [...opts.contrastTrimBlocks],
-        plannedGroups: opts.plannedGroups.map((g) => ({ groupId: g.groupId, description: g.description })),
+        plannedGroups: opts.plannedGroups.map((g) => ({
+          groupId: g.groupId,
+          description: g.description,
+          ...(g.bounds ? { bounds: g.bounds } : {}),
+        })),
         ...(opts.registeredLandmarks ? { registeredLandmarks: [...opts.registeredLandmarks] } : {}),
         approvalMode,
         status: "proposed",
@@ -2496,7 +2686,7 @@ export class ProjectStore {
         await this.ensureProjectCache(nextState);
       }
 
-      const syncHeader = buildStatelessSyncHeader(nextState.record, plan, nextState.revisionLog);
+      const syncHeader = this.buildSyncHeader(nextState, plan);
       this.events.emit("plan.proposed", { plan, revision: nextState.record.revision }, opts.projectId);
       const res = { plan, syncHeader, warnings };
       if (opts.opId) ring.set(opts.opId, res);
@@ -2533,7 +2723,7 @@ export class ProjectStore {
         { plans: nextPlans, activePlanId: updatedPlan.planId },
       );
       await this.writePersistedState(nextState);
-      const syncHeader = buildStatelessSyncHeader(nextState.record, updatedPlan, nextState.revisionLog);
+      const syncHeader = this.buildSyncHeader(nextState, updatedPlan);
       this.events.emit("plan.decided", { plan: updatedPlan, revision: nextState.record.revision }, opts.projectId);
       return { plan: updatedPlan, syncHeader };
     });
@@ -2608,7 +2798,7 @@ export class ProjectStore {
       if (state.record.requireWebUiApproval) {
         const activePlan = this.getActivePlan(state);
         if (!activePlan || activePlan.status !== "approved") {
-          const syncHeader = buildStatelessSyncHeader(state.record, activePlan, state.revisionLog);
+          const syncHeader = this.buildSyncHeader(state, activePlan);
           return {
             ok: false,
             lint: { ok: true, errors: [], warnings: [], lineCount: 0, nonEmptyLineCount: 0, durationMs: 0 },
@@ -2665,7 +2855,7 @@ export class ProjectStore {
       const lint = lintRenovationScript(source, { previousSource });
       const lintMs = Math.round((performance.now() - tLint0) * 10) / 10;
       if (!lint.ok) {
-        const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+        const syncHeader = this.buildSyncHeader(state);
         return {
           ok: false,
           lint,
@@ -2697,7 +2887,7 @@ export class ProjectStore {
       if (!workerRes.ok) {
         // Keep failed directory cleaned so failed scripts don't pollute iteration numbers
         fs.rmSync(iterDirAbs, { recursive: true, force: true });
-        const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+        const syncHeader = this.buildSyncHeader(state);
         return {
           ok: false,
           lint,
@@ -2825,7 +3015,7 @@ export class ProjectStore {
       );
       await this.writePersistedState(nextState);
 
-      const syncHeader = buildStatelessSyncHeader(nextState.record, this.getActivePlan(nextState), nextState.revisionLog);
+      const syncHeader = this.buildSyncHeader(nextState);
       this.events.emit(
         "iteration.applied",
         {
@@ -2913,7 +3103,7 @@ export class ProjectStore {
   }): Promise<Record<string, unknown>> {
     if (opts.action === "list") {
       const state = this.readPersistedState(opts.projectId);
-      const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+      const syncHeader = this.buildSyncHeader(state);
       return {
         syncHeader,
         activeIteration: state.activeIteration,
@@ -2932,7 +3122,7 @@ export class ProjectStore {
       const projectDir = getProjectDir(this.homeDir, opts.projectId);
       const scriptAbs = assertPathInside(projectDir, path.join(projectDir, iter.scriptRelPath));
       const auditAbs = assertPathInside(projectDir, path.join(projectDir, iter.auditRelPath));
-      const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+      const syncHeader = this.buildSyncHeader(state);
       return {
         syncHeader,
         iteration: iter,
@@ -2973,7 +3163,7 @@ export class ProjectStore {
       );
       await this.writePersistedState(nextState);
       await this.ensureProjectCache(nextState);
-      const syncHeader = buildStatelessSyncHeader(nextState.record, this.getActivePlan(nextState), nextState.revisionLog);
+      const syncHeader = this.buildSyncHeader(nextState);
       this.events.emit(
         "project.updated",
         { projectId: opts.projectId, revision: nextState.record.revision, activeIteration: nextActive },
@@ -2998,7 +3188,7 @@ export class ProjectStore {
     if (opts.action === "list") {
       const state = this.readPersistedState(opts.projectId);
       const cache = await this.ensureProjectCache(state);
-      const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+      const syncHeader = this.buildSyncHeader(state);
       const disabled = new Set(state.disabledGroupIds);
       const groups = (cache.activeGroups ?? []).map((g) => ({
         groupId: g.groupId,
@@ -3017,7 +3207,7 @@ export class ProjectStore {
     if (opts.action === "trial_revert_all") {
       const state = this.readPersistedState(opts.projectId);
       const cache = await this.ensureProjectCache(state);
-      const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+      const syncHeader = this.buildSyncHeader(state);
       if (!cache.activeGroups || cache.activeGroups.length === 0) {
         throw new Error("No active renovation groups to trial-revert");
       }
@@ -3051,7 +3241,7 @@ export class ProjectStore {
       if (!opts.groupId) throw new Error('manage_groups(action="trial_revert") requires `groupId`');
       const state = this.readPersistedState(opts.projectId);
       const cache = await this.ensureProjectCache(state);
-      const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+      const syncHeader = this.buildSyncHeader(state);
       if (!cache.activeGroups || cache.activeGroups.length === 0) {
         throw new Error("No active renovation groups to trial-revert");
       }
@@ -3123,7 +3313,7 @@ export class ProjectStore {
       this.recomputeActiveDerivedState(nextState, cache);
       cache.disabledKey = nextDisabled.join(",");
 
-      const syncHeader = buildStatelessSyncHeader(nextState.record, this.getActivePlan(nextState), nextState.revisionLog);
+      const syncHeader = this.buildSyncHeader(nextState);
       this.events.emit(
         "groups.updated",
         {
@@ -3164,7 +3354,7 @@ export class ProjectStore {
   }> {
     const state = this.readPersistedState(opts.projectId);
     const cache = await this.ensureProjectCache(state);
-    const syncHeader = buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog);
+    const syncHeader = this.buildSyncHeader(state);
 
     const ir = cache.activeMat ? cache.activeMat.ir : cache.baseIr;
     const baseOffset = cache.activeMat ? cache.activeMat.baseOffset : { x: 0, y: 0, z: 0 };
@@ -3297,7 +3487,7 @@ export class ProjectStore {
     const state = this.readPersistedState(projectId);
     const cache = await this.ensureProjectCache(state);
     const activePlan = this.getActivePlan(state);
-    const syncHeader = buildStatelessSyncHeader(state.record, activePlan, state.revisionLog);
+    const syncHeader = this.buildSyncHeader(state, activePlan);
     const vanillaAssetsMissing = !this.getVanillaAssetsStatus(state.record.versionId).cached;
 
     const disabledSet = new Set(state.disabledGroupIds);
@@ -3381,6 +3571,8 @@ export class ProjectStore {
       syncHeader,
       vanillaAssetsMissing,
       globalPacks: this.listGlobalPacks(),
+      aiBusy: this.getAiBusyState(projectId),
+      aiSyncStatus: this.getAiSyncStatus(state),
       detail: {
         baseSize: cache.baseIr.size,
         currentSize: cache.activeMat?.ir.size ?? cache.baseIr.size,

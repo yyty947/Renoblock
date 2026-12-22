@@ -50,7 +50,7 @@ const SHORTCUTS: readonly [string, string][] = [
   ["左键拖拽 / 拖罗盘", "旋转 3D 视角"],
   ["右键 / Shift+左键", "平移画布"],
   ["F", "切换 轨道环绕 ↔ 自由漫游（游戏内视角）"],
-  ["WASD / 空格 / Shift", "自由漫游移动与升降（滚轮调移速）"],
+  ["WASD（双击 W 加速）/ 空格 / Shift", "自由漫游移动与升降（滚轮调飞行速度）"],
   ["1 / 2 / 3", "浏览 / 3D 框选 / 吸管禁材"],
   ["Alt + 滚轮", "推拉高亮选框面（+Shift 每次 5 格）"],
   ["空格键（轨道态）", "快速切换原版与翻新"],
@@ -65,6 +65,7 @@ export function TopBar({ wb }: TopBarProps) {
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const activeProject = wb.detail?.project.record;
   const aiOnline = wb.activeClients.length > 0;
+  const isAiBusy = Boolean(wb.activeAiBusy?.active);
 
   const openRename = () => {
     if (!activeProject) return;
@@ -143,13 +144,13 @@ export function TopBar({ wb }: TopBarProps) {
             </MenuTrigger>
             <MenuPopover>
               <MenuList>
-                <MenuItem icon={<EditRegular />} onClick={openRename}>
+                <MenuItem icon={<EditRegular />} disabled={isAiBusy} onClick={openRename}>
                   {t("topbar.rename")}
                 </MenuItem>
                 <MenuItem icon={<CopyRegular />} onClick={() => void wb.cloneActiveProject()}>
                   {t("topbar.clone")}
                 </MenuItem>
-                <MenuItem icon={<DeleteRegular />} onClick={() => setDeleteConfirmOpen(true)}>
+                <MenuItem icon={<DeleteRegular />} disabled={isAiBusy} onClick={() => setDeleteConfirmOpen(true)}>
                   {t("topbar.delete")}
                 </MenuItem>
               </MenuList>

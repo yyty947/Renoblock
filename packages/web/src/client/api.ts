@@ -143,11 +143,31 @@ export interface ProjectDetailData {
   };
 }
 
+export interface AiBusyInfo {
+  readonly active: boolean;
+  readonly projectId: ProjectId;
+  readonly client?: string;
+  readonly tool?: string;
+  readonly startedAtIso?: string;
+  readonly expiresAtIso?: string;
+  readonly reason?: "active" | "completed" | "timeout" | "manual_override";
+}
+
+export interface AiSyncStatus {
+  readonly lastAiSyncedRevision: number | null;
+  readonly lastAiSyncedClient: string | null;
+  readonly pendingWebUiChangesCount: number;
+  readonly globalPacksChangedSinceAi: boolean;
+  readonly pendingSummaries: readonly string[];
+}
+
 export interface ProjectDetailResponse {
   readonly project: PersistedProjectState;
   readonly activePlan?: PlanProposal;
   readonly vanillaAssetsMissing: boolean;
   readonly globalPacks?: readonly GlobalResourcePackEntry[];
+  readonly aiBusy?: AiBusyInfo;
+  readonly aiSyncStatus?: AiSyncStatus;
   readonly detail: ProjectDetailData;
 }
 
@@ -158,6 +178,7 @@ export interface BootstrapResponse {
   readonly vanillaAssets: VanillaAssetsStatus;
   readonly activeClients: readonly ActiveClientInfo[];
   readonly globalPacks?: readonly GlobalResourcePackEntry[];
+  readonly aiBusyByProject?: Readonly<Record<string, AiBusyInfo>>;
   readonly projects: readonly ProjectListItem[];
 }
 
@@ -318,6 +339,13 @@ export class RenoblockApiClient {
       method: "PATCH",
       headers: this.mutHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(patch),
+    });
+  }
+
+  async clearAiBusy(projectId: ProjectId): Promise<{ ok: boolean; aiBusy: AiBusyInfo }> {
+    return await this.requestJson(`/api/projects/${projectId}/ai-busy/clear`, {
+      method: "POST",
+      headers: this.mutHeaders(),
     });
   }
 
@@ -560,6 +588,7 @@ export class RenoblockApiClient {
       "plan.decided",
       "groups.updated",
       "packs.updated",
+      "ai.busy",
       "assets.status",
       "client.seen",
     ];

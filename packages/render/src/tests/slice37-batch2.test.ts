@@ -201,3 +201,75 @@ test("Neon P0-3 regression: tight-bounded exterior wall keeps skyLight=255 (not 
   assert.ok(westVerts >= 16, `Expected >=16 west perimeter vertices, got ${westVerts}`);
   assert.equal(westSkyLit, westVerts, "All exposed west perimeter exterior wall vertices must receive full skyLight");
 });
+
+test("Slice 3.7.1 mesher: virtual exterior air ring spills warm blockLight from perimeter windows/lanterns onto adjacent boundary pillars & corners", () => {
+  const mkBs = (name: string) =>
+    new TextEncoder().encode(JSON.stringify({ variants: { "": { model: `minecraft:block/${name}` } } }));
+  const mkModel = (name: string) =>
+    new TextEncoder().encode(
+      JSON.stringify({ parent: "minecraft:block/cube_all", textures: { all: `minecraft:block/${name}` } }),
+    );
+  const cubeAll = new TextEncoder().encode(
+    JSON.stringify({
+      elements: [
+        {
+          from: [0, 0, 0],
+          to: [16, 16, 16],
+          faces: {
+            down: { texture: "#all", cullface: "down" },
+            up: { texture: "#all", cullface: "up" },
+            north: { texture: "#all", cullface: "north" },
+            south: { texture: "#all", cullface: "south" },
+            west: { texture: "#all", cullface: "west" },
+            east: { texture: "#all", cullface: "east" },
+          },
+        },
+      ],
+    }),
+  );
+  const stack = makeFakeStack({
+    "assets/minecraft/blockstates/stone.json": mkBs("stone"),
+    "assets/minecraft/blockstates/sea_lantern.json": mkBs("sea_lantern"),
+    "assets/minecraft/models/block/cube_all.json": cubeAll,
+    "assets/minecraft/models/block/stone.json": mkModel("stone"),
+    "assets/minecraft/models/block/sea_lantern.json": mkModel("sea_lantern"),
+    "assets/minecraft/textures/block/stone.png": makeSolidPng(16, 16, [200, 200, 200, 255]),
+    "assets/minecraft/textures/block/sea_lantern.png": makeSolidPng(16, 16, [220, 250, 255, 255]),
+  });
+
+  // Tight 4x4x18 facade flush with x=0:
+  // - (0,1,0) corner stone pillar, (0,1,1) adjacent stone pillar, (0,1,2) glowing sea_lantern (emit=15)
+  // - (0,1,17) far unlit stone pillar (15 blocks away -> should stay dark blByte=0)
+  const ir = makeTestIr(4, 4, 18, [
+    { x: 0, y: 1, z: 0, spec: makeBlockState("minecraft:stone") },
+    { x: 0, y: 1, z: 1, spec: makeBlockState("minecraft:stone") },
+    { x: 0, y: 1, z: 2, spec: makeBlockState("minecraft:sea_lantern") },
+    { x: 0, y: 1, z: 17, spec: makeBlockState("minecraft:stone") },
+  ]);
+  const scene = buildSceneMeshes(ir, stack, { mode: "textured" });
+
+  let adjPillarMaxBl = 0;
+  let cornerNorthMaxBl = 0;
+  let farPillarMaxBl = 0;
+  const vCount = scene.opaque.positions.length / 3;
+  for (let vi = 0; vi < vCount; vi++) {
+    const px = scene.opaque.positions[vi * 3]!;
+    const py = scene.opaque.positions[vi * 3 + 1]!;
+    const pz = scene.opaque.positions[vi * 3 + 2]!;
+    const nx = scene.opaque.normals[vi * 3]!;
+    const nz = scene.opaque.normals[vi * 3 + 2]!;
+    const blByte = scene.opaque.lights![vi * 2]!;
+    if (nx < -0.5 && px < 0.05 && py >= 1 && py <= 2 && pz >= 1 && pz <= 2) {
+      if (blByte > adjPillarMaxBl) adjPillarMaxBl = blByte;
+    }
+    if (nz < -0.5 && pz < 0.05 && px >= 0 && px <= 1 && py >= 1 && py <= 2) {
+      if (blByte > cornerNorthMaxBl) cornerNorthMaxBl = blByte;
+    }
+    if (nx < -0.5 && px < 0.05 && pz >= 17) {
+      if (blByte > farPillarMaxBl) farPillarMaxBl = blByte;
+    }
+  }
+  assert.ok(adjPillarMaxBl >= 180, `Adjacent boundary stone pillar west face must receive warm spill (got blByte=${adjPillarMaxBl})`);
+  assert.ok(cornerNorthMaxBl >= 130, `Outer corner north face must wrap warm spill around 90° corner (got blByte=${cornerNorthMaxBl})`);
+  assert.equal(farPillarMaxBl, 0, `Far unlit boundary pillar 15 blocks away must stay dark (got blByte=${farPillarMaxBl})`);
+});

@@ -36,6 +36,7 @@ export interface ViewportRenderSettings {
   readonly skyGradient?: boolean;
   readonly smoothDayLight?: boolean;
   readonly dprScale?: number; // 1.0 | 1.5 | 2.0
+  readonly mipmapAniso?: boolean; // true on balanced/high, false on low quality preset
   readonly showLocks: boolean;
   readonly showDarkSpots: boolean;
   readonly showEntities: boolean;
@@ -108,6 +109,7 @@ export interface VoxelViewportCallbacks {
   onCameraModeChange?: (mode: ViewportCameraMode) => void;
   onFlyPointerLockChange?: (locked: boolean) => void;
   onFlySpeedChange?: (speed: number) => void;
+  onFlySprintChange?: (sprinting: boolean) => void;
   onCameraAnglesChange?: (yaw: number, pitch: number) => void;
 }
 
@@ -394,6 +396,9 @@ export class VoxelViewportEngine {
   private flyYaw = Math.PI * 0.25;
   private flyPitch = 0.52;
   private flySpeed = 16;
+  private flySprinting = false;
+  private lastWPressMs = 0;
+  private animFlyFovBoost = 0;
   private savedOrbitDist = 42;
   private readonly heldFlyKeys = new Set<string>();
   private pointerLocked = false;
@@ -422,6 +427,8 @@ export class VoxelViewportEngine {
   private dragMoved = false;
 
   private readonly resizeObserver: ResizeObserver;
+  private readonly anisoExt: EXT_texture_filter_anisotropic | null;
+  private readonly maxAniso: number;
   private lastMvp: Float32Array = new Float32Array(16);
 
   constructor(
@@ -446,6 +453,13 @@ export class VoxelViewportEngine {
     });
     if (!gl) throw new Error("浏览器不支持 WebGL2，无法初始化 3D 视口。");
     this.gl = gl;
+    this.anisoExt =
+      gl.getExtension("EXT_texture_filter_anisotropic") ??
+      gl.getExtension("MOZ_EXT_texture_filter_anisotropic") ??
+      gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
+    this.maxAniso = this.anisoExt
+      ? Math.max(1, Math.min(8, Number(gl.getParameter(this.anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT)) || 1))
+      : 1;
 
     this.voxelProg = linkProgram(gl, VOXEL_VERTEX_SHADER, VOXEL_FRAGMENT_SHADER);
     this.lineProg = linkProgram(gl, OVERLAY_LINE_VERTEX_SHADER, OVERLAY_LINE_FRAGMENT_SHADER);
@@ -510,6 +524,8 @@ export class VoxelViewportEngine {
   updateSettings(next: ViewportRenderSettings): void {
     const prevDpr = this.settings.dprScale ?? 2;
     const nextDpr = next.dprScale ?? 2;
+    const prevMip = this.settings.mipmapAniso !== false;
+    const nextMip = next.mipmapAniso !== false;
     const nextCamMode = next.cameraMode ?? "orbit";
     this.settings = next;
     if (nextCamMode !== this.cameraMode) {
@@ -523,6 +539,10 @@ export class VoxelViewportEngine {
       this.animNightMix = next.nightMixTarget;
       this.animDiffMix = next.diffEnabled ? 1 : 0;
     }
+    if (prevMip !== nextMip) {
+      if (this.baseSlot) this.applyAtlasFiltering(this.baseSlot.atlasTex, nextMip);
+      if (this.currentSlot) this.applyAtlasFiltering(this.currentSlot.atlasTex, nextMip);
+    }
     if (prevDpr !== nextDpr) {
       this.resize();
     }
@@ -534,6 +554,8 @@ export class VoxelViewportEngine {
     if (mode === this.cameraMode) return;
     this.camAnim = null;
     this.heldFlyKeys.clear();
+    this.setFlySprinting(false);
+    this.lastWPressMs = 0;
     if (mode === "fly") {
       this.flyPos = this.computeEye();
       this.flyYaw = this.cam.yaw;
@@ -604,6 +626,14 @@ export class VoxelViewportEngine {
   exitPointerLock(): void {
     if (document.pointerLockElement === this.canvas) {
       document.exitPointerLock?.();
+    }
+  }
+
+  private setFlySprinting(active: boolean): void {
+    if (this.flySprinting !== active) {
+      this.flySprinting = active;
+      this.callbacks.onFlySprintChange?.(active);
+      this.requestRender();
     }
   }
 
@@ -832,16 +862,43 @@ export class VoxelViewportEngine {
     return { vao, buffers, vertexCount: l.vertexCount };
   }
 
+  private applyAtlasFiltering(tex: WebGLTexture, highQuality: boolean): void {
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (highQuality) {
+      // Capped at level 2 (safe with 4px DynamicCpuAtlas tile extrusion: 4 -> 2 -> 1px margin, zero bleeding)
+      // Keeps MAG_FILTER = NEAREST so close-up pixel art stays razor sharp while eliminating grazing-angle moire!
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 0);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 2);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      if (this.anisoExt && this.maxAniso > 1) {
+        gl.texParameterf(gl.TEXTURE_2D, this.anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, this.maxAniso);
+      }
+    } else {
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 0);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 0);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      if (this.anisoExt) {
+        gl.texParameterf(gl.TEXTURE_2D, this.anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, 1);
+      }
+    }
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
   private uploadSlot(scene: DecodedBinaryScene, atlasBitmap: ImageBitmap): SceneGpuSlot {
     const gl = this.gl;
     const tex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 0);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 2);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlasBitmap);
+    gl.generateMipmap(gl.TEXTURE_2D);
     gl.bindTexture(gl.TEXTURE_2D, null);
+    this.applyAtlasFiltering(tex, this.settings.mipmapAniso !== false);
 
     return {
       scene,
@@ -889,7 +946,12 @@ export class VoxelViewportEngine {
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
-      this.requestRender();
+      // Redraw synchronously right after resizing the WebGL drawing buffer so sidebar/dock
+      // animations NEVER flash a 1-frame cleared black canvas!
+      if (!this.disposed) {
+        this.renderFrame(performance.now());
+        this.dirty = false;
+      }
     }
   }
 
@@ -952,7 +1014,8 @@ export class VoxelViewportEngine {
       if (this.heldFlyKeys.has("ShiftLeft") || this.heldFlyKeys.has("ShiftRight")) { my -= 1; }
       const len = Math.hypot(mx, my, mz);
       if (len > 1e-4) {
-        const step = this.flySpeed * dt;
+        const sprintMult = this.flySprinting && this.heldFlyKeys.has("KeyW") ? 1.85 : 1.0;
+        const step = this.flySpeed * sprintMult * dt;
         this.flyPos = {
           x: this.flyPos.x + (mx / len) * step,
           y: this.flyPos.y + (my / len) * step,
@@ -961,6 +1024,20 @@ export class VoxelViewportEngine {
         this.dirty = true;
       }
       keepAnimating = true;
+    }
+
+    // Subtle Minecraft-style FOV kick (+5.5 deg) while double-tap W sprinting (disabled in reducedMotion)
+    const targetFovBoost =
+      this.cameraMode === "fly" && this.flySprinting && this.heldFlyKeys.has("KeyW") && !this.settings.reducedMotion
+        ? 5.5
+        : 0;
+    if (Math.abs(targetFovBoost - this.animFlyFovBoost) > 0.05) {
+      this.animFlyFovBoost += (targetFovBoost - this.animFlyFovBoost) * Math.min(1, dt * 14);
+      this.dirty = true;
+      keepAnimating = true;
+    } else if (this.animFlyFovBoost !== targetFovBoost) {
+      this.animFlyFovBoost = targetFovBoost;
+      this.dirty = true;
     }
 
     // L4 Unified 200ms deterministic shader transitions
@@ -1506,9 +1583,24 @@ export class VoxelViewportEngine {
 
     const eye = this.computeEye();
     const lookTarget = this.computeLookTarget(eye);
-    const fovRad = (46 * Math.PI) / 180;
+    const fovRad = ((46 + this.animFlyFovBoost) * Math.PI) / 180;
     const aspect = w / Math.max(1, h);
-    const proj = mat4Perspective(fovRad, aspect, 0.25, 2500);
+    // Dynamically tighten near/far planes from camera distance & scene radius to maximize Z-buffer precision!
+    const refSlot = this.currentSlot ?? this.baseSlot;
+    let nearPlane = 0.2;
+    let farPlane = 1200;
+    if (refSlot) {
+      const hdr = refSlot.scene.header;
+      const cx = hdr.size.x * 0.5 - hdr.baseOffset.x;
+      const cy = hdr.size.y * 0.5 - hdr.baseOffset.y;
+      const cz = hdr.size.z * 0.5 - hdr.baseOffset.z;
+      const radius = Math.max(12, Math.hypot(hdr.size.x, hdr.size.y, hdr.size.z) * 0.55);
+      const distToCenter = Math.hypot(eye.x - cx, eye.y - cy, eye.z - cz);
+      const distOutside = Math.max(0, distToCenter - radius);
+      nearPlane = Math.max(0.18, Math.min(2.5, distOutside * 0.15 + 0.18));
+      farPlane = Math.max(nearPlane + 120, distToCenter + radius * 1.8 + 80);
+    }
+    const proj = mat4Perspective(fovRad, aspect, nearPlane, farPlane);
     const view = mat4LookAt(eye, lookTarget);
     const mvp = mat4Mul(proj, view);
     this.lastMvp = mvp;
@@ -1806,10 +1898,15 @@ export class VoxelViewportEngine {
   private readonly onWheel = (e: WheelEvent): void => {
     e.preventDefault();
     if (this.cameraMode === "fly") {
-      const next = Math.max(4, Math.min(48, Math.round(this.flySpeed * Math.exp(-e.deltaY * 0.0012))));
-      if (next !== this.flySpeed) {
-        this.flySpeed = next;
-        this.callbacks.onFlySpeedChange?.(next);
+      // Smooth Minecraft Spectator-style scroll wheel speed control (2..64 blocks/s, never stalls at low speeds!)
+      const dir = e.deltaY < 0 ? 1 : e.deltaY > 0 ? -1 : 0;
+      if (dir !== 0) {
+        const step = Math.max(1, Math.round(this.flySpeed * 0.14));
+        const next = Math.max(2, Math.min(64, this.flySpeed + dir * step));
+        if (next !== this.flySpeed) {
+          this.flySpeed = next;
+          this.callbacks.onFlySpeedChange?.(next);
+        }
       }
       return;
     }
@@ -1845,10 +1942,14 @@ export class VoxelViewportEngine {
       if (target.isContentEditable) return;
       if (
         target.closest(
-          'input, textarea, select, button, a, [role="button"], [role="switch"], [role="checkbox"], [role="radio"], [role="tab"], [role="combobox"], [role="menuitem"], [role="slider"]',
+          'input, textarea, select, [role="combobox"], [role="menuitem"], [role="option"], [role="listbox"]',
         )
       ) {
         return;
+      }
+      // If a non-text button is focused when Space is pressed outside pointer lock, let Space fly upward instead of re-clicking the button
+      if (e.code === "Space" && target.closest("button")) {
+        (target as HTMLElement).blur?.();
       }
     }
     if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
@@ -1857,18 +1958,33 @@ export class VoxelViewportEngine {
       e.code === "Space" || e.code === "ShiftLeft" || e.code === "ShiftRight"
     ) {
       if (e.code === "Space") e.preventDefault();
+      // Native Minecraft double-tap W sprint detection (within 300ms, ignores key auto-repeat!)
+      if (e.code === "KeyW" && !e.repeat && !this.heldFlyKeys.has("KeyW")) {
+        const now = performance.now();
+        if (now - this.lastWPressMs <= 300) {
+          this.setFlySprinting(true);
+          this.lastWPressMs = 0;
+        } else {
+          this.lastWPressMs = now;
+        }
+      }
       this.heldFlyKeys.add(e.code);
       this.requestRender();
     }
   };
 
   private readonly onFlyKeyUp = (e: KeyboardEvent): void => {
+    if (e.code === "KeyW") {
+      this.setFlySprinting(false);
+    }
     if (this.heldFlyKeys.delete(e.code)) {
       this.requestRender();
     }
   };
 
   private readonly onWindowBlur = (): void => {
+    this.setFlySprinting(false);
+    this.lastWPressMs = 0;
     if (this.heldFlyKeys.size > 0) {
       this.heldFlyKeys.clear();
     }
@@ -1878,7 +1994,11 @@ export class VoxelViewportEngine {
     const locked = document.pointerLockElement === this.canvas;
     if (locked !== this.pointerLocked) {
       this.pointerLocked = locked;
-      if (!locked) this.heldFlyKeys.clear();
+      if (!locked) {
+        this.heldFlyKeys.clear();
+        this.setFlySprinting(false);
+        this.lastWPressMs = 0;
+      }
       this.callbacks.onFlyPointerLockChange?.(locked);
       this.requestRender();
     }

@@ -13,6 +13,7 @@ import {
   renoblockApi,
   RevisionConflictError,
   type ActiveClientInfo,
+  type AiBusyInfo,
   type ExportDeliveryResponse,
   type PickVoxelInfo,
   type ProjectDetailResponse,
@@ -57,6 +58,7 @@ export function useWorkbench() {
   const [vanillaAssets, setVanillaAssets] = useState<VanillaAssetsStatus | null>(null);
   const [activeClients, setActiveClients] = useState<readonly ActiveClientInfo[]>([]);
   const [globalPacks, setGlobalPacks] = useState<readonly GlobalResourcePackEntry[]>([]);
+  const [aiBusyByProject, setAiBusyByProject] = useState<Readonly<Record<string, AiBusyInfo>>>({});
   const [projects, setProjects] = useState<readonly ProjectListItem[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<ProjectId | null>(() => readHashProjectId());
   const [detail, setDetail] = useState<ProjectDetailResponse | null>(null);
@@ -69,6 +71,7 @@ export function useWorkbench() {
   const [cameraMode, setCameraMode] = useState<ViewportCameraMode>("orbit");
   const [flyPointerLocked, setFlyPointerLocked] = useState(false);
   const [flySpeed, setFlySpeed] = useState(16);
+  const [flySprinting, setFlySprinting] = useState(false);
   const [renderMode, setRenderMode] = useState<"textured" | "manmade" | "clay">("textured");
   const [hideFluids, setHideFluids] = useState(false);
   const [showBaseOnly, setShowBaseOnly] = useState(false);
@@ -135,6 +138,7 @@ export function useWorkbench() {
   boxCornerARef.current = boxCornerA;
   const toastSeqRef = useRef(1);
   const toastTimersRef = useRef<Map<number, number>>(new Map());
+  const flyToastIdRef = useRef<number | null>(null);
 
   const dismissToast = useCallback((id: number) => {
     const tid = toastTimersRef.current.get(id);
@@ -202,7 +206,8 @@ export function useWorkbench() {
       title: string,
       body?: string,
       action?: { readonly label: string; readonly onClick: () => void },
-    ) => {
+      customDurationMs?: number,
+    ): number => {
       const id = toastSeqRef.current++;
       setToasts((prev) => [
         ...prev.slice(-3),
@@ -214,10 +219,37 @@ export function useWorkbench() {
           ...(action ? { actionLabel: action.label, onAction: action.onClick } : {}),
         },
       ]);
-      const ms = action ? 7000 : intent === "error" || intent === "warning" ? 8000 : 4200;
+      const ms = customDurationMs ?? (action ? 7000 : intent === "error" || intent === "warning" ? 8000 : 4200);
       scheduleToastDismiss(id, ms);
+      return id;
     },
     [scheduleToastDismiss],
+  );
+
+  const changeCameraMode = useCallback(
+    (next: ViewportCameraMode | ((prev: ViewportCameraMode) => ViewportCameraMode)) => {
+      setCameraMode((prev) => {
+        const resolved = typeof next === "function" ? next(prev) : next;
+        if (resolved === "fly" && prev !== "fly") {
+          if (flyToastIdRef.current !== null) dismissToast(flyToastIdRef.current);
+          flyToastIdRef.current = pushToast(
+            "info",
+            "已进入自由漫游模式",
+            "点画面锁视角 · WASD 移动（双击 W 加速）· 空格/Shift 升降 · 滚轮调速 · 按 F 切回轨道",
+            undefined,
+            3500,
+          );
+        } else if (resolved === "orbit" && prev === "fly") {
+          setFlySprinting(false);
+          if (flyToastIdRef.current !== null) {
+            dismissToast(flyToastIdRef.current);
+            flyToastIdRef.current = null;
+          }
+        }
+        return resolved;
+      });
+    },
+    [dismissToast, pushToast],
   );
 
   const refreshProjectsList = useCallback(async (): Promise<readonly ProjectListItem[]> => {
@@ -233,6 +265,9 @@ export function useWorkbench() {
         const res = await renoblockApi.getProjectDetail(pid);
         setDetail(res);
         if (res.globalPacks) setGlobalPacks(res.globalPacks);
+        if (res.aiBusy) {
+          setAiBusyByProject((prev) => ({ ...prev, [pid]: res.aiBusy! }));
+        }
         const minX = Math.min(0, -res.detail.baseOffset.x);
         const minY = Math.min(0, -res.detail.baseOffset.y);
         const minZ = Math.min(0, -res.detail.baseOffset.z);
@@ -290,6 +325,7 @@ export function useWorkbench() {
         setVanillaAssets(boot.vanillaAssets);
         setActiveClients(boot.activeClients);
         if (boot.globalPacks) setGlobalPacks(boot.globalPacks);
+        if (boot.aiBusyByProject) setAiBusyByProject(boot.aiBusyByProject);
         setProjects(boot.projects);
 
         const hashId = readHashProjectId();
@@ -312,12 +348,31 @@ export function useWorkbench() {
 
     const unsub = renoblockApi.subscribeEvents(
       (ev) => {
+        if (ev.type === "ai.busy") {
+          const busyPid = (ev.projectId ?? (ev.payload.projectId as string | undefined)) as ProjectId | undefined;
+          if (busyPid) {
+            const nextBusy: AiBusyInfo = {
+              active: Boolean(ev.payload.active),
+              projectId: busyPid,
+              ...(typeof ev.payload.client === "string" ? { client: ev.payload.client } : {}),
+              ...(typeof ev.payload.tool === "string" ? { tool: ev.payload.tool } : {}),
+              ...(typeof ev.payload.startedAtIso === "string" ? { startedAtIso: ev.payload.startedAtIso } : {}),
+              ...(typeof ev.payload.expiresAtIso === "string" ? { expiresAtIso: ev.payload.expiresAtIso } : {}),
+            };
+            setAiBusyByProject((prev) => ({ ...prev, [busyPid]: nextBusy }));
+          }
+          return;
+        }
         if (ev.type === "client.seen") {
           const client = String(ev.payload.client ?? "unknown");
           setActiveClients((prev) => {
             const others = prev.filter((c) => c.client !== client);
             return [{ client, lastSeenIso: ev.timestampIso, projectId: ev.projectId }, ...others].slice(0, 6);
           });
+          // Clear "待 AI 同步" badge immediately when external AI reads/syncs the active project!
+          if (ev.payload.synced === true && ev.projectId && ev.projectId === activeProjectIdRef.current) {
+            void loadProjectDetail(ev.projectId, false);
+          }
           return;
         }
         if (ev.type === "packs.updated") {
@@ -408,7 +463,7 @@ export function useWorkbench() {
       if (e.key === "Escape") {
         if (performance.now() - lastPointerLockExitMsRef.current < 260) return;
         if (cameraModeRef.current === "fly" && !flyPointerLockedRef.current) {
-          setCameraMode("orbit");
+          changeCameraMode("orbit");
           return;
         }
         if (focusBoundsRef.current) {
@@ -441,7 +496,7 @@ export function useWorkbench() {
       // In Free-Fly mode (or active Pointer Lock), reserve WASD/Space/Shift for 3D flight!
       if (cameraModeRef.current === "fly" || flyPointerLockedRef.current) {
         if (key === "f") {
-          setCameraMode("orbit");
+          changeCameraMode("orbit");
           return;
         }
         if (key === "w" || key === "a" || key === "s" || key === "d" || e.code === "Space" || e.key === "Shift") {
@@ -456,7 +511,7 @@ export function useWorkbench() {
       } else if (e.key === "3") {
         setToolMode("eyedropper");
       } else if (key === "f" && activeProjectIdRef.current) {
-        setCameraMode((m) => (m === "fly" ? "orbit" : "fly"));
+        changeCameraMode((m) => (m === "fly" ? "orbit" : "fly"));
       } else if (e.key === "?" || (e.shiftKey && key === "/")) {
         setHelpOpen((v) => !v);
       } else if (
@@ -492,7 +547,7 @@ export function useWorkbench() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [detail?.detail.hasActiveIteration, previewIter]);
+  }, [changeCameraMode, detail?.detail.hasActiveIteration, previewIter]);
 
   const nudgeBoxDraftFace = useCallback((face: BoxFace, outwardDelta: number) => {
     setBoxDraft((prev) => {
@@ -938,6 +993,21 @@ export function useWorkbench() {
     [activeProjectId, pushToast, runMutation],
   );
 
+  const clearActiveAiBusy = useCallback(async () => {
+    const pid = activeProjectIdRef.current;
+    if (!pid) return;
+    const res = await runMutation("解除 AI 施工锁定", () => renoblockApi.clearAiBusy(pid));
+    if (!res) return;
+    setAiBusyByProject((prev) => ({ ...prev, [pid]: res.aiBusy }));
+    pushToast("info", "已手动解除施工保护", "现可继续编辑规则与选材设置");
+  }, [pushToast, runMutation]);
+
+  const activeAiBusy: AiBusyInfo | null =
+    activeProjectId && aiBusyByProject[activeProjectId]?.active ? aiBusyByProject[activeProjectId]! : null;
+  const pendingSyncChangesCount = detail?.aiSyncStatus?.pendingWebUiChangesCount ?? 0;
+  const globalPacksChangedSinceAi = detail?.aiSyncStatus?.globalPacksChangedSinceAi ?? false;
+  const pendingSyncSummaries = detail?.aiSyncStatus?.pendingSummaries ?? [];
+
   return {
     bootLoading,
     daemonPort,
@@ -946,6 +1016,11 @@ export function useWorkbench() {
     vanillaAssets,
     activeClients,
     globalPacks,
+    activeAiBusy,
+    clearActiveAiBusy,
+    pendingSyncChangesCount,
+    globalPacksChangedSinceAi,
+    pendingSyncSummaries,
     projects,
     activeProjectId,
     detail,
@@ -955,11 +1030,13 @@ export function useWorkbench() {
     toolMode,
     setToolMode,
     cameraMode,
-    setCameraMode,
+    setCameraMode: changeCameraMode,
     flyPointerLocked,
     handleFlyPointerLockChange,
     flySpeed,
     setFlySpeed,
+    flySprinting,
+    setFlySprinting,
     renderMode,
     setRenderMode,
     hideFluids,

@@ -190,7 +190,8 @@ class DynamicCpuAtlas implements TextureAtlasProvider {
 
   constructor(tiles: ReadonlyMap<string, RgbaImage>, translucentKeys: ReadonlySet<string> = new Set()) {
     this.translucentKeys = translucentKeys;
-    const PAD = 1;
+    // 4px clamped border extrusion supports up to mip level 2 (4 -> 2 -> 1px) with zero tile bleeding!
+    const PAD = 4;
     const boxes: Array<{ w: number; h: number; x?: number; y?: number; key: string; img: RgbaImage }> = [];
     for (const [key, img] of tiles.entries()) {
       boxes.push({ w: img.width + PAD * 2, h: img.height + PAD * 2, key, img });
@@ -205,7 +206,7 @@ class DynamicCpuAtlas implements TextureAtlasProvider {
       const by = b.y ?? 0;
       const { width: tw, height: th, data: td } = b.img;
       if (bx + tw + PAD * 2 > atlasW || by + th + PAD * 2 > atlasH) continue;
-      // Copy tile + 1px clamped border extrusion to prevent seam bleeding
+      // Copy tile + 4px clamped border extrusion to prevent mipmap/anisotropic seam bleeding
       for (let py = -PAD; py < th + PAD; py++) {
         const sy = Math.max(0, Math.min(th - 1, py));
         const dy = by + PAD + py;
@@ -1331,15 +1332,114 @@ export function buildSceneMeshes(
     return presence[i] === VoxelPresence.BLOCK && palette[paletteIndices[i]!]!.blockId === blockId;
   };
 
-  // Perimeter-aware light sampler: eliminates harsh night-mode "yin-yang cut" on schematic edges!
+  // Precompute a 1-voxel-thick virtual exterior air shell around the 4 horizontal perimeter faces & corners
+  // via exact 2D separable Manhattan propagation (`O(sy * (sx + sz))`, <0.2ms on 100^3!).
+  // Ensures outer schematic facades receive the exact same warm window/lantern blockLight spill as inner courtyards!
+  const ringPerim = 2 * sx + 2 * sz + 4;
+  let exteriorBlRing: Uint8Array | null = null;
+  const ringIndexOf = (ax: number, az: number): number => {
+    if (az === -1 && ax >= -1 && ax <= sx) return ax + 1;
+    if (ax === sx && az >= 0 && az <= sz) return sx + 2 + az;
+    if (az === sz && ax >= -1 && ax <= sx - 1) return sx + sz + 3 + (sx - 1 - ax);
+    if (ax === -1 && az >= 0 && az <= sz - 1) return 2 * sx + sz + 4 + (sz - 1 - az);
+    return -1;
+  };
+  if (blockLight && sx > 0 && sy > 0 && sz > 0) {
+    const ring = new Uint8Array(sy * ringPerim);
+    for (let y = 0; y < sy; y++) {
+      const yLayer = y * layer;
+      const row = y * ringPerim;
+      // North exterior (z = -1, x = 0..sx-1) seeded from (x, y, 0)
+      for (let x = 0; x < sx; x++) {
+        const bl = blockLight[yLayer + x]!;
+        if (bl > 1) ring[row + x + 1] = bl - 1;
+      }
+      // East exterior (x = sx, z = 0..sz-1) seeded from (sx-1, y, z)
+      const eastBase = row + sx + 2;
+      for (let z = 0; z < sz; z++) {
+        const bl = blockLight[yLayer + z * sx + (sx - 1)]!;
+        if (bl > 1) ring[eastBase + z] = bl - 1;
+      }
+      // South exterior (z = sz, x = sx-1..0) seeded from (x, y, sz-1)
+      const southBase = row + sx + sz + 3;
+      const southZOff = (sz - 1) * sx;
+      for (let x = 0; x < sx; x++) {
+        const bl = blockLight[yLayer + southZOff + x]!;
+        if (bl > 1) ring[southBase + (sx - 1 - x)] = bl - 1;
+      }
+      // West exterior (x = -1, z = sz-1..0) seeded from (0, y, z)
+      const westBase = row + 2 * sx + sz + 4;
+      for (let z = 0; z < sz; z++) {
+        const bl = blockLight[yLayer + z * sx]!;
+        if (bl > 1) ring[westBase + (sz - 1 - z)] = bl - 1;
+      }
+
+      // Circular horizontal Manhattan propagation (wraps cleanly around all 4 outer corners!)
+      for (let p = 1; p < ringPerim; p++) {
+        const prev = ring[row + p - 1]!;
+        if (prev - 1 > ring[row + p]!) ring[row + p] = prev - 1;
+      }
+      const wrapFwdMax = Math.min(15, ringPerim - 1);
+      if (ring[row + ringPerim - 1]! > 1) {
+        let cur = ring[row + ringPerim - 1]! - 1;
+        for (let p = 0; p <= wrapFwdMax && cur > 0; p++, cur--) {
+          if (cur > ring[row + p]!) ring[row + p] = cur;
+        }
+      }
+      for (let p = ringPerim - 2; p >= 0; p--) {
+        const next = ring[row + p + 1]!;
+        if (next - 1 > ring[row + p]!) ring[row + p] = next - 1;
+      }
+      if (ring[row]! > 1) {
+        let cur = ring[row]! - 1;
+        for (let p = ringPerim - 1; p >= Math.max(0, ringPerim - 16) && cur > 0; p--, cur--) {
+          if (cur > ring[row + p]!) ring[row + p] = cur;
+        }
+      }
+    }
+    // Vertical separable pass (exact 2D Manhattan light spill along exterior air!)
+    for (let y = 1; y < sy; y++) {
+      const prevRow = (y - 1) * ringPerim;
+      const curRow = y * ringPerim;
+      for (let p = 0; p < ringPerim; p++) {
+        const v = ring[prevRow + p]! - 1;
+        if (v > ring[curRow + p]!) ring[curRow + p] = v;
+      }
+    }
+    for (let y = sy - 2; y >= 0; y--) {
+      const nextRow = (y + 1) * ringPerim;
+      const curRow = y * ringPerim;
+      for (let p = 0; p < ringPerim; p++) {
+        const v = ring[nextRow + p]! - 1;
+        if (v > ring[curRow + p]!) ring[curRow + p] = v;
+      }
+    }
+    exteriorBlRing = ring;
+  }
+
+  // Perimeter-aware light sampler: eliminates harsh night-mode "yin-yang cut" and cold-blue outer facade pillars!
   const sampleLightCell = (ax: number, ay: number, az: number, fallbackBl: number, fallbackSl: number): readonly [number, number] => {
     if (!blockLight || !skyLight) return [0, 15];
     if (ax >= 0 && ay >= 0 && az >= 0 && ax < sx && ay < sy && az < sz) {
       const nIdx = ay * layer + az * sx + ax;
       return [blockLight[nIdx]!, skyLight[nIdx]!];
     }
-    if (ay >= sy) return [0, 15];
-    if (ay < 0) return [Math.max(0, fallbackBl - 1), fallbackSl];
+    if (ay >= sy) {
+      let topBl = Math.max(0, fallbackBl - 1);
+      if (exteriorBlRing && sy > 0) {
+        const rp = ringIndexOf(ax, az);
+        if (rp >= 0) topBl = Math.max(topBl, exteriorBlRing[(sy - 1) * ringPerim + rp]! - 1);
+      }
+      return [topBl, 15];
+    }
+    if (ay < 0) {
+      let botBl = Math.max(0, fallbackBl - 1);
+      if (exteriorBlRing && sy > 0) {
+        const rp = ringIndexOf(ax, az);
+        if (rp >= 0) botBl = Math.max(botBl, exteriorBlRing[rp]! - 1);
+      }
+      return [botBl, fallbackSl];
+    }
     // Horizontal boundary: only suppress sky on true cut-open roofed/underground air cavities
     // (where clamped boundary cell is non-solid AIR strictly beneath an opaque roof), NOT on exposed solid exterior walls!
     const cx = ax < 0 ? 0 : ax >= sx ? sx - 1 : ax;
@@ -1348,7 +1448,14 @@ export function buildSceneMeshes(
     const isCutCavityUnderRoof =
       presence[clampedIdx] !== VoxelPresence.BLOCK && colOpaqueTopY[cz * sx + cx]! > ay;
     const slFallback = isCutCavityUnderRoof ? fallbackSl : 15;
-    const blFallback = Math.max(0, fallbackBl - 1);
+    let blFallback = Math.max(0, fallbackBl - 1);
+    if (exteriorBlRing) {
+      const rp = ringIndexOf(ax, az);
+      if (rp >= 0) {
+        const extBl = exteriorBlRing[ay * ringPerim + rp]!;
+        if (extBl > blFallback) blFallback = extBl;
+      }
+    }
     return [blFallback, slFallback];
   };
 

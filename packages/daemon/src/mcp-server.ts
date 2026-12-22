@@ -188,6 +188,21 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     { capabilities: { tools: {} } },
   );
   const actor = `mcp:${reqCtx.client}`;
+  const runWithAiBusy = async <T>(projectId: string, tool: string, fn: () => Promise<T>): Promise<T> => {
+    store.beginAiBusy(projectId, reqCtx.client, tool);
+    try {
+      return await fn();
+    } finally {
+      store.endAiBusy(projectId, "completed");
+    }
+  };
+  const markAiSynced = (projectId: string, tool: string, revision?: number): void => {
+    store.recordAiSync(projectId, reqCtx.client, revision);
+    store.events.recordClientSeen(reqCtx.client, tool, projectId, {
+      synced: true,
+      ...(revision !== undefined ? { syncedRevision: revision } : {}),
+    });
+  };
 
   // 1. projects (list | overview | create | configure — strictly NO delete!)
   server.registerTool(
@@ -239,6 +254,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
             renderOverview: !args.skipRender,
             layout: args.layout ?? reqCtx.defaultLayout,
           });
+          markAiSynced(created.state.record.projectId, "projects:create", created.state.record.revision);
           const recScript = store.getRecommendedScriptPath(created.state);
           return formatToolResponse(
             {
@@ -267,6 +283,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
             target: args.target,
             skipRender: args.skipRender,
           });
+          markAiSynced(args.projectId, "projects:overview", ov.state.record.revision);
           const recScript = store.getRecommendedScriptPath(ov.state);
           return formatToolResponse(
             {
@@ -297,22 +314,25 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         if (args.expectedRevision === undefined) {
           throw new Error('projects(action="configure") requires `expectedRevision`');
         }
-        const cfg = await store.configureProject({
-          projectId: args.projectId,
-          expectedRevision: args.expectedRevision,
-          opId: args.opId,
-          actor,
-          patch: {
-            displayName: args.displayName,
-            buildProfile: args.buildProfile,
-            customPackPaths: args.customPackPaths,
-            zoneRules: args.zoneRules as readonly ZoneIntentRule[] | undefined,
-            survivalFilter: args.survivalFilter,
-            maxExpandBlocks: args.maxExpandBlocks,
-            requireWebUiApproval: args.requireWebUiApproval,
-            edgePolicy: args.edgePolicy,
-          },
-        });
+        const cfg = await runWithAiBusy(args.projectId, "projects:configure", () =>
+          store.configureProject({
+            projectId: args.projectId!,
+            expectedRevision: args.expectedRevision!,
+            opId: args.opId,
+            actor,
+            patch: {
+              displayName: args.displayName,
+              buildProfile: args.buildProfile,
+              customPackPaths: args.customPackPaths,
+              zoneRules: args.zoneRules as readonly ZoneIntentRule[] | undefined,
+              survivalFilter: args.survivalFilter,
+              maxExpandBlocks: args.maxExpandBlocks,
+              requireWebUiApproval: args.requireWebUiApproval,
+              edgePolicy: args.edgePolicy,
+            },
+          }),
+        );
+        markAiSynced(args.projectId, "projects:configure", cfg.state.record.revision);
         return formatToolResponse(
           {
             syncHeader: cfg.syncHeader,
@@ -409,6 +429,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
           skipManmade: args.skipManmade,
           maxCoordsPerBlock: args.maxCoordsPerBlock,
         });
+        markAiSynced(args.projectId, `inspect_space:${args.mode}`, res.syncHeader.currentRevision);
         return formatToolResponse({ syncHeader: res.syncHeader, ...res.data }, res.images, reqCtx);
       } catch (err) {
         return formatToolError(err);
@@ -471,6 +492,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
           focusBounds: args.focusBounds as Bounds3 | undefined,
           views: normalizedViews,
         });
+        markAiSynced(args.projectId, "render_view", rendered.syncHeader.currentRevision);
         return formatToolResponse(
           {
             syncHeader: rendered.syncHeader,
@@ -503,7 +525,17 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         preserveLineage: z.boolean(),
         recycledAnchors: z.array(z.string()),
         contrastTrimBlocks: z.array(z.string()),
-        plannedGroups: z.array(z.object({ groupId: z.string().min(1), description: z.string().min(1) })).min(1),
+        plannedGroups: z
+          .array(
+            z.object({
+              groupId: z.string().min(1),
+              description: z.string().min(1),
+              bounds: Bounds3Schema.optional().describe(
+                "Optional base-anchored 3D bounding box so users can click to inspect this planned area in WebUI before construction",
+              ),
+            }),
+          )
+          .min(1),
         registeredLandmarks: z
           .array(
             z.object({
@@ -518,18 +550,21 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     async (args) => {
       try {
         store.events.recordClientSeen(reqCtx.client, "propose_plan", args.projectId);
-        const res = await store.proposePlan({
-          projectId: args.projectId,
-          expectedRevision: args.expectedRevision,
-          opId: args.opId,
-          actor,
-          summary: args.summary,
-          preserveLineage: args.preserveLineage,
-          recycledAnchors: args.recycledAnchors,
-          contrastTrimBlocks: args.contrastTrimBlocks,
-          plannedGroups: args.plannedGroups,
-          registeredLandmarks: args.registeredLandmarks,
-        });
+        const res = await runWithAiBusy(args.projectId, "propose_plan", () =>
+          store.proposePlan({
+            projectId: args.projectId,
+            expectedRevision: args.expectedRevision,
+            opId: args.opId,
+            actor,
+            summary: args.summary,
+            preserveLineage: args.preserveLineage,
+            recycledAnchors: args.recycledAnchors,
+            contrastTrimBlocks: args.contrastTrimBlocks,
+            plannedGroups: args.plannedGroups,
+            registeredLandmarks: args.registeredLandmarks,
+          }),
+        );
+        markAiSynced(args.projectId, "propose_plan", res.syncHeader.currentRevision);
         return formatToolResponse(
           {
             syncHeader: res.syncHeader,
@@ -569,19 +604,22 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     async (args) => {
       try {
         store.events.recordClientSeen(reqCtx.client, "script_apply", args.projectId);
-        const res = await store.applyScript({
-          projectId: args.projectId,
-          expectedRevision: args.expectedRevision,
-          opId: args.opId,
-          actor,
-          scriptPath: args.scriptPath,
-          scriptSource: args.scriptSource,
-          summary: args.summary,
-          seed: args.seed,
-          layout: args.layout ?? "grid",
-          nightPanel4: args.nightPanel4,
-          skipRender: args.skipRender,
-        });
+        const res = await runWithAiBusy(args.projectId, "script_apply", () =>
+          store.applyScript({
+            projectId: args.projectId,
+            expectedRevision: args.expectedRevision,
+            opId: args.opId,
+            actor,
+            scriptPath: args.scriptPath,
+            scriptSource: args.scriptSource,
+            summary: args.summary,
+            seed: args.seed,
+            layout: args.layout ?? "grid",
+            nightPanel4: args.nightPanel4,
+            skipRender: args.skipRender,
+          }),
+        );
+        markAiSynced(args.projectId, "script_apply", res.syncHeader.currentRevision);
         return formatToolResponse(
           {
             ok: res.ok,
@@ -627,14 +665,21 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     async (args) => {
       try {
         store.events.recordClientSeen(reqCtx.client, `script_history:${args.action}`, args.projectId);
-        const res = await store.getScriptHistory({
-          projectId: args.projectId,
-          action: args.action,
-          iteration: args.iteration,
-          expectedRevision: args.expectedRevision,
-          opId: args.opId,
-          actor,
-        });
+        const runHistory = () =>
+          store.getScriptHistory({
+            projectId: args.projectId,
+            action: args.action,
+            iteration: args.iteration,
+            expectedRevision: args.expectedRevision,
+            opId: args.opId,
+            actor,
+          });
+        const res =
+          args.action === "rollback"
+            ? await runWithAiBusy(args.projectId, "script_history:rollback", runHistory)
+            : await runHistory();
+        const rev = (res.syncHeader as { currentRevision?: number } | undefined)?.currentRevision;
+        markAiSynced(args.projectId, `script_history:${args.action}`, rev);
         return formatToolResponse(res, undefined, reqCtx);
       } catch (err) {
         return formatToolError(err);
@@ -662,16 +707,23 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     async (args) => {
       try {
         store.events.recordClientSeen(reqCtx.client, `manage_groups:${args.action}`, args.projectId);
-        const res = await store.manageGroups({
-          projectId: args.projectId,
-          action: args.action,
-          groupId: args.groupId,
-          enabled: args.enabled,
-          enabledGroupIds: args.enabledGroupIds,
-          expectedRevision: args.expectedRevision,
-          opId: args.opId,
-          actor,
-        });
+        const runGroups = () =>
+          store.manageGroups({
+            projectId: args.projectId,
+            action: args.action,
+            groupId: args.groupId,
+            enabled: args.enabled,
+            enabledGroupIds: args.enabledGroupIds,
+            expectedRevision: args.expectedRevision,
+            opId: args.opId,
+            actor,
+          });
+        const res =
+          args.action === "toggle"
+            ? await runWithAiBusy(args.projectId, "manage_groups:toggle", runGroups)
+            : await runGroups();
+        const rev = (res.syncHeader as { currentRevision?: number } | undefined)?.currentRevision;
+        markAiSynced(args.projectId, `manage_groups:${args.action}`, rev);
         return formatToolResponse(res, undefined, reqCtx);
       } catch (err) {
         return formatToolError(err);

@@ -250,6 +250,20 @@ body,
   overflow: hidden;
 }
 
+.rb-ai-busy-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 36px;
+  padding: 4px 12px;
+  background: var(--colorBrandBackground2);
+  color: var(--colorBrandForeground1);
+  border-bottom: 1px solid var(--colorBrandStroke2);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
 .rb-hist-strip {
   display: flex;
   align-items: center;
@@ -503,16 +517,33 @@ body,
 
 .rb-curtain-line {
   position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 2px;
-  background: var(--colorBrandBackground);
+  top: 92px;
+  bottom: 56px;
+  width: 14px;
+  margin-left: -7px;
+  background: transparent;
   z-index: 8;
   cursor: ew-resize;
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.55), 0 0 12px rgba(0, 0, 0, 0.35);
-  mask-image: linear-gradient(to bottom, transparent 0%, #000 54px, #000 calc(100% - 54px), transparent 100%);
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 54px, #000 calc(100% - 54px), transparent 100%);
   animation: rbFadeIn var(--rb-dur-fast) var(--rb-ease-enter);
+}
+
+.rb-curtain-line::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    var(--colorBrandBackground) 26px,
+    var(--colorBrandBackground) calc(100% - 26px),
+    transparent 100%
+  );
+  filter: drop-shadow(0 0 3px rgba(0, 0, 0, 0.28));
+  pointer-events: none;
 }
 
 .rb-curtain-handle {
@@ -982,10 +1013,37 @@ body,
     color var(--rb-dur-micro) var(--rb-ease-std);
 }
 
-.rb-plan-chip-btn:hover {
+.rb-plan-chip-btn:hover,
+.rb-plan-chip-btn.selected {
   border-color: var(--colorBrandStroke1);
   background: var(--colorBrandBackground2);
   color: var(--colorBrandForeground1);
+}
+
+.rb-plan-detail-card {
+  margin-top: 4px;
+  padding: 7px 9px;
+  border-radius: var(--borderRadiusMedium);
+  border: 1px solid var(--colorBrandStroke2);
+  background: var(--colorNeutralBackground2);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  animation: rbFadeIn var(--rb-dur-micro) var(--rb-ease-enter);
+}
+
+.rb-sync-pending-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorPaletteMarigoldBackground2);
+  color: var(--colorPaletteMarigoldForeground2);
+  border: 1px solid var(--colorPaletteMarigoldBorderActive);
+  font-size: 11.5px;
+  font-weight: 600;
 }
 
 .rb-pack-dropzone {
@@ -1161,19 +1219,19 @@ body,
   transform: scale(1.01);
 }
 
-/* Top-center floating toasts (never blocks BottomDock, Inspector Tabs, or bottom-right AI handoff!) */
+/* Bottom-left viewport-aligned toasts: clears Top 2-row HUD, X-Ray Focus bar, BottomDock, Bottom-right camera bar/tooltips & Right Inspector! */
 .rb-toast-stack {
   position: fixed;
-  top: 54px;
-  left: 50%;
-  transform: translateX(-50%);
+  bottom: var(--rb-toast-bottom, 58px);
+  left: 16px;
   z-index: 90;
   display: flex;
-  flex-direction: column;
-  align-items: center;
+  flex-direction: column-reverse;
+  align-items: flex-start;
   gap: 8px;
-  max-width: 400px;
+  max-width: min(460px, calc(100vw - 32px));
   pointer-events: none;
+  transition: bottom var(--rb-dur-normal) var(--rb-ease-enter);
 }
 
 .rb-toast-card {

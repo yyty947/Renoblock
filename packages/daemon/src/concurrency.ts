@@ -70,16 +70,30 @@ export interface RevisionLogEntry {
   readonly changedFields: readonly string[];
 }
 
+export interface AiBusyState {
+  readonly active: boolean;
+  readonly projectId: ProjectId;
+  readonly client?: string;
+  readonly tool?: string;
+  readonly startedAtIso?: string;
+  readonly expiresAtIso?: string;
+  readonly reason?: "active" | "completed" | "timeout" | "manual_override";
+}
+
 export interface StatelessSyncHeader {
   readonly projectId: ProjectId;
   readonly displayName: string;
   readonly currentRevision: number;
+  /** Short deterministic digest of currently enabled global resource packs (`"vanilla"` if none). */
+  readonly globalPacksStamp: string;
   readonly activeConstraints: {
     readonly lockedZones: number;
     readonly intentZones: number;
     readonly survivalFilterEnabled: boolean;
     readonly survivalPreset: string;
     readonly bannedBlocksCount: number;
+    readonly enabledGlobalPacksCount: number;
+    readonly disabledGroupIds: readonly string[];
     readonly maxExpandBlocks?: number;
     readonly edgePolicy?: ProjectEdgePolicy;
     readonly requireWebUiApproval: boolean;
@@ -94,6 +108,12 @@ export interface StatelessSyncHeader {
   }[];
 }
 
+export interface StatelessSyncHeaderExtras {
+  readonly disabledGroupIds?: readonly string[];
+  readonly globalPacksStamp?: string;
+  readonly enabledGlobalPacksCount?: number;
+}
+
 /**
  * Builds a 100% stateless sync header attached to every project-scoped MCP response (D-21).
  * Never mutates server-side client cursors, so parallel windows / subagents never steal each other's updates.
@@ -102,6 +122,7 @@ export function buildStatelessSyncHeader(
   record: ProjectRecord,
   activePlan: PlanProposal | undefined,
   revisionLog: readonly RevisionLogEntry[],
+  extras?: StatelessSyncHeaderExtras,
 ): StatelessSyncHeader {
   let lockedZones = 0;
   let intentZones = 0;
@@ -122,12 +143,15 @@ export function buildStatelessSyncHeader(
     projectId: record.projectId,
     displayName: record.displayName,
     currentRevision: record.revision,
+    globalPacksStamp: extras?.globalPacksStamp ?? "vanilla",
     activeConstraints: {
       lockedZones,
       intentZones,
       survivalFilterEnabled: record.survivalFilter.enabled,
       survivalPreset: record.survivalFilter.preset,
       bannedBlocksCount: record.survivalFilter.bannedBlockIds.length,
+      enabledGlobalPacksCount: extras?.enabledGlobalPacksCount ?? 0,
+      disabledGroupIds: extras?.disabledGroupIds ? [...extras.disabledGroupIds] : [],
       ...(record.maxExpandBlocks !== undefined ? { maxExpandBlocks: record.maxExpandBlocks } : {}),
       ...(record.edgePolicy ? { edgePolicy: record.edgePolicy } : {}),
       requireWebUiApproval: Boolean(record.requireWebUiApproval),
@@ -194,6 +218,7 @@ export interface DaemonSseEvent {
     | "iteration.applied"
     | "groups.updated"
     | "packs.updated"
+    | "ai.busy"
     | "client.seen"
     | "assets.status";
   readonly projectId?: ProjectId;
@@ -246,7 +271,12 @@ export class EventHub {
     });
   }
 
-  recordClientSeen(client: string, tool?: string, projectId?: ProjectId): void {
+  recordClientSeen(
+    client: string,
+    tool?: string,
+    projectId?: ProjectId,
+    extraPayload?: Record<string, unknown>,
+  ): void {
     const clean = client.trim().slice(0, 40) || "unknown";
     const entry: ClientPresence = {
       client: clean,
@@ -255,7 +285,7 @@ export class EventHub {
       ...(projectId ? { lastProjectId: projectId } : {}),
     };
     this.presence.set(clean, entry);
-    this.emit("client.seen", { ...entry }, projectId);
+    this.emit("client.seen", { ...entry, ...(extraPayload ?? {}) }, projectId);
   }
 
   getActiveClients(): readonly ClientPresence[] {
