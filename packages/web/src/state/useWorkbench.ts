@@ -139,6 +139,7 @@ export function useWorkbench() {
   const toastSeqRef = useRef(1);
   const toastTimersRef = useRef<Map<number, number>>(new Map());
   const flyToastIdRef = useRef<number | null>(null);
+  const detailReqSeqRef = useRef(0);
 
   const dismissToast = useCallback((id: number) => {
     const tid = toastTimersRef.current.get(id);
@@ -260,9 +261,11 @@ export function useWorkbench() {
 
   const loadProjectDetail = useCallback(
     async (pid: ProjectId, resetClip = false) => {
+      const reqId = ++detailReqSeqRef.current;
       setDetailLoading(true);
       try {
         const res = await renoblockApi.getProjectDetail(pid);
+        if (reqId !== detailReqSeqRef.current) return;
         setDetail(res);
         if (res.globalPacks) setGlobalPacks(res.globalPacks);
         if (res.aiBusy) {
@@ -305,9 +308,13 @@ export function useWorkbench() {
           setEulaModalOpen(true);
         }
       } catch (err) {
-        pushToast("error", "加载工程失败", err instanceof Error ? err.message : String(err));
+        if (reqId === detailReqSeqRef.current) {
+          pushToast("error", "加载工程失败", err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        setDetailLoading(false);
+        if (reqId === detailReqSeqRef.current) {
+          setDetailLoading(false);
+        }
       }
     },
     [pushToast],

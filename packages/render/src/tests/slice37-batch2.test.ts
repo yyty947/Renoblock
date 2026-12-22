@@ -273,3 +273,36 @@ test("Slice 3.7.1 mesher: virtual exterior air ring spills warm blockLight from 
   assert.ok(cornerNorthMaxBl >= 130, `Outer corner north face must wrap warm spill around 90° corner (got blByte=${cornerNorthMaxBl})`);
   assert.equal(farPillarMaxBl, 0, `Far unlit boundary pillar 15 blocks away must stay dark (got blByte=${farPillarMaxBl})`);
 });
+
+test("Slice 3.7.2 mesher: flowing water produces smoothly sloped corner heights rather than flat 0.875 boxes", () => {
+  const stack = makeFakeStack({});
+  // 4-block flowing water stream along +X: level=0 -> 1 -> 2 -> 3 sitting on stone floor
+  const ir = makeTestIr(6, 3, 3, [
+    { x: 1, y: 0, z: 1, spec: makeBlockState("minecraft:stone") },
+    { x: 2, y: 0, z: 1, spec: makeBlockState("minecraft:stone") },
+    { x: 3, y: 0, z: 1, spec: makeBlockState("minecraft:stone") },
+    { x: 4, y: 0, z: 1, spec: makeBlockState("minecraft:stone") },
+    { x: 1, y: 1, z: 1, spec: makeBlockState("minecraft:water", { level: "0" }) },
+    { x: 2, y: 1, z: 1, spec: makeBlockState("minecraft:water", { level: "1" }) },
+    { x: 3, y: 1, z: 1, spec: makeBlockState("minecraft:water", { level: "2" }) },
+    { x: 4, y: 1, z: 1, spec: makeBlockState("minecraft:water", { level: "3" }) },
+  ]);
+  const scene = buildSceneMeshes(ir, stack, { mode: "textured" });
+  assert.ok(scene.transparent.quadCount > 0, "Flowing water must emit transparent quads");
+  // Check top vertex heights at x=1 (source), x=3 (mid), x=5 (tail) slope monotonically downward!
+  let maxYAtX1 = 0;
+  let maxYAtX3 = 0;
+  let maxYAtX5 = 0;
+  const vCount = scene.transparent.positions.length / 3;
+  for (let vi = 0; vi < vCount; vi++) {
+    const px = scene.transparent.positions[vi * 3]!;
+    const py = scene.transparent.positions[vi * 3 + 1]!;
+    if (Math.abs(px - 1) < 0.05 && py > maxYAtX1) maxYAtX1 = py;
+    if (Math.abs(px - 3) < 0.05 && py > maxYAtX3) maxYAtX3 = py;
+    if (Math.abs(px - 5) < 0.05 && py > maxYAtX5) maxYAtX5 = py;
+  }
+  assert.ok(
+    maxYAtX1 > maxYAtX3 + 0.15 && maxYAtX3 > maxYAtX5 + 0.1,
+    `Water top must slope downward along flow (x=1:${maxYAtX1.toFixed(3)}, x=3:${maxYAtX3.toFixed(3)}, x=5:${maxYAtX5.toFixed(3)})`,
+  );
+});

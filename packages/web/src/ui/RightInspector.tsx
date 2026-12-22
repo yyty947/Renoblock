@@ -145,6 +145,10 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
   const [expPacksOpen, setExpPacksOpen] = useState(true);
   const [packDragOver, setPackDragOver] = useState(false);
   const [expandedPlanGroupId, setExpandedPlanGroupId] = useState<string | null>(null);
+  const [lastExpandedPlanGroup, setLastExpandedPlanGroup] = useState<{
+    readonly groupId: string;
+    readonly description: string;
+  } | null>(null);
 
   const profile = detail?.project.record.buildProfile ?? "survival_base";
   const isCreative = profile === "creative_landmark";
@@ -369,21 +373,20 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
           <Tab value="review">
             {t("tab.review")}
             {activePlan?.status === "proposed" && (
-              <Badge size="small" color="danger" appearance="filled" style={{ marginLeft: 5 }}>
-                1
-              </Badge>
+              <Tooltip content="有 1 份待审批的 AI 改建方案" relationship="label">
+                <Badge size="small" color="danger" appearance="filled" style={{ marginLeft: 5 }}>
+                  1
+                </Badge>
+              </Tooltip>
             )}
           </Tab>
           <Tab value="rules">
             {t("tab.rules")}
-            {record.zoneRules.length > 0 && (
-              <Badge size="small" appearance="tint" color="brand" style={{ marginLeft: 5 }}>
-                {record.zoneRules.length}
-              </Badge>
-            )}
             {wb.pendingSyncChangesCount > 0 && (
               <Tooltip content={`有 ${wb.pendingSyncChangesCount} 项最新修改待 AI 读取同步`} relationship="label">
-                <Badge size="extra-small" color="warning" appearance="filled" style={{ marginLeft: 4 }} />
+                <Badge size="small" color="danger" appearance="filled" style={{ marginLeft: 5 }}>
+                  {wb.pendingSyncChangesCount}
+                </Badge>
               </Tooltip>
             )}
           </Tab>
@@ -522,110 +525,85 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                 <Caption1 style={{ color: "var(--colorNeutralForeground1)", whiteSpace: "pre-wrap", lineHeight: 1.5 }}>
                   {activePlan.summary}
                 </Caption1>
-                {activePlan.plannedGroups.length > 0 && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                    <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
-                      计划改造区域（已施工组点按透视定位，待施工组点按看说明）：
-                    </Caption1>
-                    <div className="rb-row" style={{ flexWrap: "wrap", gap: 4 }}>
-                      {activePlan.plannedGroups.map((g) => {
-                        const matched = activeGroups.find((ag) => ag.groupId === g.groupId);
-                        const label = formatGroupLabel(g.groupId);
-                        const exactBounds = matched?.bounds ?? g.bounds ?? null;
-                        const isExpanded = expandedPlanGroupId === g.groupId;
-                        return (
-                          <Tooltip
-                            key={g.groupId}
-                            content={`${label}：${g.description}${exactBounds ? "\n点击即可在 3D 中透视定位该区域" : "\n点击展开施工范围说明（批准施工后可精准透视定位）"}`}
-                            relationship="description"
-                          >
-                            <button
-                              type="button"
-                              className={`rb-plan-chip-btn ${isExpanded ? "selected" : ""}`}
-                              onClick={() => {
-                                if (matched?.bounds) {
-                                  setExpandedPlanGroupId(null);
-                                  wb.setHighlightedGroupId(matched.groupId);
-                                  wb.setHighlightedGroupBounds(matched.bounds);
-                                  focusBox(matched.bounds, `方案区域：${label}`);
-                                  return;
-                                }
-                                if (g.bounds) {
-                                  setExpandedPlanGroupId(g.groupId);
-                                  focusBox(g.bounds, `待施工区域：${label}`);
-                                  return;
-                                }
-                                // Pending group without explicit bounds: NEVER box the whole building in orange!
-                                // Try gently flying camera to a matching landmark or story if clearly named, and toggle inline detail card.
-                                setExpandedPlanGroupId((prev) => (prev === g.groupId ? null : g.groupId));
-                                const haystack = `${g.groupId} ${label} ${g.description}`.toLowerCase();
-                                const matchedRule = record.zoneRules.find(
-                                  (r) =>
-                                    r.bounds &&
-                                    r.label &&
-                                    (haystack.includes(r.label.toLowerCase()) || r.label.toLowerCase().includes(label.toLowerCase())),
-                                );
-                                if (matchedRule?.bounds) {
-                                  wb.ensureBoundsVisible(matchedRule.bounds);
-                                  viewportApiRef.current?.flyToBounds(matchedRule.bounds);
-                                  return;
-                                }
-                                if (stories.length > 0 && builtBounds) {
-                                  const sortedStories = [...stories].sort((a, b) => a.yFloor - b.yFloor);
-                                  let hitStory = null;
-                                  if (/roof|penthouse|skylight|屋顶|天窗|顶层/.test(haystack)) {
-                                    hitStory =
-                                      sortedStories.find((s) => {
-                                        const tag = s.floorTag as string | undefined;
-                                        return tag === "rooftop" || tag === "skylight_deck";
-                                      }) ?? sortedStories[sortedStories.length - 1]!;
-                                  } else if (/basement|underground|地下/.test(haystack)) {
-                                    hitStory =
-                                      sortedStories.find((s) => (s.floorTag as string | undefined) === "basement") ??
-                                      sortedStories[0]!;
-                                  }
-                                  if (hitStory) {
-                                    const sb: Bounds3 = {
-                                      min: { x: builtBounds.min.x, y: hitStory.yFloor, z: builtBounds.min.z },
-                                      max: { x: builtBounds.max.x, y: Math.max(hitStory.yFloor, hitStory.ceilingY), z: builtBounds.max.z },
-                                    };
-                                    viewportApiRef.current?.flyToBounds(sb);
-                                  }
-                                }
-                              }}
+                {activePlan.plannedGroups.length > 0 && (() => {
+                  const hasAnyExecutedGroup = activePlan.plannedGroups.some((g) =>
+                    Boolean(activeGroups.find((ag) => ag.groupId === g.groupId)?.bounds),
+                  );
+                  const activePlanCard = expandedPlanGroupId
+                    ? activePlan.plannedGroups.find((item) => item.groupId === expandedPlanGroupId) ?? lastExpandedPlanGroup
+                    : lastExpandedPlanGroup;
+                  return (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+                        {hasAnyExecutedGroup
+                          ? "计划改造区域（已施工组点按透视定位，未施工组点按展开说明）："
+                          : "计划改造区域（点按查看改造说明，AI 施工后支持 3D 透视定位）："}
+                      </Caption1>
+                      <div className="rb-row" style={{ flexWrap: "wrap", gap: 4 }}>
+                        {activePlan.plannedGroups.map((g) => {
+                          const matched = activeGroups.find((ag) => ag.groupId === g.groupId);
+                          const label = formatGroupLabel(g.groupId);
+                          const hasExecutedBounds = Boolean(matched?.bounds);
+                          const isExpanded = expandedPlanGroupId === g.groupId;
+                          return (
+                            <Tooltip
+                              key={g.groupId}
+                              content={`${label}：${g.description}${hasExecutedBounds ? "\n点击即可在 3D 中透视定位实际改动方块" : "\n点击平滑展开改造范围说明（施工后支持 3D 定位）"}`}
+                              relationship="description"
                             >
-                              <LocationRegular fontSize={12} />
-                              <span>{label}</span>
-                            </button>
-                          </Tooltip>
-                        );
-                      })}
-                    </div>
-                    {expandedPlanGroupId && (() => {
-                      const pg = activePlan.plannedGroups.find((item) => item.groupId === expandedPlanGroupId);
-                      if (!pg) return null;
-                      const label = formatGroupLabel(pg.groupId);
-                      return (
-                        <div className="rb-plan-detail-card">
-                          <div className="rb-row-between">
-                            <strong style={{ fontSize: 12.5 }}>{label}</strong>
-                            <Badge size="small" appearance="tint" color={pg.bounds ? "brand" : "informative"}>
-                              {pg.bounds ? "已标定范围" : "待施工细化"}
-                            </Badge>
-                          </div>
-                          <Caption1 style={{ color: "var(--colorNeutralForeground1)", lineHeight: 1.45 }}>
-                            {pg.description}
-                          </Caption1>
-                          {!pg.bounds && (
-                            <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
-                              AI 施工生成方块后，点此即可透视聚焦到实际改动区域。
-                            </Caption1>
+                              <button
+                                type="button"
+                                className={`rb-plan-chip-btn ${isExpanded ? "selected" : ""}`}
+                                onClick={() => {
+                                  if (matched?.bounds) {
+                                    setExpandedPlanGroupId(null);
+                                    wb.setHighlightedGroupId(matched.groupId);
+                                    wb.setHighlightedGroupBounds(matched.bounds);
+                                    focusBox(matched.bounds, `方案区域：${label}`);
+                                    return;
+                                  }
+                                  // Un-renovated / pending group: NEVER render guessed or inaccurate 3D selection boxes!
+                                  // Smoothly expand/collapse only the inline Chinese plan description card.
+                                  wb.clearXrayFocus();
+                                  wb.setHighlightedGroupId(null);
+                                  wb.setHighlightedGroupBounds(null);
+                                  setLastExpandedPlanGroup({ groupId: g.groupId, description: g.description });
+                                  setExpandedPlanGroupId((prev) => (prev === g.groupId ? null : g.groupId));
+                                }}
+                              >
+                                {hasExecutedBounds && <LocationRegular fontSize={12} />}
+                                <span>{label}</span>
+                              </button>
+                            </Tooltip>
+                          );
+                        })}
+                      </div>
+                      <div
+                        className={`rb-strip-collapse ${expandedPlanGroupId ? "open" : ""}`}
+                        aria-hidden={!expandedPlanGroupId}
+                      >
+                        <div>
+                          {activePlanCard && (
+                            <div className="rb-plan-detail-card">
+                              <div className="rb-row-between">
+                                <strong style={{ fontSize: 12.5 }}>{formatGroupLabel(activePlanCard.groupId)}</strong>
+                                <Badge size="small" appearance="tint" color="informative">
+                                  待施工说明
+                                </Badge>
+                              </div>
+                              <Caption1 style={{ color: "var(--colorNeutralForeground1)", lineHeight: 1.45 }}>
+                                {activePlanCard.description}
+                              </Caption1>
+                              <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+                                AI 施工生成方块后，点此即可透视聚焦到实际改动区域。
+                              </Caption1>
+                            </div>
                           )}
                         </div>
-                      );
-                    })()}
-                  </div>
-                )}
+                      </div>
+                    </div>
+                  );
+                })()}
                 {activePlan.status === "proposed" && (
                   <>
                     <Field
@@ -1087,7 +1065,10 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
             {/* Zone rules list (unified naming with Top-Left [2 3D 框选] + Clear All!) */}
             <div className="rb-section-card">
               <div className="rb-row-between">
-                <strong style={{ fontSize: 13 }}>{t("rules.zones")}</strong>
+                <strong style={{ fontSize: 13 }}>
+                  {t("rules.zones")}
+                  {record.zoneRules.length > 0 ? `（${record.zoneRules.length}）` : ""}
+                </strong>
                 <div className="rb-row" style={{ gap: 4 }}>
                   {record.zoneRules.length > 0 && (
                     <Tooltip content="清空全部已保存的 3D 区域规则（支持 7 秒内一键撤销）" relationship="label">

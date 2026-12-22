@@ -301,7 +301,7 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
               <Divider />
               <strong style={{ fontSize: 13 }}>3D 渲染画质（低配可降档保流畅，全部即时生效）</strong>
 
-              <Field label="渲染清晰度与抗闪烁（DPR 倍率 + Mipmap / 各向异性过滤）">
+              <Field label="渲染清晰度与抗闪烁（DPR 倍率 + 像素锐利 Mipmap）">
                 <RadioGroup
                   layout="horizontal"
                   value={themeConfig.renderQuality}
@@ -310,8 +310,8 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                   }
                 >
                   <Radio value="low" label="低配流畅 (1× · 关过滤)" />
-                  <Radio value="balanced" label="均衡 (1.5× · 抗闪烁)" />
-                  <Radio value="high" label="高清极致 (原生 · 抗闪烁)" />
+                  <Radio value="balanced" label="均衡 (1.5× · 锐利抗闪烁)" />
+                  <Radio value="high" label="高清极致 (原生 · 锐利抗闪烁)" />
                 </RadioGroup>
               </Field>
 

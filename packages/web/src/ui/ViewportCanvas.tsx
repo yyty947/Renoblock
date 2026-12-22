@@ -96,6 +96,10 @@ export function ViewportCanvas({
   const engineRef = useRef<VoxelViewportEngine | null>(null);
   const [baseLoading, setBaseLoading] = useState(false);
   const [currentLoading, setCurrentLoading] = useState(false);
+  const baseReqSeqRef = useRef(0);
+  const currentReqSeqRef = useRef(0);
+  const lastFocusLabelRef = useRef<string>("目标区域");
+  if (wb.focusLabel) lastFocusLabelRef.current = wb.focusLabel;
   const [sceneStats, setSceneStats] = useState<{ changed: number; removed: number } | null>(null);
   const [draggingCurtain, setDraggingCurtain] = useState(false);
   const [camAngles, setCamAngles] = useState<{ yaw: number; pitch: number }>({ yaw: Math.PI * 0.25, pitch: 0.48 });
@@ -106,7 +110,10 @@ export function ViewportCanvas({
   const themeConfigRef = useRef(themeConfig);
   themeConfigRef.current = themeConfig;
 
-  const hasCurrent = Boolean(wb.detail?.detail.hasActiveIteration) || (wb.previewIter !== null && wb.previewIter > 0);
+  const detailMatchesProject = Boolean(wb.activeProjectId && wb.detail?.project.record.projectId === wb.activeProjectId);
+  const hasCurrent =
+    detailMatchesProject &&
+    (Boolean(wb.detail?.detail.hasActiveIteration) || (wb.previewIter !== null && wb.previewIter > 0));
   const projectId = wb.activeProjectId;
   const isCreative = wb.detail?.project.record.buildProfile === "creative_landmark";
   const zoneRules = wb.detail?.project.record.zoneRules ?? [];
@@ -327,7 +334,11 @@ export function ViewportCanvas({
   // Split Effect A: Fetch immutable `base` slot ONLY when project/renderMode/hideFluids/baseRevision changes!
   const prevLoadedProjectRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!projectId || !engineRef.current) return;
+    const seq = ++baseReqSeqRef.current;
+    if (!projectId || !engineRef.current) {
+      setBaseLoading(false);
+      return;
+    }
     const ac = new AbortController();
     const isNewProject = prevLoadedProjectRef.current !== projectId;
     prevLoadedProjectRef.current = projectId;
@@ -342,26 +353,33 @@ export function ViewportCanvas({
           { target: "base", mode: wb.renderMode, hideFluids: wb.hideFluids },
           ac.signal,
         );
-        if (ac.signal.aborted) return;
+        if (ac.signal.aborted || seq !== baseReqSeqRef.current) return;
         eng.setSceneSlot("base", basePack.scene, basePack.atlasBitmap, isNewProject);
       } catch (err) {
-        if (!ac.signal.aborted) {
+        if (!ac.signal.aborted && seq === baseReqSeqRef.current) {
           wb.pushToast("error", "原版 3D 场景加载失败", err instanceof Error ? err.message : String(err));
         }
       } finally {
-        if (!ac.signal.aborted) setBaseLoading(false);
+        if (seq === baseReqSeqRef.current) setBaseLoading(false);
       }
     })();
 
-    return () => ac.abort();
+    return () => {
+      ac.abort();
+    };
   }, [projectId, wb.renderMode, wb.hideFluids, wb.baseSceneRevisionTick]);
 
-  // Split Effect B: Fetch `current` / historical `iter` slot independently (zero redundant `base` downloads on group toggle!)
+  // Split Effect B: Fetch `current` / historical `iter` slot independently (monotonically guarded so loading NEVER gets stuck!)
   useEffect(() => {
-    if (!projectId || !engineRef.current) return;
+    const seq = ++currentReqSeqRef.current;
+    if (!projectId || !engineRef.current) {
+      setCurrentLoading(false);
+      return;
+    }
     if (!hasCurrent) {
       engineRef.current.clearCurrentSlot();
       setSceneStats(null);
+      setCurrentLoading(false);
       return;
     }
     const ac = new AbortController();
@@ -381,22 +399,24 @@ export function ViewportCanvas({
           },
           ac.signal,
         );
-        if (ac.signal.aborted) return;
+        if (ac.signal.aborted || seq !== currentReqSeqRef.current) return;
         eng.setSceneSlot("current", curPack.scene, curPack.atlasBitmap, false);
         setSceneStats({
           changed: curPack.scene.header.diffChangedBlocks,
           removed: curPack.scene.header.diffRemovedBlocks,
         });
       } catch (err) {
-        if (!ac.signal.aborted) {
+        if (!ac.signal.aborted && seq === currentReqSeqRef.current) {
           wb.pushToast("error", "翻新 3D 场景加载失败", err instanceof Error ? err.message : String(err));
         }
       } finally {
-        if (!ac.signal.aborted) setCurrentLoading(false);
+        if (seq === currentReqSeqRef.current) setCurrentLoading(false);
       }
     })();
 
-    return () => ac.abort();
+    return () => {
+      ac.abort();
+    };
   }, [projectId, hasCurrent, wb.renderMode, wb.hideFluids, wb.previewIter, wb.sceneRevisionTick]);
 
   // Curtain drag + keyboard slider handler
@@ -666,23 +686,25 @@ export function ViewportCanvas({
       {/* Free-Fly center crosshair when Pointer Lock is active */}
       {wb.cameraMode === "fly" && wb.flyPointerLocked && <div className="rb-fly-crosshair" aria-hidden="true" />}
 
-      {/* Top-center X-Ray Focus pill (Free-Fly uses 3.5s auto-dismiss Toast + bottom-right speed readout, ZERO overlap!) */}
-      {wb.focusBounds && (
-        <div className="rb-hud rb-viewport-banner" role="status">
-          <EyeRegular fontSize={15} style={{ color: "var(--colorBrandForeground1)", flexShrink: 0 }} />
-          <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            <strong>透视聚焦</strong>：{wb.focusLabel ?? "目标区域"}（周边方块已淡化）
-          </span>
-          <Button
-            size="small"
-            appearance="primary"
-            style={{ whiteSpace: "nowrap", flexShrink: 0 }}
-            onClick={() => wb.clearXrayFocus()}
-          >
-            退出透视 (Esc)
-          </Button>
-        </div>
-      )}
+      {/* Top-center X-Ray Focus pill with smooth enter & exit motion (outer slot handles centering so HudPop transform never clashes!) */}
+      <div className="rb-viewport-banner-slot">
+        <HudPop visible={wb.focusBounds !== null} unmountOnExit>
+          <div className="rb-hud rb-viewport-banner" role="status">
+            <EyeRegular fontSize={15} style={{ color: "var(--colorBrandForeground1)", flexShrink: 0 }} />
+            <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              <strong>透视聚焦</strong>：{wb.focusLabel ?? lastFocusLabelRef.current}（周边方块已淡化）
+            </span>
+            <Button
+              size="small"
+              appearance="primary"
+              style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+              onClick={() => wb.clearXrayFocus()}
+            >
+              退出透视 (Esc)
+            </Button>
+          </div>
+        </HudPop>
+      </div>
 
       {/* Floating hover tag when pointing at any 3D ZoneIntentRule box in browse mode! */}
       {hoveredRuleObj && ruleHoverTip && !wb.boxDraft && (
@@ -1165,13 +1187,15 @@ export function ViewportCanvas({
         </div>
       </div>
 
-      {/* Bottom-center non-displacing loading spinner (NEVER shifts AxisGizmo!) */}
-      {isSceneLoading && (
-        <div className="rb-hud rb-loading-pill" role="status">
-          <Spinner size="tiny" />
-          <Caption1>正在更新 3D 场景…</Caption1>
-        </div>
-      )}
+      {/* Bottom-center non-displacing loading spinner with smooth fade-out */}
+      <div className="rb-loading-pill-slot">
+        <HudPop visible={isSceneLoading} unmountOnExit>
+          <div className="rb-hud rb-loading-pill" role="status">
+            <Spinner size="tiny" />
+            <Caption1>正在更新 3D 场景…</Caption1>
+          </div>
+        </HudPop>
+      </div>
 
       {/* BOTTOM-RIGHT HUD: Draggable 3D Axis Gizmo + Orbit/Free-Fly Switch + Camera Presets */}
       <div className="rb-hud-bottom-right">

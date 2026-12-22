@@ -1612,11 +1612,55 @@ export function buildSceneMeshes(
     if (x < minXClip || y < minYClip || z < minZClip || x > maxXClip || y > maxY || z > maxZClip) return false;
     const ni = y * layer + z * sx + x;
     if (presence[ni] !== VoxelPresence.BLOCK || isSkippedNatural(ni)) return false;
-    const nb = palette[paletteIndices[ni]!]!.blockId;
+    const nSpec = palette[paletteIndices[ni]!]!;
+    const nb = nSpec.blockId;
     if (blockId === "minecraft:water" || blockId === "minecraft:bubble_column") {
-      return nb === "minecraft:water" || nb === "minecraft:bubble_column";
+      return nb === "minecraft:water" || nb === "minecraft:bubble_column" || nSpec.properties.waterlogged === "true";
     }
     return nb === blockId;
+  };
+  const fluidOwnHeight = (x: number, y: number, z: number, blockId: string): number => {
+    if (x < minXClip || y < minYClip || z < minZClip || x > maxXClip || y > maxY || z > maxZClip) return -1;
+    const ni = y * layer + z * sx + x;
+    if (presence[ni] !== VoxelPresence.BLOCK || isSkippedNatural(ni)) return -1;
+    const nSpec = palette[paletteIndices[ni]!]!;
+    const nb = nSpec.blockId;
+    const isWaterFamily = blockId === "minecraft:water" || blockId === "minecraft:bubble_column";
+    if (isWaterFamily) {
+      if (nb === "minecraft:bubble_column" || nSpec.properties.waterlogged === "true") return 8 / 9;
+      if (nb !== "minecraft:water") return -1;
+    } else if (nb !== blockId) {
+      return -1;
+    }
+    const rawLvl = Number(nSpec.properties.level ?? "0");
+    const lvl = Number.isFinite(rawLvl) ? Math.max(0, Math.min(15, Math.trunc(rawLvl))) : 0;
+    if (lvl >= 8) return 1.0; // Falling fluid fills the full block height
+    return (8 - lvl) / 9;
+  };
+  // Vanilla MC LiquidBlockRenderer corner-height average across the 4 cells sharing corner (cx, y, cz)
+  const fluidCornerHeight = (cx: number, y: number, cz: number, blockId: string, fallbackH: number): number => {
+    let sum = 0;
+    let weight = 0;
+    for (let dz = -1; dz <= 0; dz++) {
+      for (let dx = -1; dx <= 0; dx++) {
+        const qx = cx + dx;
+        const qz = cz + dz;
+        if (sameFluidAt(qx, y + 1, qz, blockId)) return 1.0;
+        const fh = fluidOwnHeight(qx, y, qz, blockId);
+        if (fh >= 0) {
+          if (fh >= 0.8) {
+            sum += fh * 10;
+            weight += 10;
+          } else {
+            sum += fh;
+            weight += 1;
+          }
+        } else if (!isOpaqueAt(qx, y, qz)) {
+          weight += 1;
+        }
+      }
+    }
+    return weight > 0 ? Math.max(0.05, Math.min(1.0, sum / weight)) : fallbackH;
   };
 
   // Main block meshing loop (static geometry only; dynamic locks/entities/darkspots built detached!)
@@ -1796,22 +1840,89 @@ export function buildSceneMeshes(
           }
         }
 
-        // Fallback box (water/lava/bubble_column: full-height submerged + 6-neighbor fluid/opaque culling!)
+        // Minecraft-accurate sloped flowing fluid mesh (water/lava/bubble_column: 4-corner averaged top + trapezoidal sides!)
         if (blockId === "minecraft:water" || blockId === "minecraft:bubble_column" || blockId === "minecraft:lava") {
           const hasAboveSame = sameFluidAt(x, y + 1, z, blockId);
-          const topY = hasAboveSame ? y + 1.0 : y + 0.875;
-          let fMask = 0;
-          if (!hasAboveSame && (topY < y + 1.0 || !isOpaqueAt(x, y + 1, z))) fMask |= 1;
-          if (!sameFluidAt(x, y - 1, z, blockId) && !isOpaqueAt(x, y - 1, z)) fMask |= 2;
-          if (!sameFluidAt(x, y, z + 1, blockId) && !isOpaqueAt(x, y, z + 1)) fMask |= 4;
-          if (!sameFluidAt(x, y, z - 1, blockId) && !isOpaqueAt(x, y, z - 1)) fMask |= 8;
-          if (!sameFluidAt(x + 1, y, z, blockId) && !isOpaqueAt(x + 1, y, z)) fMask |= 16;
-          if (!sameFluidAt(x - 1, y, z, blockId) && !isOpaqueAt(x - 1, y, z)) fMask |= 32;
-          if (fMask !== 0) {
-            if (blockId === "minecraft:lava") {
-              oAcc.pushBox(x, y, z, x + 1, topY, z + 1, whiteUv, [0.96, 0.44, 0.12, 1.0], [255, 255], fMask);
-            } else {
-              tWaterAcc.pushBox(x, y, z, x + 1, topY, z + 1, whiteUv, [0.22, 0.48, 0.86, 0.52], sampleCellLight(i), fMask);
+          const ownH = fluidOwnHeight(x, y, z, blockId);
+          const hNW = hasAboveSame ? 1.0 : fluidCornerHeight(x, y, z, blockId, ownH);
+          const hNE = hasAboveSame ? 1.0 : fluidCornerHeight(x + 1, y, z, blockId, ownH);
+          const hSE = hasAboveSame ? 1.0 : fluidCornerHeight(x + 1, y, z + 1, blockId, ownH);
+          const hSW = hasAboveSame ? 1.0 : fluidCornerHeight(x, y, z + 1, blockId, ownH);
+          const maxCornerH = Math.max(hNW, hNE, hSE, hSW);
+
+          const drawTop = !hasAboveSame && (maxCornerH < 0.999 || !isOpaqueAt(x, y + 1, z));
+          const drawBot = !sameFluidAt(x, y - 1, z, blockId) && !isOpaqueAt(x, y - 1, z);
+          const drawS = !sameFluidAt(x, y, z + 1, blockId) && !isOpaqueAt(x, y, z + 1);
+          const drawN = !sameFluidAt(x, y, z - 1, blockId) && !isOpaqueAt(x, y, z - 1);
+          const drawE = !sameFluidAt(x + 1, y, z, blockId) && !isOpaqueAt(x + 1, y, z);
+          const drawW = !sameFluidAt(x - 1, y, z, blockId) && !isOpaqueAt(x - 1, y, z);
+
+          if (drawTop || drawBot || drawS || drawN || drawE || drawW) {
+            const acc = blockId === "minecraft:lava" ? oAcc : tWaterAcc;
+            const baseCol: readonly [number, number, number, number] =
+              blockId === "minecraft:lava" ? [0.96, 0.44, 0.12, 1.0] : [0.22, 0.48, 0.86, 0.52];
+            const lp: readonly [number, number] =
+              blockId === "minecraft:lava" ? [255, 255] : sampleCellLight(i);
+            const [u0, v0, u1, v1] = whiteUv;
+            const uvQ: readonly [readonly [number, number], readonly [number, number], readonly [number, number], readonly [number, number]] = [
+              [u0, v1], [u1, v1], [u1, v0], [u0, v0],
+            ];
+            const shadeCol = (s: number): readonly [number, number, number, number] => [
+              baseCol[0] * s, baseCol[1] * s, baseCol[2] * s, baseCol[3],
+            ];
+
+            if (drawTop) {
+              const p0: Vec3 = { x, y: y + hSW, z: z + 1 };
+              const p1: Vec3 = { x: x + 1, y: y + hSE, z: z + 1 };
+              const p2: Vec3 = { x: x + 1, y: y + hNE, z };
+              const p3: Vec3 = { x, y: y + hNW, z };
+              // Compute true sloped surface normal (pointing +Y)
+              const e1x = p1.x - p0.x, e1y = p1.y - p0.y, e1z = p1.z - p0.z;
+              const e2x = p3.x - p0.x, e2y = p3.y - p0.y, e2z = p3.z - p0.z;
+              let nx = e1y * e2z - e1z * e2y;
+              let ny = e1z * e2x - e1x * e2z;
+              let nz = e1x * e2y - e1y * e2x;
+              if (ny < 0) { nx = -nx; ny = -ny; nz = -nz; }
+              const nLen = Math.hypot(nx, ny, nz) || 1;
+              const topN: Vec3 = { x: nx / nLen, y: ny / nLen, z: nz / nLen };
+              const topC = shadeCol(0.92 + 0.08 * topN.y);
+              const flipDiag = Math.abs(hNW - hSE) < Math.abs(hNE - hSW);
+              acc.pushQuad([p0, p1, p2, p3], topN, uvQ, [topC, topC, topC, topC], flipDiag, lp);
+            }
+            if (drawBot) {
+              const botC = shadeCol(0.58);
+              acc.pushQuad(
+                [{ x, y, z }, { x: x + 1, y, z }, { x: x + 1, y, z: z + 1 }, { x, y, z: z + 1 }],
+                { x: 0, y: -1, z: 0 }, uvQ, [botC, botC, botC, botC], false, lp,
+              );
+            }
+            if (drawS) {
+              const c = shadeCol(0.86);
+              acc.pushQuad(
+                [{ x, y, z: z + 1 }, { x: x + 1, y, z: z + 1 }, { x: x + 1, y: y + hSE, z: z + 1 }, { x, y: y + hSW, z: z + 1 }],
+                { x: 0, y: 0, z: 1 }, uvQ, [c, c, c, c], false, lp,
+              );
+            }
+            if (drawN) {
+              const c = shadeCol(0.86);
+              acc.pushQuad(
+                [{ x: x + 1, y, z }, { x, y, z }, { x, y: y + hNW, z }, { x: x + 1, y: y + hNE, z }],
+                { x: 0, y: 0, z: -1 }, uvQ, [c, c, c, c], false, lp,
+              );
+            }
+            if (drawE) {
+              const c = shadeCol(0.76);
+              acc.pushQuad(
+                [{ x: x + 1, y, z: z + 1 }, { x: x + 1, y, z }, { x: x + 1, y: y + hNE, z }, { x: x + 1, y: y + hSE, z: z + 1 }],
+                { x: 1, y: 0, z: 0 }, uvQ, [c, c, c, c], false, lp,
+              );
+            }
+            if (drawW) {
+              const c = shadeCol(0.76);
+              acc.pushQuad(
+                [{ x, y, z }, { x, y, z: z + 1 }, { x, y: y + hSW, z: z + 1 }, { x, y: y + hNW, z }],
+                { x: -1, y: 0, z: 0 }, uvQ, [c, c, c, c], false, lp,
+              );
             }
           }
         }

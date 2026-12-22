@@ -398,7 +398,7 @@ export class VoxelViewportEngine {
   private flySpeed = 16;
   private flySprinting = false;
   private lastWPressMs = 0;
-  private animFlyFovBoost = 0;
+  private animSprintMix = 0;
   private savedOrbitDist = 42;
   private readonly heldFlyKeys = new Set<string>();
   private pointerLocked = false;
@@ -413,6 +413,8 @@ export class VoxelViewportEngine {
 
   private animNightMix = 0;
   private animDiffMix = 0;
+  private animFocusMix = 0;
+  private activeFocusBounds: Bounds3 | null = null;
   private lastFrameMs = 0;
   private rafId: number | null = null;
   private dirty = true;
@@ -427,8 +429,6 @@ export class VoxelViewportEngine {
   private dragMoved = false;
 
   private readonly resizeObserver: ResizeObserver;
-  private readonly anisoExt: EXT_texture_filter_anisotropic | null;
-  private readonly maxAniso: number;
   private lastMvp: Float32Array = new Float32Array(16);
 
   constructor(
@@ -453,13 +453,6 @@ export class VoxelViewportEngine {
     });
     if (!gl) throw new Error("浏览器不支持 WebGL2，无法初始化 3D 视口。");
     this.gl = gl;
-    this.anisoExt =
-      gl.getExtension("EXT_texture_filter_anisotropic") ??
-      gl.getExtension("MOZ_EXT_texture_filter_anisotropic") ??
-      gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
-    this.maxAniso = this.anisoExt
-      ? Math.max(1, Math.min(8, Number(gl.getParameter(this.anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT)) || 1))
-      : 1;
 
     this.voxelProg = linkProgram(gl, VOXEL_VERTEX_SHADER, VOXEL_FRAGMENT_SHADER);
     this.lineProg = linkProgram(gl, OVERLAY_LINE_VERTEX_SHADER, OVERLAY_LINE_FRAGMENT_SHADER);
@@ -535,9 +528,14 @@ export class VoxelViewportEngine {
       this.hoveredBoxFace = null;
       this.callbacks.onBoxFaceHover?.(null);
     }
+    if (next.focusBounds) {
+      this.activeFocusBounds = next.focusBounds;
+    }
     if (next.reducedMotion) {
       this.animNightMix = next.nightMixTarget;
       this.animDiffMix = next.diffEnabled ? 1 : 0;
+      this.animFocusMix = next.focusBounds ? 1 : 0;
+      if (!next.focusBounds) this.activeFocusBounds = null;
     }
     if (prevMip !== nextMip) {
       if (this.baseSlot) this.applyAtlasFiltering(this.baseSlot.atlasTex, nextMip);
@@ -866,23 +864,19 @@ export class VoxelViewportEngine {
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, tex);
     if (highQuality) {
-      // Capped at level 2 (safe with 4px DynamicCpuAtlas tile extrusion: 4 -> 2 -> 1px margin, zero bleeding)
-      // Keeps MAG_FILTER = NEAREST so close-up pixel art stays razor sharp while eliminating grazing-angle moire!
+      // IMPORTANT: NEVER enable EXT_texture_filter_anisotropic on pixel-art atlases!
+      // On Windows Chrome/Edge ANGLE (D3D11), D3D11_FILTER_ANISOTROPIC forces bilinear filtering even on MAG_FILTER,
+      // blurring close-up 16x16 Minecraft pixels! Pure NEAREST_MIPMAP_NEAREST + MAG NEAREST maps to
+      // D3D11_FILTER_MIN_MAG_MIP_POINT: 100% razor-sharp pixel edges up close AND mip level 1-2 anti-moire at distance!
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 0);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 2);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-      if (this.anisoExt && this.maxAniso > 1) {
-        gl.texParameterf(gl.TEXTURE_2D, this.anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, this.maxAniso);
-      }
     } else {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 0);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 0);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-      if (this.anisoExt) {
-        gl.texParameterf(gl.TEXTURE_2D, this.anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, 1);
-      }
     }
     gl.bindTexture(gl.TEXTURE_2D, null);
   }
@@ -1026,18 +1020,34 @@ export class VoxelViewportEngine {
       keepAnimating = true;
     }
 
-    // Subtle Minecraft-style FOV kick (+5.5 deg) while double-tap W sprinting (disabled in reducedMotion)
-    const targetFovBoost =
+    // Symmetric Minecraft-style FOV zoom-in AND zoom-out (+7.5 deg over 200ms) during double-tap W sprint!
+    const sprintTarget =
       this.cameraMode === "fly" && this.flySprinting && this.heldFlyKeys.has("KeyW") && !this.settings.reducedMotion
-        ? 5.5
+        ? 1
         : 0;
-    if (Math.abs(targetFovBoost - this.animFlyFovBoost) > 0.05) {
-      this.animFlyFovBoost += (targetFovBoost - this.animFlyFovBoost) * Math.min(1, dt * 14);
+    const sprintDelta = sprintTarget - this.animSprintMix;
+    if (Math.abs(sprintDelta) > 0.002) {
+      this.animSprintMix += Math.sign(sprintDelta) * Math.min(Math.abs(sprintDelta), dt * 5.0);
       this.dirty = true;
       keepAnimating = true;
-    } else if (this.animFlyFovBoost !== targetFovBoost) {
-      this.animFlyFovBoost = targetFovBoost;
+    } else if (this.animSprintMix !== sprintTarget) {
+      this.animSprintMix = sprintTarget;
       this.dirty = true;
+    }
+
+    // Smooth symmetric X-Ray Focus enter & exit fade (~215ms) so exiting focus never snaps harshly!
+    const focusTarget = this.settings.focusBounds ? 1 : 0;
+    const focusDelta = focusTarget - this.animFocusMix;
+    if (Math.abs(focusDelta) > 0.002 && !this.settings.reducedMotion) {
+      this.animFocusMix += Math.sign(focusDelta) * Math.min(Math.abs(focusDelta), dt * 4.6);
+      this.dirty = true;
+      keepAnimating = true;
+    } else if (this.animFocusMix !== focusTarget) {
+      this.animFocusMix = focusTarget;
+      if (focusTarget === 0) this.activeFocusBounds = null;
+      this.dirty = true;
+    } else if (focusTarget === 0 && this.activeFocusBounds !== null) {
+      this.activeFocusBounds = null;
     }
 
     // L4 Unified 200ms deterministic shader transitions
@@ -1080,6 +1090,9 @@ export class VoxelViewportEngine {
 
     if (keepAnimating && !this.disposed) {
       this.rafId = requestAnimationFrame(this.tick);
+    } else {
+      // Reset lastFrameMs when rAF goes idle so the next animation waking from rest never gets a huge 50ms first-frame dt jump!
+      this.lastFrameMs = 0;
     }
   };
 
@@ -1212,8 +1225,9 @@ export class VoxelViewportEngine {
       }
     };
 
-    const focus = this.settings.focusBounds ?? null;
-    if (focus) {
+    const focus = this.settings.focusBounds ?? this.activeFocusBounds;
+    const focusEased = easeOutCubic(this.animFocusMix);
+    if (focus && focusEased > 0.005) {
       const spanX = focus.max.x - focus.min.x + 1;
       const spanY = focus.max.y - focus.min.y + 1;
       const spanZ = focus.max.z - focus.min.z + 1;
@@ -1231,9 +1245,9 @@ export class VoxelViewportEngine {
       gl.depthMask(true);
       drawMeshTwoPass(slot.opaque, h.opaqueUnchangedIdxCount);
 
-      // Sub-pass 1B: Translucent ghosted surrounding structure (lets user see cleanly through walls at 60fps!)
+      // Sub-pass 1B: Translucent ghosted surrounding structure (smoothly fades 1.0 <-> 0.15 on enter & exit!)
       gl.uniform1i(this.uFocusMode, 2);
-      gl.uniform1f(this.uFocusGhostAlpha, 0.15);
+      gl.uniform1f(this.uFocusGhostAlpha, lerp(0.95, 0.15, focusEased));
       gl.enable(gl.CULL_FACE);
       gl.cullFace(gl.BACK);
       gl.frontFace(gl.CCW);
@@ -1248,7 +1262,7 @@ export class VoxelViewportEngine {
       gl.uniform1i(this.uFocusMode, 1);
       drawMeshTwoPass(slot.transparent, h.transparentUnchangedIdxCount);
       gl.uniform1i(this.uFocusMode, 2);
-      gl.uniform1f(this.uFocusGhostAlpha, 0.12);
+      gl.uniform1f(this.uFocusGhostAlpha, lerp(0.92, 0.12, focusEased));
       drawMeshTwoPass(slot.transparent, h.transparentUnchangedIdxCount);
       gl.uniform1i(this.uFocusMode, 0);
     } else {
@@ -1403,15 +1417,17 @@ export class VoxelViewportEngine {
       );
     }
 
-    // X-Ray Focus persistent target highlight box (Decision 3A)
-    if (this.settings.focusBounds) {
-      const fb = this.settings.focusBounds;
-      const fEdge: readonly [number, number, number, number] = [0.98, 0.56, 0.14, 0.98];
+    // X-Ray Focus persistent target highlight box (smooth alpha fade in & out!)
+    const focusBoxToDraw = this.settings.focusBounds ?? this.activeFocusBounds;
+    const focusAlpha = easeOutCubic(this.animFocusMix);
+    if (focusBoxToDraw && focusAlpha > 0.01) {
+      const fb = focusBoxToDraw;
+      const fEdge: readonly [number, number, number, number] = [0.98, 0.56, 0.14, 0.98 * focusAlpha];
       pushThickBoxFrame(
         beamPos, beamCol, facePos, faceCol,
         fb.min.x - 0.035, fb.min.y - 0.035, fb.min.z - 0.035,
         fb.max.x + 1.035, fb.max.y + 1.035, fb.max.z + 1.035,
-        beamR * 1.05, fEdge, null, 0.08,
+        beamR * 1.05, fEdge, null, 0.08 * focusAlpha,
       );
     }
 
@@ -1583,7 +1599,7 @@ export class VoxelViewportEngine {
 
     const eye = this.computeEye();
     const lookTarget = this.computeLookTarget(eye);
-    const fovRad = ((46 + this.animFlyFovBoost) * Math.PI) / 180;
+    const fovRad = ((46 + easeOutCubic(this.animSprintMix) * 7.5) * Math.PI) / 180;
     const aspect = w / Math.max(1, h);
     // Dynamically tighten near/far planes from camera distance & scene radius to maximize Z-buffer precision!
     const refSlot = this.currentSlot ?? this.baseSlot;
