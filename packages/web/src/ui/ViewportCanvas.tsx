@@ -99,7 +99,17 @@ export function ViewportCanvas({
   const baseReqSeqRef = useRef(0);
   const currentReqSeqRef = useRef(0);
   const lastFocusLabelRef = useRef<string>("目标区域");
+  const lastPickedInfoRef = useRef(wb.pickedInfo);
+  const lastBoxCornerARef = useRef(wb.boxCornerA);
+  const lastBoxDraftRef = useRef(wb.boxDraft);
+  const lastEditingRuleIdRef = useRef(wb.editingRuleId);
   if (wb.focusLabel) lastFocusLabelRef.current = wb.focusLabel;
+  if (wb.pickedInfo) lastPickedInfoRef.current = wb.pickedInfo;
+  if (wb.boxCornerA) lastBoxCornerARef.current = wb.boxCornerA;
+  if (wb.boxDraft) {
+    lastBoxDraftRef.current = wb.boxDraft;
+    lastEditingRuleIdRef.current = wb.editingRuleId;
+  }
   const [sceneStats, setSceneStats] = useState<{ changed: number; removed: number } | null>(null);
   const [draggingCurtain, setDraggingCurtain] = useState(false);
   const [camAngles, setCamAngles] = useState<{ yaw: number; pitch: number }>({ yaw: Math.PI * 0.25, pitch: 0.48 });
@@ -647,7 +657,11 @@ export function ViewportCanvas({
     </>
   );
 
-  const pickedLockInfo = wb.pickedInfo ? formatLockLevel(wb.pickedInfo.lock.level) : null;
+  const displayPickedInfo = wb.pickedInfo ?? lastPickedInfoRef.current;
+  const displayBoxCornerA = wb.boxCornerA ?? lastBoxCornerARef.current;
+  const displayBoxDraft = wb.boxDraft ?? lastBoxDraftRef.current;
+  const displayEditingRuleId = wb.boxDraft ? wb.editingRuleId : lastEditingRuleIdRef.current;
+  const pickedLockInfo = displayPickedInfo ? formatLockLevel(displayPickedInfo.lock.level) : null;
   const nonDefaultLayersCount =
     (wb.hideFluids ? 1 : 0) +
     (wb.showLocks ? 1 : 0) +
@@ -823,14 +837,14 @@ export function ViewportCanvas({
           </div>
         </HudPop>
 
-        {/* Active box corner hint */}
+        {/* Active box corner hint (retains last coord during 100ms exit animation -> zero empty white box!) */}
         <HudPop visible={wb.boxCornerA !== null} unmountOnExit>
           <div className="rb-hud" style={{ padding: "6px 10px", fontSize: 12 }}>
             <div className="rb-row-between">
               <span>
                 起点已定：
                 <span className="rb-mono">
-                  ({wb.boxCornerA?.x}, {wb.boxCornerA?.y}, {wb.boxCornerA?.z})
+                  ({displayBoxCornerA?.x}, {displayBoxCornerA?.y}, {displayBoxCornerA?.z})
                 </span>
                 ，请点对角方块
               </span>
@@ -853,9 +867,9 @@ export function ViewportCanvas({
           <div className="rb-hud" style={{ padding: "5px 10px", fontSize: 12 }}>
             <div className="rb-row" style={{ gap: 6 }}>
               <strong>
-                {wb.editingRuleId ? "编辑区域选框" : "草稿未保存"}
-                {wb.boxDraft
-                  ? ` · ${wb.boxDraft.max.x - wb.boxDraft.min.x + 1}×${wb.boxDraft.max.y - wb.boxDraft.min.y + 1}×${wb.boxDraft.max.z - wb.boxDraft.min.z + 1}`
+                {displayEditingRuleId ? "编辑区域选框" : "草稿未保存"}
+                {displayBoxDraft
+                  ? ` · ${displayBoxDraft.max.x - displayBoxDraft.min.x + 1}×${displayBoxDraft.max.y - displayBoxDraft.min.y + 1}×${displayBoxDraft.max.z - displayBoxDraft.min.z + 1}`
                   : ""}
               </strong>
               <Caption1 style={{ color: "var(--colorBrandForeground1)", whiteSpace: "nowrap" }}>
@@ -890,18 +904,18 @@ export function ViewportCanvas({
           </div>
         </HudPop>
 
-        {/* Picked voxel quick card (Chinese official block name + secondary ID + Creative mode coupling!) */}
+        {/* Picked voxel quick card (retains content during 100ms HudPop exit so it NEVER collapses into an empty white pill!) */}
         <HudPop visible={wb.pickedInfo !== null} unmountOnExit>
           <div className="rb-hud" style={{ padding: "8px 10px", display: "flex", flexDirection: "column", gap: 4 }}>
-            {wb.pickedInfo && pickedLockInfo && (
+            {displayPickedInfo && pickedLockInfo && (
               <>
                 <div className="rb-row-between">
                   <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
-                    <strong style={{ fontSize: 13 }} title={wb.pickedInfo.blockId ?? "minecraft:air"}>
-                      {formatMcBlockName(wb.pickedInfo.blockId)}
+                    <strong style={{ fontSize: 13 }} title={displayPickedInfo.blockId ?? "minecraft:air"}>
+                      {formatMcBlockName(displayPickedInfo.blockId)}
                     </strong>
                     <span className="rb-mono" style={{ fontSize: 11, color: "var(--colorNeutralForeground3)" }}>
-                      {formatShortBlockId(wb.pickedInfo.blockId)}
+                      {formatShortBlockId(displayPickedInfo.blockId)}
                     </span>
                   </div>
                   <div className="rb-row">
@@ -918,25 +932,28 @@ export function ViewportCanvas({
                   </div>
                 </div>
                 <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
-                  坐标 ({wb.pickedInfo.pos.x}, {wb.pickedInfo.pos.y}, {wb.pickedInfo.pos.z}) · 全图同类{" "}
-                  {wb.pickedInfo.sameBlockCount} 格
-                  {!isCreative && wb.pickedInfo.isInRecycleStock ? " · 原房可回收" : ""}
+                  坐标 ({displayPickedInfo.pos.x}, {displayPickedInfo.pos.y}, {displayPickedInfo.pos.z}) · 全图同类{" "}
+                  {displayPickedInfo.sameBlockCount} 格
+                  {!isCreative && displayPickedInfo.isInRecycleStock ? " · 原房可回收" : ""}
                 </Caption1>
-                {wb.pickedInfo.lock.reason && (
+                {displayPickedInfo.lock.reason && (
                   <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
-                    保护原因：{formatLockReason(wb.pickedInfo.lock.reason)}
+                    保护原因：{formatLockReason(displayPickedInfo.lock.reason)}
                   </Caption1>
                 )}
-                {wb.pickedInfo.blockId && wb.pickedInfo.blockId !== "minecraft:air" && (
+                {displayPickedInfo.blockId && displayPickedInfo.blockId !== "minecraft:air" && (
                   <div className="rb-row" style={{ marginTop: 2 }}>
                     <Tooltip content="加入禁用清单后，体检将立刻标红预警，并禁止下次 AI 使用" relationship="description">
                       <Button
                         size="small"
-                        appearance={wb.pickedInfo.isBanned ? "secondary" : "outline"}
+                        appearance={displayPickedInfo.isBanned ? "secondary" : "outline"}
                         icon={<ProhibitedRegular />}
-                        onClick={() => void wb.toggleBlockBan(wb.pickedInfo!.blockId!)}
+                        onClick={() => {
+                          if (!wb.pickedInfo?.blockId) return;
+                          void wb.toggleBlockBan(wb.pickedInfo.blockId);
+                        }}
                       >
-                        {wb.pickedInfo.isBanned ? "移出禁用清单" : "禁止 AI 使用此方块"}
+                        {displayPickedInfo.isBanned ? "移出禁用清单" : "禁止 AI 使用此方块"}
                       </Button>
                     </Tooltip>
                   </div>
