@@ -514,6 +514,25 @@ export class VoxelViewportEngine {
     });
   }
 
+  /** Smoothly orbits camera by pointer delta (used by draggable 3D Axis Gizmo!). */
+  orbitByDelta(dx: number, dy: number): void {
+    this.camAnim = null;
+    this.cam.yaw -= dx * 0.011;
+    this.cam.pitch = Math.max(-1.48, Math.min(1.50, this.cam.pitch + dy * 0.011));
+    this.requestRender();
+  }
+
+  /** Zooms camera smoothly by a multiplicative factor (<1 zooms in, >1 zooms out). */
+  zoomByFactor(factor: number): void {
+    const nextDist = Math.max(3, Math.min(520, this.cam.distance * factor));
+    this.animateCameraTo({
+      target: { ...this.cam.target },
+      yaw: this.cam.yaw,
+      pitch: this.cam.pitch,
+      distance: nextDist,
+    });
+  }
+
   flyToPoint(pos: Vec3, highlightRadius = 1): void {
     const bounds: Bounds3 = {
       min: { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) },
@@ -1100,7 +1119,8 @@ export class VoxelViewportEngine {
     gl.depthFunc(gl.LEQUAL);
     gl.disable(gl.CULL_FACE);
 
-    const dayBg = this.settings.colorMode === "light" ? DEFAULT_LIGHT_STUDIO_BG : DEFAULT_DAY_BG;
+    const dayBg: readonly [number, number, number] =
+      this.settings.colorMode === "light" ? [0.867, 0.898, 0.933] : [0.106, 0.118, 0.137];
     const bg = lerpRgb(dayBg, DEFAULT_NIGHT_BG, this.animNightMix);
     gl.clearColor(bg[0], bg[1], bg[2], 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);

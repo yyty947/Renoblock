@@ -28,6 +28,8 @@ export interface ToastNotice {
   readonly intent: "success" | "info" | "warning" | "error";
   readonly title: string;
   readonly body?: string;
+  readonly actionLabel?: string;
+  readonly onAction?: () => void;
 }
 
 function readHashProjectId(): ProjectId | null {
@@ -91,6 +93,8 @@ export function useWorkbench() {
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTabId>("review");
   const [dockOpen, setDockOpen] = useState(false);
+  const [cutawayOpen, setCutawayOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
   const [eulaModalOpen, setEulaModalOpen] = useState(false);
   const [setupModalOpen, setSetupModalOpen] = useState(false);
   const [themeModalOpen, setThemeModalOpen] = useState(false);
@@ -103,21 +107,68 @@ export function useWorkbench() {
   const activeProjectIdRef = useRef<ProjectId | null>(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
   const toastSeqRef = useRef(1);
+  const toastTimersRef = useRef<Map<number, number>>(new Map());
 
-  const pushToast = useCallback(
-    (intent: ToastNotice["intent"], title: string, body?: string) => {
-      const id = toastSeqRef.current++;
-      setToasts((prev) => [...prev.slice(-3), { id, intent, title, body }]);
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((item) => item.id !== id));
-      }, 4200);
+  const dismissToast = useCallback((id: number) => {
+    const tid = toastTimersRef.current.get(id);
+    if (tid !== undefined) {
+      window.clearTimeout(tid);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const scheduleToastDismiss = useCallback(
+    (id: number, delayMs: number) => {
+      const prev = toastTimersRef.current.get(id);
+      if (prev !== undefined) window.clearTimeout(prev);
+      const tid = window.setTimeout(() => {
+        toastTimersRef.current.delete(id);
+        setToasts((list) => list.filter((item) => item.id !== id));
+      }, delayMs);
+      toastTimersRef.current.set(id, tid);
     },
     [],
   );
 
-  const dismissToast = useCallback((id: number) => {
-    setToasts((prev) => prev.filter((item) => item.id !== id));
+  const pauseToast = useCallback((id: number) => {
+    const tid = toastTimersRef.current.get(id);
+    if (tid !== undefined) {
+      window.clearTimeout(tid);
+      toastTimersRef.current.delete(id);
+    }
   }, []);
+
+  const resumeToast = useCallback(
+    (id: number, intent: ToastNotice["intent"]) => {
+      scheduleToastDismiss(id, intent === "error" || intent === "warning" ? 5000 : 2800);
+    },
+    [scheduleToastDismiss],
+  );
+
+  const pushToast = useCallback(
+    (
+      intent: ToastNotice["intent"],
+      title: string,
+      body?: string,
+      action?: { readonly label: string; readonly onClick: () => void },
+    ) => {
+      const id = toastSeqRef.current++;
+      setToasts((prev) => [
+        ...prev.slice(-3),
+        {
+          id,
+          intent,
+          title,
+          body,
+          ...(action ? { actionLabel: action.label, onAction: action.onClick } : {}),
+        },
+      ]);
+      const ms = action ? 7000 : intent === "error" || intent === "warning" ? 8000 : 4200;
+      scheduleToastDismiss(id, ms);
+    },
+    [scheduleToastDismiss],
+  );
 
   const refreshProjectsList = useCallback(async (): Promise<readonly ProjectListItem[]> => {
     const list = await renoblockApi.listProjects();
@@ -256,13 +307,22 @@ export function useWorkbench() {
     };
   }, [loadProjectDetail, pushToast, refreshProjectsList]);
 
-  // Global keyboard shortcuts (1/2/3 tool modes, Space before/after toggle, Esc cancel box)
+  // Global keyboard shortcuts (P0 F18 fix: NEVER hijacks focused interactive controls or open dialogs!)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
-      if (tag === "input" || tag === "textarea" || tag === "select" || (e.target as HTMLElement | null)?.isContentEditable) {
-        return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        if (target.isContentEditable) return;
+        const interactive = target.closest(
+          'input, textarea, select, button, a, [role="button"], [role="switch"], [role="checkbox"], [role="radio"], [role="tab"], [role="combobox"], [role="menuitem"], [role="slider"]',
+        );
+        if (interactive) return;
       }
+      // Never intercept keys while any modal dialog is open
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+
+      const key = e.key.toLowerCase();
       if (e.key === "1") {
         setToolMode("browse");
       } else if (e.key === "2") {
@@ -274,6 +334,9 @@ export function useWorkbench() {
         setBoxDraft(null);
         setEditingRuleId(null);
         setLockedBoxFace(null);
+        setHelpOpen(false);
+      } else if (e.key === "?" || (e.shiftKey && key === "/")) {
+        setHelpOpen((v) => !v);
       } else if (
         e.code === "Space" &&
         activeProjectIdRef.current &&
@@ -282,6 +345,27 @@ export function useWorkbench() {
         e.preventDefault();
         setCurtainEnabled(false);
         setShowBaseOnly((prev) => !prev);
+      } else if (activeProjectIdRef.current) {
+        const hasIter = Boolean(detail?.detail.hasActiveIteration) || (previewIter !== null && previewIter > 0);
+        if (key === "c" && hasIter) {
+          setShowBaseOnly(false);
+          setCurtainEnabled((v) => !v);
+        } else if (key === "d" && hasIter) {
+          setShowBaseOnly(false);
+          setDiffEnabled((v) => !v);
+        } else if (key === "l") {
+          setShowLocks((v) => !v);
+        } else if (key === "m") {
+          setShowDarkSpots((v) => !v);
+        } else if (key === "n") {
+          setNightMixTarget((v) => (v > 0.5 ? 0 : 1));
+        } else if (key === "x") {
+          setCutawayOpen((v) => !v);
+        } else if (key === "b") {
+          setDockOpen((v) => !v);
+        } else if (key === "i") {
+          setInspectorOpen((v) => !v);
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -683,6 +767,10 @@ export function useWorkbench() {
     setInspectorTab,
     dockOpen,
     setDockOpen,
+    cutawayOpen,
+    setCutawayOpen,
+    helpOpen,
+    setHelpOpen,
     eulaModalOpen,
     setEulaModalOpen,
     setupModalOpen,
@@ -696,6 +784,8 @@ export function useWorkbench() {
     toasts,
     pushToast,
     dismissToast,
+    pauseToast,
+    resumeToast,
     selectProject,
     uploadSchematicFile,
     createProjectFromPath,

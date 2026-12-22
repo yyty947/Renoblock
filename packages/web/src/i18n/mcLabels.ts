@@ -2,27 +2,29 @@ import type { HabitableStory } from "@renoblock/contracts";
 
 /**
  * Player-friendly Chinese translations for Renoblock lock levels, lock reasons,
- * offline audit rule IDs/messages, external AI host labels, stories, and block IDs.
+ * offline audit rule IDs/messages, group paths, external AI host labels, stories, and block IDs.
  */
+
+export type LockTone = "red" | "orange" | "yellow" | "green" | "neutral";
 
 export function formatLockLevel(level: string): {
   readonly label: string;
-  readonly color: "danger" | "important" | "warning" | "success" | "informative";
+  readonly tone: LockTone;
   readonly hint: string;
 } {
   switch (level) {
     case "RED":
-      return { label: "红锁·禁改", color: "danger", hint: "红石核心/容器/实体直接依赖，禁止删除或改动" };
+      return { label: "红锁·禁改", tone: "red", hint: "红石核心/容器/实体直接依赖，禁止删除或改动" };
     case "ORANGE_RESKIN":
-      return { label: "橙锁·仅换皮", color: "important", hint: "可原地换成同类实心方块，但禁止挖空或改非实心" };
+      return { label: "橙锁·仅换皮", tone: "orange", hint: "可原地换成同类实心方块，但禁止挖空或改非实心" };
     case "YELLOW":
-      return { label: "黄锁·慎改", color: "warning", hint: "功能流体/生物围栏/缓冲区，仅限碰撞等价替换" };
+      return { label: "黄锁·慎改", tone: "yellow", hint: "功能流体/生物围栏/缓冲区，仅限碰撞等价替换" };
     case "CUSTOM_STATE":
-      return { label: "自定义态", color: "informative", hint: "保留原建筑含水或防腐树叶等刻意状态" };
+      return { label: "自定义态", tone: "neutral", hint: "保留原建筑含水或防腐树叶等刻意状态" };
     case "READONLY":
-      return { label: "只读区", color: "danger", hint: "被用户锁定区域规则保护" };
+      return { label: "只读区", tone: "red", hint: "被用户锁定区域规则保护" };
     default:
-      return { label: "绿灯·自由改", color: "success", hint: "可自由增删与塑形" };
+      return { label: "绿灯·自由改", tone: "green", hint: "可自由增删与塑形" };
   }
 }
 
@@ -89,19 +91,19 @@ export function formatLockReason(reason?: string): string {
 }
 
 const AUDIT_RULE_TITLES: Readonly<Record<string, string>> = {
-  FLOATING_26ADJ: "方块悬空（未可靠接地或仅搭在自然树叶上）",
-  UNSUPPORTED_ATTACHMENT: "悬挂/贴墙饰品缺少依附面",
+  FLOATING_26ADJ: "方块悬空（未可靠接地或仅搭在树叶上）",
+  UNSUPPORTED_ATTACHMENT: "悬挂或贴墙饰品缺少依附面",
   CHEST_LID_BLOCKED: "箱盖被上方方块卡死无法打开",
-  LAVA_FIRE_HAZARD: "岩浆或明火过近，可能引燃木质结构",
-  VILLAGER_STALL_BREACH: "村民交易格防护破损或存在窒息风险",
-  UNSEALED_PANE_DIAGONAL_GAP: "薄玻璃板 45° 转角存在缝隙",
-  UNSKINNED_EXTERIOR_PATCH: "外墙局部保留了原始粗糙块未翻新",
-  SPAWN_DARK_SPOT: "室内或屋面光照不足，夜间可能刷怪",
-  CLASS_C_CREATIVE_BLOCK: "误用了生存无法获取的创造/指令方块",
-  LEAF_WILL_DECAY: "新增树叶未设置防枯萎（persistent=true）",
-  LOCK_VIOLATION: "试图修改受保护的红石/容器/功能区",
+  LAVA_FIRE_HAZARD: "岩浆或明火过近，存在引燃风险",
+  VILLAGER_STALL_BREACH: "村民交易格防护破损或窒息风险",
+  UNSEALED_PANE_DIAGONAL_GAP: "薄玻璃板 45° 转角存在漏缝",
+  UNSKINNED_EXTERIOR_PATCH: "外墙局部保留了原始粗糙块",
+  SPAWN_DARK_SPOT: "室内或屋面光照不足，可能刷怪",
+  CLASS_C_CREATIVE_BLOCK: "误用了生存无法获取的创造方块",
+  LEAF_WILL_DECAY: "新增树叶未设防枯萎属性",
+  LOCK_VIOLATION: "试图修改受保护的红石或容器区",
   PASSABILITY_BLOCKED: "原有生活动线或门厅通行受阻",
-  PALETTE_BANNED_BLOCK: "使用了禁用黑名单里的方块",
+  PALETTE_BANNED_BLOCK: "使用了禁用黑名单中的方块",
   ZONE_LOCKED_VIOLATION: "改动落入了用户锁定的禁改区域",
 };
 
@@ -109,22 +111,110 @@ export function formatAuditRuleTitle(ruleId: string): string {
   return AUDIT_RULE_TITLES[ruleId] ?? ruleId;
 }
 
+export function extractAuditBlockHint(rawMessage: string): string {
+  const m = /minecraft:[a-z0-9_]+/.exec(rawMessage);
+  return m ? formatShortBlockId(m[0]) : "";
+}
+
 export function formatAuditMessage(ruleId: string, rawMessage: string): string {
   if (/[\u4e00-\u9fa5]/.test(rawMessage)) return rawMessage;
   const title = AUDIT_RULE_TITLES[ruleId];
-  const blockMatch = /minecraft:[a-z0-9_]+/.exec(rawMessage);
-  const blockPart = blockMatch ? `（涉及 ${formatShortBlockId(blockMatch[0])}）` : "";
-  if (title) return `${title}${blockPart}`;
+  const block = extractAuditBlockHint(rawMessage);
+  if (title) return block ? `${title}（${block}）` : title;
   return rawMessage;
 }
 
+const GROUP_PART_WORDS: Readonly<Record<string, string>> = {
+  facade: "外立面",
+  facades: "外立面",
+  exterior: "外观",
+  shell: "外壳",
+  wall: "墙体",
+  walls: "墙体",
+  roof: "屋顶",
+  roofs: "屋顶",
+  attic: "阁楼",
+  balcony: "阳台",
+  balconies: "阳台",
+  interior: "室内",
+  floor: "地板",
+  plaza: "广场",
+  plinth: "台基",
+  site: "场地",
+  yard: "庭院",
+  courtyard: "中庭",
+  garden: "花园",
+  landscape: "景观",
+  lighting: "照明",
+  lights: "照明",
+  lantern: "灯饰",
+  lanterns: "灯饰",
+  lamp: "路灯",
+  tower: "塔楼",
+  towers: "塔楼",
+  bridge: "连廊",
+  viaduct: "高架桥",
+  rail: "铁路",
+  station: "车站",
+  hilltop: "山顶",
+  lodge: "木屋",
+  cabin: "小屋",
+  path: "步道",
+  paths: "步道",
+  road: "道路",
+  feature: "小品",
+  features: "小品",
+  stairs: "楼梯",
+  entrance: "入口",
+  gate: "门楼",
+  porch: "门廊",
+  window: "窗户",
+  windows: "窗户",
+  trim: "线脚",
+  detail: "细节",
+  details: "细节",
+  misc: "杂项",
+  cleanup: "清理",
+  terrain: "地形",
+  dock: "码头",
+  dome: "穹顶",
+  core: "核心",
+  beacon: "信标",
+  storage: "储物",
+  farm: "农场",
+  water: "水景",
+  basement: "地下室",
+  chimney: "烟囱",
+  sign: "标识",
+};
+
+/** Produces a concise human-friendly label for technical `groupId` paths (keeping raw ID in Tooltip). */
+export function formatGroupLabel(groupId: string): string {
+  if (/[\u4e00-\u9fa5]/.test(groupId)) return groupId;
+  const segments = groupId.split("/").filter(Boolean);
+  const translated: string[] = [];
+  for (const seg of segments) {
+    const clusterMatch = /^c(\d+)$/i.exec(seg);
+    if (clusterMatch) {
+      translated.push(`区${clusterMatch[1]}`);
+      continue;
+    }
+    const tokens = seg.split(/[_-]+/).filter((w) => w && w !== "and" && w !== "the");
+    const mapped = tokens.map((w) => GROUP_PART_WORDS[w.toLowerCase()] ?? w);
+    const deduped = mapped.filter((w, idx) => idx === 0 || mapped[idx - 1] !== w);
+    const joined = deduped.join("·");
+    if (joined) translated.push(joined);
+  }
+  return translated.length > 0 ? translated.join(" / ") : groupId;
+}
+
 const HOST_DISPLAY_NAMES: Readonly<Record<string, string>> = {
-  agy: "Antigravity (agy)",
+  agy: "Antigravity",
   "claude-code": "Claude Code",
   codex: "Codex",
   opencode: "OpenCode",
   pi: "PI",
-  dsh: "DeepSeek (dsh)",
+  dsh: "DeepSeek",
 };
 
 export function formatHostName(host: string): string {
@@ -164,8 +254,9 @@ export function formatShortBlockId(blockId: string | null | undefined): string {
 
 export function formatRuleNote(note?: string): string {
   if (!note) return "";
-  const m = /^Registered by plan\s+([a-zA-Z0-9_-]+)$/i.exec(note.trim());
-  if (m) return `由改建方案（${m[1]}）自动登记`;
+  if (/^Registered by plan\s+[a-zA-Z0-9_-]+$/i.test(note.trim())) {
+    return "由 AI 改建方案自动登记保护";
+  }
   return note;
 }
 

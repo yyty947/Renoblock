@@ -11,6 +11,7 @@ import {
   DialogSurface,
   DialogTitle,
   Dropdown,
+  Field,
   Input,
   Link,
   Option,
@@ -28,10 +29,8 @@ import { formatHostName } from "../i18n/mcLabels.js";
 import type { WorkbenchController } from "../state/useWorkbench.js";
 import {
   BRAND_PRESET_LABELS,
-  STYLE_PRESET_LABELS,
   type BrandPresetId,
   type MotionIntensity,
-  type StylePresetId,
   type SurfaceStyle,
   type ThemeConfig,
   type ThemeMode,
@@ -44,16 +43,13 @@ interface ModalsProps {
 }
 
 export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
-  // 1. EULA Modal state
   const [eulaAccepted, setEulaAccepted] = useState(false);
   const [mirror, setMirror] = useState<"auto" | "bmclapi" | "mojang">("auto");
   const [downloadingAssets, setDownloadingAssets] = useState(false);
 
-  // 2. Setup Modal state
   const [setupData, setSetupData] = useState<SetupHostsResponse | null>(null);
   const [selectedHost, setSelectedHost] = useState("agy");
 
-  // 3. New Project Modal state
   const [newPath, setNewPath] = useState("");
   const [newName, setNewName] = useState("");
   const [newProfile, setNewProfile] = useState<BuildProfile>("survival_base");
@@ -90,15 +86,17 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                 BMCLAPI 加速源按需下载，仅提取方块纹理与模型到本地缓存并立即删除临时文件。
               </Body1>
 
-              <RadioGroup
-                layout="horizontal"
-                value={mirror}
-                onChange={(_, d) => setMirror(d.value as "auto" | "bmclapi" | "mojang")}
-              >
-                <Radio value="auto" label="自动选源（推荐）" />
-                <Radio value="bmclapi" label="BMCLAPI 国内加速" />
-                <Radio value="mojang" label="Mojang 官方源" />
-              </RadioGroup>
+              <Field label="下载来源">
+                <RadioGroup
+                  layout="horizontal"
+                  value={mirror}
+                  onChange={(_, d) => setMirror(d.value as "auto" | "bmclapi" | "mojang")}
+                >
+                  <Radio value="auto" label="自动选源（推荐）" />
+                  <Radio value="bmclapi" label="BMCLAPI 国内加速" />
+                  <Radio value="mojang" label="Mojang 官方源" />
+                </RadioGroup>
+              </Field>
 
               <Checkbox
                 checked={eulaAccepted}
@@ -134,7 +132,7 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
         </DialogSurface>
       </Dialog>
 
-      {/* 2. 6-Host External AI Setup Dialog (opaque surface, friendly Chinese names) */}
+      {/* 2. 6-Host External AI Setup Dialog */}
       <Dialog open={wb.setupModalOpen} onOpenChange={(_, d) => wb.setSetupModalOpen(d.open)}>
         <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 680 }}>
           <DialogBody>
@@ -167,7 +165,7 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                       style={{
                         margin: 0,
                         padding: 10,
-                        borderRadius: 6,
+                        borderRadius: "var(--borderRadiusMedium)",
                         background: "var(--colorNeutralBackground2)",
                         overflowX: "auto",
                         whiteSpace: "pre-wrap",
@@ -214,7 +212,7 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                         style={{
                           margin: 0,
                           padding: 10,
-                          borderRadius: 6,
+                          borderRadius: "var(--borderRadiusMedium)",
                           background: "var(--colorNeutralBackground2)",
                           overflowX: "auto",
                         }}
@@ -238,32 +236,13 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
         </DialogSurface>
       </Dialog>
 
-      {/* 3. Theme & Appearance Dialog (WinUI 3 / Fluent 2 / Teams + zero developer jargon!) */}
+      {/* 3. Dedicated WinUI 3 Appearance & Theme Dialog (1A: accessible <Field> labels, zero hollow presets!) */}
       <Dialog open={wb.themeModalOpen} onOpenChange={(_, d) => wb.setThemeModalOpen(d.open)}>
-        <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 460 }}>
+        <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 440 }}>
           <DialogBody>
             <DialogTitle>外观与主题设置</DialogTitle>
             <DialogContent style={{ display: "flex", flexDirection: "column", gap: 14, paddingTop: 6 }}>
-              <div>
-                <Caption1 style={{ fontWeight: 600 }}>界面风格</Caption1>
-                <Dropdown
-                  style={{ width: "100%", marginTop: 4 }}
-                  value={STYLE_PRESET_LABELS[themeConfig.stylePreset]}
-                  selectedOptions={[themeConfig.stylePreset]}
-                  onOptionSelect={(_, d) =>
-                    onUpdateThemeConfig({ ...themeConfig, stylePreset: d.optionValue as StylePresetId })
-                  }
-                >
-                  {(Object.keys(STYLE_PRESET_LABELS) as StylePresetId[]).map((k) => (
-                    <Option key={k} value={k}>
-                      {STYLE_PRESET_LABELS[k]}
-                    </Option>
-                  ))}
-                </Dropdown>
-              </div>
-
-              <div>
-                <Caption1 style={{ fontWeight: 600 }}>明暗模式（默认浅色）</Caption1>
+              <Field label="明暗模式">
                 <RadioGroup
                   layout="horizontal"
                   value={themeConfig.mode}
@@ -273,12 +252,11 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                   <Radio value="dark" label="深色" />
                   <Radio value="system" label="跟随系统" />
                 </RadioGroup>
-              </div>
+              </Field>
 
-              <div>
-                <Caption1 style={{ fontWeight: 600 }}>强调主色</Caption1>
+              <Field label="强调主色">
                 <Dropdown
-                  style={{ width: "100%", marginTop: 4 }}
+                  style={{ width: "100%" }}
                   value={BRAND_PRESET_LABELS[themeConfig.brandPreset]}
                   selectedOptions={[themeConfig.brandPreset]}
                   onOptionSelect={(_, d) =>
@@ -291,10 +269,9 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                     </Option>
                   ))}
                 </Dropdown>
-              </div>
+              </Field>
 
-              <div>
-                <Caption1 style={{ fontWeight: 600 }}>3D 浮层表面效果</Caption1>
+              <Field label="3D 浮层表面效果">
                 <RadioGroup
                   layout="horizontal"
                   value={browserSurfaceChoice}
@@ -303,10 +280,9 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                   <Radio value="translucent" label="半透明毛玻璃（推荐）" />
                   <Radio value="solid" label="纯色不透明（省电）" />
                 </RadioGroup>
-              </div>
+              </Field>
 
-              <div>
-                <Caption1 style={{ fontWeight: 600 }}>界面过渡动画与 3D 飞镜</Caption1>
+              <Field label="界面过渡动画与 3D 飞镜">
                 <RadioGroup
                   layout="horizontal"
                   value={themeConfig.motionIntensity}
@@ -317,7 +293,7 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                   <Radio value="full" label="顺滑完整动画（推荐）" />
                   <Radio value="reduced" label="减弱动画（瞬切）" />
                 </RadioGroup>
-              </div>
+              </Field>
             </DialogContent>
             <DialogActions>
               <Button appearance="primary" onClick={() => wb.setThemeModalOpen(false)}>
@@ -334,19 +310,23 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
           <DialogBody>
             <DialogTitle>新建工程 / 导入 .litematic 蓝图</DialogTitle>
             <DialogContent style={{ display: "flex", flexDirection: "column", gap: 12, paddingTop: 6 }}>
-              <Input
-                value={newName}
-                onChange={(_, d) => setNewName(d.value)}
-                placeholder="可选自定义显示名称（留空自动取文件名）"
-              />
-              <RadioGroup
-                layout="horizontal"
-                value={newProfile}
-                onChange={(_, d) => setNewProfile(d.value as BuildProfile)}
-              >
-                <Radio value="survival_base" label="生存基地（保护动线 + 回收省料）" />
-                <Radio value="creative_landmark" label="创造地标（保外观与红石）" />
-              </RadioGroup>
+              <Field label="显示名称（可选）">
+                <Input
+                  value={newName}
+                  onChange={(_, d) => setNewName(d.value)}
+                  placeholder="留空自动取蓝图文件名"
+                />
+              </Field>
+              <Field label="建筑模式">
+                <RadioGroup
+                  layout="horizontal"
+                  value={newProfile}
+                  onChange={(_, d) => setNewProfile(d.value as BuildProfile)}
+                >
+                  <Radio value="survival_base" label="生存基地（保护动线 + 回收省料）" />
+                  <Radio value="creative_landmark" label="创造地标（保外观与红石）" />
+                </RadioGroup>
+              </Field>
 
               <Button
                 appearance="primary"
@@ -365,6 +345,7 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
               <div className="rb-row">
                 <Input
                   style={{ flex: 1 }}
+                  aria-label="本机绝对路径"
                   value={newPath}
                   onChange={(_, d) => setNewPath(d.value)}
                   placeholder="或粘贴本机绝对路径 C:\...\house.litematic"
@@ -374,7 +355,10 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                   icon={<FolderOpenRegular />}
                   onClick={async () => {
                     const clean = newPath.trim().replace(/^["']|["']$/g, "");
-                    if (!clean) return;
+                    if (!clean) {
+                      wb.pushToast("info", "请先粘贴本机 .litematic 路径");
+                      return;
+                    }
                     wb.setNewProjectModalOpen(false);
                     await wb.createProjectFromPath(clean, newName.trim() || undefined, newProfile);
                     setNewPath("");

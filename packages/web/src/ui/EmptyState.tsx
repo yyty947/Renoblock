@@ -1,5 +1,5 @@
 import { useState, type DragEvent } from "react";
-import { Body1, Button, Caption1, Input, Subtitle1, Title2 } from "@fluentui/react-components";
+import { Body1, Button, Caption1, Input, Title2 } from "@fluentui/react-components";
 import { ArrowUploadRegular, CubeRegular, FolderOpenRegular, PlugConnectedRegular } from "@fluentui/react-icons";
 import { browserPlatform } from "../client/platform.js";
 import { t } from "../i18n/index.js";
@@ -30,7 +30,10 @@ export function EmptyState({ wb }: EmptyStateProps) {
 
   const onImportPath = async () => {
     const p = pathInput.trim().replace(/^["']|["']$/g, "");
-    if (!p) return;
+    if (!p) {
+      wb.pushToast("info", "请先粘贴本机 .litematic 路径");
+      return;
+    }
     await wb.createProjectFromPath(p);
     setPathInput("");
   };
@@ -50,12 +53,12 @@ export function EmptyState({ wb }: EmptyStateProps) {
           style={{
             width: 54,
             height: 54,
-            borderRadius: 14,
+            borderRadius: "var(--borderRadiusLarge)",
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
             background: "var(--colorBrandBackground2)",
-            color: "var(--colorBrandForeground2)",
+            color: "var(--colorBrandForeground1)",
           }}
         >
           <CubeRegular fontSize={30} />
@@ -81,6 +84,7 @@ export function EmptyState({ wb }: EmptyStateProps) {
         <div className="rb-row" style={{ width: "100%", maxWidth: 480, marginTop: 10 }}>
           <Input
             style={{ flex: 1 }}
+            aria-label="本机蓝图绝对路径"
             value={pathInput}
             onChange={(_, d) => setPathInput(d.value)}
             onKeyDown={(e) => {
@@ -94,9 +98,9 @@ export function EmptyState({ wb }: EmptyStateProps) {
         </div>
 
         <Caption1 style={{ color: "var(--colorNeutralForeground3)", marginTop: 4 }}>{t("empty.sizeHint")}</Caption1>
-        <Subtitle1 style={{ fontSize: 12, color: "var(--colorNeutralForeground3)" }}>
-          本地守护进程 http://127.0.0.1:{wb.daemonPort} · v{wb.daemonVersion}
-        </Subtitle1>
+        <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+          本地服务 http://127.0.0.1:{wb.daemonPort} · v{wb.daemonVersion}
+        </Caption1>
       </div>
     </div>
   );

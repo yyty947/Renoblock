@@ -10,12 +10,16 @@ import {
   DialogContent,
   DialogSurface,
   DialogTitle,
+  Divider,
   Input,
   Menu,
   MenuItem,
   MenuList,
   MenuPopover,
   MenuTrigger,
+  Popover,
+  PopoverSurface,
+  PopoverTrigger,
   Spinner,
   Tooltip,
 } from "@fluentui/react-components";
@@ -31,6 +35,7 @@ import {
   PanelBottomRegular,
   PanelRightRegular,
   PlugConnectedRegular,
+  QuestionCircleRegular,
   SparkleRegular,
 } from "@fluentui/react-icons";
 import { t } from "../i18n/index.js";
@@ -40,6 +45,18 @@ import type { WorkbenchController } from "../state/useWorkbench.js";
 interface TopBarProps {
   wb: WorkbenchController;
 }
+
+const SHORTCUTS: readonly [string, string][] = [
+  ["左键拖拽 / 拖罗盘", "旋转 3D 视角"],
+  ["右键 / Shift+左键", "平移画布"],
+  ["1 / 2 / 3", "浏览 / 3D 框选 / 吸管拉黑"],
+  ["Alt + 滚轮", "推拉高亮选框面（+Shift 每次 5 格）"],
+  ["空格键", "快速切换原版与翻新"],
+  ["C / D", "同屏拉帘 / 改动高亮"],
+  ["L / M / N", "红石锁 / 刷怪暗点 / 日夜暖光"],
+  ["X / R", "剖切抽屉 / 重置视角"],
+  ["B / I / ?", "底栏 / 检查器 / 打开本速查"],
+];
 
 export function TopBar({ wb }: TopBarProps) {
   const [renameOpen, setRenameOpen] = useState(false);
@@ -64,7 +81,7 @@ export function TopBar({ wb }: TopBarProps) {
   return (
     <header className="rb-topbar">
       <div className="rb-brand">
-        <span className="rb-brand-mark">
+        <span className="rb-brand-mark" aria-hidden="true">
           <CubeRegular fontSize={14} />
         </span>
         <span>{t("app.title")}</span>
@@ -81,7 +98,7 @@ export function TopBar({ wb }: TopBarProps) {
               aria-selected={isActive}
               className={`rb-project-tab ${isActive ? "active" : ""}`}
               onClick={() => void wb.selectProject(proj.projectId)}
-              title={`${proj.displayName}（第 ${proj.revision} 版）`}
+              title={`${proj.displayName}（MC ${proj.versionId} · 修订 ${proj.revision}）`}
             >
               <span>{proj.displayName}</span>
               {proj.activeIteration !== null && (
@@ -151,22 +168,77 @@ export function TopBar({ wb }: TopBarProps) {
         <Tooltip
           content={
             aiOnline
-              ? `已连接外部 AI 助手：${wb.activeClients.map((c) => formatActorLabel(c.client)).join("、")}（点击查看配置）`
-              : "当前为本地离线看房模式，点击可一键配置外部 AI 助手"
+              ? `已连接外部 AI 助手：${wb.activeClients.map((c) => formatActorLabel(c.client)).join("、")}（点击查看接入配置）`
+              : "当前可独立看房体检；点击一键配置外部 AI 助手（Claude Code / Codex / Antigravity 等）"
           }
           relationship="description"
         >
           <Button
             size="small"
-            appearance={aiOnline ? "secondary" : "subtle"}
+            appearance={aiOnline ? "secondary" : "outline"}
             icon={aiOnline ? <SparkleRegular /> : <PlugConnectedRegular />}
             onClick={() => wb.setSetupModalOpen(true)}
           >
             {aiOnline
-              ? `${t("topbar.aiOnline")} (${formatActorLabel(wb.activeClients[0]!.client).split(" ")[0]})`
-              : t("topbar.aiIdle")}
+              ? `${t("topbar.aiOnline")} (${formatActorLabel(wb.activeClients[0]!.client)})`
+              : t("topbar.connectAi")}
           </Button>
         </Tooltip>
+
+        {/* Help & Keyboard Shortcuts + 4-Tier Lock Legend Popover (F27!) */}
+        <Popover
+          open={wb.helpOpen}
+          onOpenChange={(_, d) => wb.setHelpOpen(d.open)}
+          trapFocus={false}
+          positioning="below-end"
+        >
+          <PopoverTrigger disableButtonEnhancement>
+            <Tooltip
+              content={wb.helpOpen ? "" : "快捷键、操控指南与保护锁说明（按 ?）"}
+              relationship="label"
+            >
+              <Button
+                size="small"
+                appearance={wb.helpOpen ? "secondary" : "subtle"}
+                icon={<QuestionCircleRegular />}
+                aria-label="快捷键与帮助说明"
+              />
+            </Tooltip>
+          </PopoverTrigger>
+          <PopoverSurface style={{ width: 320, padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
+            <strong style={{ fontSize: 13 }}>快捷键与 3D 操控速查</strong>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              {SHORTCUTS.map(([k, desc]) => (
+                <div key={k} className="rb-row-between" style={{ fontSize: 12 }}>
+                  <span className="rb-mono" style={{ fontWeight: 600, color: "var(--colorBrandForeground1)" }}>
+                    {k}
+                  </span>
+                  <span style={{ color: "var(--colorNeutralForeground2)" }}>{desc}</span>
+                </div>
+              ))}
+            </div>
+            <Divider />
+            <strong style={{ fontSize: 12.5 }}>四档物理保护锁说明</strong>
+            <div style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12 }}>
+              <div className="rb-row">
+                <span className="rb-lock-pill red">红锁</span>
+                <span>红石核心、容器与实体区，禁止修改</span>
+              </div>
+              <div className="rb-row">
+                <span className="rb-lock-pill orange">橙换皮</span>
+                <span>背墙与防水壳，仅可原地换实心方块</span>
+              </div>
+              <div className="rb-row">
+                <span className="rb-lock-pill yellow">黄锁</span>
+                <span>功能水/岩浆与生物围栏，仅限碰撞等价</span>
+              </div>
+              <div className="rb-row">
+                <span className="rb-lock-pill green">绿自由</span>
+                <span>无物理依赖，可自由塑形改造</span>
+              </div>
+            </div>
+          </PopoverSurface>
+        </Popover>
 
         <Tooltip content={t("topbar.theme")} relationship="label">
           <Button
@@ -180,7 +252,7 @@ export function TopBar({ wb }: TopBarProps) {
 
         {activeProject && (
           <>
-            <Tooltip content={t("topbar.dockToggle")} relationship="label">
+            <Tooltip content={`${t("topbar.dockToggle")}（快捷键 B）`} relationship="label">
               <Button
                 size="small"
                 appearance={wb.dockOpen ? "secondary" : "subtle"}
@@ -189,7 +261,7 @@ export function TopBar({ wb }: TopBarProps) {
                 onClick={() => wb.setDockOpen((v) => !v)}
               />
             </Tooltip>
-            <Tooltip content={t("topbar.inspectorToggle")} relationship="label">
+            <Tooltip content={`${t("topbar.inspectorToggle")}（快捷键 I）`} relationship="label">
               <Button
                 size="small"
                 appearance={wb.inspectorOpen ? "secondary" : "subtle"}
@@ -247,7 +319,7 @@ export function TopBar({ wb }: TopBarProps) {
               </Button>
               <Button
                 appearance="primary"
-                style={{ backgroundColor: "var(--colorPaletteRedBackground3)", borderColor: "var(--colorPaletteRedBackground3)" }}
+                className="rb-btn-danger"
                 onClick={async () => {
                   setDeleteConfirmOpen(false);
                   await wb.deleteActiveProject();

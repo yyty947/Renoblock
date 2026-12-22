@@ -1,10 +1,23 @@
 :root {
   --rb-titlebar-inset: 0px;
-  --rb-hud-bg: rgba(252, 253, 255, 0.88);
-  --rb-hud-border: rgba(15, 32, 48, 0.11);
-  --rb-hud-shadow: 0 4px 18px rgba(15, 35, 58, 0.09);
-  --rb-hud-blur: blur(16px) saturate(145%);
-  --rb-canvas-bg: #d9e3f0;
+  --rb-hud-bg: rgba(255, 255, 255, 0.88);
+  --rb-hud-border: rgba(20, 32, 48, 0.12);
+  --rb-hud-shadow: 0 4px 16px rgba(15, 28, 46, 0.09), inset 0 -1px 0 rgba(15, 28, 46, 0.07);
+  --rb-hud-blur: blur(18px) saturate(145%);
+  --rb-canvas-bg: #dde5ee;
+  --rb-control-bevel: inset 0 -1px 0 rgba(15, 28, 46, 0.10);
+  --rb-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --rb-ease-std: cubic-bezier(0.2, 0, 0, 1);
+  --rb-lock-red-bg: #fee2e2;
+  --rb-lock-red-fg: #991b1b;
+  --rb-lock-orange-bg: #ffedd5;
+  --rb-lock-orange-fg: #9a3412;
+  --rb-lock-yellow-bg: #fef3c7;
+  --rb-lock-yellow-fg: #854d0e;
+  --rb-lock-green-bg: #dcfce7;
+  --rb-lock-green-fg: #166534;
+  --rb-scrollbar-thumb: rgba(20, 32, 48, 0.18);
+  --rb-scrollbar-thumb-hover: rgba(20, 32, 48, 0.32);
 }
 
 * {
@@ -22,6 +35,67 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
+/* Themed browser surfaces (selection, caret, scrollbars, focus rings) */
+::selection {
+  background: color-mix(in srgb, var(--colorBrandBackground) 22%, transparent);
+  color: var(--colorNeutralForeground1);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--rb-scrollbar-thumb) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--rb-scrollbar-thumb);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--rb-scrollbar-thumb-hover);
+}
+
+/* Uniform transitions for Fluent controls that otherwise default to 0s */
+.fui-Tab,
+.fui-Switch__input,
+.fui-Switch__indicator,
+.fui-Dropdown__button,
+.fui-Textarea__textarea,
+.fui-Button {
+  transition:
+    background-color 150ms var(--rb-ease-std),
+    border-color 150ms var(--rb-ease-std),
+    color 150ms var(--rb-ease-std),
+    box-shadow 150ms var(--rb-ease-std),
+    transform 120ms var(--rb-ease-std);
+}
+
+/* WinUI 3 subtle control bevel on outline/secondary buttons */
+.fui-Button[data-appearance="outline"],
+.fui-Button[data-appearance="secondary"] {
+  box-shadow: var(--rb-control-bevel);
+}
+
+/* Accessible focus-visible indicator across all interactive elements */
+.rb-focusable:focus-visible,
+.rb-project-tab:focus-visible,
+.rb-iter-card:focus-visible,
+.rb-rule-card:focus-visible,
+.rb-group-chip:focus-visible,
+.rb-curtain-handle:focus-visible {
+  outline: 2px solid var(--colorStrokeFocus2);
+  outline-offset: 2px;
+}
+
 .rb-shell {
   display: flex;
   flex-direction: column;
@@ -31,6 +105,7 @@ body,
   overflow: hidden;
   background: var(--colorNeutralBackground2);
   color: var(--colorNeutralForeground1);
+  transition: background-color 180ms var(--rb-ease-std), color 180ms var(--rb-ease-std);
 }
 
 .rb-topbar {
@@ -40,13 +115,10 @@ body,
   height: 46px;
   padding: 0 12px;
   border-bottom: 1px solid var(--colorNeutralStroke2);
-  background: var(--colorNeutralBackground1);
+  background: var(--colorNeutralBackground2);
   flex-shrink: 0;
   z-index: 20;
-}
-
-[data-rb-style="winui3"] .rb-topbar {
-  background: var(--colorNeutralBackground2);
+  transition: background-color 180ms var(--rb-ease-std), border-color 180ms var(--rb-ease-std);
 }
 
 .rb-brand {
@@ -56,24 +128,24 @@ body,
   font-weight: 600;
   font-size: 14px;
   letter-spacing: 0.2px;
-  padding-right: 8px;
+  padding-right: 10px;
   border-right: 1px solid var(--colorNeutralStroke2);
   user-select: none;
   flex-shrink: 0;
 }
 
 .rb-brand-mark {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  background: linear-gradient(135deg, var(--colorBrandBackground), var(--colorBrandBackgroundHover));
+  width: 24px;
+  height: 24px;
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorBrandBackground);
   color: #ffffff;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   font-size: 12px;
   font-weight: 700;
-  box-shadow: 0 2px 8px rgba(24, 106, 112, 0.28);
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--colorBrandBackground) 32%, transparent);
 }
 
 .rb-tabs-strip {
@@ -83,24 +155,25 @@ body,
   flex: 1;
   min-width: 0;
   overflow-x: auto;
-  scrollbar-width: thin;
+  scrollbar-width: none;
   mask-image: linear-gradient(to right, #000 0%, #000 94%, transparent 100%);
   -webkit-mask-image: linear-gradient(to right, #000 0%, #000 94%, transparent 100%);
-  padding-right: 12px;
+  padding-right: 14px;
 }
 
 .rb-tabs-strip::-webkit-scrollbar {
-  height: 3px;
+  display: none;
 }
 
 .rb-project-tab {
   position: relative;
+  font-family: inherit;
   display: inline-flex;
   align-items: center;
   gap: 6px;
   height: 32px;
-  padding: 0 10px;
-  border-radius: 6px;
+  padding: 0 11px;
+  border-radius: var(--borderRadiusMedium);
   border: 1px solid transparent;
   background: transparent;
   color: var(--colorNeutralForeground2);
@@ -108,11 +181,15 @@ body,
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
-  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  transition:
+    background-color 150ms var(--rb-ease-std),
+    color 150ms var(--rb-ease-std),
+    border-color 150ms var(--rb-ease-std),
+    box-shadow 150ms var(--rb-ease-std);
 }
 
 .rb-project-tab:hover {
-  background: var(--colorNeutralBackground1Hover);
+  background: color-mix(in srgb, var(--colorNeutralBackground1) 70%, transparent);
   color: var(--colorNeutralForeground1);
 }
 
@@ -121,10 +198,10 @@ body,
   color: var(--colorBrandForeground1);
   border-color: var(--colorNeutralStroke2);
   font-weight: 600;
-  box-shadow: var(--shadow4);
+  box-shadow: var(--shadow4), var(--rb-control-bevel);
 }
 
-[data-rb-style="winui3"] .rb-project-tab.active::after {
+.rb-project-tab.active::after {
   content: "";
   position: absolute;
   left: 10px;
@@ -133,6 +210,49 @@ body,
   height: 2.5px;
   border-radius: 999px;
   background: var(--colorBrandBackground);
+}
+
+/* Smooth collapsible in-flow status strips (SSE disconnect / historical preview) */
+.rb-strip-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows 190ms var(--rb-ease-out), opacity 160ms var(--rb-ease-std);
+  flex-shrink: 0;
+  z-index: 18;
+}
+
+.rb-strip-collapse.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.rb-strip-collapse > div {
+  overflow: hidden;
+}
+
+.rb-hist-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 38px;
+  padding: 4px 12px;
+  background: var(--colorPaletteMarigoldBackground2);
+  color: var(--colorPaletteMarigoldForeground2);
+  border-bottom: 1px solid var(--colorPaletteMarigoldBorderActive);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.rb-hist-strip-text {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .rb-workspace {
@@ -150,33 +270,6 @@ body,
   min-width: 0;
   min-height: 0;
   position: relative;
-}
-
-/* Non-overlapping in-flow banner above 3D viewport for read-only historical preview */
-.rb-hist-strip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  min-height: 38px;
-  padding: 4px 12px;
-  background: var(--colorPaletteMarigoldBackground2);
-  color: var(--colorPaletteMarigoldForeground2);
-  border-bottom: 1px solid var(--colorPaletteMarigoldBorderActive);
-  font-size: 12.5px;
-  font-weight: 600;
-  flex-shrink: 0;
-  z-index: 18;
-}
-
-.rb-hist-strip-text {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .rb-viewport-wrap {
@@ -202,15 +295,8 @@ body,
   -webkit-backdrop-filter: var(--rb-hud-blur);
   border: 1px solid var(--rb-hud-border);
   box-shadow: var(--rb-hud-shadow);
-  border-radius: 9px;
-}
-
-[data-rb-style="winui3"] .rb-hud {
-  box-shadow: var(--rb-hud-shadow), inset 0 1px 0 rgba(255, 255, 255, 0.24);
-}
-
-[data-rb-theme="dark"][data-rb-style="winui3"] .rb-hud {
-  box-shadow: var(--rb-hud-shadow), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  border-radius: var(--borderRadiusLarge);
+  transition: background-color 180ms var(--rb-ease-std), border-color 180ms var(--rb-ease-std), box-shadow 180ms var(--rb-ease-std);
 }
 
 .rb-hud-top-left {
@@ -221,7 +307,7 @@ body,
   flex-direction: column;
   gap: 7px;
   z-index: 10;
-  max-width: min(330px, 46cqi);
+  max-width: min(320px, 44cqi);
 }
 
 .rb-hud-top-right {
@@ -229,11 +315,11 @@ body,
   top: 10px;
   right: 10px;
   display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
+  flex-direction: column;
+  align-items: flex-end;
   gap: 6px;
   z-index: 10;
-  max-width: min(620px, 52cqi);
+  max-width: min(640px, 56cqi);
 }
 
 .rb-hud-bottom-left {
@@ -244,7 +330,7 @@ body,
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-width: min(340px, 50cqi);
+  max-width: min(340px, 52cqi);
 }
 
 .rb-hud-bottom-right {
@@ -278,8 +364,8 @@ body,
   display: none;
 }
 
-/* Container-query safety for narrow 3D viewports (800px–1180px & side-pane browsers) */
-@container (max-width: 860px) {
+/* Container-query safety for narrow 3D viewports (<880px 3D width / side-pane browsers) */
+@container (max-width: 880px) {
   .rb-hud-wide-only {
     display: none;
   }
@@ -311,17 +397,26 @@ body,
   left: 50%;
   transform: translate(-50%, -50%);
   width: 30px;
-  height: 46px;
-  border-radius: 15px;
+  height: 44px;
+  border-radius: 999px;
   background: var(--colorBrandBackground);
   color: #ffffff;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 13px;
-  font-weight: 700;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
   cursor: ew-resize;
+  transition: transform 120ms var(--rb-ease-out), background-color 140ms var(--rb-ease-std), box-shadow 140ms var(--rb-ease-std);
+}
+
+.rb-curtain-handle:hover {
+  transform: translate(-50%, -50%) scale(1.07);
+  background: var(--colorBrandBackgroundHover);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.34);
+}
+
+.rb-curtain-handle:active {
+  transform: translate(-50%, -50%) scale(0.98);
 }
 
 .rb-curtain-badge {
@@ -336,18 +431,59 @@ body,
   white-space: nowrap;
 }
 
+/* Frameless draggable 3D Axis Gizmo (Blender/WinUI craft: transparent at rest, soft glass disc on hover/drag!) */
+.rb-gizmo-disc {
+  width: 92px;
+  height: 92px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  background: transparent;
+  border: 1px solid transparent;
+  transition:
+    background-color 160ms var(--rb-ease-std),
+    border-color 160ms var(--rb-ease-std),
+    box-shadow 160ms var(--rb-ease-std),
+    transform 140ms var(--rb-ease-out);
+}
+
+.rb-gizmo-disc:hover,
+.rb-gizmo-disc.dragging,
+.rb-gizmo-disc.box-mode {
+  background: var(--rb-hud-bg);
+  backdrop-filter: var(--rb-hud-blur);
+  -webkit-backdrop-filter: var(--rb-hud-blur);
+  border-color: var(--rb-hud-border);
+  box-shadow: var(--rb-hud-shadow);
+}
+
+.rb-gizmo-disc.box-mode {
+  border-style: dashed;
+  border-color: var(--colorBrandStroke1);
+}
+
+.rb-gizmo-node {
+  transition: opacity 140ms var(--rb-ease-std), transform 140ms var(--rb-ease-out);
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.rb-gizmo-node:hover {
+  transform: scale(1.12);
+}
+
+/* Bottom Dock: WinUI 3 Layer + compact 28px group chips + right-edge fade mask on timeline */
 .rb-bottom-dock {
   flex-shrink: 0;
   border-top: 1px solid var(--colorNeutralStroke2);
-  background: var(--colorNeutralBackground1);
+  background: var(--colorNeutralBackground2);
   display: flex;
   flex-direction: column;
-  max-height: 196px;
+  max-height: 212px;
   z-index: 15;
-}
-
-[data-rb-style="winui3"] .rb-bottom-dock {
-  background: var(--colorNeutralBackground2);
+  transition: background-color 180ms var(--rb-ease-std), border-color 180ms var(--rb-ease-std);
 }
 
 .rb-dock-header {
@@ -362,8 +498,8 @@ body,
 
 .rb-dock-body {
   display: grid;
-  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
-  gap: 12px;
+  grid-template-columns: minmax(0, 1.48fr) minmax(0, 1fr);
+  gap: 14px;
   padding: 8px 14px 10px;
   overflow: hidden;
   min-height: 0;
@@ -371,14 +507,23 @@ body,
 
 @media (max-width: 1080px) {
   .rb-bottom-dock {
-    max-height: 248px;
+    max-height: 276px;
   }
   .rb-dock-body {
-    grid-template-columns: minmax(0, 1fr);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
     overflow-y: auto;
   }
   .rb-timeline-strip {
     flex-shrink: 0;
+  }
+  .rb-groups-wrap {
+    max-height: none;
+    overflow-y: visible;
+    mask-image: none;
+    -webkit-mask-image: none;
+    padding-bottom: 4px;
   }
 }
 
@@ -387,28 +532,35 @@ body,
   align-items: stretch;
   gap: 8px;
   overflow-x: auto;
-  padding-bottom: 4px;
+  padding: 2px 12px 6px 2px;
   min-width: 0;
 }
 
 .rb-iter-card {
-  min-width: 162px;
-  max-width: 210px;
-  padding: 7px 10px;
-  border-radius: 8px;
+  font-family: inherit;
+  text-align: left;
+  min-width: 158px;
+  max-width: 196px;
+  padding: 8px 10px;
+  border-radius: var(--borderRadiusLarge);
   border: 1px solid var(--colorNeutralStroke2);
   background: var(--colorNeutralBackground1);
+  color: var(--colorNeutralForeground1);
+  box-shadow: var(--shadow4), var(--rb-control-bevel);
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
   flex-shrink: 0;
-  transition: transform 140ms ease, border-color 140ms ease, background-color 140ms ease;
+  transition:
+    border-color 150ms var(--rb-ease-std),
+    background-color 150ms var(--rb-ease-std),
+    box-shadow 150ms var(--rb-ease-std);
 }
 
 .rb-iter-card:hover {
-  transform: translateY(-1px);
   border-color: var(--colorBrandStroke1);
+  box-shadow: var(--shadow8);
 }
 
 .rb-iter-card.selected {
@@ -422,27 +574,81 @@ body,
   align-content: flex-start;
   gap: 6px;
   overflow-y: auto;
-  max-height: 112px;
+  max-height: 126px;
+  padding-bottom: 12px;
+  mask-image: linear-gradient(to bottom, #000 0%, #000 84%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 84%, transparent 100%);
 }
 
+/* Compact 28px WinUI 3 toggle chip for renovation groups (fits 3 columns cleanly!) */
+.rb-group-chip {
+  font-family: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: var(--borderRadiusMedium);
+  border: 1px solid var(--colorNeutralStroke2);
+  background: var(--colorNeutralBackground1);
+  color: var(--colorNeutralForeground1);
+  box-shadow: var(--rb-control-bevel);
+  font-size: 12px;
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--rb-ease-std),
+    border-color 140ms var(--rb-ease-std),
+    opacity 140ms var(--rb-ease-std);
+}
+
+.rb-group-chip:hover {
+  border-color: var(--colorBrandStroke1);
+}
+
+.rb-group-chip.enabled {
+  border-color: color-mix(in srgb, var(--colorBrandStroke1) 55%, var(--colorNeutralStroke2));
+  background: var(--colorNeutralBackground1);
+}
+
+.rb-group-chip.disabled {
+  background: var(--colorNeutralBackground3);
+  color: var(--colorNeutralForeground3);
+  opacity: 0.72;
+}
+
+.rb-group-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  transition: background-color 140ms var(--rb-ease-std), transform 140ms var(--rb-ease-out);
+}
+
+.rb-group-chip.enabled .rb-group-dot {
+  background: var(--colorBrandBackground);
+}
+
+.rb-group-chip.disabled .rb-group-dot {
+  background: var(--colorNeutralStroke1);
+  transform: scale(0.82);
+}
+
+/* Right Inspector: WinUI 3 Mica frame + elevated pure-white Layer cards */
 .rb-inspector {
-  width: 356px;
+  width: 360px;
   flex-shrink: 0;
   border-left: 1px solid var(--colorNeutralStroke2);
-  background: var(--colorNeutralBackground1);
+  background: var(--colorNeutralBackground2);
   display: flex;
   flex-direction: column;
   min-height: 0;
   z-index: 16;
-}
-
-[data-rb-style="winui3"] .rb-inspector {
-  background: var(--colorNeutralBackground2);
+  transition: background-color 180ms var(--rb-ease-std), border-color 180ms var(--rb-ease-std);
 }
 
 @media (max-width: 1120px) {
   .rb-inspector {
-    width: 312px;
+    width: 316px;
   }
 }
 
@@ -456,10 +662,28 @@ body,
   gap: 10px;
 }
 
+.rb-tab-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  animation: rbTabIn 160ms var(--rb-ease-out);
+}
+
+@keyframes rbTabIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
 .rb-inspector-footer {
   padding: 10px 14px;
   border-top: 1px solid var(--colorNeutralStroke2);
-  background: var(--colorNeutralBackground1);
+  background: var(--colorNeutralBackground2);
   display: flex;
   flex-direction: column;
   gap: 7px;
@@ -467,16 +691,89 @@ body,
 
 .rb-section-card {
   border: 1px solid var(--colorNeutralStroke2);
-  border-radius: 8px;
+  border-radius: var(--borderRadiusLarge);
   background: var(--colorNeutralBackground1);
-  padding: 10px 12px;
+  box-shadow: var(--shadow4), var(--rb-control-bevel);
+  padding: 11px 12px;
   display: flex;
   flex-direction: column;
   gap: 8px;
+  transition: background-color 160ms var(--rb-ease-std), border-color 160ms var(--rb-ease-std);
 }
 
-[data-rb-style="winui3"] .rb-section-card {
-  box-shadow: var(--shadow4);
+.rb-rule-card {
+  padding: 8px 10px;
+  border-radius: var(--borderRadiusMedium);
+  border: 1px solid var(--colorNeutralStroke2);
+  background: var(--colorNeutralBackground2);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition:
+    border-color 140ms var(--rb-ease-std),
+    background-color 140ms var(--rb-ease-std),
+    box-shadow 140ms var(--rb-ease-std);
+}
+
+.rb-rule-card:hover {
+  border-color: var(--colorBrandStroke1);
+  background: var(--colorNeutralBackground1Hover);
+}
+
+.rb-rule-card.selected {
+  border-color: var(--colorBrandStroke1);
+  background: var(--colorBrandBackground2);
+}
+
+/* True semantic 4-tier lock pills (fixes gray "橙换皮" and boosts badge font size to 12px!) */
+.rb-lock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--borderRadiusMedium);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.rb-lock-pill.red {
+  background: var(--rb-lock-red-bg);
+  color: var(--rb-lock-red-fg);
+}
+
+.rb-lock-pill.orange {
+  background: var(--rb-lock-orange-bg);
+  color: var(--rb-lock-orange-fg);
+}
+
+.rb-lock-pill.yellow {
+  background: var(--rb-lock-yellow-bg);
+  color: var(--rb-lock-yellow-fg);
+}
+
+.rb-lock-pill.green {
+  background: var(--rb-lock-green-bg);
+  color: var(--rb-lock-green-fg);
+}
+
+.rb-lock-pill.neutral {
+  background: var(--colorNeutralBackground3);
+  color: var(--colorNeutralForeground2);
+}
+
+.rb-btn-danger {
+  background-color: #c42b1c !important;
+  border-color: #c42b1c !important;
+  color: #ffffff !important;
+}
+
+.rb-btn-danger:hover {
+  background-color: #a82417 !important;
+  border-color: #a82417 !important;
 }
 
 .rb-empty-stage {
@@ -486,15 +783,15 @@ body,
   justify-content: center;
   padding: 32px;
   background:
-    radial-gradient(circle at 20% 20%, rgba(34, 145, 153, 0.10), transparent 46%),
-    radial-gradient(circle at 82% 78%, rgba(43, 163, 172, 0.08), transparent 48%),
+    radial-gradient(circle at 20% 20%, color-mix(in srgb, var(--colorBrandBackground) 10%, transparent), transparent 46%),
+    radial-gradient(circle at 82% 78%, color-mix(in srgb, var(--colorBrandBackground) 7%, transparent), transparent 48%),
     var(--colorNeutralBackground2);
 }
 
 .rb-dropzone {
   width: min(680px, 100%);
   border: 2px dashed var(--colorNeutralStroke1);
-  border-radius: 14px;
+  border-radius: var(--borderRadiusLarge);
   padding: 34px 32px;
   background: var(--colorNeutralBackground1);
   box-shadow: var(--shadow8);
@@ -503,7 +800,7 @@ body,
   align-items: center;
   text-align: center;
   gap: 14px;
-  transition: border-color 180ms ease, transform 180ms ease, background-color 180ms ease;
+  transition: border-color 180ms var(--rb-ease-std), transform 180ms var(--rb-ease-out), background-color 180ms var(--rb-ease-std);
 }
 
 .rb-dropzone.dragging {
@@ -512,10 +809,10 @@ body,
   transform: scale(1.01);
 }
 
-/* Bottom-center floating toasts: never cover TopBar, Inspector Tabs, or bottom-right AI handoff buttons */
+/* Top-center floating toasts (never blocks BottomDock, Inspector Tabs, or bottom-right AI handoff!) */
 .rb-toast-stack {
   position: fixed;
-  bottom: 18px;
+  top: 54px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 90;
@@ -523,30 +820,45 @@ body,
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  max-width: 380px;
+  max-width: 400px;
   pointer-events: none;
 }
 
 .rb-toast-card {
   pointer-events: auto;
+  min-width: 240px;
   padding: 10px 14px;
-  border-radius: 9px;
+  border-radius: var(--borderRadiusLarge);
   background: var(--colorNeutralBackground1);
   border: 1px solid var(--colorNeutralStroke1);
   box-shadow: var(--shadow16);
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
+  animation: rbToastIn 180ms var(--rb-ease-out);
+}
+
+@keyframes rbToastIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -8px, 0) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
 }
 
 .rb-dialog-surface {
   background: var(--colorNeutralBackground1) !important;
+  border-radius: var(--borderRadiusLarge) !important;
   opacity: 1 !important;
 }
 
 .rb-mono {
   font-family: var(--fontFamilyMonospace);
-  font-size: 11.5px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .rb-row {
@@ -560,6 +872,20 @@ body,
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+/* Readable badge floor (>= 11.5px, overriding Griffel small-badge 10px atomic class) */
+.fui-Badge {
+  font-size: 11.5px !important;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Real working reduced-motion for BOTH OS setting AND in-app toggle (F9!) */
+[data-rb-motion="reduced"] *,
+[data-rb-motion="reduced"] *::before,
+[data-rb-motion="reduced"] *::after {
+  transition-duration: 0.01ms !important;
+  animation-duration: 0.01ms !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

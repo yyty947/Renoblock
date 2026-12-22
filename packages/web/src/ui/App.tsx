@@ -13,7 +13,7 @@ import {
   FluentProvider,
   Spinner,
 } from "@fluentui/react-components";
-import { DismissRegular, HistoryRegular } from "@fluentui/react-icons";
+import { DismissRegular, HistoryRegular, PlugDisconnectedRegular } from "@fluentui/react-icons";
 import { t } from "../i18n/index.js";
 import { useWorkbench } from "../state/useWorkbench.js";
 import {
@@ -59,18 +59,38 @@ export function App() {
   );
 
   useEffect(() => {
-    applySurfaceCssVars(themeConfig, effectiveColorMode);
-  }, [themeConfig, effectiveColorMode]);
+    applySurfaceCssVars(themeConfig, effectiveColorMode, reducedMotion);
+  }, [themeConfig, effectiveColorMode, reducedMotion]);
 
   const handleUpdateTheme = (next: ThemeConfig) => {
     setThemeConfig(next);
     saveThemeConfig(next);
   };
 
+  const showHistStrip = wb.previewIter !== null && wb.previewIter > 0;
+  const showSseOffline = !wb.bootLoading && !wb.sseConnected;
+
   return (
     <FluentProvider theme={fluentTheme} style={{ width: "100%", height: "100%" }}>
       <div className="rb-shell">
         <TopBar wb={wb} />
+
+        {/* Non-blocking SSE disconnect notice strip (F23!) */}
+        <div className={`rb-strip-collapse ${showSseOffline ? "open" : ""}`} aria-live="polite">
+          <div>
+            {showSseOffline && (
+              <div className="rb-hist-strip" role="status">
+                <div className="rb-hist-strip-text">
+                  <PlugDisconnectedRegular fontSize={15} style={{ flexShrink: 0 }} />
+                  <span>与本地 Renoblock 服务实时通道暂时断开，正在自动重连…（可确认 19417 端口仍在运行）</span>
+                </div>
+                <Button size="small" appearance="subtle" onClick={() => window.location.reload()}>
+                  立即刷新
+                </Button>
+              </div>
+            )}
+          </div>
+        </div>
 
         {wb.bootLoading ? (
           <div className="rb-empty-stage">
@@ -84,27 +104,31 @@ export function App() {
         ) : (
           <div className="rb-workspace">
             <div className="rb-center-col">
-              {/* Non-overlapping in-flow single-line banner for read-only historical preview */}
-              {wb.previewIter !== null && wb.previewIter > 0 && (
-                <div className="rb-hist-strip" role="status">
-                  <div className="rb-hist-strip-text">
-                    <HistoryRegular fontSize={15} style={{ flexShrink: 0 }} />
-                    <span>{t("hud.histPreview", { iter: wb.previewIter })}</span>
-                  </div>
-                  <div className="rb-row" style={{ flexShrink: 0 }}>
-                    <Button size="small" appearance="subtle" onClick={() => wb.setPreviewIter(null)}>
-                      {t("hud.backToActive")}
-                    </Button>
-                    <Button
-                      size="small"
-                      appearance="primary"
-                      onClick={() => setPendingRollbackIter(wb.previewIter)}
-                    >
-                      {t("hud.rollbackHere")}
-                    </Button>
-                  </div>
+              {/* Smooth collapsible in-flow historical read-only preview bar (F10!) */}
+              <div className={`rb-strip-collapse ${showHistStrip ? "open" : ""}`}>
+                <div>
+                  {showHistStrip && (
+                    <div className="rb-hist-strip" role="status">
+                      <div className="rb-hist-strip-text">
+                        <HistoryRegular fontSize={15} style={{ flexShrink: 0 }} />
+                        <span>{t("hud.histPreview", { iter: wb.previewIter! })}</span>
+                      </div>
+                      <div className="rb-row" style={{ flexShrink: 0 }}>
+                        <Button size="small" appearance="subtle" onClick={() => wb.setPreviewIter(null)}>
+                          {t("hud.backToActive")}
+                        </Button>
+                        <Button
+                          size="small"
+                          appearance="primary"
+                          onClick={() => setPendingRollbackIter(wb.previewIter)}
+                        >
+                          {t("hud.rollbackHere")}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                 </div>
-              )}
+              </div>
 
               <ViewportCanvas
                 wb={wb}
@@ -115,7 +139,12 @@ export function App() {
               <BottomDock wb={wb} onRequestRollback={(iter) => setPendingRollbackIter(iter)} />
             </div>
 
-            <RightInspector wb={wb} viewportApiRef={viewportApiRef} />
+            {/* Keyed by activeProjectId so form drafts NEVER leak across projects (F25!) */}
+            <RightInspector
+              key={wb.activeProjectId ?? "none"}
+              wb={wb}
+              viewportApiRef={viewportApiRef}
+            />
           </div>
         )}
 
@@ -152,10 +181,15 @@ export function App() {
           </DialogSurface>
         </Dialog>
 
-        {/* Toast Notifications (top-right under TopBar, never covering bottom-right inspector buttons) */}
+        {/* Top-center Toast Stack with hover-pause & Undo action support (F17 + F22!) */}
         <div className="rb-toast-stack" aria-live="polite">
           {wb.toasts.map((toast) => (
-            <div key={toast.id} className="rb-toast-card">
+            <div
+              key={toast.id}
+              className="rb-toast-card"
+              onMouseEnter={() => wb.pauseToast(toast.id)}
+              onMouseLeave={() => wb.resumeToast(toast.id, toast.intent)}
+            >
               <div className="rb-row-between">
                 <div className="rb-row">
                   <Badge
@@ -172,16 +206,30 @@ export function App() {
                   />
                   <strong style={{ fontSize: 12.5 }}>{toast.title}</strong>
                 </div>
-                <Button
-                  size="small"
-                  appearance="subtle"
-                  icon={<DismissRegular />}
-                  aria-label="关闭通知"
-                  onClick={() => wb.dismissToast(toast.id)}
-                />
+                <div className="rb-row" style={{ gap: 2 }}>
+                  {toast.actionLabel && toast.onAction && (
+                    <Button
+                      size="small"
+                      appearance="subtle"
+                      onClick={() => {
+                        toast.onAction?.();
+                        wb.dismissToast(toast.id);
+                      }}
+                    >
+                      {toast.actionLabel}
+                    </Button>
+                  )}
+                  <Button
+                    size="small"
+                    appearance="subtle"
+                    icon={<DismissRegular />}
+                    aria-label="关闭通知"
+                    onClick={() => wb.dismissToast(toast.id)}
+                  />
+                </div>
               </div>
               {toast.body && (
-                <Caption1 style={{ color: "var(--colorNeutralForeground2)", wordBreak: "break-all" }}>
+                <Caption1 style={{ color: "var(--colorNeutralForeground2)", overflowWrap: "anywhere" }}>
                   {toast.body}
                 </Caption1>
               )}
