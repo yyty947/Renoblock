@@ -3229,6 +3229,7 @@ export class ProjectStore {
     const isBanned = blockIdStr.length > 0 && state.record.survivalFilter.bannedBlockIds.includes(blockIdStr);
     return {
       ...pt,
+      pos: { x: opts.x, y: opts.y, z: opts.z },
       sameBlockCount,
       isBanned,
       isInRecycleStock,

@@ -69,7 +69,7 @@ export function getHostSetupPlan(
       configFormat: "json",
       skillTargetDir,
       snippet: JSON.stringify({ mcpServers: { renoblock: { url: mcpUrl } } }, null, 2),
-      notes: "Antigravity Desktop / CLI native loopback HTTP MCP (4x 1280x960 separate SSAA images).",
+      notes: "Antigravity 桌面端 / 命令行原生回环接入，支持 4 张独立高清抗锯齿多视角视图。",
     };
   }
 
@@ -83,7 +83,7 @@ export function getHostSetupPlan(
       configFormat: "json",
       skillTargetDir,
       snippet: JSON.stringify({ mcpServers: { renoblock: { type: "http", url: mcpUrl } } }, null, 2),
-      notes: "Claude Code native HTTP MCP (or run `claude mcp add --transport http renoblock " + mcpUrl + "`).",
+      notes: "Claude Code 原生 HTTP 接入（也可直接运行 `claude mcp add --transport http renoblock " + mcpUrl + "`）。",
     };
   }
 
@@ -97,7 +97,7 @@ export function getHostSetupPlan(
       configFormat: "toml",
       skillTargetDir,
       snippet: `[mcp_servers.renoblock]\nurl = "${mcpUrl}"\n`,
-      notes: "Codex CLI / Desktop Streamable HTTP MCP config.",
+      notes: "Codex 命令行 / 桌面端标准 HTTP MCP 配置。",
     };
   }
 
@@ -111,7 +111,7 @@ export function getHostSetupPlan(
       configFormat: "json",
       skillTargetDir,
       snippet: JSON.stringify({ mcp: { renoblock: { type: "remote", url: mcpUrl, enabled: true } } }, null, 2),
-      notes: "OpenCode Desktop/CLI remote MCP with `images=path` (avoids inline image-drop issues).",
+      notes: "OpenCode 桌面端 / 命令行远程接入，默认使用磁盘路径传图以避免内联图片丢失。",
     };
   }
 
@@ -125,7 +125,7 @@ export function getHostSetupPlan(
       configFormat: "json",
       skillTargetDir,
       snippet: JSON.stringify({ mcpServers: { renoblock: { type: "http", url: mcpUrl } } }, null, 2),
-      notes: "PI agent HTTP MCP + shared ~/.agents/skills/renoblock.",
+      notes: "PI 代理 HTTP 接入，复用共享的 ~/.agents/skills/renoblock 技能指南。",
     };
   }
 
@@ -139,7 +139,7 @@ export function getHostSetupPlan(
     configFormat: "json",
     skillTargetDir,
     snippet: JSON.stringify({ mcpServers: { renoblock: { type: "http", url: mcpUrl } } }, null, 2),
-    notes: "DeepSeek Harness standard MCP with `layout=grid` (single <=350 KiB 1080p JPEG avoids base64 stack limits).",
+    notes: "DeepSeek 助手标准接入，默认输出单张高清四宫格拼图以兼顾响应速度与稳定性。",
   };
 }
 

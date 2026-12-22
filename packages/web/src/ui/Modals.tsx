@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import {
-  Badge,
   Body1,
   Button,
   Caption1,
@@ -25,11 +24,14 @@ import { ArrowUploadRegular, CloudArrowDownRegular, CopyRegular, FolderOpenRegul
 import type { BuildProfile } from "@renoblock/contracts";
 import { renoblockApi, type SetupHostsResponse } from "../client/api.js";
 import { browserPlatform } from "../client/platform.js";
+import { formatHostName } from "../i18n/mcLabels.js";
 import type { WorkbenchController } from "../state/useWorkbench.js";
 import {
   BRAND_PRESET_LABELS,
+  STYLE_PRESET_LABELS,
   type BrandPresetId,
   type MotionIntensity,
+  type StylePresetId,
   type SurfaceStyle,
   type ThemeConfig,
   type ThemeMode,
@@ -71,18 +73,21 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
     wb.pushToast(ok ? "success" : "warning", ok ? `已复制${label}` : "复制失败");
   };
 
+  const browserSurfaceChoice: "translucent" | "solid" =
+    themeConfig.surfaceStyle === "solid" ? "solid" : "translucent";
+
   return (
     <>
       {/* 1. Lazy Mojang EULA + BMCLAPI Vanilla Asset Download Dialog */}
       <Dialog open={wb.eulaModalOpen} onOpenChange={(_, d) => wb.setEulaModalOpen(d.open)}>
-        <DialogSurface style={{ maxWidth: 520 }}>
+        <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 520 }}>
           <DialogBody>
             <DialogTitle>下载 Minecraft 原版贴图与模型缓存</DialogTitle>
             <DialogContent style={{ display: "flex", flexDirection: "column", gap: 12, paddingTop: 6 }}>
               <Body1>
-                Renoblock 严格遵守洁净室协议，安装包内不含任何 Mojang 版权素材。本机尚未缓存{" "}
+                出于版权合规要求，软件安装包内不附带游戏原版素材。本机尚未缓存{" "}
                 <strong>MC {wb.detail?.project.record.versionId ?? "1.21.11"}</strong> 原版贴图——同意条款后将从官方源或
-                BMCLAPI 加速镜像按需下载，仅提取 <code>assets/minecraft/</code> 纹理与方块模型并立即删除原客户端包。
+                BMCLAPI 加速源按需下载，仅提取方块纹理与模型到本地缓存并立即删除临时文件。
               </Body1>
 
               <RadioGroup
@@ -110,7 +115,7 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
             </DialogContent>
             <DialogActions>
               <Button appearance="secondary" onClick={() => wb.setEulaModalOpen(false)}>
-                暂不下载（用纯色占位预览）
+                暂不下载（纯色占位预览）
               </Button>
               <Button
                 appearance="primary"
@@ -129,12 +134,15 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
         </DialogSurface>
       </Dialog>
 
-      {/* 2. 6-Host External AI Setup Dialog */}
+      {/* 2. 6-Host External AI Setup Dialog (opaque surface, friendly Chinese names) */}
       <Dialog open={wb.setupModalOpen} onOpenChange={(_, d) => wb.setSetupModalOpen(d.open)}>
-        <DialogSurface style={{ maxWidth: 680 }}>
+        <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 680 }}>
           <DialogBody>
-            <DialogTitle>接入外部编程 AI 宿主（无状态 HTTP MCP · 端口 {wb.daemonPort}）</DialogTitle>
+            <DialogTitle>连接外部 AI 助手</DialogTitle>
             <DialogContent style={{ display: "flex", flexDirection: "column", gap: 12, paddingTop: 6 }}>
+              <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
+                本地工作台服务地址：<code>http://127.0.0.1:{wb.daemonPort}/mcp</code>
+              </Caption1>
               {!setupData ? (
                 <div className="rb-row">
                   <Spinner size="small" />
@@ -160,7 +168,7 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                         margin: 0,
                         padding: 10,
                         borderRadius: 6,
-                        background: "var(--colorNeutralBackground1)",
+                        background: "var(--colorNeutralBackground2)",
                         overflowX: "auto",
                         whiteSpace: "pre-wrap",
                       }}
@@ -176,7 +184,7 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                   >
                     {setupData.hosts.map((h) => (
                       <Tab key={h.host} value={h.host}>
-                        {h.host}
+                        {formatHostName(h.host)}
                       </Tab>
                     ))}
                   </TabList>
@@ -196,7 +204,7 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                           size="small"
                           appearance="outline"
                           icon={<CopyRegular />}
-                          onClick={() => void copyText(activeHostPlan.snippet, `${activeHostPlan.host} 配置片段`)}
+                          onClick={() => void copyText(activeHostPlan.snippet, `${formatHostName(activeHostPlan.host)} 配置片段`)}
                         >
                           复制配置
                         </Button>
@@ -207,7 +215,7 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                           margin: 0,
                           padding: 10,
                           borderRadius: 6,
-                          background: "var(--colorNeutralBackground1)",
+                          background: "var(--colorNeutralBackground2)",
                           overflowX: "auto",
                         }}
                       >
@@ -230,14 +238,32 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
         </DialogSurface>
       </Dialog>
 
-      {/* 3. Theme & Surface Personalization Dialog (with Tauri Win11 Mica / Win10 Acrylic seam!) */}
+      {/* 3. Theme & Appearance Dialog (WinUI 3 / Fluent 2 / Teams + zero developer jargon!) */}
       <Dialog open={wb.themeModalOpen} onOpenChange={(_, d) => wb.setThemeModalOpen(d.open)}>
-        <DialogSurface style={{ maxWidth: 480 }}>
+        <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 460 }}>
           <DialogBody>
-            <DialogTitle>外观、主题与动效设置</DialogTitle>
+            <DialogTitle>外观与主题设置</DialogTitle>
             <DialogContent style={{ display: "flex", flexDirection: "column", gap: 14, paddingTop: 6 }}>
               <div>
-                <Caption1 style={{ fontWeight: 600 }}>明暗主题（默认浅色）</Caption1>
+                <Caption1 style={{ fontWeight: 600 }}>界面风格</Caption1>
+                <Dropdown
+                  style={{ width: "100%", marginTop: 4 }}
+                  value={STYLE_PRESET_LABELS[themeConfig.stylePreset]}
+                  selectedOptions={[themeConfig.stylePreset]}
+                  onOptionSelect={(_, d) =>
+                    onUpdateThemeConfig({ ...themeConfig, stylePreset: d.optionValue as StylePresetId })
+                  }
+                >
+                  {(Object.keys(STYLE_PRESET_LABELS) as StylePresetId[]).map((k) => (
+                    <Option key={k} value={k}>
+                      {STYLE_PRESET_LABELS[k]}
+                    </Option>
+                  ))}
+                </Dropdown>
+              </div>
+
+              <div>
+                <Caption1 style={{ fontWeight: 600 }}>明暗模式（默认浅色）</Caption1>
                 <RadioGroup
                   layout="horizontal"
                   value={themeConfig.mode}
@@ -250,7 +276,7 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
               </div>
 
               <div>
-                <Caption1 style={{ fontWeight: 600 }}>品牌主色阶（预留后续自定义主题扩展接口）</Caption1>
+                <Caption1 style={{ fontWeight: 600 }}>强调主色</Caption1>
                 <Dropdown
                   style={{ width: "100%", marginTop: 4 }}
                   value={BRAND_PRESET_LABELS[themeConfig.brandPreset]}
@@ -268,25 +294,19 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
               </div>
 
               <div>
-                <div className="rb-row-between">
-                  <Caption1 style={{ fontWeight: 600 }}>面板表面材质</Caption1>
-                  <Badge size="small" appearance="tint" color="informative">
-                    已为 Tauri Win10 亚克力回退留口
-                  </Badge>
-                </div>
+                <Caption1 style={{ fontWeight: 600 }}>3D 浮层表面效果</Caption1>
                 <RadioGroup
-                  value={themeConfig.surfaceStyle}
+                  layout="horizontal"
+                  value={browserSurfaceChoice}
                   onChange={(_, d) => onUpdateThemeConfig({ ...themeConfig, surfaceStyle: d.value as SurfaceStyle })}
                 >
-                  <Radio value="translucent" label="毛玻璃浮层（浏览器推荐）" />
-                  <Radio value="solid" label="纯色不透明（最低 GPU 开销 / 省电）" />
-                  <Radio value="mica" label="Win11 Mica 语义（后续 Tauri 桌面端自动启用，Win10 自动降级亚克力）" />
-                  <Radio value="acrylic" label="Win10 亚克力语义（后续 Tauri 桌面端显式亚克力回退）" />
+                  <Radio value="translucent" label="半透明毛玻璃（推荐）" />
+                  <Radio value="solid" label="纯色不透明（省电）" />
                 </RadioGroup>
               </div>
 
               <div>
-                <Caption1 style={{ fontWeight: 600 }}>过渡动效强度（Fluent Motion + 3D 飞镜）</Caption1>
+                <Caption1 style={{ fontWeight: 600 }}>界面过渡动画与 3D 飞镜</Caption1>
                 <RadioGroup
                   layout="horizontal"
                   value={themeConfig.motionIntensity}
@@ -294,7 +314,7 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                     onUpdateThemeConfig({ ...themeConfig, motionIntensity: d.value as MotionIntensity })
                   }
                 >
-                  <Radio value="full" label="优雅完整动效（推荐）" />
+                  <Radio value="full" label="顺滑完整动画（推荐）" />
                   <Radio value="reduced" label="减弱动画（瞬切）" />
                 </RadioGroup>
               </div>
@@ -310,7 +330,7 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
 
       {/* 4. New / Import Project Dialog */}
       <Dialog open={wb.newProjectModalOpen} onOpenChange={(_, d) => wb.setNewProjectModalOpen(d.open)}>
-        <DialogSurface style={{ maxWidth: 500 }}>
+        <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 500 }}>
           <DialogBody>
             <DialogTitle>新建工程 / 导入 .litematic 蓝图</DialogTitle>
             <DialogContent style={{ display: "flex", flexDirection: "column", gap: 12, paddingTop: 6 }}>
@@ -324,8 +344,8 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                 value={newProfile}
                 onChange={(_, d) => setNewProfile(d.value as BuildProfile)}
               >
-                <Radio value="survival_base" label="生存模式（保护动线 + 回收省料）" />
-                <Radio value="creative_landmark" label="创造地标（保外观与红石，豁免室内通行）" />
+                <Radio value="survival_base" label="生存基地（保护动线 + 回收省料）" />
+                <Radio value="creative_landmark" label="创造地标（保外观与红石）" />
               </RadioGroup>
 
               <Button

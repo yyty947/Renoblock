@@ -1,7 +1,9 @@
 import { useState } from "react";
 import {
   Badge,
+  Body1,
   Button,
+  Caption1,
   Dialog,
   DialogActions,
   DialogBody,
@@ -14,6 +16,7 @@ import {
   MenuList,
   MenuPopover,
   MenuTrigger,
+  Spinner,
   Tooltip,
 } from "@fluentui/react-components";
 import {
@@ -31,6 +34,7 @@ import {
   SparkleRegular,
 } from "@fluentui/react-icons";
 import { t } from "../i18n/index.js";
+import { formatActorLabel } from "../i18n/mcLabels.js";
 import type { WorkbenchController } from "../state/useWorkbench.js";
 
 interface TopBarProps {
@@ -40,6 +44,7 @@ interface TopBarProps {
 export function TopBar({ wb }: TopBarProps) {
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameText, setRenameText] = useState("");
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const activeProject = wb.detail?.project.record;
   const aiOnline = wb.activeClients.length > 0;
 
@@ -76,7 +81,7 @@ export function TopBar({ wb }: TopBarProps) {
               aria-selected={isActive}
               className={`rb-project-tab ${isActive ? "active" : ""}`}
               onClick={() => void wb.selectProject(proj.projectId)}
-              title={`${proj.displayName} (${proj.projectId} · Rev ${proj.revision})`}
+              title={`${proj.displayName}（第 ${proj.revision} 版）`}
             >
               <span>{proj.displayName}</span>
               {proj.activeIteration !== null && (
@@ -93,6 +98,7 @@ export function TopBar({ wb }: TopBarProps) {
             size="small"
             appearance="subtle"
             icon={<AddRegular />}
+            aria-label={t("topbar.newProject")}
             onClick={() => wb.setNewProjectModalOpen(true)}
           >
             {wb.projects.length === 0 ? t("topbar.newProject") : undefined}
@@ -101,11 +107,18 @@ export function TopBar({ wb }: TopBarProps) {
       </div>
 
       <div className="rb-row" style={{ flexShrink: 0 }}>
+        {wb.busyMessage && (
+          <div className="rb-row" style={{ paddingRight: 4 }}>
+            <Spinner size="tiny" />
+            <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>{wb.busyMessage}…</Caption1>
+          </div>
+        )}
+
         {activeProject && (
           <Menu>
             <MenuTrigger disableButtonEnhancement>
-              <Tooltip content="当前工程操作" relationship="label">
-                <Button size="small" appearance="subtle" icon={<MoreHorizontalRegular />} />
+              <Tooltip content="当前工程管理（重命名 / 克隆 / 删除）" relationship="label">
+                <Button size="small" appearance="subtle" icon={<MoreHorizontalRegular />} aria-label="当前工程管理" />
               </Tooltip>
             </MenuTrigger>
             <MenuPopover>
@@ -116,7 +129,7 @@ export function TopBar({ wb }: TopBarProps) {
                 <MenuItem icon={<CopyRegular />} onClick={() => void wb.cloneActiveProject()}>
                   {t("topbar.clone")}
                 </MenuItem>
-                <MenuItem icon={<DeleteRegular />} onClick={() => void wb.deleteActiveProject()}>
+                <MenuItem icon={<DeleteRegular />} onClick={() => setDeleteConfirmOpen(true)}>
                   {t("topbar.delete")}
                 </MenuItem>
               </MenuList>
@@ -138,36 +151,29 @@ export function TopBar({ wb }: TopBarProps) {
         <Tooltip
           content={
             aiOnline
-              ? `近期活跃外部宿主：${wb.activeClients.map((c) => c.client).join("、")}`
-              : "未检测到外部 AI 调用，可随时点击「接入 AI」配置任意编程 Agent"
+              ? `已连接外部 AI 助手：${wb.activeClients.map((c) => formatActorLabel(c.client)).join("、")}（点击查看配置）`
+              : "当前为本地离线看房模式，点击可一键配置外部 AI 助手"
           }
           relationship="description"
         >
-          <Badge
-            appearance={aiOnline ? "tint" : "outline"}
-            color={aiOnline ? "success" : "informative"}
-            icon={aiOnline ? <SparkleRegular /> : undefined}
-            style={{ cursor: "pointer", padding: "0 8px", height: 24 }}
+          <Button
+            size="small"
+            appearance={aiOnline ? "secondary" : "subtle"}
+            icon={aiOnline ? <SparkleRegular /> : <PlugConnectedRegular />}
             onClick={() => wb.setSetupModalOpen(true)}
           >
-            {aiOnline ? `${t("topbar.aiOnline")} (${wb.activeClients[0]!.client})` : t("topbar.aiIdle")}
-          </Badge>
+            {aiOnline
+              ? `${t("topbar.aiOnline")} (${formatActorLabel(wb.activeClients[0]!.client).split(" ")[0]})`
+              : t("topbar.aiIdle")}
+          </Button>
         </Tooltip>
-
-        <Button
-          size="small"
-          appearance="subtle"
-          icon={<PlugConnectedRegular />}
-          onClick={() => wb.setSetupModalOpen(true)}
-        >
-          {t("topbar.connectAi")}
-        </Button>
 
         <Tooltip content={t("topbar.theme")} relationship="label">
           <Button
             size="small"
             appearance="subtle"
             icon={<ColorRegular />}
+            aria-label={t("topbar.theme")}
             onClick={() => wb.setThemeModalOpen(true)}
           />
         </Tooltip>
@@ -179,6 +185,7 @@ export function TopBar({ wb }: TopBarProps) {
                 size="small"
                 appearance={wb.dockOpen ? "secondary" : "subtle"}
                 icon={<PanelBottomRegular />}
+                aria-label={t("topbar.dockToggle")}
                 onClick={() => wb.setDockOpen((v) => !v)}
               />
             </Tooltip>
@@ -187,6 +194,7 @@ export function TopBar({ wb }: TopBarProps) {
                 size="small"
                 appearance={wb.inspectorOpen ? "secondary" : "subtle"}
                 icon={<PanelRightRegular />}
+                aria-label={t("topbar.inspectorToggle")}
                 onClick={() => wb.setInspectorOpen((v) => !v)}
               />
             </Tooltip>
@@ -194,8 +202,9 @@ export function TopBar({ wb }: TopBarProps) {
         )}
       </div>
 
+      {/* Rename Project Dialog */}
       <Dialog open={renameOpen} onOpenChange={(_, d) => setRenameOpen(d.open)}>
-        <DialogSurface>
+        <DialogSurface className="rb-dialog-surface">
           <DialogBody>
             <DialogTitle>{t("topbar.rename")}</DialogTitle>
             <DialogContent>
@@ -215,6 +224,36 @@ export function TopBar({ wb }: TopBarProps) {
               </Button>
               <Button appearance="primary" onClick={() => void confirmRename()}>
                 保存
+              </Button>
+            </DialogActions>
+          </DialogBody>
+        </DialogSurface>
+      </Dialog>
+
+      {/* Delete Project Confirmation Dialog */}
+      <Dialog open={deleteConfirmOpen} onOpenChange={(_, d) => setDeleteConfirmOpen(d.open)}>
+        <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 420 }}>
+          <DialogBody>
+            <DialogTitle>确认删除工程？</DialogTitle>
+            <DialogContent>
+              <Body1>
+                将移除工作台里的工程「<strong>{activeProject?.displayName}</strong>」及其所有 3D 规则批注和历史迭代记录（你电脑里原本的{" "}
+                <code>.litematic</code> 原始文件不会被删除）。此操作不可撤销。
+              </Body1>
+            </DialogContent>
+            <DialogActions>
+              <Button appearance="secondary" onClick={() => setDeleteConfirmOpen(false)}>
+                取消
+              </Button>
+              <Button
+                appearance="primary"
+                style={{ backgroundColor: "var(--colorPaletteRedBackground3)", borderColor: "var(--colorPaletteRedBackground3)" }}
+                onClick={async () => {
+                  setDeleteConfirmOpen(false);
+                  await wb.deleteActiveProject();
+                }}
+              >
+                确认删除
               </Button>
             </DialogActions>
           </DialogBody>

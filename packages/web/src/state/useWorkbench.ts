@@ -19,7 +19,7 @@ import {
   type VanillaAssetsStatus,
 } from "../client/api.js";
 import { browserPlatform } from "../client/platform.js";
-import type { ViewportToolMode } from "../engine/voxelEngine.js";
+import type { BoxFace, ViewportToolMode } from "../engine/voxelEngine.js";
 
 export type InspectorTabId = "review" | "rules" | "export";
 
@@ -80,6 +80,9 @@ export function useWorkbench() {
   // Selection & rules interaction
   const [boxCornerA, setBoxCornerA] = useState<Vec3 | null>(null);
   const [boxDraft, setBoxDraft] = useState<Bounds3 | null>(null);
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
+  const [lockedBoxFace, setLockedBoxFace] = useState<BoxFace | null>(null);
+  const [hoveredBoxFace, setHoveredBoxFace] = useState<BoxFace | null>(null);
   const [pickedInfo, setPickedInfo] = useState<PickVoxelInfo | null>(null);
   const [hoveredRuleId, setHoveredRuleId] = useState<string | null>(null);
   const [selectedRuleId, setSelectedRuleId] = useState<string | null>(null);
@@ -145,6 +148,9 @@ export function useWorkbench() {
           setPreviewIter(null);
           setBoxCornerA(null);
           setBoxDraft(null);
+          setEditingRuleId(null);
+          setLockedBoxFace(null);
+          setHoveredBoxFace(null);
           setPickedInfo(null);
           setLastExport(null);
           setShowBaseOnly(!res.detail.hasActiveIteration);
@@ -266,7 +272,13 @@ export function useWorkbench() {
       } else if (e.key === "Escape") {
         setBoxCornerA(null);
         setBoxDraft(null);
-      } else if (e.code === "Space" && activeProjectIdRef.current && detail?.detail.hasActiveIteration) {
+        setEditingRuleId(null);
+        setLockedBoxFace(null);
+      } else if (
+        e.code === "Space" &&
+        activeProjectIdRef.current &&
+        (detail?.detail.hasActiveIteration || (previewIter !== null && previewIter > 0))
+      ) {
         e.preventDefault();
         setCurtainEnabled(false);
         setShowBaseOnly((prev) => !prev);
@@ -274,7 +286,38 @@ export function useWorkbench() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [detail?.detail.hasActiveIteration]);
+  }, [detail?.detail.hasActiveIteration, previewIter]);
+
+  const nudgeBoxDraftFace = useCallback((face: BoxFace, outwardDelta: number) => {
+    setBoxDraft((prev) => {
+      if (!prev) return prev;
+      let { x: minX, y: minY, z: minZ } = prev.min;
+      let { x: maxX, y: maxY, z: maxZ } = prev.max;
+      if (face === "+x") maxX = Math.max(minX, maxX + outwardDelta);
+      else if (face === "-x") minX = Math.min(maxX, minX - outwardDelta);
+      else if (face === "+y") maxY = Math.max(minY, maxY + outwardDelta);
+      else if (face === "-y") minY = Math.min(maxY, minY - outwardDelta);
+      else if (face === "+z") maxZ = Math.max(minZ, maxZ + outwardDelta);
+      else if (face === "-z") minZ = Math.min(maxZ, minZ - outwardDelta);
+      return {
+        min: { x: minX, y: minY, z: minZ },
+        max: { x: maxX, y: maxY, z: maxZ },
+      };
+    });
+  }, []);
+
+  const ensureBoundsVisible = useCallback((bounds: Bounds3) => {
+    setClipMin((prev) => ({
+      x: Math.min(prev.x, bounds.min.x),
+      y: Math.min(prev.y, bounds.min.y),
+      z: Math.min(prev.z, bounds.min.z),
+    }));
+    setClipMax((prev) => ({
+      x: Math.max(prev.x, bounds.max.x),
+      y: Math.max(prev.y, bounds.max.y),
+      z: Math.max(prev.z, bounds.max.z),
+    }));
+  }, []);
 
   const selectProject = useCallback(
     async (pid: ProjectId) => {
@@ -401,6 +444,22 @@ export function useWorkbench() {
     },
     [activeProjectId, detail, loadProjectDetail, runMutation],
   );
+
+  const enableAllGroups = useCallback(async () => {
+    if (!activeProjectId || !detail) return;
+    const allIds = detail.detail.activeGroups.map((g) => g.groupId);
+    const res = await runMutation("恢复全部分组", () =>
+      renoblockApi.toggleGroup(activeProjectId, {
+        enabledGroupIds: allIds,
+        expectedRevision: detail.project.record.revision,
+      }),
+    );
+    if (!res) return;
+    setPreviewIter(null);
+    await loadProjectDetail(activeProjectId, false);
+    setSceneRevisionTick((n) => n + 1);
+    pushToast("success", "已恢复启用全部分组");
+  }, [activeProjectId, detail, loadProjectDetail, pushToast, runMutation]);
 
   const rollbackToIteration = useCallback(
     async (iteration: number) => {
@@ -604,6 +663,14 @@ export function useWorkbench() {
     setBoxCornerA,
     boxDraft,
     setBoxDraft,
+    editingRuleId,
+    setEditingRuleId,
+    lockedBoxFace,
+    setLockedBoxFace,
+    hoveredBoxFace,
+    setHoveredBoxFace,
+    nudgeBoxDraftFace,
+    ensureBoundsVisible,
     pickedInfo,
     setPickedInfo,
     hoveredRuleId,
@@ -635,6 +702,7 @@ export function useWorkbench() {
     patchActiveProject,
     toggleBlockBan,
     toggleGroupEnabled,
+    enableAllGroups,
     rollbackToIteration,
     decideActivePlan,
     cloneActiveProject,

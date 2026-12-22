@@ -1,6 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Badge, Button, Caption1, FluentProvider, Spinner } from "@fluentui/react-components";
-import { DismissRegular } from "@fluentui/react-icons";
+import {
+  Badge,
+  Body1,
+  Button,
+  Caption1,
+  Dialog,
+  DialogActions,
+  DialogBody,
+  DialogContent,
+  DialogSurface,
+  DialogTitle,
+  FluentProvider,
+  Spinner,
+} from "@fluentui/react-components";
+import { DismissRegular, HistoryRegular } from "@fluentui/react-icons";
+import { t } from "../i18n/index.js";
 import { useWorkbench } from "../state/useWorkbench.js";
 import {
   applySurfaceCssVars,
@@ -24,6 +38,7 @@ export function App() {
   const [systemDark, setSystemDark] = useState<boolean>(() =>
     typeof window !== "undefined" ? Boolean(window.matchMedia?.("(prefers-color-scheme: dark)").matches) : false,
   );
+  const [pendingRollbackIter, setPendingRollbackIter] = useState<number | null>(null);
   const viewportApiRef = useRef<ViewportImperativeApi | null>(null);
 
   useEffect(() => {
@@ -69,13 +84,35 @@ export function App() {
         ) : (
           <div className="rb-workspace">
             <div className="rb-center-col">
+              {/* Non-overlapping in-flow single-line banner for read-only historical preview */}
+              {wb.previewIter !== null && wb.previewIter > 0 && (
+                <div className="rb-hist-strip" role="status">
+                  <div className="rb-hist-strip-text">
+                    <HistoryRegular fontSize={15} style={{ flexShrink: 0 }} />
+                    <span>{t("hud.histPreview", { iter: wb.previewIter })}</span>
+                  </div>
+                  <div className="rb-row" style={{ flexShrink: 0 }}>
+                    <Button size="small" appearance="subtle" onClick={() => wb.setPreviewIter(null)}>
+                      {t("hud.backToActive")}
+                    </Button>
+                    <Button
+                      size="small"
+                      appearance="primary"
+                      onClick={() => setPendingRollbackIter(wb.previewIter)}
+                    >
+                      {t("hud.rollbackHere")}
+                    </Button>
+                  </div>
+                </div>
+              )}
+
               <ViewportCanvas
                 wb={wb}
                 effectiveColorMode={effectiveColorMode}
                 reducedMotion={reducedMotion}
                 viewportApiRef={viewportApiRef}
               />
-              <BottomDock wb={wb} />
+              <BottomDock wb={wb} onRequestRollback={(iter) => setPendingRollbackIter(iter)} />
             </div>
 
             <RightInspector wb={wb} viewportApiRef={viewportApiRef} />
@@ -84,25 +121,38 @@ export function App() {
 
         <Modals wb={wb} themeConfig={themeConfig} onUpdateThemeConfig={handleUpdateTheme} />
 
-        {/* Subtle Busy Pill */}
-        {wb.busyMessage && (
-          <div
-            className="rb-hud rb-row"
-            style={{
-              position: "fixed",
-              top: 56,
-              left: "50%",
-              transform: "translateX(-50%)",
-              zIndex: 80,
-              padding: "6px 14px",
-            }}
-          >
-            <Spinner size="tiny" />
-            <Caption1>{wb.busyMessage}…</Caption1>
-          </div>
-        )}
+        {/* Rollback confirmation dialog */}
+        <Dialog open={pendingRollbackIter !== null} onOpenChange={(_, d) => { if (!d.open) setPendingRollbackIter(null); }}>
+          <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 420 }}>
+            <DialogBody>
+              <DialogTitle>
+                {pendingRollbackIter === 0 ? "确认回滚到原版基准？" : `确认回滚并生效迭代 #${pendingRollbackIter}？`}
+              </DialogTitle>
+              <DialogContent>
+                <Body1>
+                  回滚后，该版本将成为当前生效成品（历史记录仍会保留，可随时再切换回来）。
+                </Body1>
+              </DialogContent>
+              <DialogActions>
+                <Button appearance="secondary" onClick={() => setPendingRollbackIter(null)}>
+                  取消
+                </Button>
+                <Button
+                  appearance="primary"
+                  onClick={async () => {
+                    const target = pendingRollbackIter;
+                    setPendingRollbackIter(null);
+                    if (target !== null) await wb.rollbackToIteration(target);
+                  }}
+                >
+                  确认回滚
+                </Button>
+              </DialogActions>
+            </DialogBody>
+          </DialogSurface>
+        </Dialog>
 
-        {/* Toast Notifications */}
+        {/* Toast Notifications (top-right under TopBar, never covering bottom-right inspector buttons) */}
         <div className="rb-toast-stack" aria-live="polite">
           {wb.toasts.map((toast) => (
             <div key={toast.id} className="rb-toast-card">
@@ -126,6 +176,7 @@ export function App() {
                   size="small"
                   appearance="subtle"
                   icon={<DismissRegular />}
+                  aria-label="关闭通知"
                   onClick={() => wb.dismissToast(toast.id)}
                 />
               </div>

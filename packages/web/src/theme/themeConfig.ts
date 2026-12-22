@@ -1,23 +1,28 @@
 import {
   createDarkTheme,
   createLightTheme,
+  teamsDarkTheme,
+  teamsLightTheme,
   type BrandVariants,
   type Theme,
 } from "@fluentui/react-components";
 
 /**
  * Extensible Theme & Surface configuration:
- * - Defaults to Light Fluent Studio (`mode: "light"`, `brandPreset: "teal"`, `surfaceStyle: "translucent"`).
- * - Reserves `mica` / `acrylic` surface tokens so a future Tauri v2 desktop wrapper can apply
- *   Win11 Mica and gracefully fall back to Win10 Acrylic / solid surface without touching UI code.
+ * - Defaults to Light WinUI 3 Studio (`stylePreset: "winui3"`, `mode: "light"`, `brandPreset: "teal"`).
+ * - Built 100% on official public Fluent UI v9 tokens (zero brittle private class overrides, offline-safe).
+ * - Reserves `mica` / `acrylic` surface tokens internally so a future Tauri v2 desktop wrapper can apply
+ *   Win11 Mica and gracefully fall back to Win10 Acrylic / solid surface without changing UI code.
  */
 export type ThemeMode = "light" | "dark" | "system";
+export type StylePresetId = "winui3" | "fluent2" | "teams";
 export type BrandPresetId = "teal" | "emerald" | "slateBlue" | "amber";
 export type SurfaceStyle = "solid" | "translucent" | "mica" | "acrylic";
 export type MotionIntensity = "full" | "reduced";
 
 export interface ThemeConfig {
   readonly mode: ThemeMode;
+  readonly stylePreset: StylePresetId;
   readonly brandPreset: BrandPresetId;
   readonly surfaceStyle: SurfaceStyle;
   readonly motionIntensity: MotionIntensity;
@@ -27,12 +32,13 @@ export interface ThemeConfig {
 
 export const DEFAULT_THEME_CONFIG: ThemeConfig = {
   mode: "light",
+  stylePreset: "winui3",
   brandPreset: "teal",
   surfaceStyle: "translucent",
   motionIntensity: "full",
 };
 
-const STORAGE_KEY = "renoblock.themeConfig.v1";
+const STORAGE_KEY = "renoblock.themeConfig.v2";
 
 /** Low-saturation architectural teal / cyan-emerald ramp (calm studio feel, never loud neon). */
 const BRAND_RAMPS: Record<BrandPresetId, BrandVariants> = {
@@ -110,6 +116,12 @@ const BRAND_RAMPS: Record<BrandPresetId, BrandVariants> = {
   },
 };
 
+export const STYLE_PRESET_LABELS: Record<StylePresetId, string> = {
+  winui3: "WinUI 3 桌面风（推荐）",
+  fluent2: "Fluent 2 标准网页风",
+  teams: "Teams 柔和协作风",
+};
+
 export const BRAND_PRESET_LABELS: Record<BrandPresetId, string> = {
   teal: "青瓷蓝绿（默认）",
   emerald: "翡翠青苔",
@@ -119,11 +131,13 @@ export const BRAND_PRESET_LABELS: Record<BrandPresetId, string> = {
 
 export function loadStoredThemeConfig(): ThemeConfig {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(STORAGE_KEY) ?? localStorage.getItem("renoblock.themeConfig.v1");
     if (!raw) return DEFAULT_THEME_CONFIG;
     const parsed = JSON.parse(raw) as Partial<ThemeConfig>;
     return {
       mode: parsed.mode === "dark" || parsed.mode === "system" ? parsed.mode : "light",
+      stylePreset:
+        parsed.stylePreset === "fluent2" || parsed.stylePreset === "teams" ? parsed.stylePreset : "winui3",
       brandPreset:
         parsed.brandPreset && parsed.brandPreset in BRAND_RAMPS
           ? parsed.brandPreset
@@ -168,33 +182,100 @@ export function resolveReducedMotion(cfg: ThemeConfig): boolean {
 
 export function buildFluentTheme(cfg: ThemeConfig, effectiveMode: "light" | "dark"): Theme {
   const brand = cfg.customBrand ?? BRAND_RAMPS[cfg.brandPreset] ?? BRAND_RAMPS.teal;
-  const base = effectiveMode === "dark" ? createDarkTheme(brand) : createLightTheme(brand);
-  return {
-    ...base,
+  const fonts = {
     fontFamilyBase:
       '"Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif',
     fontFamilyMonospace: '"Cascadia Code", "JetBrains Mono", Consolas, "Courier New", monospace',
   };
+
+  if (cfg.stylePreset === "teams") {
+    const baseTeams = effectiveMode === "dark" ? teamsDarkTheme : teamsLightTheme;
+    const brandTheme = effectiveMode === "dark" ? createDarkTheme(brand) : createLightTheme(brand);
+    return {
+      ...baseTeams,
+      ...fonts,
+      colorBrandBackground: brandTheme.colorBrandBackground,
+      colorBrandBackgroundHover: brandTheme.colorBrandBackgroundHover,
+      colorBrandBackgroundPressed: brandTheme.colorBrandBackgroundPressed,
+      colorBrandBackground2: brandTheme.colorBrandBackground2,
+      colorBrandForeground1: brandTheme.colorBrandForeground1,
+      colorBrandForeground2: brandTheme.colorBrandForeground2,
+      colorBrandStroke1: brandTheme.colorBrandStroke1,
+      colorBrandStroke2: brandTheme.colorBrandStroke2,
+    };
+  }
+
+  const base = effectiveMode === "dark" ? createDarkTheme(brand) : createLightTheme(brand);
+
+  if (cfg.stylePreset === "winui3") {
+    // Authentic WinUI 3 surface hierarchy & crisp 1px control geometry using 100% public Fluent tokens
+    if (effectiveMode === "light") {
+      return {
+        ...base,
+        ...fonts,
+        colorNeutralBackground1: "#FFFFFF",
+        colorNeutralBackground1Hover: "#F9F9F9",
+        colorNeutralBackground1Pressed: "#F2F2F2",
+        colorNeutralBackground2: "#F3F3F3",
+        colorNeutralBackground3: "#ECECEC",
+        colorNeutralBackground4: "#E5E5E5",
+        colorNeutralStroke1: "#D1D1D1",
+        colorNeutralStroke2: "#E4E4E4",
+        colorNeutralStroke3: "#EFEFEF",
+        borderRadiusMedium: "6px",
+        borderRadiusLarge: "8px",
+        borderRadiusXLarge: "10px",
+        shadow4: "0 2px 4px rgba(0, 0, 0, 0.04), 0 0 1px rgba(0, 0, 0, 0.08)",
+        shadow8: "0 4px 12px rgba(0, 0, 0, 0.08), 0 0 1px rgba(0, 0, 0, 0.08)",
+        shadow16: "0 8px 24px rgba(0, 0, 0, 0.12), 0 0 1px rgba(0, 0, 0, 0.08)",
+      };
+    }
+    return {
+      ...base,
+      ...fonts,
+      colorNeutralBackground1: "#2B2B2B",
+      colorNeutralBackground1Hover: "#333333",
+      colorNeutralBackground1Pressed: "#262626",
+      colorNeutralBackground2: "#202020",
+      colorNeutralBackground3: "#1C1C1C",
+      colorNeutralBackground4: "#383838",
+      colorNeutralStroke1: "#454545",
+      colorNeutralStroke2: "#353535",
+      colorNeutralStroke3: "#2F2F2F",
+      borderRadiusMedium: "6px",
+      borderRadiusLarge: "8px",
+      borderRadiusXLarge: "10px",
+      shadow4: "0 2px 6px rgba(0, 0, 0, 0.28)",
+      shadow8: "0 6px 16px rgba(0, 0, 0, 0.36)",
+      shadow16: "0 12px 32px rgba(0, 0, 0, 0.48)",
+    };
+  }
+
+  return {
+    ...base,
+    ...fonts,
+  };
 }
 
-/** Applies CSS custom properties for floating HUD glassmorphism & future Tauri titlebar/Win10 Acrylic seams. */
+/** Applies CSS custom properties for floating HUD surfaces & future Tauri titlebar/Win10 Acrylic seams. */
 export function applySurfaceCssVars(cfg: ThemeConfig, effectiveMode: "light" | "dark"): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
   const translucent = cfg.surfaceStyle !== "solid";
   root.dataset.rbTheme = effectiveMode;
+  root.dataset.rbStyle = cfg.stylePreset;
   root.dataset.rbSurface = cfg.surfaceStyle;
   root.style.setProperty("--rb-titlebar-inset", "0px");
   if (effectiveMode === "dark") {
-    root.style.setProperty("--rb-hud-bg", translucent ? "rgba(26, 30, 38, 0.80)" : "rgba(26, 30, 38, 0.98)");
-    root.style.setProperty("--rb-hud-border", "rgba(255, 255, 255, 0.12)");
-    root.style.setProperty("--rb-hud-shadow", "0 6px 24px rgba(0, 0, 0, 0.38)");
+    root.style.setProperty("--rb-hud-bg", translucent ? "rgba(38, 38, 42, 0.84)" : "rgba(43, 43, 43, 0.99)");
+    root.style.setProperty("--rb-hud-border", "rgba(255, 255, 255, 0.11)");
+    root.style.setProperty("--rb-hud-shadow", "0 6px 22px rgba(0, 0, 0, 0.42)");
     root.style.setProperty("--rb-canvas-bg", "#1c2433");
   } else {
-    root.style.setProperty("--rb-hud-bg", translucent ? "rgba(252, 253, 255, 0.84)" : "rgba(252, 253, 255, 0.99)");
+    root.style.setProperty("--rb-hud-bg", translucent ? "rgba(252, 253, 255, 0.88)" : "rgba(255, 255, 255, 0.99)");
     root.style.setProperty("--rb-hud-border", "rgba(15, 32, 48, 0.11)");
-    root.style.setProperty("--rb-hud-shadow", "0 6px 24px rgba(15, 35, 58, 0.10)");
+    root.style.setProperty("--rb-hud-shadow", "0 4px 18px rgba(15, 35, 58, 0.09)");
     root.style.setProperty("--rb-canvas-bg", "#d9e3f0");
   }
-  root.style.setProperty("--rb-hud-blur", translucent ? "blur(14px) saturate(140%)" : "none");
+  root.style.setProperty("--rb-hud-blur", translucent ? "blur(16px) saturate(145%)" : "none");
 }
