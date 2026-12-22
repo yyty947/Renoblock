@@ -136,3 +136,13 @@
 - **零额外显存 Diff 差异高亮与只读历史回看**：在共享片元着色器增加默认 `(0,0)` 无副作用的 `uniform vec2 uDiffDim`，网格按“未动 / 已改”分段同存一 VAO（开 Diff 时 0ms 两段绘制灰化未动块、原色高亮新增/替换块，并叠加 `diffRemoved` 拆除红框）；`locksOverlay` 始终锚在 `baseIr` 坐标系避免负向扩界错位；历史迭代回看走独立只读 `previewIterCache` LRU（绝不污染并发 MCP Agent 的 `active*` 缓存），点击「回滚」才正式写入状态。
 - **工作台交互布局**：3D 视口 ~75% 绝对主角 + 贴边毛玻璃轻 HUD（`1/2/3` 显式工具胶囊：浏览查块 / 3D 框选 / 吸管拉黑，GPU 同屏拉帘 + `Space` 切换、Diff 高亮、流体透明、昼夜暖光、锁/暗点/实体叠层、`aNorm` 三轴剖切与楼层快切）+ **底部可折叠底栏（水平迭代时间轴 + 实时 `groupId` 开关）** + **右侧可折叠 3 标签检查器（`审阅与方案` / `规则与选材` / `导出`）** + 浏览器直传 `.litematic`（`<=16 MiB` `413` 防爆）与 `.zip` 资源包（`<=64 MiB` Zip-Slip 校验）+ 懒触发 Mojang EULA/BMCLAPI 弹窗 + 6 宿主 AI 接入弹窗 + 一键交卷写入 `.md` 与复制提示词。
 - **切片 3.5 / 3.6 实测与 Impeccable 视觉精修补充（2026-12-22）**：经核验放弃锁死 `~9.74.4` 且魔改内部类名的早期包 `@pstrikez/fluent-winui-theme`，并在 `/impeccable critique` 双盲评（`18/40 → 35/40`，CDP 告警 `32 → 0`）后收敛为单一精雕的 **Renoblock WinUI 3 桌面工作室体系**（砍掉空壳 Fluent 2 与裂色 Teams，4 套主色阶压深至 `>=5.6:1` WCAG AA、浅色冷灰 Mica 框架 `#EEF2F6` + 纯白 Layer 卡 + 1px 底边控边 + 4px/8px Token 圆角 + 独立真橙锁语义令牌 + 深色中性炭灰画布 `#1B1E23`）；3D 选区框改用 `GL_TRIANGLES` 距离自适应粗棱柱 + 半透明着面 + 隔墙淡透视边，落地 **`Alt+滚轮`（+Shift 5 格）推拉高亮面**、**无框可拖拽 3D 方向罗盘**（`5px` 死区拖拽旋镜 + 6 面锁面与悬停联亮 + `±1/±5` 步进）与已有规则原地编辑；全链路补齐 150–220ms 过渡动效与双生效 `data-rb-motion="reduced"`，修清 P0 键盘无障碍、980px 窄屏 HUD 与底栏 Flex 防裁切、28px 纯中文分组芯片、删规则/资源包 7 秒撤销 Toast 与 `?` 快捷键四色锁速查。
+
+## D-25：切片 3.7 全栈 3D 引擎升级、铁轨松绑、全局资源包、UI 设计规范与 Agent 接手闭环（2026-12-22）
+
+- **铁轨分级松绑（Decision 1A）**：将 `powered_rail` / `detector_rail` / `activator_rail` 以及经 **12 邻接连通 BFS**（平轨 + 8 向斜坡）连着动力/探测/激活铁轨、红石元件、6 邻接导电驱动块、漏斗或矿车实体的整条活跃铁轨网（及斜坡侧靠方块）维持红锁；真正独立的普通装饰 `minecraft:rail` 降为绿灯允许 AI 调整，同时在 `auditSurvival` 补齐按原版 `canSupportRigidBlock`（`isFaceSturdyUp` + 漏斗）校验底托与斜坡背靠。
+- **全局资源包与双导入按钮**：资源包改为全局持久化（`<RENOBLOCK_HOME>/global-packs.json`，跨所有工程默认生效、兼容旧单工程列表、支持单包启用/停用开关、互斥锁与空包/符号链接防护）；因 Windows 原生 `IFileOpenDialog` 选文件与选文件夹互斥（浏览器与未来 Tauri v2 均同），彻底删除手动路径输入框，统一为**「导入文件夹」「导入 .zip」并列双按钮 + 拖拽区**，本机文件夹选择器经 CSRF 保护的守护进程接口通过环境变量传标题（杜绝 PowerShell Unicode 引号注入），未来套 Tauri 零返工切换 `@tauri-apps/plugin-dialog`。
+- **3D 渲染与交互引擎升级**：
+  - 4 角逐顶点 MC 风格平滑光照（复用现有 2 字节 `aLight`、0 协议破坏与 0 帧率损耗）+ 选区边界仅对真正屋顶下空洞压天光（彻底修净外墙夜景发黑与阴阳切边）+ 洞穴保底微光 + 冷/正常/暖夜景色温；
+  - 贴图解码阶段自动扫描半透明像素（`8 < a < 248`），命中即自动升格进半透明混合通道（修 `tech_pack` 淡蓝玻璃/玻璃板）+ 水先于玻璃绘制；直读 `textures/entity/chest/*` 渲染真实单/双箱子（含 1.21.11 铜箱子与 1.15+ 翻转 UV）；
+  - 未剖切时开启旁观者背面剔除（`CULL_FACE`）干净透视地下洞穴，开启三轴剖切时自动关闭保实心切面；新增程序化原版天空渐变、DPR/天空/柔和光影/MSAA 画质档、60fps 双通道**透视聚焦（Decision 3A，日夜均保持外围清晰蓝图鬼影）**，以及与轨道无缝互切的 **`WASD`+鼠标锁定自由漫游模式**。
+- **权威 UI 规范与 WebUI → Agent 闭环**：落地 [docs/UI_DESIGN_SYSTEM.md](UI_DESIGN_SYSTEM.md)（4 区可拖拽缩放与平滑 3D 画布伸缩、z-index 分层协议、唯一 Outliner、玩家向中文方块名与暗点楼层×方位聚类、三色生效时机微标、生存/创造联动矩阵、4 档动效语法）；新增 WebUI 当前活动工程追踪、MCP `overview` 完整预设与**绝对 `recommendedScriptPath`**，并在中文 `skills/renoblock/SKILL.md` 新增「接手工作台已建工程」章节。

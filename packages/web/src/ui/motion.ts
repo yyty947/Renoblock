@@ -74,10 +74,10 @@ export const HudPop = createPresenceComponent(() => {
       keyframes: reduced
         ? [{ opacity: 1 }, { opacity: 1 }]
         : [
-            { opacity: 0, transform: "scale(0.97) translate3d(0, -4px, 0)" },
+            { opacity: 0, transform: "scale(0.98) translate3d(0, -4px, 0)" },
             { opacity: 1, transform: "scale(1) translate3d(0, 0, 0)" },
           ],
-      duration: reduced ? 1 : motionTokens.durationFast,
+      duration: reduced ? 1 : 150,
       easing: motionTokens.curveDecelerateMid,
     },
     exit: {
@@ -87,7 +87,34 @@ export const HudPop = createPresenceComponent(() => {
             { opacity: 1, transform: "scale(1) translate3d(0, 0, 0)" },
             { opacity: 0, transform: "scale(0.98) translate3d(0, -3px, 0)" },
           ],
-      duration: reduced ? 1 : motionTokens.durationUltraFast,
+      duration: reduced ? 1 : 100,
+      easing: motionTokens.curveAccelerateMid,
+    },
+  };
+});
+
+/** Anchor-aware upward popover (for bottom-anchored drawers like Cutaway so motion rises cleanly from its trigger!). */
+export const HudPopUp = createPresenceComponent(() => {
+  const reduced = isReducedMotionActive();
+  return {
+    enter: {
+      keyframes: reduced
+        ? [{ opacity: 1 }, { opacity: 1 }]
+        : [
+            { opacity: 0, transform: "scale(0.98) translate3d(0, 6px, 0)" },
+            { opacity: 1, transform: "scale(1) translate3d(0, 0, 0)" },
+          ],
+      duration: reduced ? 1 : 150,
+      easing: motionTokens.curveDecelerateMid,
+    },
+    exit: {
+      keyframes: reduced
+        ? [{ opacity: 0 }, { opacity: 0 }]
+        : [
+            { opacity: 1, transform: "scale(1) translate3d(0, 0, 0)" },
+            { opacity: 0, transform: "scale(0.98) translate3d(0, 4px, 0)" },
+          ],
+      duration: reduced ? 1 : 100,
       easing: motionTokens.curveAccelerateMid,
     },
   };

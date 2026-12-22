@@ -277,11 +277,15 @@ export function loadPackLayer(
       }
     }
   } else if (stat.isDirectory()) {
+    const resolvedRealRoot = fs.realpathSync(packPath);
     const mcmetaPath = path.join(packPath, "pack.mcmeta");
-    if (fs.existsSync(mcmetaPath) && fs.statSync(mcmetaPath).isFile()) {
-      const mcBytes = new Uint8Array(fs.readFileSync(mcmetaPath));
-      files.set("pack.mcmeta", mcBytes);
-      meta = parsePackMetadata(mcBytes);
+    if (fs.existsSync(mcmetaPath)) {
+      const mStat = fs.lstatSync(mcmetaPath);
+      if (mStat.isFile() && !mStat.isSymbolicLink() && mStat.size <= maxExtractedBytes) {
+        const mcBytes = new Uint8Array(fs.readFileSync(mcmetaPath));
+        files.set("pack.mcmeta", mcBytes);
+        meta = parsePackMetadata(mcBytes);
+      }
     }
 
     let totalFolderBytes = files.get("pack.mcmeta")?.byteLength ?? 0;
@@ -289,6 +293,7 @@ export function loadPackLayer(
       const walk = (dir: string, relBase: string) => {
         if (!fs.existsSync(dir)) return;
         for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (entry.isSymbolicLink()) continue;
           const full = path.join(dir, entry.name);
           const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
           if (entry.isDirectory()) {
@@ -301,6 +306,11 @@ export function loadPackLayer(
             const norm = normalizeAssetPath(rel);
             if (isOptiFineEmissiveOrJunk(norm)) continue;
             if (norm.startsWith("assets/minecraft/")) {
+              const fStat = fs.lstatSync(full);
+              if (fStat.isSymbolicLink()) continue;
+              if (totalFolderBytes + fStat.size > maxExtractedBytes) {
+                throw new Error(`Resource pack folder "${path.basename(packPath)}" exceeded ${maxExtractedBytes} byte safety limit`);
+              }
               const bytes = new Uint8Array(fs.readFileSync(full));
               totalFolderBytes += bytes.byteLength;
               if (totalFolderBytes > maxExtractedBytes) {
@@ -322,7 +332,13 @@ export function loadPackLayer(
       if (!ovDir.startsWith(resolvedRoot + path.sep)) {
         throw new Error(`Unsafe overlay directory outside pack root: ${ov.directory}`);
       }
-      if (fs.existsSync(ovDir) && fs.statSync(ovDir).isDirectory()) {
+      if (fs.existsSync(ovDir)) {
+        const ovLstat = fs.lstatSync(ovDir);
+        if (ovLstat.isSymbolicLink() || !ovLstat.isDirectory()) continue;
+        const ovReal = fs.realpathSync(ovDir);
+        if (ovReal !== resolvedRealRoot && !ovReal.startsWith(resolvedRealRoot + path.sep)) {
+          throw new Error(`Unsafe symlinked overlay directory outside pack root: ${ov.directory}`);
+        }
         walkAssetsRoot(ovDir);
       }
     }

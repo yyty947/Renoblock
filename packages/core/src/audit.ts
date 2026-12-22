@@ -569,16 +569,75 @@ export function auditSurvival(
     }
   }
 
-  // --- CHECK 3b: Strict Vertical Attachment Support for Lanterns & Standing Torches (catches diagonal-wall floating!) ---
+  // --- CHECK 3b: Strict Vertical Attachment Support for Lanterns, Standing Torches & Rails ---
+  const RAIL_SLOPE_BACKING: Readonly<Record<string, readonly [number, number]>> = {
+    ascending_north: [0, -1],
+    ascending_south: [0, 1],
+    ascending_east: [1, 0],
+    ascending_west: [-1, 0],
+  };
+  // In MC Java `BaseRailBlock`, both floor support and sloped rail backing test `canSupportRigidBlock` (isFaceSturdyUp, plus hoppers!)
+  const canSupportRailTop = (spec: { readonly blockId: string; readonly properties: Readonly<Record<string, string>>; readonly stateStr: string }): boolean =>
+    spec.blockId === "minecraft:hopper" || getBlockPhysics(snapshot, spec).isFaceSturdyUp;
+
   for (let i = 0; i < vol; i++) {
     if (presence[i] !== VoxelPresence.BLOCK) continue;
     const spec = palette[paletteIndices[i]!]!;
     const id = spec.blockId;
     const isLantern = id === "minecraft:lantern" || id === "minecraft:soul_lantern";
     const isStandingTorch = id === "minecraft:torch" || id === "minecraft:soul_torch" || id === "minecraft:redstone_torch";
-    if (!isLantern && !isStandingTorch) continue;
+    const isAnyRail =
+      id === "minecraft:rail" ||
+      id === "minecraft:powered_rail" ||
+      id === "minecraft:detector_rail" ||
+      id === "minecraft:activator_rail";
+    if (!isLantern && !isStandingTorch && !isAnyRail) continue;
     const { x, y, z } = coordsFromIndex(i, size);
     const pos = { x, y, z };
+    if (isAnyRail) {
+      let hasSturdyFloor = y === 0;
+      if (!hasSturdyFloor) {
+        const belowIdx = voxelIndex(x, y - 1, z, size);
+        if (presence[belowIdx] === VoxelPresence.BLOCK) {
+          const belowSpec = palette[paletteIndices[belowIdx]!]!;
+          hasSturdyFloor = canSupportRailTop(belowSpec);
+        }
+      }
+      if (!hasSturdyFloor) {
+        pushFinding({
+          ruleId: "UNSUPPORTED_ATTACHMENT",
+          severity: "ERROR",
+          pos,
+          causeSignature: `${id}:floor`,
+          fingerprint: makeFingerprint("UNSUPPORTED_ATTACHMENT", pos, `${id}:floor`),
+          message: `Rail ${id} at (${x},${y},${z}) lacks a sturdy supporting top face at y-1`,
+        });
+      }
+      const backDir = spec.properties.shape ? RAIL_SLOPE_BACKING[spec.properties.shape] : undefined;
+      if (backDir) {
+        const bx = x + backDir[0];
+        const bz = z + backDir[1];
+        let hasSturdyBack = bx < 0 || bz < 0 || bx >= size.x || bz >= size.z;
+        if (!hasSturdyBack) {
+          const backIdx = voxelIndex(bx, y, bz, size);
+          if (presence[backIdx] === VoxelPresence.BLOCK) {
+            const backSpec = palette[paletteIndices[backIdx]!]!;
+            hasSturdyBack = canSupportRailTop(backSpec);
+          }
+        }
+        if (!hasSturdyBack) {
+          pushFinding({
+            ruleId: "UNSUPPORTED_ATTACHMENT",
+            severity: "ERROR",
+            pos,
+            causeSignature: `${id}:slope_backing`,
+            fingerprint: makeFingerprint("UNSUPPORTED_ATTACHMENT", pos, `${id}:slope_backing`),
+            message: `Sloped rail ${id} (${spec.properties.shape}) at (${x},${y},${z}) lacks a sturdy backing block at (${bx},${y},${bz})`,
+          });
+        }
+      }
+      continue;
+    }
     if (isLantern && spec.properties.hanging === "true") {
       const hasCeiling = y + 1 < size.y && presence[voxelIndex(x, y + 1, z, size)] === VoxelPresence.BLOCK;
       if (!hasCeiling) {

@@ -10,6 +10,7 @@ import {
   DialogContent,
   DialogSurface,
   DialogTitle,
+  Divider,
   Dropdown,
   Field,
   Input,
@@ -18,6 +19,7 @@ import {
   Radio,
   RadioGroup,
   Spinner,
+  Switch,
   Tab,
   TabList,
 } from "@fluentui/react-components";
@@ -31,6 +33,7 @@ import {
   BRAND_PRESET_LABELS,
   type BrandPresetId,
   type MotionIntensity,
+  type RenderQualityPreset,
   type SurfaceStyle,
   type ThemeConfig,
   type ThemeMode,
@@ -144,7 +147,7 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
               {!setupData ? (
                 <div className="rb-row">
                   <Spinner size="small" />
-                  <Caption1>读取本机宿主配置方案…</Caption1>
+                  <Caption1>读取本机 AI 助手配置方案…</Caption1>
                 </div>
               ) : (
                 <>
@@ -236,12 +239,12 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
         </DialogSurface>
       </Dialog>
 
-      {/* 3. Dedicated WinUI 3 Appearance & Theme Dialog (1A: accessible <Field> labels, zero hollow presets!) */}
+      {/* 3. Dedicated WinUI 3 Appearance & 3D Quality Settings Dialog */}
       <Dialog open={wb.themeModalOpen} onOpenChange={(_, d) => wb.setThemeModalOpen(d.open)}>
-        <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 440 }}>
+        <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 468 }}>
           <DialogBody>
-            <DialogTitle>外观与主题设置</DialogTitle>
-            <DialogContent style={{ display: "flex", flexDirection: "column", gap: 14, paddingTop: 6 }}>
+            <DialogTitle>外观与 3D 画质设置</DialogTitle>
+            <DialogContent style={{ display: "flex", flexDirection: "column", gap: 12, paddingTop: 6 }}>
               <Field label="明暗模式">
                 <RadioGroup
                   layout="horizontal"
@@ -291,13 +294,72 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                   }
                 >
                   <Radio value="full" label="顺滑完整动画（推荐）" />
-                  <Radio value="reduced" label="减弱动画（瞬切）" />
+                  <Radio value="reduced" label="减弱动画（瞬切无闪烁）" />
                 </RadioGroup>
               </Field>
+
+              <Divider />
+              <strong style={{ fontSize: 13 }}>3D 渲染画质（低配可降档保流畅，全部即时生效）</strong>
+
+              <Field label="渲染清晰度（DPR 分辨率倍率）">
+                <RadioGroup
+                  layout="horizontal"
+                  value={themeConfig.renderQuality}
+                  onChange={(_, d) =>
+                    onUpdateThemeConfig({ ...themeConfig, renderQuality: d.value as RenderQualityPreset })
+                  }
+                >
+                  <Radio value="low" label="低配流畅 (1×)" />
+                  <Radio value="balanced" label="均衡 (1.5×)" />
+                  <Radio value="high" label="高清极致 (原生)" />
+                </RadioGroup>
+              </Field>
+
+              <div className="rb-row-between">
+                <div>
+                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>原版风格天空渐变背景</div>
+                  <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+                    地平线到天顶柔和过渡（日夜自适应，几乎无性能损耗）
+                  </Caption1>
+                </div>
+                <Switch
+                  aria-label="原版风格天空渐变背景"
+                  checked={themeConfig.skyGradient}
+                  onChange={(_, d) => onUpdateThemeConfig({ ...themeConfig, skyGradient: d.checked })}
+                />
+              </div>
+
+              <div className="rb-row-between">
+                <div>
+                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>日间室内柔和光影</div>
+                  <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+                    根据建筑采光轻微压暗深层室内与洞穴，增强立体层次
+                  </Caption1>
+                </div>
+                <Switch
+                  aria-label="日间室内柔和光影"
+                  checked={themeConfig.smoothDayLight}
+                  onChange={(_, d) => onUpdateThemeConfig({ ...themeConfig, smoothDayLight: d.checked })}
+                />
+              </div>
+
+              <div className="rb-row-between">
+                <div>
+                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>硬件抗锯齿 (MSAA)</div>
+                  <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+                    消除斜边锯齿；核显/低配设备关闭可显著提帧（切换时自动重载画布）
+                  </Caption1>
+                </div>
+                <Switch
+                  aria-label="硬件抗锯齿"
+                  checked={themeConfig.antialias}
+                  onChange={(_, d) => onUpdateThemeConfig({ ...themeConfig, antialias: d.checked })}
+                />
+              </div>
             </DialogContent>
             <DialogActions>
               <Button appearance="primary" onClick={() => wb.setThemeModalOpen(false)}>
-                关闭
+                完成
               </Button>
             </DialogActions>
           </DialogBody>
@@ -339,7 +401,7 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                   setNewName("");
                 }}
               >
-                从电脑选择 .litematic 文件上传
+                从电脑选择 .litematic 文件
               </Button>
 
               <div className="rb-row">

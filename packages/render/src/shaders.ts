@@ -36,30 +36,89 @@ in vec3 vWorldPos;
 uniform sampler2D uAtlas;
 uniform float uAlphaCutoff;
 uniform float uNightMix;
+uniform float uNightTemp; // -1 = cold white, 0 = normal MC torch, +1 = warm amber (default 0)
+uniform float uDayLightMix; // 0 = flat daytime (Agent views), >0 = subtle cave depth shading in daytime WebUI
 uniform vec2 uDiffDim; // x = desaturate [0..1], y = darken [0..1]; defaults (0,0) = pixel-identical no-op!
 uniform vec3 uClipMin;
 uniform vec3 uClipMax;
+uniform int uFocusMode; // 0 = off, 1 = target core only (opaque), 2 = surrounding ghost only (translucent)
+uniform vec3 uFocusMin;
+uniform vec3 uFocusMax;
+uniform float uFocusGhostAlpha;
 out vec4 outColor;
 void main() {
   if (any(lessThan(vWorldPos, uClipMin)) || any(greaterThan(vWorldPos, uClipMax))) discard;
+  if (uFocusMode == 1) {
+    if (any(lessThan(vWorldPos, uFocusMin)) || any(greaterThan(vWorldPos, uFocusMax))) discard;
+  } else if (uFocusMode == 2) {
+    if (!any(lessThan(vWorldPos, uFocusMin)) && !any(greaterThan(vWorldPos, uFocusMax))) discard;
+  }
   vec4 tex = texture(uAtlas, vUv);
   float a = tex.a * vCol.a;
   if (a < uAlphaCutoff) discard;
   vec3 rgb = tex.rgb * vCol.rgb;
   if (!gl_FrontFacing) rgb *= 0.80;
+  float bl = vLight.x;
+  float sky = vLight.y;
+  if (uDayLightMix > 0.001) {
+    float dayL = max(bl, sky);
+    float dayShade = mix(1.0, 0.72 + 0.28 * dayL, uDayLightMix * (1.0 - uNightMix));
+    rgb *= dayShade;
+  }
   if (uNightMix > 0.001) {
-    float bl = vLight.x;
-    float sky = vLight.y;
-    vec3 nightAmbient = mix(vec3(0.055, 0.065, 0.10), vec3(0.18, 0.25, 0.44), sky);
-    vec3 warmGlow = vec3(1.00, 0.72, 0.36) * pow(bl, 1.35) * 1.18;
-    vec3 lit = rgb * clamp(nightAmbient + warmGlow, 0.04, 1.25);
+    vec3 nightAmbient = mix(vec3(0.135, 0.155, 0.215), vec3(0.22, 0.30, 0.50), sky);
+    vec3 coldGlow = vec3(0.76, 0.89, 1.00);
+    vec3 normGlow = vec3(1.00, 0.78, 0.44);
+    vec3 warmGlowCol = vec3(1.00, 0.60, 0.22);
+    float nt = clamp(uNightTemp, -1.0, 1.0);
+    vec3 glowTint = nt < 0.0 ? mix(normGlow, coldGlow, -nt) : mix(normGlow, warmGlowCol, nt);
+    vec3 warmGlow = glowTint * pow(bl, 1.32) * 1.18;
+    vec3 lit = rgb * clamp(nightAmbient + warmGlow, 0.11, 1.32);
     rgb = mix(rgb, lit, uNightMix);
   }
   if (uDiffDim.x > 0.001 || uDiffDim.y > 0.001) {
     float luma = dot(rgb, vec3(0.299, 0.587, 0.114));
     rgb = mix(rgb, vec3(luma), uDiffDim.x) * (1.0 - uDiffDim.y);
   }
+  if (uFocusMode == 2) {
+    float luma = dot(rgb, vec3(0.299, 0.587, 0.114));
+    // Keep surrounding ghost silhouette legible even in dark Night mode (lift floor & cool blueprint tint!)
+    vec3 dayGhost = mix(rgb, vec3(luma), 0.72) * 0.78;
+    vec3 nightGhost = mix(vec3(max(luma * 2.2, 0.36)), vec3(0.46, 0.62, 0.86), 0.42);
+    rgb = mix(dayGhost, nightGhost, uNightMix);
+    a *= max(0.05, mix(uFocusGhostAlpha, max(uFocusGhostAlpha, 0.24), uNightMix));
+  }
   outColor = vec4(rgb, a);
+}`;
+
+export const SKY_VERTEX_SHADER = `#version 300 es
+precision highp float;
+out vec2 vNdc;
+void main() {
+  vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+  vNdc = p;
+  gl_Position = vec4(p, 0.9999, 1.0);
+}`;
+
+export const SKY_FRAGMENT_SHADER = `#version 300 es
+precision highp float;
+in vec2 vNdc;
+uniform vec3 uZenithCol;
+uniform vec3 uHorizonCol;
+uniform vec3 uNadirCol;
+uniform vec3 uCamFwd;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform float uTanHalfFov;
+uniform float uAspect;
+out vec4 outColor;
+void main() {
+  vec3 dir = normalize(uCamFwd + vNdc.x * uAspect * uTanHalfFov * uCamRight + vNdc.y * uTanHalfFov * uCamUp);
+  float y = dir.y;
+  vec3 col = y >= 0.0
+    ? mix(uHorizonCol, uZenithCol, smoothstep(0.0, 0.58, y))
+    : mix(uHorizonCol, uNadirCol, smoothstep(0.0, 0.42, -y));
+  outColor = vec4(col, 1.0);
 }`;
 
 export const OVERLAY_LINE_VERTEX_SHADER = `#version 300 es

@@ -386,6 +386,17 @@ export type ProjectSourceRef =
       readonly regionFilesWhitelist: readonly string[]; // Strict whitelist: level.dat + hit region/entities/*.mca only
     };
 
+export interface GlobalResourcePackEntry {
+  readonly id: string; // "pack_<8hex>"
+  readonly name: string;
+  readonly sourcePath: string;
+  readonly kind: "zip" | "dir";
+  readonly managedCopy: boolean;
+  readonly enabled: boolean;
+  readonly fileCount?: number;
+  readonly addedAtIso: string;
+}
+
 export interface ProjectRecord {
   readonly projectId: ProjectId;
   readonly displayName: string; // User-editable UTF-8/CJK display label; never used as directory name

@@ -185,9 +185,11 @@ class DynamicCpuAtlas implements TextureAtlasProvider {
   readonly height: number;
   readonly pngBytes: Uint8Array;
   private readonly uvMap = new Map<string, UV>();
+  private readonly translucentKeys: ReadonlySet<string>;
   private readonly fallbackUv: UV;
 
-  constructor(tiles: ReadonlyMap<string, RgbaImage>) {
+  constructor(tiles: ReadonlyMap<string, RgbaImage>, translucentKeys: ReadonlySet<string> = new Set()) {
+    this.translucentKeys = translucentKeys;
     const PAD = 1;
     const boxes: Array<{ w: number; h: number; x?: number; y?: number; key: string; img: RgbaImage }> = [];
     for (const [key, img] of tiles.entries()) {
@@ -243,6 +245,14 @@ class DynamicCpuAtlas implements TextureAtlasProvider {
 
   getUvByKey(key: string): UV {
     return this.uvMap.get(key) ?? this.fallbackUv;
+  }
+
+  hasKey(key: string): boolean {
+    return this.uvMap.has(key);
+  }
+
+  isTranslucentTexture(key: string): boolean {
+    return this.translucentKeys.has(key);
   }
 
   getPixelSize(): number {
@@ -314,12 +324,15 @@ export class MeshAccumulator {
     uvs: readonly [readonly [number, number], readonly [number, number], readonly [number, number], readonly [number, number]],
     cols: readonly [readonly [number, number, number, number], readonly [number, number, number, number], readonly [number, number, number, number], readonly [number, number, number, number]],
     flipDiagonal = false,
-    lightPair: readonly [number, number] = [0, 255],
+    lightPair:
+      | readonly [number, number]
+      | readonly [readonly [number, number], readonly [number, number], readonly [number, number], readonly [number, number]] = [0, 255],
   ): void {
     this.ensureCapacity(4, 6);
     const base = this.vertCount;
-    const bLightByte = lightPair[0];
-    const sLightByte = lightPair[1];
+    const isPerVert = typeof lightPair[0] !== "number";
+    const sharedBl = isPerVert ? 0 : (lightPair[0] as number);
+    const sharedSl = isPerVert ? 255 : (lightPair[1] as number);
     for (let i = 0; i < 4; i++) {
       const vi = base + i;
       const pt = p[i]!;
@@ -330,7 +343,14 @@ export class MeshAccumulator {
       this.norm[pOff] = n.x; this.norm[pOff + 1] = n.y; this.norm[pOff + 2] = n.z;
       const uOff = vi * 2;
       this.uv[uOff] = t[0]; this.uv[uOff + 1] = t[1];
-      this.light[uOff] = bLightByte; this.light[uOff + 1] = sLightByte;
+      if (isPerVert) {
+        const lp = (lightPair as readonly (readonly [number, number])[])[i]!;
+        this.light[uOff] = lp[0];
+        this.light[uOff + 1] = lp[1];
+      } else {
+        this.light[uOff] = sharedBl;
+        this.light[uOff + 1] = sharedSl;
+      }
       const cOff = vi * 4;
       this.col[cOff] = c[0]; this.col[cOff + 1] = c[1]; this.col[cOff + 2] = c[2]; this.col[cOff + 3] = c[3];
     }
@@ -449,15 +469,183 @@ function isSemiTransparentBlock(blockId: string): boolean {
   );
 }
 
+function hasPartialAlpha(img: RgbaImage): boolean {
+  const { data } = img;
+  for (let i = 3; i < data.length; i += 4) {
+    const a = data[i]!;
+    if (a > 8 && a < 248) return true;
+  }
+  return false;
+}
+
+function resolveChestTextureBase(blockId: string): string | null {
+  if (blockId === "minecraft:chest") return "normal";
+  if (blockId === "minecraft:trapped_chest") return "trapped";
+  if (blockId === "minecraft:ender_chest") return "ender";
+  const short = stripNs(blockId).replace(/^waxed_/, "");
+  if (short === "copper_chest") return "copper";
+  if (short === "exposed_copper_chest") return "copper_exposed";
+  if (short === "weathered_copper_chest") return "copper_weathered";
+  if (short === "oxidized_copper_chest") return "copper_oxidized";
+  return null;
+}
+
 /**
- * 45-line classic Minecraft 4-neighbor vertex Ambient Occlusion + diagonal flip for axis-aligned face quads.
+ * Emits a real MC 1.15–1.21.11 entity-textured Chest / Double Chest (`single` / `left` / `right`)
+ * with proper Y-flipped entity UVs, seamless connected double-chest halves, and centered 2px latch.
  */
-function computeVertexAo4(
+function emitTexturedChest(
+  acc: MeshAccumulator,
+  x: number,
+  y: number,
+  z: number,
+  facing: string | undefined,
+  chestType: "single" | "left" | "right",
+  atlasUv: UV,
+  lightPair: readonly [number, number],
+): void {
+  const [au0, av0, au1, av1] = atlasUv;
+  const aw = au1 - au0;
+  const ah = av1 - av0;
+  const rotFacing = facing === "west" || facing === "north" || facing === "east" ? facing : "south";
+
+  const rotPt = (lx: number, ly: number, lz: number): Vec3 => {
+    const cx = lx - 0.5;
+    const cz = lz - 0.5;
+    if (rotFacing === "west") return { x: x + 0.5 - cz, y: y + ly, z: z + 0.5 + cx };
+    if (rotFacing === "north") return { x: x + 0.5 - cx, y: y + ly, z: z + 0.5 - cz };
+    if (rotFacing === "east") return { x: x + 0.5 + cz, y: y + ly, z: z + 0.5 - cx };
+    return { x: x + lx, y: y + ly, z: z + lz };
+  };
+  const rotNorm = (nx: number, ny: number, nz: number): Vec3 => {
+    if (rotFacing === "west") return { x: -nz, y: ny, z: nx };
+    if (rotFacing === "north") return { x: -nx, y: ny, z: -nz };
+    if (rotFacing === "east") return { x: nz, y: ny, z: -nx };
+    return { x: nx, y: ny, z: nz };
+  };
+
+  // MC 1.15+ chest entity texture is 64x64 with Y-flipped side strips (vBottom < vTop in PNG coords!).
+  const uvRect = (px0: number, py0: number, px1: number, py1: number, flipV: boolean): readonly [readonly [number, number], readonly [number, number], readonly [number, number], readonly [number, number]] => {
+    const u0 = au0 + (px0 / 64) * aw;
+    const u1 = au0 + (px1 / 64) * aw;
+    const v0 = av0 + (py0 / 64) * ah;
+    const v1 = av0 + (py1 / 64) * ah;
+    if (flipV) {
+      // Bottom of quad -> v0 (smaller py), Top of quad -> v1 (larger py)
+      return [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+    }
+    return [[u0, v1], [u1, v1], [u1, v0], [u0, v0]];
+  };
+
+  const pushPart = (
+    x0: number, y0: number, z0: number,
+    x1: number, y1: number, z1: number,
+    faceUvs: Partial<Record<"up" | "down" | "front" | "back" | "left" | "right", readonly [readonly [number, number], readonly [number, number], readonly [number, number], readonly [number, number]]>>,
+  ) => {
+    const emit = (pts: [Vec3, Vec3, Vec3, Vec3], n: Vec3, uvs: readonly [readonly [number, number], readonly [number, number], readonly [number, number], readonly [number, number]] | undefined) => {
+      if (!uvs) return;
+      const sh = directionalShade(n);
+      const c: readonly [number, number, number, number] = [sh, sh, sh, 1];
+      acc.pushQuad(pts, n, uvs, [c, c, c, c], false, lightPair);
+    };
+    emit([rotPt(x0, y1, z1), rotPt(x1, y1, z1), rotPt(x1, y1, z0), rotPt(x0, y1, z0)], rotNorm(0, 1, 0), faceUvs.up);
+    emit([rotPt(x0, y0, z0), rotPt(x1, y0, z0), rotPt(x1, y0, z1), rotPt(x0, y0, z1)], rotNorm(0, -1, 0), faceUvs.down);
+    emit([rotPt(x0, y0, z1), rotPt(x1, y0, z1), rotPt(x1, y1, z1), rotPt(x0, y1, z1)], rotNorm(0, 0, 1), faceUvs.front);
+    emit([rotPt(x1, y0, z0), rotPt(x0, y0, z0), rotPt(x0, y1, z0), rotPt(x1, y1, z0)], rotNorm(0, 0, -1), faceUvs.back);
+    emit([rotPt(x1, y0, z1), rotPt(x1, y0, z0), rotPt(x1, y1, z0), rotPt(x1, y1, z1)], rotNorm(1, 0, 0), faceUvs.left);
+    emit([rotPt(x0, y0, z0), rotPt(x0, y0, z1), rotPt(x0, y1, z1), rotPt(x0, y1, z0)], rotNorm(-1, 0, 0), faceUvs.right);
+  };
+
+  // Horizontal bounds in canonical south-facing local space:
+  // single: [1/16 .. 15/16]; left (connects -X): [0 .. 15/16]; right (connects +X): [1/16 .. 1]
+  const bx0 = chestType === "left" ? 0 : 1 / 16;
+  const bx1 = chestType === "right" ? 1 : 15 / 16;
+  const bz0 = 1 / 16;
+  const bz1 = 15 / 16;
+
+  if (chestType === "single") {
+    // Base [0..9/16] (full 10px strip 33..43 so top dark border rim is preserved; `down` at px 14..28!)
+    pushPart(bx0, 0, bz0, bx1, 9 / 16, bz1, {
+      down: uvRect(14, 19, 28, 33, false),
+      front: uvRect(42, 33, 56, 43, true),
+      back: uvRect(14, 33, 28, 43, true),
+      left: uvRect(28, 33, 42, 43, true),
+      right: uvRect(0, 33, 14, 43, true),
+    });
+    // Lid [9/16..14/16]
+    pushPart(bx0, 9 / 16, bz0, bx1, 14 / 16, bz1, {
+      up: uvRect(28, 0, 42, 14, false),
+      front: uvRect(42, 14, 56, 19, true),
+      back: uvRect(14, 14, 28, 19, true),
+      left: uvRect(28, 14, 42, 19, true),
+      right: uvRect(0, 14, 14, 19, true),
+    });
+    // Protruding Latch (2x4x1 px centered at front)
+    pushPart(7 / 16, 7 / 16, 15 / 16, 9 / 16, 11 / 16, 1, {
+      up: uvRect(1, 0, 3, 1, false),
+      down: uvRect(3, 0, 5, 1, false),
+      front: uvRect(1, 1, 3, 5, true),
+      left: uvRect(3, 1, 4, 5, true),
+      right: uvRect(0, 1, 1, 5, true),
+    });
+  } else if (chestType === "left") {
+    // Connects flush on -X (omit right/-X internal seam face!).
+    // Front & Back horizontal U reversed (58->43 / 29->14) so open wood meets center seam and dark border sits at outer corner!
+    pushPart(bx0, 0, bz0, bx1, 9 / 16, bz1, {
+      down: uvRect(14, 19, 29, 33, false),
+      front: uvRect(58, 33, 43, 43, true),
+      back: uvRect(29, 33, 14, 43, true),
+      left: uvRect(29, 33, 43, 43, true),
+    });
+    pushPart(bx0, 9 / 16, bz0, bx1, 14 / 16, bz1, {
+      up: uvRect(29, 0, 44, 14, false),
+      front: uvRect(58, 14, 43, 19, true),
+      back: uvRect(29, 14, 14, 19, true),
+      left: uvRect(29, 14, 43, 19, true),
+    });
+    // Left half-latch flush at seam edge x=[0..1/16]
+    pushPart(0, 7 / 16, 15 / 16, 1 / 16, 11 / 16, 1, {
+      up: uvRect(1, 0, 2, 1, false),
+      down: uvRect(2, 0, 3, 1, false),
+      front: uvRect(1, 1, 2, 5, true),
+      left: uvRect(2, 1, 3, 5, true),
+    });
+  } else {
+    // type === "right": connects flush on +X (omit left/+X internal seam face!)
+    pushPart(bx0, 0, bz0, bx1, 9 / 16, bz1, {
+      down: uvRect(14, 19, 29, 33, false),
+      front: uvRect(58, 33, 43, 43, true),
+      back: uvRect(29, 33, 14, 43, true),
+      right: uvRect(0, 33, 14, 43, true),
+    });
+    pushPart(bx0, 9 / 16, bz0, bx1, 14 / 16, bz1, {
+      up: uvRect(29, 0, 44, 14, false),
+      front: uvRect(58, 14, 43, 19, true),
+      back: uvRect(29, 14, 14, 19, true),
+      right: uvRect(0, 14, 14, 19, true),
+    });
+    // Right half-latch flush at seam edge x=[15/16..1]
+    pushPart(15 / 16, 7 / 16, 15 / 16, 1, 11 / 16, 1, {
+      up: uvRect(1, 0, 2, 1, false),
+      down: uvRect(2, 0, 3, 1, false),
+      front: uvRect(1, 1, 2, 5, true),
+      right: uvRect(0, 1, 1, 5, true),
+    });
+  }
+}
+
+/**
+ * Classic Minecraft 4-neighbor vertex Ambient Occlusion + Smooth Lighting (interpolated blockLight & skyLight)
+ * for axis-aligned face quads. Uses zero heap allocations per vertex by returning a compact tuple.
+ */
+function computeVertexAoAndLight(
   isOpaqueAt: (x: number, y: number, z: number) => boolean,
+  sampleLightCell: (x: number, y: number, z: number, fallbackBl: number, fallbackSl: number) => readonly [number, number],
   bx: number, by: number, bz: number,
+  selfBl: number, selfSl: number,
   vPos: Vec3,
   normal: Vec3,
-): number {
+): { readonly ao: number; readonly blByte: number; readonly slByte: number } {
   const ax = Math.abs(normal.x), ay = Math.abs(normal.y), az = Math.abs(normal.z);
   const lx = vPos.x - bx;
   const ly = vPos.y - by;
@@ -480,11 +668,48 @@ function computeVertexAo4(
     u2y = ly >= 0.5 ? 1 : -1;
   }
 
-  const s1 = isOpaqueAt(bx + nx + u1x, by + ny + u1y, bz + nz + u1z) ? 1 : 0;
-  const s2 = isOpaqueAt(bx + nx + u2x, by + ny + u2y, bz + nz + u2z) ? 1 : 0;
-  const c = isOpaqueAt(bx + nx + u1x + u2x, by + ny + u1y + u2y, bz + nz + u1z + u2z) ? 1 : 0;
+  const px = bx + nx, py = by + ny, pz = bz + nz;
+  const s1x = px + u1x, s1y = py + u1y, s1z = pz + u1z;
+  const s2x = px + u2x, s2y = py + u2y, s2z = pz + u2z;
+  const cx = px + u1x + u2x, cy = py + u1y + u2y, cz = pz + u1z + u2z;
+
+  const s1 = isOpaqueAt(s1x, s1y, s1z) ? 1 : 0;
+  const s2 = isOpaqueAt(s2x, s2y, s2z) ? 1 : 0;
+  const c = isOpaqueAt(cx, cy, cz) ? 1 : 0;
   const aoLevel = s1 && s2 ? 0 : 3 - (s1 + s2 + c);
-  return aoLevel === 0 ? 0.52 : aoLevel === 1 ? 0.70 : aoLevel === 2 ? 0.85 : 1.0;
+  const ao = aoLevel === 0 ? 0.52 : aoLevel === 1 ? 0.70 : aoLevel === 2 ? 0.85 : 1.0;
+
+  // MC 4-corner smooth lighting: average non-opaque face neighbors (never bleed diagonally through s1 && s2!)
+  const l0 = sampleLightCell(px, py, pz, selfBl, selfSl);
+  let sumBl = selfBl > l0[0] ? selfBl : l0[0];
+  let sumSl = selfSl > l0[1] ? selfSl : l0[1];
+  let cnt = 1;
+  if (!s1) {
+    const l1 = sampleLightCell(s1x, s1y, s1z, sumBl, sumSl);
+    sumBl += l1[0];
+    sumSl += l1[1];
+    cnt++;
+  }
+  if (!s2) {
+    const l2 = sampleLightCell(s2x, s2y, s2z, sumBl / cnt, sumSl / cnt);
+    sumBl += l2[0];
+    sumSl += l2[1];
+    cnt++;
+  }
+  if (!(s1 && s2) && !c) {
+    const lc = sampleLightCell(cx, cy, cz, sumBl / cnt, sumSl / cnt);
+    sumBl += lc[0];
+    sumSl += lc[1];
+    cnt++;
+  }
+
+  const avgBl = sumBl / cnt;
+  const finalBl = selfBl > avgBl ? selfBl : avgBl;
+  return {
+    ao,
+    blByte: Math.max(0, Math.min(255, Math.round(finalBl * 17))),
+    slByte: Math.max(0, Math.min(255, Math.round((sumSl / cnt) * 17))),
+  };
 }
 
 function directionalShade(n: Vec3): number {
@@ -874,8 +1099,10 @@ export function buildEntitiesOverlayMesh(
         if (presence[i] !== VoxelPresence.BLOCK) continue;
         const spec = palette[paletteIndices[i]!]!;
         if (!spec.blockId.endsWith("shulker_box")) continue;
-        const f = resolveFacingOffsets(spec.properties.facing as CardinalDir | undefined);
-        const dy = spec.properties.facing === "up" ? 1 : spec.properties.facing === "down" ? -1 : 0;
+        const facingProp = spec.properties.facing;
+        const isVert = facingProp === "up" || facingProp === "down";
+        const f = isVert ? { dx: 0, dz: 0 } : resolveFacingOffsets(facingProp as CardinalDir | undefined);
+        const dy = facingProp === "up" ? 1 : facingProp === "down" ? -1 : 0;
         acc.pushBox(
           x + (f.dx > 0 ? 1 : f.dx < 0 ? -0.5 : 0.1),
           y + (dy > 0 ? 1 : dy < 0 ? -0.5 : 0.1),
@@ -958,7 +1185,8 @@ export function buildSceneMeshes(
     const clayColor: readonly [number, number, number, number] = [
       claySw[0] / 255, claySw[1] / 255, claySw[2] / 255, claySw[3] / 255,
     ];
-    return { spec, blockId, isAir, phys, isSemi, isFullCubeOpaque, def, mergedProps, identifier, clayColor };
+    const texIds: string[] = [];
+    return { spec, blockId, isAir, phys, isSemi, isFullCubeOpaque, def, mergedProps, identifier, clayColor, texIds };
   });
 
   // Collect ONLY textures actually needed for this build (keeps single potpack atlas tiny & crisp!)
@@ -974,9 +1202,24 @@ export function buildSceneMeshes(
 
   if (options.mode === "textured") {
     for (const entry of palCache) {
-      if (entry.isAir || !entry.def) continue;
+      if (entry.isAir) continue;
+      // Collect entity chest textures on demand
+      const chestBase = resolveChestTextureBase(entry.blockId);
+      if (chestBase) {
+        const cType = entry.spec.properties.type;
+        const suffix = cType === "left" ? "_left" : cType === "right" ? "_right" : "";
+        neededTextures.add(`minecraft:entity/chest/${chestBase}${suffix}`);
+        if (suffix) neededTextures.add(`minecraft:entity/chest/${chestBase}`);
+        continue;
+      }
+      if (!entry.def) continue;
+      const entrySet = new Set<string>();
       for (const variant of entry.def.getModelVariants(entry.mergedProps)) {
-        if (variant?.model) collectTextureIds(variant.model, neededTextures);
+        if (variant?.model) collectTextureIds(variant.model, entrySet);
+      }
+      for (const tid of entrySet) {
+        entry.texIds.push(tid);
+        neededTextures.add(tid);
       }
     }
     // Add painting textures present in entities
@@ -998,6 +1241,7 @@ export function buildSceneMeshes(
   let atlas = stackAtlasCache.get(atlasCacheKey);
   if (!atlas) {
     const tiles = new Map<string, RgbaImage>();
+    const translucentKeys = new Set<string>();
     tiles.set("__missing__", makeMissingTile(16));
     tiles.set("__white__", makeSolidTile([255, 255, 255, 255], 8));
     for (const [k, rgba] of Object.entries(CLAY_SWATCHES)) {
@@ -1011,18 +1255,33 @@ export function buildSceneMeshes(
         if (!raw) continue;
         try {
           const decoded = decodeTextureRgbaFrame0(raw, stack.mergedFiles.get(`${relPath}.mcmeta`) ?? false);
+          if (hasPartialAlpha(decoded)) {
+            translucentKeys.add(texKey);
+          }
           tiles.set(texKey, alphaBleed(decoded));
         } catch {
           // Fall back to missing tile
         }
       }
     }
-    atlas = new DynamicCpuAtlas(tiles);
+    atlas = new DynamicCpuAtlas(tiles, translucentKeys);
     if (stackAtlasCache.size >= 16) {
       const oldest = stackAtlasCache.keys().next().value;
       if (oldest !== undefined) stackAtlasCache.delete(oldest);
     }
     stackAtlasCache.set(atlasCacheKey, atlas);
+  }
+
+  // Auto-promote any custom resource pack block with partial-alpha textures (e.g. tech_pack glass.png & glass_pane!)
+  // into the blended translucent pass so soft tinted interiors are never discarded by cutout alpha-test!
+  if (options.mode === "textured") {
+    for (const entry of palCache) {
+      if (entry.isAir || entry.isSemi) continue;
+      if (entry.texIds.some((tid) => atlas!.isTranslucentTexture(tid))) {
+        entry.isSemi = true;
+        entry.isFullCubeOpaque = false;
+      }
+    }
   }
 
   const bakeLights = options.includeLights !== false;
@@ -1035,23 +1294,28 @@ export function buildSceneMeshes(
 
   const changedMask = options.changedMask;
   const opaqueAcc = new MeshAccumulator(2048);
-  const transAcc = new MeshAccumulator(256);
+  const transWaterAcc = new MeshAccumulator(192);
+  const transGlassAcc = new MeshAccumulator(192);
   const opaqueChangedAcc = changedMask ? new MeshAccumulator(512) : undefined;
-  const transChangedAcc = changedMask ? new MeshAccumulator(128) : undefined;
+  const transWaterChangedAcc = changedMask ? new MeshAccumulator(96) : undefined;
+  const transGlassChangedAcc = changedMask ? new MeshAccumulator(96) : undefined;
 
-  // Fast FULL-CUBE opaque lookup array for face culling & 4-neighbor AO (fixes slab/stair/wall neighbor face-culling bug!)
+  // Fast FULL-CUBE opaque lookup array + column roof height for smooth lighting & perimeter light continuity
   const sx = size.x, sy = size.y, sz = size.z;
   const layer = sx * sz;
   const opaqueGrid = new Uint8Array(sx * sy * sz);
+  const colOpaqueTopY = new Int16Array(sx * sz).fill(-1);
   for (let y = minYClip; y <= maxY; y++) {
     const yOff = y * layer;
     for (let z = minZClip; z <= maxZClip; z++) {
       const yzOff = yOff + z * sx;
+      const xzOff = z * sx;
       for (let x = minXClip; x <= maxXClip; x++) {
         const i = yzOff + x;
         if (presence[i] !== VoxelPresence.BLOCK || isSkippedNatural(i)) continue;
         if (palCache[paletteIndices[i]!]!.isFullCubeOpaque) {
           opaqueGrid[i] = 1;
+          colOpaqueTopY[xzOff + x] = y;
         }
       }
     }
@@ -1067,19 +1331,25 @@ export function buildSceneMeshes(
     return presence[i] === VoxelPresence.BLOCK && palette[paletteIndices[i]!]!.blockId === blockId;
   };
 
-  // Sample 2-byte [blockLight*17, skyLight*17] per face using Math.max(self, neighbor) so emissive cubes stay lit and solid faces sample air!
-  const sampleFaceLight = (bx: number, by: number, bz: number, sIdx: number, nx: number, ny: number, nz: number): readonly [number, number] => {
-    if (!blockLight || !skyLight) return [0, 255];
-    const ax = bx + Math.round(nx);
-    const ay = by + Math.round(ny);
-    const az = bz + Math.round(nz);
-    const inB = ax >= 0 && ay >= 0 && az >= 0 && ax < sx && ay < sy && az < sz;
-    const nIdx = inB ? ay * layer + az * sx + ax : -1;
-    const blSelf = blockLight[sIdx]!;
-    const blNb = nIdx >= 0 ? blockLight[nIdx]! : 0;
-    const slSelf = skyLight[sIdx]!;
-    const slNb = nIdx >= 0 ? skyLight[nIdx]! : 15;
-    return [(blSelf > blNb ? blSelf : blNb) * 17, (slSelf > slNb ? slSelf : slNb) * 17];
+  // Perimeter-aware light sampler: eliminates harsh night-mode "yin-yang cut" on schematic edges!
+  const sampleLightCell = (ax: number, ay: number, az: number, fallbackBl: number, fallbackSl: number): readonly [number, number] => {
+    if (!blockLight || !skyLight) return [0, 15];
+    if (ax >= 0 && ay >= 0 && az >= 0 && ax < sx && ay < sy && az < sz) {
+      const nIdx = ay * layer + az * sx + ax;
+      return [blockLight[nIdx]!, skyLight[nIdx]!];
+    }
+    if (ay >= sy) return [0, 15];
+    if (ay < 0) return [Math.max(0, fallbackBl - 1), fallbackSl];
+    // Horizontal boundary: only suppress sky on true cut-open roofed/underground air cavities
+    // (where clamped boundary cell is non-solid AIR strictly beneath an opaque roof), NOT on exposed solid exterior walls!
+    const cx = ax < 0 ? 0 : ax >= sx ? sx - 1 : ax;
+    const cz = az < 0 ? 0 : az >= sz ? sz - 1 : az;
+    const clampedIdx = ay * layer + cz * sx + cx;
+    const isCutCavityUnderRoof =
+      presence[clampedIdx] !== VoxelPresence.BLOCK && colOpaqueTopY[cz * sx + cx]! > ay;
+    const slFallback = isCutCavityUnderRoof ? fallbackSl : 15;
+    const blFallback = Math.max(0, fallbackBl - 1);
+    return [blFallback, slFallback];
   };
 
   const sampleCellLight = (sIdx: number): readonly [number, number] => {
@@ -1165,10 +1435,12 @@ export function buildSceneMeshes(
       const n: Vec3 = { x: nVec.x, y: nVec.y, z: nVec.z };
       const nudge = needsNudge[qi] === 1 ? 0.0012 : 0;
       const shade = directionalShade(n);
-      const lightPair = sampleFaceLight(bx, by, bz, sIdx, n.x, n.y, n.z);
+      const selfBl = blockLight ? blockLight[sIdx]! : 0;
+      const selfSl = skyLight ? skyLight[sIdx]! : 15;
       const pts: Vec3[] = [];
       const uvs: Array<[number, number]> = [];
       const aos: number[] = [];
+      const lightPairs: Array<[number, number]> = [];
       const cols: Array<[number, number, number, number]> = [];
 
       for (let vi = 0; vi < 4; vi++) {
@@ -1179,8 +1451,16 @@ export function buildSceneMeshes(
           z: v.pos.z + bz + n.z * nudge,
         };
         pts.push(p);
-        const ao = computeVertexAo4(isOpaqueAt, bx, by, bz, p, n);
+        const { ao, blByte, slByte } = computeVertexAoAndLight(
+          isOpaqueAt,
+          sampleLightCell,
+          bx, by, bz,
+          selfBl, selfSl,
+          p,
+          n,
+        );
         aos.push(ao);
+        lightPairs.push([blByte, slByte]);
         if (overrideColor) {
           uvs.push([whiteMidU, whiteMidV]);
           cols.push([overrideColor[0] * shade * ao, overrideColor[1] * shade * ao, overrideColor[2] * shade * ao, overrideColor[3]]);
@@ -1190,14 +1470,18 @@ export function buildSceneMeshes(
           cols.push([tc[0] * shade * ao, tc[1] * shade * ao, tc[2] * shade * ao, 1]);
         }
       }
-      const flip = aos[0]! + aos[2]! < aos[1]! + aos[3]!;
+      const lScore0 = aos[0]! + lightPairs[0]![0]! * 0.0005 + lightPairs[0]![1]! * 0.0003;
+      const lScore1 = aos[1]! + lightPairs[1]![0]! * 0.0005 + lightPairs[1]![1]! * 0.0003;
+      const lScore2 = aos[2]! + lightPairs[2]![0]! * 0.0005 + lightPairs[2]![1]! * 0.0003;
+      const lScore3 = aos[3]! + lightPairs[3]![0]! * 0.0005 + lightPairs[3]![1]! * 0.0003;
+      const flip = lScore0 + lScore2 < lScore1 + lScore3;
       target.pushQuad(
         pts as [Vec3, Vec3, Vec3, Vec3],
         n,
         uvs as [[number, number], [number, number], [number, number], [number, number]],
         cols as [[number, number, number, number], [number, number, number, number], [number, number, number, number], [number, number, number, number]],
         flip,
-        lightPair,
+        lightPairs as [[number, number], [number, number], [number, number], [number, number]],
       );
     }
   };
@@ -1244,8 +1528,9 @@ export function buildSceneMeshes(
 
         const isChanged = changedMask !== undefined && changedMask[i] === 1;
         const oAcc = isChanged ? opaqueChangedAcc! : opaqueAcc;
-        const tAcc = isChanged ? transChangedAcc! : transAcc;
-        const target = isSemi ? tAcc : oAcc;
+        const tWaterAcc = isChanged ? transWaterChangedAcc! : transWaterAcc;
+        const tGlassAcc = isChanged ? transGlassChangedAcc! : transGlassAcc;
+        const target = isSemi ? tGlassAcc : oAcc;
 
         // Mod block placeholder (D-13)
         if (!blockId.startsWith("minecraft:")) {
@@ -1253,21 +1538,34 @@ export function buildSceneMeshes(
           continue;
         }
 
-        // High-frequency proxy #1: Chests & Trapped Chests & Ender Chest
-        if (blockId === "minecraft:chest" || blockId === "minecraft:trapped_chest" || blockId === "minecraft:ender_chest") {
-          const uv = options.mode === "semantic_clay"
-            ? atlas.getUvByKey("__clay_functional__")
-            : atlas.getUvByKey(blockId === "minecraft:ender_chest" ? "minecraft:block/obsidian" : "minecraft:block/oak_planks");
-          const tint: readonly [number, number, number, number] =
-            options.mode === "semantic_clay" ? [1, 1, 1, 1] : blockId === "minecraft:ender_chest" ? [0.45, 0.35, 0.6, 1] : [0.85, 0.68, 0.42, 1];
+        // High-frequency proxy #1: Real entity-textured Single & Double Chests (normal, trapped, ender, 1.21.11 copper*)
+        const chestBase = resolveChestTextureBase(blockId);
+        if (chestBase) {
           const lp = sampleCellLight(i);
-          oAcc.pushBox(x + 0.0625, y, z + 0.0625, x + 0.9375, y + 0.875, z + 0.9375, uv, tint, lp);
-          const f = resolveFacingOffsets(spec.properties.facing as CardinalDir | undefined);
-          oAcc.pushBox(
-            x + 0.4375 + f.dx * 0.44, y + 0.4375, z + 0.4375 + f.dz * 0.44,
-            x + 0.5625 + f.dx * 0.48, y + 0.6875, z + 0.5625 + f.dz * 0.48,
-            atlas.getUvByKey("minecraft:block/gold_block"), [1, 0.9, 0.4, 1], lp,
-          );
+          const rawType = spec.properties.type;
+          const chestType: "single" | "left" | "right" =
+            chestBase !== "ender" && (rawType === "left" || rawType === "right") ? rawType : "single";
+          const suffix = chestType === "left" ? "_left" : chestType === "right" ? "_right" : "";
+          const exactKey = `minecraft:entity/chest/${chestBase}${suffix}`;
+          const singleKey = `minecraft:entity/chest/${chestBase}`;
+          if (options.mode === "textured" && (atlas.hasKey(exactKey) || atlas.hasKey(singleKey))) {
+            const useKey = atlas.hasKey(exactKey) ? exactKey : singleKey;
+            const effectiveType = useKey === exactKey ? chestType : "single";
+            emitTexturedChest(oAcc, x, y, z, spec.properties.facing, effectiveType, atlas.getUvByKey(useKey), lp);
+          } else {
+            const uv = options.mode === "semantic_clay"
+              ? atlas.getUvByKey("__clay_functional__")
+              : atlas.getUvByKey(blockId === "minecraft:ender_chest" ? "minecraft:block/obsidian" : "minecraft:block/oak_planks");
+            const tint: readonly [number, number, number, number] =
+              options.mode === "semantic_clay" ? [1, 1, 1, 1] : blockId === "minecraft:ender_chest" ? [0.45, 0.35, 0.6, 1] : [0.85, 0.68, 0.42, 1];
+            oAcc.pushBox(x + 0.0625, y, z + 0.0625, x + 0.9375, y + 0.875, z + 0.9375, uv, tint, lp);
+            const f = resolveFacingOffsets(spec.properties.facing as CardinalDir | undefined);
+            oAcc.pushBox(
+              x + 0.4375 + f.dx * 0.44, y + 0.4375, z + 0.4375 + f.dz * 0.44,
+              x + 0.5625 + f.dx * 0.48, y + 0.6875, z + 0.5625 + f.dz * 0.48,
+              atlas.getUvByKey("minecraft:block/gold_block"), [1, 0.9, 0.4, 1], lp,
+            );
+          }
           continue;
         }
 
@@ -1406,7 +1704,7 @@ export function buildSceneMeshes(
             if (blockId === "minecraft:lava") {
               oAcc.pushBox(x, y, z, x + 1, topY, z + 1, whiteUv, [0.96, 0.44, 0.12, 1.0], [255, 255], fMask);
             } else {
-              tAcc.pushBox(x, y, z, x + 1, topY, z + 1, whiteUv, [0.22, 0.48, 0.86, 0.52], sampleCellLight(i), fMask);
+              tWaterAcc.pushBox(x, y, z, x + 1, topY, z + 1, whiteUv, [0.22, 0.48, 0.86, 0.52], sampleCellLight(i), fMask);
             }
           }
         }
@@ -1484,8 +1782,13 @@ export function buildSceneMeshes(
 
   const opaqueUnchanged = opaqueAcc.toBuffers();
   const opaqueFinal = opaqueChangedAcc ? mergePackedMeshes(opaqueUnchanged, opaqueChangedAcc.toBuffers()) : opaqueUnchanged;
-  const transUnchanged = transAcc.toBuffers();
-  const transFinal = transChangedAcc ? mergePackedMeshes(transUnchanged, transChangedAcc.toBuffers()) : transUnchanged;
+  // Emit water BEFORE translucent glass/ice so glass over water composites cleanly at 0 runtime cost!
+  const transUnchanged = mergePackedMeshes(transWaterAcc.toBuffers(), transGlassAcc.toBuffers());
+  const transChanged =
+    transWaterChangedAcc && transGlassChangedAcc
+      ? mergePackedMeshes(transWaterChangedAcc.toBuffers(), transGlassChangedAcc.toBuffers())
+      : undefined;
+  const transFinal = transChanged ? mergePackedMeshes(transUnchanged, transChanged) : transUnchanged;
 
   return {
     atlasPng: atlas.pngBytes,

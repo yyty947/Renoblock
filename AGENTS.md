@@ -14,6 +14,7 @@ Every architectural choice, feature, and periodic blind review must strengthen o
 Read only the file whose trigger matches the current task:
 - **Every session start / before editing**: read `docs/STATUS.md` to check the active phase, next focus, and parallel directory locks.
 - **Step-by-step build order, frozen contracts (`packages/contracts`), and anti-rework milestones**: read `docs/IMPLEMENTATION_PLAN.md`.
+- **WebUI / Desktop Studio layout, hierarchy, copy/effect-timing, motion, mode coupling & 3D viewport UX rules**: read `docs/UI_DESIGN_SYSTEM.md`.
 - **Architecture, I/O, rendering, redstone locks, daemon, security**: read `docs/ARCHITECTURE.md`.
 - **Build comprehension, 2×2 diagnostic views, 9 delta primitives, L1/L2/L3 prompt tiers, anti-patterns**: read `docs/RENOVATION_METHODOLOGY.md`.
 - **Evaluation, cost caps, blind selection, Milestone 0 gates**: read `docs/GATE3_COST_AND_EVAL_PLAN.md`.

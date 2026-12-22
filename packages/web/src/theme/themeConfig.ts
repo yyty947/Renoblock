@@ -16,12 +16,21 @@ export type ThemeMode = "light" | "dark" | "system";
 export type BrandPresetId = "teal" | "slateBlue" | "emerald" | "amber";
 export type SurfaceStyle = "solid" | "translucent" | "mica" | "acrylic";
 export type MotionIntensity = "full" | "reduced";
+export type RenderQualityPreset = "low" | "balanced" | "high";
 
 export interface ThemeConfig {
   readonly mode: ThemeMode;
   readonly brandPreset: BrandPresetId;
   readonly surfaceStyle: SurfaceStyle;
   readonly motionIntensity: MotionIntensity;
+  /** 3D WebGL2 render quality preset controlling DPR scale (1.0 / 1.5 / 2.0). */
+  readonly renderQuality: RenderQualityPreset;
+  /** Procedural Minecraft-like sky gradient background (near-zero GPU cost). */
+  readonly skyGradient: boolean;
+  /** Subtle daytime indoor cave depth shading (runtime uniform, zero re-mesh). */
+  readonly smoothDayLight: boolean;
+  /** Hardware WebGL2 MSAA antialiasing (remounts canvas cleanly when toggled). */
+  readonly antialias: boolean;
   /** Optional custom accent overrides for future user-authored theme packs. */
   readonly customBrand?: BrandVariants;
 }
@@ -31,7 +40,52 @@ export const DEFAULT_THEME_CONFIG: ThemeConfig = {
   brandPreset: "teal",
   surfaceStyle: "translucent",
   motionIntensity: "full",
+  renderQuality: "high",
+  skyGradient: true,
+  smoothDayLight: true,
+  antialias: true,
 };
+
+export function dprScaleForQuality(q: RenderQualityPreset): number {
+  if (q === "low") return 1.0;
+  if (q === "balanced") return 1.5;
+  return 2.0;
+}
+
+export interface StoredPanelSizes {
+  readonly inspectorWidth: number;
+  readonly dockHeight: number;
+}
+
+const PANEL_SIZES_KEY = "renoblock.panelSizes.v1";
+
+export function loadStoredPanelSizes(): StoredPanelSizes {
+  try {
+    const raw = localStorage.getItem(PANEL_SIZES_KEY);
+    if (!raw) return { inspectorWidth: 360, dockHeight: 204 };
+    const p = JSON.parse(raw) as Partial<StoredPanelSizes>;
+    return {
+      inspectorWidth:
+        typeof p.inspectorWidth === "number" && Number.isFinite(p.inspectorWidth)
+          ? Math.max(280, Math.min(560, Math.round(p.inspectorWidth)))
+          : 360,
+      dockHeight:
+        typeof p.dockHeight === "number" && Number.isFinite(p.dockHeight)
+          ? Math.max(140, Math.min(420, Math.round(p.dockHeight)))
+          : 204,
+    };
+  } catch {
+    return { inspectorWidth: 360, dockHeight: 204 };
+  }
+}
+
+export function saveStoredPanelSizes(sizes: StoredPanelSizes): void {
+  try {
+    localStorage.setItem(PANEL_SIZES_KEY, JSON.stringify(sizes));
+  } catch {
+    // ignore
+  }
+}
 
 const STORAGE_KEY = "renoblock.themeConfig.v3";
 
@@ -144,6 +198,13 @@ export function loadStoredThemeConfig(): ThemeConfig {
           ? parsed.surfaceStyle
           : "translucent",
       motionIntensity: parsed.motionIntensity === "reduced" ? "reduced" : "full",
+      renderQuality:
+        parsed.renderQuality === "low" || parsed.renderQuality === "balanced" || parsed.renderQuality === "high"
+          ? parsed.renderQuality
+          : "high",
+      skyGradient: parsed.skyGradient !== false,
+      smoothDayLight: parsed.smoothDayLight !== false,
+      antialias: parsed.antialias !== false,
     };
   } catch {
     return DEFAULT_THEME_CONFIG;

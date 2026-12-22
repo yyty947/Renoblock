@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import {
   Badge,
   Body1,
@@ -19,10 +19,13 @@ import { useWorkbench } from "../state/useWorkbench.js";
 import {
   applySurfaceCssVars,
   buildFluentTheme,
+  loadStoredPanelSizes,
   loadStoredThemeConfig,
   resolveEffectiveColorMode,
   resolveReducedMotion,
+  saveStoredPanelSizes,
   saveThemeConfig,
+  type StoredPanelSizes,
   type ThemeConfig,
 } from "../theme/themeConfig.js";
 import { BottomDock } from "./BottomDock.js";
@@ -39,7 +42,85 @@ export function App() {
     typeof window !== "undefined" ? Boolean(window.matchMedia?.("(prefers-color-scheme: dark)").matches) : false,
   );
   const [pendingRollbackIter, setPendingRollbackIter] = useState<number | null>(null);
+  const [panelSizes, setPanelSizes] = useState<StoredPanelSizes>(() => loadStoredPanelSizes());
+  const [resizingAxis, setResizingAxis] = useState<"none" | "inspector" | "dock">("none");
   const viewportApiRef = useRef<ViewportImperativeApi | null>(null);
+  const panelSizesRef = useRef(panelSizes);
+  panelSizesRef.current = panelSizes;
+
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+    };
+  }, []);
+
+  const startResizeInspector = (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    resizeCleanupRef.current?.();
+    const startX = e.clientX;
+    const startW = panelSizesRef.current.inspectorWidth;
+    setResizingAxis("inspector");
+    const onMove = (mv: PointerEvent) => {
+      const maxW = Math.min(580, Math.round(window.innerWidth * 0.42));
+      const nextW = Math.max(280, Math.min(maxW, Math.round(startW - (mv.clientX - startX))));
+      setPanelSizes((prev) => ({ ...prev, inspectorWidth: nextW }));
+    };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      window.removeEventListener("blur", cleanup);
+      resizeCleanupRef.current = null;
+      setResizingAxis("none");
+      saveStoredPanelSizes(panelSizesRef.current);
+    };
+    resizeCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+    window.addEventListener("blur", cleanup);
+  };
+
+  const startResizeDock = (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    resizeCleanupRef.current?.();
+    const startY = e.clientY;
+    const startH = panelSizesRef.current.dockHeight;
+    setResizingAxis("dock");
+    const onMove = (mv: PointerEvent) => {
+      const maxH = Math.min(440, Math.round(window.innerHeight * 0.42));
+      const nextH = Math.max(140, Math.min(maxH, Math.round(startH - (mv.clientY - startY))));
+      setPanelSizes((prev) => ({ ...prev, dockHeight: nextH }));
+    };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      window.removeEventListener("blur", cleanup);
+      resizeCleanupRef.current = null;
+      setResizingAxis("none");
+      saveStoredPanelSizes(panelSizesRef.current);
+    };
+    resizeCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+    window.addEventListener("blur", cleanup);
+  };
+
+  const resetInspectorWidth = () => {
+    const next = { ...panelSizesRef.current, inspectorWidth: 360 };
+    setPanelSizes(next);
+    saveStoredPanelSizes(next);
+  };
+
+  const resetDockHeight = () => {
+    const next = { ...panelSizesRef.current, dockHeight: 204 };
+    setPanelSizes(next);
+    saveStoredPanelSizes(next);
+  };
 
   useEffect(() => {
     const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
@@ -70,9 +151,14 @@ export function App() {
   const showHistStrip = wb.previewIter !== null && wb.previewIter > 0;
   const showSseOffline = !wb.bootLoading && !wb.sseConnected;
 
+  const shellStyle = {
+    "--rb-inspector-w": `${panelSizes.inspectorWidth}px`,
+    "--rb-dock-h": `${panelSizes.dockHeight}px`,
+  } as CSSProperties;
+
   return (
     <FluentProvider theme={fluentTheme} style={{ width: "100%", height: "100%" }}>
-      <div className="rb-shell">
+      <div className={`rb-shell ${resizingAxis !== "none" ? "rb-resizing" : ""}`} style={shellStyle}>
         <TopBar wb={wb} />
 
         {/* Non-blocking SSE disconnect notice strip (F23!) */}
@@ -131,20 +217,54 @@ export function App() {
               </div>
 
               <ViewportCanvas
+                key={themeConfig.antialias ? "gl-aa" : "gl-noaa"}
                 wb={wb}
+                themeConfig={themeConfig}
                 effectiveColorMode={effectiveColorMode}
                 reducedMotion={reducedMotion}
                 viewportApiRef={viewportApiRef}
               />
-              <BottomDock wb={wb} onRequestRollback={(iter) => setPendingRollbackIter(iter)} />
+              <div
+                className={`rb-dock-slot ${wb.dockOpen && wb.detail !== null ? "open" : ""}`}
+                aria-hidden={!(wb.dockOpen && wb.detail !== null)}
+              >
+                <div
+                  className={`rb-splitter-h ${resizingAxis === "dock" ? "active" : ""}`}
+                  role="separator"
+                  aria-orientation="horizontal"
+                  aria-label="拖拽调整底栏高度（双击恢复默认）"
+                  title="上下拖拽调整底栏高度，双击恢复默认"
+                  onPointerDown={startResizeDock}
+                  onDoubleClick={resetDockHeight}
+                />
+                <BottomDock
+                  wb={wb}
+                  viewportApiRef={viewportApiRef}
+                  onRequestRollback={(iter) => setPendingRollbackIter(iter)}
+                />
+              </div>
             </div>
 
-            {/* Keyed by activeProjectId so form drafts NEVER leak across projects (F25!) */}
-            <RightInspector
-              key={wb.activeProjectId ?? "none"}
-              wb={wb}
-              viewportApiRef={viewportApiRef}
-            />
+            {/* Smooth width-animated & user-resizable Right Inspector (keyed by activeProjectId so drafts never leak!) */}
+            <div
+              className={`rb-inspector-slot ${wb.inspectorOpen && wb.detail !== null ? "open" : ""}`}
+              aria-hidden={!(wb.inspectorOpen && wb.detail !== null)}
+            >
+              <div
+                className={`rb-splitter-v ${resizingAxis === "inspector" ? "active" : ""}`}
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="拖拽调整右侧栏宽度（双击恢复默认）"
+                title="左右拖拽调整右侧栏宽度，双击恢复默认"
+                onPointerDown={startResizeInspector}
+                onDoubleClick={resetInspectorWidth}
+              />
+              <RightInspector
+                key={wb.activeProjectId ?? "none"}
+                wb={wb}
+                viewportApiRef={viewportApiRef}
+              />
+            </div>
           </div>
         )}
 
@@ -186,7 +306,7 @@ export function App() {
           {wb.toasts.map((toast) => (
             <div
               key={toast.id}
-              className="rb-toast-card"
+              className={`rb-toast-card ${toast.leaving ? "leaving" : ""}`}
               onMouseEnter={() => wb.pauseToast(toast.id)}
               onMouseLeave={() => wb.resumeToast(toast.id, toast.intent)}
             >

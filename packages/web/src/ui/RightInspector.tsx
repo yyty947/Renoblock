@@ -1,4 +1,4 @@
-import { useMemo, useState, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useState, type DragEvent, type KeyboardEvent } from "react";
 import {
   Badge,
   Button,
@@ -20,6 +20,8 @@ import {
   ArrowDownloadRegular,
   ArrowUploadRegular,
   CheckmarkCircleRegular,
+  ChevronDownRegular,
+  ChevronRightRegular,
   ClipboardTextLtrRegular,
   CopyRegular,
   DeleteRegular,
@@ -27,6 +29,8 @@ import {
   EditRegular,
   EyedropperRegular,
   FlashlightRegular,
+  FolderOpenRegular,
+  HistoryRegular,
   LocationRegular,
   ProhibitedRegular,
   SelectObjectRegular,
@@ -35,6 +39,7 @@ import {
   WarningRegular,
 } from "@fluentui/react-icons";
 import type {
+  Bounds3,
   BuildProfile,
   CheckFinding,
   LandmarkProtectionLevel,
@@ -46,18 +51,21 @@ import { browserPlatform } from "../client/platform.js";
 import type { BoxFace } from "../engine/voxelEngine.js";
 import { t } from "../i18n/index.js";
 import {
+  clusterDarkSpots,
   extractAuditBlockHint,
   formatActorLabel,
   formatAuditMessage,
   formatAuditRuleTitle,
   formatGroupLabel,
+  formatMcBlockName,
   formatRuleNote,
   formatShortBlockId,
+  formatSpatialLocation,
   formatToolAction,
+  isAiRegisteredRule,
 } from "../i18n/mcLabels.js";
 import type { InspectorTabId, WorkbenchController } from "../state/useWorkbench.js";
 import { BOX_FACE_LABELS } from "./AxisGizmo.js";
-import { HudPop, PanelSlideRight } from "./motion.js";
 import type { ViewportImperativeApi } from "./ViewportCanvas.js";
 
 interface RightInspectorProps {
@@ -67,7 +75,14 @@ interface RightInspectorProps {
 
 const INTENSITY_LABELS: Record<ZoneIntentRule["intensity"], string> = {
   locked: "严格锁定（禁止改动）",
-  reskin: "仅换皮（保结构）",
+  reskin: "保留结构·仅换材质",
+  light_remodel: "轻度改建（可加细节）",
+  deep_rebuild: "深度翻新（可重塑轮廓）",
+};
+
+const INTENSITY_BADGE: Record<ZoneIntentRule["intensity"], string> = {
+  locked: "严格锁定",
+  reskin: "保留结构·换材",
   light_remodel: "轻度改建",
   deep_rebuild: "深度翻新",
 };
@@ -85,8 +100,8 @@ const SURVIVAL_PRESET_LABELS: Record<SurvivalProgressPreset, string> = {
 };
 
 const PROFILE_LABELS: Record<BuildProfile, string> = {
-  survival_base: "生存基地（保护动线 + 回收省料）",
-  creative_landmark: "创造地标（保红石外观，豁免通行）",
+  survival_base: "生存基地（保动线 · 查刷怪 · 省材料）",
+  creative_landmark: "创造地标（保红石外观 · 放开建材）",
 };
 
 const FACE_ORDER: readonly BoxFace[] = ["-x", "+x", "-y", "+y", "-z", "+z"];
@@ -106,14 +121,30 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
   const [draftIntensity, setDraftIntensity] = useState<ZoneIntentRule["intensity"]>("light_remodel");
   const [draftLandmark, setDraftLandmark] = useState<LandmarkProtectionLevel>("none");
   const [draftNote, setDraftNote] = useState("");
+  const [editingAiOriginalNote, setEditingAiOriginalNote] = useState<string | null>(null);
   const [banInput, setBanInput] = useState("");
-  const [packPathInput, setPackPathInput] = useState("");
-  const [recycleFirst, setRecycleFirst] = useState(true);
+  const [recycleFirst, setRecycleFirst] = useState(
+    () => (detail?.project.record.buildProfile ?? "survival_base") === "survival_base",
+  );
   const [exportPathInput, setExportPathInput] = useState("");
   const [showAllAudit, setShowAllAudit] = useState(false);
   const [showAllAdvisories, setShowAllAdvisories] = useState(false);
-  const [showAllDarkSpots, setShowAllDarkSpots] = useState(false);
+  const [showDarkCoords, setShowDarkCoords] = useState(false);
+  const [creativeDarkOpen, setCreativeDarkOpen] = useState(false);
   const [showAllBom, setShowAllBom] = useState(false);
+
+  // WinUI 3 Expander states in Tab 2
+  const [expCollabOpen, setExpCollabOpen] = useState(false);
+  const [expPaletteOpen, setExpPaletteOpen] = useState(true);
+  const [expPacksOpen, setExpPacksOpen] = useState(true);
+  const [packDragOver, setPackDragOver] = useState(false);
+
+  const profile = detail?.project.record.buildProfile ?? "survival_base";
+  const isCreative = profile === "creative_landmark";
+
+  useEffect(() => {
+    setRecycleFirst(profile === "survival_base");
+  }, [profile]);
 
   const advisories = detail?.detail.activeAudit?.advisories ?? [];
   const groupedAdvisories = useMemo(() => {
@@ -126,16 +157,42 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
     return [...map.entries()];
   }, [advisories]);
 
+  const stories = detail?.detail.stories ?? [];
+  const builtBounds = detail?.detail.activeBuiltBounds;
+  const darkSummary = detail?.detail.darkSpotsSummary;
+  const darkClusters = useMemo(() => {
+    if (!darkSummary) return [];
+    const samples =
+      darkSummary.samples ??
+      darkSummary.coords.map(([x, y, z]) => ({ x, y, z, skyExposed: false, inBuiltArea: true }));
+    return clusterDarkSpots(samples, stories, builtBounds);
+  }, [darkSummary, stories, builtBounds]);
+
+  const builtClusters = useMemo(() => darkClusters.filter((c) => c.inBuiltArea), [darkClusters]);
+
   if (!detail) return null;
   const record = detail.project.record;
   const activePlan = detail.activePlan;
   const audit = detail.detail.activeAudit;
-  const darkSummary = detail.detail.darkSpotsSummary;
-  const bom = wb.lastExport?.bom ?? detail.detail.activeBom;
+  // Real-time BOM switching when toggling `recycleFirst`!
+  const bom = recycleFirst
+    ? (detail.detail.activeBom ?? wb.lastExport?.bom ?? null)
+    : (detail.detail.activeBomFull ?? detail.detail.activeBom ?? null);
   const activeGroups = detail.detail.activeGroups;
   const enabledGroupsCount = activeGroups.filter((g) => g.enabled).length;
   const isHistoricalPreview =
     wb.previewIter !== null && wb.previewIter > 0 && wb.previewIter !== detail.project.activeIteration;
+
+  const focusPoint = (pos: { x: number; y: number; z: number }, label: string) => {
+    const b: Bounds3 = { min: pos, max: pos };
+    wb.enterXrayFocus(b, label);
+    viewportApiRef.current?.flyToPoint(pos);
+  };
+
+  const focusBox = (bounds: Bounds3, label: string) => {
+    wb.enterXrayFocus(bounds, label);
+    viewportApiRef.current?.flyToBounds(bounds);
+  };
 
   const startEditRule = (z: ZoneIntentRule) => {
     if (!z.bounds) return;
@@ -147,53 +204,63 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
     setDraftLabel(z.label ?? "重点区域");
     setDraftIntensity(z.intensity);
     setDraftLandmark(z.landmarkProtection ?? "none");
-    setDraftNote(formatRuleNote(z.note));
+    const isAi = isAiRegisteredRule(z.note);
+    setEditingAiOriginalNote(isAi ? (z.note ?? null) : null);
+    setDraftNote(isAi ? "" : formatRuleNote(z.note));
     viewportApiRef.current?.flyToBounds(z.bounds);
   };
 
   const cancelDraft = () => {
     wb.setBoxDraft(null);
+    wb.setBoxCornerA(null);
     wb.setEditingRuleId(null);
     wb.setLockedBoxFace(null);
+    wb.setToolMode("browse"); // Always exit box mode cleanly so next click won't start an accidental box!
     setDraftLabel("重点区域");
     setDraftNote("");
+    setEditingAiOriginalNote(null);
   };
 
   const saveBoxRule = async () => {
     if (!wb.boxDraft) return;
     const isEditing = wb.editingRuleId !== null;
+    const prevRule = isEditing ? record.zoneRules.find((r) => r.id === wb.editingRuleId) : undefined;
+    const finalNote = draftNote.trim() || editingAiOriginalNote || undefined;
     const rule: ZoneIntentRule = {
       id: wb.editingRuleId ?? `z_${Date.now().toString(36)}`,
       label: draftLabel.trim() || "未命名区域",
       bounds: wb.boxDraft,
       intensity: draftIntensity,
       ...(draftIntensity !== "locked" && draftLandmark !== "none" ? { landmarkProtection: draftLandmark } : {}),
-      ...(draftNote.trim() ? { note: draftNote.trim() } : {}),
+      ...(finalNote ? { note: finalNote } : {}),
     };
     const nextRules = isEditing
       ? record.zoneRules.map((r) => (r.id === rule.id ? rule : r))
       : [...record.zoneRules, rule];
+    const wasHardLocked = Boolean(prevRule && (prevRule.intensity === "locked" || prevRule.landmarkProtection === "strict"));
+    const isHardLocked = rule.intensity === "locked" || rule.landmarkProtection === "strict";
     const ok = await wb.patchActiveProject(
       { zoneRules: nextRules },
-      isEditing ? `已更新区域规则「${rule.label}」` : `已新增区域规则「${rule.label}」`,
+      isEditing ? `已更新规则「${rule.label}」` : `已保存规则「${rule.label}」（锁定即时生效，改建要求下次 AI 施工生效）`,
+      wasHardLocked || isHardLocked,
     );
     if (ok) {
       cancelDraft();
-      wb.setToolMode("browse"); // Return cleanly to browse mode so next click doesn't misfire a box corner (F26!)
     }
   };
 
   const removeRule = async (ruleId: string) => {
+    const originPid = record.projectId;
     const prevRules = [...record.zoneRules];
     const removed = prevRules.find((r) => r.id === ruleId);
     const nextRules = prevRules.filter((r) => r.id !== ruleId);
     if (wb.editingRuleId === ruleId) cancelDraft();
-    const ok = await wb.patchActiveProject({ zoneRules: nextRules });
+    const ok = await wb.patchActiveProject({ zoneRules: nextRules }, undefined, true);
     if (ok && removed) {
       wb.pushToast("info", `已删除区域规则「${removed.label ?? removed.id}」`, undefined, {
         label: "撤销",
         onClick: () => {
-          void wb.patchActiveProject({ zoneRules: prevRules }, "已恢复区域规则");
+          void wb.patchActiveProject({ zoneRules: prevRules }, "已恢复区域规则", true, originPid);
         },
       });
     }
@@ -216,28 +283,31 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
     setBanInput("");
   };
 
-  const addPackByPath = async () => {
-    const p = packPathInput.trim().replace(/^["']|["']$/g, "");
-    if (!p) {
-      wb.pushToast("info", "请先粘贴本机资源包路径或点击「上传 .zip」");
-      return;
-    }
-    const next = record.customPackPaths.includes(p) ? record.customPackPaths : [...record.customPackPaths, p];
-    const ok = await wb.patchActiveProject({ customPackPaths: next }, "已挂载自定义资源包", true);
-    if (ok) setPackPathInput("");
-  };
-
-  const removePack = async (packPath: string) => {
+  const removeLegacyProjectPack = async (packPath: string) => {
+    const originPid = record.projectId;
     const prevPacks = [...record.customPackPaths];
     const next = prevPacks.filter((p) => p !== packPath);
     const ok = await wb.patchActiveProject({ customPackPaths: next }, undefined, true);
     if (ok) {
-      wb.pushToast("info", `已移除资源包「${packPath.split(/[\\/]/).pop()}」`, undefined, {
+      wb.pushToast("info", `已移除本工程旧资源包「${packPath.split(/[\\/]/).pop()}」`, undefined, {
         label: "撤销",
         onClick: () => {
-          void wb.patchActiveProject({ customPackPaths: prevPacks }, "已恢复资源包", true);
+          void wb.patchActiveProject({ customPackPaths: prevPacks }, "已恢复资源包", true, originPid);
         },
       });
+    }
+  };
+
+  const handlePackDrop = async (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setPackDragOver(false);
+    const file = e.dataTransfer.files?.[0];
+    if (!file) return;
+    if (file.name.toLowerCase().endsWith(".zip")) {
+      const buf = await file.arrayBuffer();
+      await wb.uploadResourcePackZip(file.name, new Uint8Array(buf));
+    } else {
+      wb.pushToast("info", "拖入文件夹请点「导入文件夹」按钮选择", "浏览器安全策略不允许直接读取拖入文件夹的本机路径");
     }
   };
 
@@ -246,260 +316,311 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
     const text =
       format === "csv"
         ? [
-            "分类,方块ID,数量",
-            ...bom.netPlace.map((e) => `需新备,${e.blockId},${e.count}`),
-            ...bom.inPlaceToolConvert.map((e) => `原地加工(${formatToolAction(e.tool)}),${e.fromBlockId}->${e.toBlockId},${e.count}`),
-            ...bom.demolish.map((e) => `拆除回收,${e.blockId},${e.count}`),
+            "分类,中文名称,方块ID,数量",
+            ...bom.netPlace.map((e) => `需新备,${formatMcBlockName(e.blockId)},${e.blockId},${e.count}`),
+            ...bom.inPlaceToolConvert.map(
+              (e) =>
+                `原地加工(${formatToolAction(e.tool)}),${formatMcBlockName(e.fromBlockId)}->${formatMcBlockName(e.toBlockId)},${e.fromBlockId}->${e.toBlockId},${e.count}`,
+            ),
+            ...bom.demolish.map((e) => `拆除回收,${formatMcBlockName(e.blockId)},${e.blockId},${e.count}`),
           ].join("\n")
         : [
-            `# ${record.displayName} 生存材料单（优先回收省料 ${bom.recycleSavingsCount} 格）`,
+            `# ${record.displayName} ${isCreative ? "方块用量统计" : `生存净材料单（回收省料 ${bom.recycleSavingsCount} 格）`}`,
             "",
             "## 需新备方块",
-            ...bom.netPlace.map((e) => `- \`${e.blockId}\`: ${e.count}`),
+            ...bom.netPlace.map((e) => `- ${formatMcBlockName(e.blockId)} (\`${e.blockId}\`): ${e.count}`),
             ...(bom.inPlaceToolConvert.length > 0
               ? [
                   "",
                   "## 原地工具加工（去皮/涂蜡/铺径）",
                   ...bom.inPlaceToolConvert.map(
-                    (e) => `- \`${e.fromBlockId}\` → \`${e.toBlockId}\`（${formatToolAction(e.tool)}）：${e.count}`,
+                    (e) => `- ${formatMcBlockName(e.fromBlockId)} → ${formatMcBlockName(e.toBlockId)}（${formatToolAction(e.tool)}）：${e.count}`,
                   ),
                 ]
               : []),
             ...(bom.demolish.length > 0
-              ? ["", "## 拆除回收", ...bom.demolish.map((e) => `- \`${e.blockId}\`: ${e.count}`)]
+              ? ["", "## 拆除回收", ...bom.demolish.map((e) => `- ${formatMcBlockName(e.blockId)} (\`${e.blockId}\`): ${e.count}`)]
               : []),
           ].join("\n");
     const ok = await browserPlatform.copyText(text);
     wb.pushToast(ok ? "success" : "warning", ok ? `已复制${format === "csv" ? "表格 (CSV)" : "清单文本"}` : "复制失败");
   };
 
-  return (
-    <PanelSlideRight visible={wb.inspectorOpen} unmountOnExit>
-      <aside className="rb-inspector" aria-label="右侧工程检查器">
-        <div style={{ padding: "8px 10px 0", borderBottom: "1px solid var(--colorNeutralStroke2)" }}>
-          <TabList
-            size="small"
-            selectedValue={wb.inspectorTab}
-            onTabSelect={(_, d) => wb.setInspectorTab(d.value as InspectorTabId)}
-          >
-            <Tab value="review">
-              {t("tab.review")}
-              {activePlan?.status === "proposed" && (
-                <Badge size="small" color="danger" appearance="filled" style={{ marginLeft: 5 }}>
-                  1
-                </Badge>
-              )}
-            </Tab>
-            <Tab value="rules">
-              {t("tab.rules")}
-              {record.zoneRules.length > 0 && (
-                <Badge size="small" appearance="tint" color="brand" style={{ marginLeft: 5 }}>
-                  {record.zoneRules.length}
-                </Badge>
-              )}
-            </Tab>
-            <Tab value="export">{t("tab.export")}</Tab>
-          </TabList>
-        </div>
+  const builtDarkEnclosed = darkSummary?.builtArea?.enclosed ?? darkSummary?.enclosed ?? 0;
+  const builtDarkNight = darkSummary?.builtArea?.nightOnly ?? darkSummary?.nightOnly ?? 0;
+  const undergroundDark = darkSummary?.inheritedUnderground ?? 0;
 
-        <div className="rb-inspector-scroll">
-          {/* TAB 1: 审阅与方案 */}
-          {wb.inspectorTab === "review" && (
-            <div key="review" className="rb-tab-pane">
-              {/* Project summary & buildProfile switcher (true orange lock pill + clean version badge!) */}
-              <div className="rb-section-card">
-                <div className="rb-row-between">
-                  <strong style={{ fontSize: 13.5, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {record.displayName}
-                  </strong>
-                  <Tooltip content={`同步修订号：Rev ${record.revision}`} relationship="label">
+  return (
+    <aside className="rb-inspector" aria-label="右侧工程检查器">
+      <div style={{ padding: "8px 10px 0", borderBottom: "1px solid var(--colorNeutralStroke2)" }}>
+        <TabList
+          size="small"
+          selectedValue={wb.inspectorTab}
+          onTabSelect={(_, d) => wb.setInspectorTab(d.value as InspectorTabId)}
+        >
+          <Tab value="review">
+            {t("tab.review")}
+            {activePlan?.status === "proposed" && (
+              <Badge size="small" color="danger" appearance="filled" style={{ marginLeft: 5 }}>
+                1
+              </Badge>
+            )}
+          </Tab>
+          <Tab value="rules">
+            {t("tab.rules")}
+            {record.zoneRules.length > 0 && (
+              <Badge size="small" appearance="tint" color="brand" style={{ marginLeft: 5 }}>
+                {record.zoneRules.length}
+              </Badge>
+            )}
+          </Tab>
+          <Tab value="export">{t("tab.export")}</Tab>
+        </TabList>
+      </div>
+
+      {/* In-panel notice when viewing a historical read-only version */}
+      {isHistoricalPreview && (
+        <div
+          style={{
+            padding: "6px 12px",
+            background: "var(--colorPaletteMarigoldBackground2)",
+            color: "var(--colorPaletteMarigoldForeground2)",
+            borderBottom: "1px solid var(--colorPaletteMarigoldBorderActive)",
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            fontSize: 12,
+          }}
+        >
+          <HistoryRegular fontSize={14} style={{ flexShrink: 0 }} />
+          <span>当前 3D 正在回看版本 #{wb.previewIter}（下方检查结果对应当前生效版）</span>
+        </div>
+      )}
+
+      <div className="rb-inspector-scroll">
+        {/* TAB 1: 审阅与体检 */}
+        {wb.inspectorTab === "review" && (
+          <div key="review" className="rb-tab-pane">
+            {/* Compact Project Summary + Survival/Creative Mode Coupling */}
+            <div className="rb-section-card">
+              <div className="rb-row-between">
+                <strong style={{ fontSize: 13.5, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {record.displayName}
+                </strong>
+                <div className="rb-row" style={{ gap: 4, flexShrink: 0 }}>
+                  <Badge size="small" appearance="tint" color={isCreative ? "warning" : "success"}>
+                    {isCreative ? "创造" : "生存"}
+                  </Badge>
+                  <Tooltip content={`当前改动版本：第 ${record.revision} 版`} relationship="label">
                     <Badge size="small" appearance="tint" color="informative">
                       MC {record.versionId}
                     </Badge>
                   </Tooltip>
                 </div>
-                <Caption1 style={{ color: "var(--colorNeutralForeground2)", fontVariantNumeric: "tabular-nums" }}>
-                  尺寸 {detail.detail.baseSize.x}×{detail.detail.baseSize.y}×{detail.detail.baseSize.z} ·
-                  自然地形占比 {(detail.detail.naturalRatio * 100).toFixed(0)}%
-                </Caption1>
-                <Field label="建筑模式" size="small">
-                  <Dropdown
-                    size="small"
-                    value={PROFILE_LABELS[record.buildProfile]}
-                    selectedOptions={[record.buildProfile]}
-                    onOptionSelect={(_, d) =>
-                      void wb.patchActiveProject(
-                        { buildProfile: d.optionValue as BuildProfile },
-                        d.optionValue === "survival_base" ? "已切换为生存基地模式" : "已切换为创造地标模式",
-                      )
-                    }
-                  >
-                    {(Object.keys(PROFILE_LABELS) as BuildProfile[]).map((k) => (
-                      <Option key={k} value={k}>
-                        {PROFILE_LABELS[k]}
-                      </Option>
-                    ))}
-                  </Dropdown>
-                </Field>
-                <div className="rb-row" style={{ flexWrap: "wrap", gap: 5 }}>
-                  <Tooltip content="红石元件、容器、挂画与实体直接依赖区，绝对禁改" relationship="description">
-                    <span className="rb-lock-pill red">红锁 {detail.detail.lockStats.red}</span>
-                  </Tooltip>
-                  <Tooltip content="红石/防水/挂画背墙，允许原地换同类实心方块，禁止挖空" relationship="description">
-                    <span className="rb-lock-pill orange">橙换皮 {detail.detail.lockStats.orangeReskin}</span>
-                  </Tooltip>
-                  <Tooltip content="功能流体、生物围栏与活塞缓冲格，仅限碰撞等价替换" relationship="description">
-                    <span className="rb-lock-pill yellow">黄锁 {detail.detail.lockStats.yellow}</span>
-                  </Tooltip>
-                  <Tooltip content="无物理依赖约束，可自由翻新塑形" relationship="description">
-                    <span className="rb-lock-pill green">绿自由 {detail.detail.lockStats.green}</span>
-                  </Tooltip>
-                </div>
               </div>
-
-              {/* AI Plan Proposal approval card (medium buttons + non-empty feedback guard + neutral group pills!) */}
-              {activePlan && (
-                <div
-                  className="rb-section-card"
-                  style={{
-                    borderColor:
-                      activePlan.status === "proposed"
-                        ? "var(--colorBrandStroke1)"
-                        : "var(--colorNeutralStroke2)",
+              <Caption1 style={{ color: "var(--colorNeutralForeground2)", fontVariantNumeric: "tabular-nums" }}>
+                尺寸 {detail.detail.baseSize.x}×{detail.detail.baseSize.y}×{detail.detail.baseSize.z} · 自然地形{" "}
+                {(detail.detail.naturalRatio * 100).toFixed(0)}%
+              </Caption1>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <div className="rb-row-between">
+                  <Caption1 style={{ fontWeight: 600 }}>建筑模式</Caption1>
+                  <span className="rb-timing-tag now">即时切体检 · 指导下次施工</span>
+                </div>
+                <Dropdown
+                  size="small"
+                  aria-label="建筑模式"
+                  value={PROFILE_LABELS[record.buildProfile]}
+                  selectedOptions={[record.buildProfile]}
+                  onOptionSelect={(_, d) => {
+                    const nextP = d.optionValue as BuildProfile;
+                    void wb.patchActiveProject(
+                      {
+                        buildProfile: nextP,
+                        survivalFilter: { enabled: nextP === "survival_base" },
+                      },
+                      nextP === "survival_base"
+                        ? "已切换为生存基地模式（启用刷怪检查、选材过滤与回收省料）"
+                        : "已切换为创造地标模式（放开原版建材，仍严格保护红石与黑名单）",
+                    );
                   }}
                 >
-                  <div className="rb-row-between">
-                    <div className="rb-row">
-                      <SparkleRegular fontSize={16} style={{ color: "var(--colorBrandForeground1)" }} />
-                      <strong style={{ fontSize: 13.5 }}>{t("review.planTitle")}</strong>
-                    </div>
-                    <Badge
-                      size="small"
-                      appearance="tint"
-                      color={
-                        activePlan.status === "approved"
-                          ? "success"
-                          : activePlan.status === "changes_requested"
-                            ? "danger"
-                            : "warning"
-                      }
-                    >
-                      {activePlan.status === "approved"
-                        ? "已批准"
-                        : activePlan.status === "changes_requested"
-                          ? "需修改"
-                          : "待审批"}
-                    </Badge>
+                  {(Object.keys(PROFILE_LABELS) as BuildProfile[]).map((k) => (
+                    <Option key={k} value={k}>
+                      {PROFILE_LABELS[k]}
+                    </Option>
+                  ))}
+                </Dropdown>
+              </div>
+              <div className="rb-row" style={{ flexWrap: "wrap", gap: 4 }}>
+                <Tooltip content="红石核心、容器、挂画与实体区，禁止改动" relationship="description">
+                  <span className="rb-lock-pill red">红锁 {detail.detail.lockStats.red}</span>
+                </Tooltip>
+                <Tooltip content="背墙与防水壳，只允许原地换同类实心方块" relationship="description">
+                  <span className="rb-lock-pill orange">橙锁 {detail.detail.lockStats.orangeReskin}</span>
+                </Tooltip>
+                <Tooltip content="功能流体、生物围栏与缓冲格，仅限碰撞等价替换" relationship="description">
+                  <span className="rb-lock-pill yellow">黄锁 {detail.detail.lockStats.yellow}</span>
+                </Tooltip>
+                <Tooltip content="无物理依赖，可自由塑形改造" relationship="description">
+                  <span className="rb-lock-pill green">绿灯 {detail.detail.lockStats.green}</span>
+                </Tooltip>
+              </div>
+            </div>
+
+            {/* AI Plan Proposal Approval (clickable zone chips + folded approval gate toggle!) */}
+            {activePlan && (
+              <div
+                className="rb-section-card"
+                style={{
+                  borderColor:
+                    activePlan.status === "proposed"
+                      ? "var(--colorBrandStroke1)"
+                      : "var(--colorNeutralStroke2)",
+                }}
+              >
+                <div className="rb-row-between">
+                  <div className="rb-row">
+                    <SparkleRegular fontSize={16} style={{ color: "var(--colorBrandForeground1)" }} />
+                    <strong style={{ fontSize: 13 }}>{t("review.planTitle")}</strong>
                   </div>
-                  <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
-                    提交方：{formatActorLabel(activePlan.proposedByClient)}
-                  </Caption1>
-                  <Caption1 style={{ color: "var(--colorNeutralForeground1)", whiteSpace: "pre-wrap", lineHeight: 1.5 }}>
-                    {activePlan.summary}
-                  </Caption1>
-                  {activePlan.plannedGroups.length > 0 && (
+                  <Badge
+                    size="small"
+                    appearance="tint"
+                    color={
+                      activePlan.status === "approved"
+                        ? "success"
+                        : activePlan.status === "changes_requested"
+                          ? "danger"
+                          : "warning"
+                    }
+                  >
+                    {activePlan.status === "approved"
+                      ? "已批准"
+                      : activePlan.status === "changes_requested"
+                        ? "需修改"
+                        : "待审批"}
+                  </Badge>
+                </div>
+                <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
+                  提交方：{formatActorLabel(activePlan.proposedByClient)}
+                </Caption1>
+                <Caption1 style={{ color: "var(--colorNeutralForeground1)", whiteSpace: "pre-wrap", lineHeight: 1.5 }}>
+                  {activePlan.summary}
+                </Caption1>
+                {activePlan.plannedGroups.length > 0 && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+                      计划改造区域（点击透视定位）：
+                    </Caption1>
                     <div className="rb-row" style={{ flexWrap: "wrap", gap: 4 }}>
-                      {activePlan.plannedGroups.map((g) => (
-                        <Tooltip key={g.groupId} content={`${g.groupId}：${g.description}`} relationship="description">
-                          <span className="rb-lock-pill neutral">{formatGroupLabel(g.groupId)}</span>
-                        </Tooltip>
-                      ))}
+                      {activePlan.plannedGroups.map((g) => {
+                        const matched = activeGroups.find((ag) => ag.groupId === g.groupId);
+                        const label = formatGroupLabel(g.groupId);
+                        return (
+                          <Tooltip
+                            key={g.groupId}
+                            content={`${label}：${g.description}${matched?.bounds ? "\n点击即可在 3D 中透视定位该区域" : "\n批准施工后将按此范围生成"}`}
+                            relationship="description"
+                          >
+                            <button
+                              type="button"
+                              className="rb-plan-chip-btn"
+                              onClick={() => {
+                                if (matched?.bounds) {
+                                  wb.setHighlightedGroupId(matched.groupId);
+                                  wb.setHighlightedGroupBounds(matched.bounds);
+                                  focusBox(matched.bounds, `方案区域：${label}`);
+                                } else if (builtBounds) {
+                                  focusBox(builtBounds, `待施工区域：${label}`);
+                                  wb.pushToast("info", `「${label}」将在 AI 施工后定位到精确改动块`);
+                                }
+                              }}
+                            >
+                              <LocationRegular fontSize={12} />
+                              <span>{label}</span>
+                            </button>
+                          </Tooltip>
+                        );
+                      })}
                     </div>
-                  )}
-                  {activePlan.status === "proposed" && (
-                    <>
-                      <Field
-                        validationState={planFeedbackErr ? "error" : "none"}
-                        validationMessage={planFeedbackErr ?? undefined}
+                  </div>
+                )}
+                {activePlan.status === "proposed" && (
+                  <>
+                    <Field
+                      validationState={planFeedbackErr ? "error" : "none"}
+                      validationMessage={planFeedbackErr ?? undefined}
+                    >
+                      <Textarea
+                        size="small"
+                        rows={2}
+                        aria-label="审批补充意见"
+                        value={planFeedback}
+                        onChange={(_, d) => {
+                          setPlanFeedback(d.value);
+                          if (planFeedbackErr) setPlanFeedbackErr(null);
+                        }}
+                        placeholder="可选补充审批意见；点「要求修改」时请写明想调的部位"
+                      />
+                    </Field>
+                    <div className="rb-row">
+                      <Button
+                        size="medium"
+                        appearance="primary"
+                        style={{ flex: 1 }}
+                        onClick={() => void wb.decideActivePlan("approved", planFeedback.trim() || undefined)}
                       >
-                        <Textarea
-                          size="small"
-                          rows={2}
-                          aria-label="审批补充意见"
-                          value={planFeedback}
-                          onChange={(_, d) => {
-                            setPlanFeedback(d.value);
-                            if (planFeedbackErr) setPlanFeedbackErr(null);
-                          }}
-                          placeholder="可选补充审批意见；点「要求修改」时请写明希望调整的部位"
-                        />
-                      </Field>
-                      <div className="rb-row">
-                        <Button
-                          size="medium"
-                          appearance="primary"
-                          style={{ flex: 1 }}
-                          onClick={() => void wb.decideActivePlan("approved", planFeedback.trim() || undefined)}
-                        >
-                          {t("review.approve")}
-                        </Button>
-                        <Button
-                          size="medium"
-                          appearance="secondary"
-                          style={{ flex: 1 }}
-                          onClick={() => {
-                            if (!planFeedback.trim()) {
-                              setPlanFeedbackErr("请先简要说明希望 AI 修改的内容，再退回方案。");
-                              return;
-                            }
-                            void wb.decideActivePlan("changes_requested", planFeedback.trim());
-                          }}
-                        >
-                          {t("review.requestChanges")}
-                        </Button>
-                      </div>
+                        {t("review.approve")}
+                      </Button>
+                      <Button
+                        size="medium"
+                        appearance="secondary"
+                        style={{ flex: 1 }}
+                        onClick={() => {
+                          if (!planFeedback.trim()) {
+                            setPlanFeedbackErr("请先简要说明希望 AI 修改的内容，再退回方案。");
+                            return;
+                          }
+                          void wb.decideActivePlan("changes_requested", planFeedback.trim());
+                        }}
+                      >
+                        {t("review.requestChanges")}
+                      </Button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* Offline Building & Survival Audit Findings (Human locations + X-Ray Focus on click!) */}
+            <div className="rb-section-card">
+              <div className="rb-row-between">
+                <div className="rb-row">
+                  {!audit ? (
+                    <Caption1 style={{ fontWeight: 600 }}>{t("review.auditNone")}</Caption1>
+                  ) : audit.passed ? (
+                    <>
+                      <CheckmarkCircleRegular style={{ color: "var(--colorPaletteGreenForeground1)" }} />
+                      <strong style={{ fontSize: 13 }}>{t("review.auditPass")}</strong>
+                    </>
+                  ) : (
+                    <>
+                      <WarningRegular style={{ color: "var(--colorPaletteRedForeground1)" }} />
+                      <strong style={{ fontSize: 13 }}>
+                        {t("review.auditFail")}（{audit.newRegressions.length}）
+                      </strong>
                     </>
                   )}
                 </div>
-              )}
-
-              {/* Strict approval toggle (with explicit accessible label!) */}
-              <div className="rb-section-card">
-                <div className="rb-row-between">
-                  <div>
-                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>施工前要求在工作台点确认</div>
-                    <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
-                      仅对后续新施工生效，开启后 AI 需等批准才能改方块
-                    </Caption1>
-                  </div>
-                  <Switch
-                    aria-label="施工前要求在工作台点确认"
-                    checked={Boolean(record.requireWebUiApproval)}
-                    onChange={(_, d) =>
-                      void wb.patchActiveProject(
-                        { requireWebUiApproval: d.checked },
-                        d.checked ? "已开启严格审批门禁" : "已切回自由施工模式",
-                      )
-                    }
-                  />
-                </div>
+                {audit && <span className="rb-timing-tag now">点击透视聚焦</span>}
               </div>
 
-              {/* Offline Audit Findings (grouped advisories so every item is immediately scannable — F14!) */}
-              <div className="rb-section-card">
-                <div className="rb-row-between">
-                  <div className="rb-row">
-                    {!audit ? (
-                      <Caption1 style={{ fontWeight: 600 }}>{t("review.auditNone")}</Caption1>
-                    ) : audit.passed ? (
-                      <>
-                        <CheckmarkCircleRegular style={{ color: "var(--colorPaletteGreenForeground1)" }} />
-                        <strong style={{ fontSize: 13 }}>{t("review.auditPass")}</strong>
-                      </>
-                    ) : (
-                      <>
-                        <WarningRegular style={{ color: "var(--colorPaletteRedForeground1)" }} />
-                        <strong style={{ fontSize: 13 }}>
-                          {t("review.auditFail")}（{audit.newRegressions.length}）
-                        </strong>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                {audit && audit.newRegressions.length > 0 && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {(showAllAudit ? audit.newRegressions : audit.newRegressions.slice(0, 10)).map((f, idx) => (
+              {audit && audit.newRegressions.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {(showAllAudit ? audit.newRegressions : audit.newRegressions.slice(0, 8)).map((f, idx) => {
+                    const loc = formatSpatialLocation(f.pos, stories, builtBounds);
+                    return (
                       <div
                         key={`${f.ruleId}-${idx}`}
                         style={{
@@ -516,326 +637,439 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                           <span style={{ fontWeight: 600, fontSize: 12, color: "var(--rb-lock-red-fg)" }}>
                             {formatAuditRuleTitle(f.ruleId)}
                           </span>
-                          <Tooltip content="平滑飞镜定位到此问题（如被剖切遮挡将自动展开）" relationship="label">
+                          <Tooltip content={`透视定位到此问题（坐标 ${f.pos.x}, ${f.pos.y}, ${f.pos.z}）`} relationship="label">
                             <Button
                               size="small"
                               appearance="subtle"
                               icon={<LocationRegular />}
-                              onClick={() => viewportApiRef.current?.flyToPoint(f.pos)}
+                              onClick={() => focusPoint(f.pos, `${formatAuditRuleTitle(f.ruleId)} · ${loc}`)}
                             >
-                              ({f.pos.x},{f.pos.y},{f.pos.z})
+                              {loc}
                             </Button>
                           </Tooltip>
                         </div>
                         <Caption1>{formatAuditMessage(f.ruleId, f.message)}</Caption1>
                       </div>
-                    ))}
-                    {audit.newRegressions.length > 10 && (
-                      <Button size="small" appearance="subtle" onClick={() => setShowAllAudit((v) => !v)}>
-                        {showAllAudit ? "收起问题列表" : `展开其余 ${audit.newRegressions.length - 10} 项问题`}
-                      </Button>
-                    )}
-                  </div>
-                )}
+                    );
+                  })}
+                  {audit.newRegressions.length > 8 && (
+                    <Button size="small" appearance="subtle" onClick={() => setShowAllAudit((v) => !v)}>
+                      {showAllAudit ? "收起问题列表" : `展开其余 ${audit.newRegressions.length - 8} 项问题`}
+                    </Button>
+                  )}
+                </div>
+              )}
 
-                {groupedAdvisories.length > 0 && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {groupedAdvisories.map(([ruleId, list]) => {
-                      const visible = showAllAdvisories ? list : list.slice(0, 3);
-                      return (
-                        <div key={ruleId} style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-                          <Caption1 style={{ color: "var(--colorNeutralForeground2)", fontWeight: 600 }}>
-                            {formatAuditRuleTitle(ruleId)}（{list.length} 处）
-                          </Caption1>
-                          {visible.map((a, idx) => {
-                            const blk = extractAuditBlockHint(a.message);
-                            return (
-                              <div key={`${ruleId}-${idx}`} className="rb-row-between" style={{ fontSize: 12, paddingLeft: 4 }}>
-                                <span
-                                  className="rb-mono"
-                                  style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                                  title={a.message}
-                                >
-                                  {blk || "位置"} · ({a.pos.x}, {a.pos.y}, {a.pos.z})
-                                </span>
-                                <Tooltip content={`飞镜定位到 (${a.pos.x}, ${a.pos.y}, ${a.pos.z})`} relationship="label">
-                                  <Button
-                                    size="small"
-                                    appearance="subtle"
-                                    icon={<LocationRegular />}
-                                    aria-label={`飞镜定位到 ${a.pos.x},${a.pos.y},${a.pos.z}`}
-                                    onClick={() => viewportApiRef.current?.flyToPoint(a.pos)}
-                                  />
-                                </Tooltip>
-                              </div>
-                            );
-                          })}
-                          {list.length > 3 && (
-                            <Button size="small" appearance="subtle" onClick={() => setShowAllAdvisories((v) => !v)}>
-                              {showAllAdvisories ? "收起提醒" : `展开其余 ${list.length - 3} 处`}
-                            </Button>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
+              {groupedAdvisories.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {isCreative && (
+                    <Caption1 style={{ color: "var(--colorBrandForeground1)" }}>
+                      以下为参考建议（创造模式下已自动豁免，不阻塞导出）：
+                    </Caption1>
+                  )}
+                  {groupedAdvisories.map(([ruleId, list]) => {
+                    const visible = showAllAdvisories ? list : list.slice(0, 3);
+                    return (
+                      <div key={ruleId} style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                        <Caption1 style={{ color: "var(--colorNeutralForeground2)", fontWeight: 600 }}>
+                          {formatAuditRuleTitle(ruleId)}（{list.length} 处）
+                        </Caption1>
+                        {visible.map((a, idx) => {
+                          const blk = extractAuditBlockHint(a.message);
+                          const loc = formatSpatialLocation(a.pos, stories, builtBounds);
+                          return (
+                            <div key={`${ruleId}-${idx}`} className="rb-row-between" style={{ fontSize: 12, paddingLeft: 4 }}>
+                              <span
+                                style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                                title={`${formatAuditMessage(a.ruleId, a.message)} (${a.pos.x}, ${a.pos.y}, ${a.pos.z})`}
+                              >
+                                {loc}
+                                {blk ? ` · ${blk}` : ""}
+                              </span>
+                              <Tooltip content={`透视定位到 (${a.pos.x}, ${a.pos.y}, ${a.pos.z})`} relationship="label">
+                                <Button
+                                  size="small"
+                                  appearance="subtle"
+                                  icon={<LocationRegular />}
+                                  aria-label={`透视定位到 ${loc}`}
+                                  onClick={() => focusPoint(a.pos, `${loc}${blk ? ` · ${blk}` : ""}`)}
+                                />
+                              </Tooltip>
+                            </div>
+                          );
+                        })}
+                        {list.length > 3 && (
+                          <Button size="small" appearance="subtle" onClick={() => setShowAllAdvisories((v) => !v)}>
+                            {showAllAdvisories ? "收起提醒" : `展开其余 ${list.length - 3} 处`}
+                          </Button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
-              {/* Spawnable Dark Spots quick fly-to */}
-              <div className="rb-section-card">
-                <div className="rb-row-between">
-                  <div className="rb-row">
-                    <FlashlightRegular fontSize={15} />
-                    <strong style={{ fontSize: 13 }}>{t("review.darkSpots")}</strong>
-                  </div>
-                  <Button
-                    size="small"
-                    appearance={wb.showDarkSpots ? "primary" : "outline"}
-                    onClick={() => wb.setShowDarkSpots((v) => !v)}
+            {/* Spawnable Dark Spots: Spatial floor × quadrant clusters + Survival/Creative mode coupling! */}
+            <div className="rb-section-card">
+              <div className="rb-row-between">
+                {isCreative ? (
+                  <button
+                    type="button"
+                    className="rb-expander-header"
+                    onClick={() => setCreativeDarkOpen((v) => !v)}
                   >
-                    {wb.showDarkSpots ? "3D 已显示" : "3D 显示暗点"}
-                  </Button>
-                </div>
-                <div className="rb-row">
-                  <span className={`rb-lock-pill ${darkSummary.enclosed > 0 ? "red" : "green"}`}>
-                    {t("review.enclosed")} {darkSummary.enclosed}
-                  </span>
-                  <span className={`rb-lock-pill ${darkSummary.nightOnly > 0 ? "yellow" : "green"}`}>
-                    {t("review.nightOnly")} {darkSummary.nightOnly}
-                  </span>
-                </div>
-                {darkSummary.coords.length > 0 && (
-                  <>
-                    <div className="rb-row" style={{ flexWrap: "wrap", maxHeight: showAllDarkSpots ? 220 : 96, overflowY: "auto" }}>
-                      {(showAllDarkSpots ? darkSummary.coords : darkSummary.coords.slice(0, 12)).map(([x, y, z], i) => (
-                        <Button
-                          key={`${x},${y},${z},${i}`}
-                          size="small"
-                          appearance="subtle"
-                          className="rb-mono"
-                          onClick={() => {
-                            wb.setShowDarkSpots(true);
-                            viewportApiRef.current?.flyToPoint({ x, y, z });
-                          }}
-                        >
-                          ({x},{y},{z})
-                        </Button>
-                      ))}
+                    <div className="rb-row">
+                      {creativeDarkOpen ? <ChevronDownRegular fontSize={14} /> : <ChevronRightRegular fontSize={14} />}
+                      <FlashlightRegular fontSize={15} />
+                      <strong style={{ fontSize: 13 }}>光影偏暗参考</strong>
+                      <span className="rb-lock-pill neutral">创造已豁免</span>
                     </div>
-                    {darkSummary.coords.length > 12 && (
-                      <Button size="small" appearance="subtle" onClick={() => setShowAllDarkSpots((v) => !v)}>
-                        {showAllDarkSpots ? "收起暗点坐标" : `展开其余 ${darkSummary.coords.length - 12} 个暗点`}
-                      </Button>
-                    )}
+                  </button>
+                ) : (
+                  <>
+                    <div className="rb-row">
+                      <FlashlightRegular fontSize={15} />
+                      <strong style={{ fontSize: 13 }}>{t("review.darkSpots")}</strong>
+                    </div>
+                    <Button
+                      size="small"
+                      appearance={wb.showDarkSpots ? "primary" : "outline"}
+                      onClick={() => wb.setShowDarkSpots((v) => !v)}
+                    >
+                      {wb.showDarkSpots ? "3D 已显示全部" : "3D 显示全部"}
+                    </Button>
                   </>
                 )}
               </div>
-            </div>
-          )}
 
-          {/* TAB 2: 规则与选材 */}
-          {wb.inspectorTab === "rules" && (
-            <div key="rules" className="rb-tab-pane">
-              {/* Active 3D Box Draft / In-Place Rule Editor */}
-              <HudPop visible={wb.boxDraft !== null} unmountOnExit>
-                <div
-                  className="rb-section-card"
-                  style={{ borderColor: "var(--colorBrandStroke1)", background: "var(--colorBrandBackground2)" }}
-                >
-                  {wb.boxDraft && (
-                    <>
-                      <div className="rb-row-between">
-                        <strong style={{ fontSize: 13 }}>
-                          {wb.editingRuleId ? "编辑已有区域规则" : "新建 3D 区域规则"}
-                        </strong>
-                        <Badge size="small" appearance="tint" color="brand" className="rb-mono">
-                          {wb.boxDraft.max.x - wb.boxDraft.min.x + 1}×{wb.boxDraft.max.y - wb.boxDraft.min.y + 1}×
-                          {wb.boxDraft.max.z - wb.boxDraft.min.z + 1} 格
-                        </Badge>
-                      </div>
+              {(!isCreative || creativeDarkOpen) && darkSummary && (
+                <>
+                  {isCreative && (
+                    <div className="rb-row-between">
+                      <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+                        创造模式不强制防刷怪，以下仅作补光参考
+                      </Caption1>
+                      <Button
+                        size="small"
+                        appearance={wb.showDarkSpots ? "primary" : "outline"}
+                        onClick={() => wb.setShowDarkSpots((v) => !v)}
+                      >
+                        {wb.showDarkSpots ? "隐藏 3D 标点" : "3D 显示全部"}
+                      </Button>
+                    </div>
+                  )}
+                  <div className="rb-row" style={{ flexWrap: "wrap" }}>
+                    <span className={`rb-lock-pill ${isCreative ? "neutral" : builtDarkEnclosed > 0 ? "red" : "green"}`}>
+                      建筑内常暗 {builtDarkEnclosed}
+                    </span>
+                    <span className={`rb-lock-pill ${isCreative ? "neutral" : builtDarkNight > 0 ? "yellow" : "green"}`}>
+                      露天夜间 {builtDarkNight}
+                    </span>
+                  </div>
+
+                  {builtClusters.length > 0 ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                      {builtClusters.slice(0, 6).map((c) => (
+                        <div
+                          key={c.key}
+                          className="rb-row-between"
+                          style={{
+                            padding: "5px 8px",
+                            borderRadius: "var(--borderRadiusMedium)",
+                            background: "var(--colorNeutralBackground2)",
+                            fontSize: 12,
+                          }}
+                        >
+                          <div className="rb-row" style={{ minWidth: 0 }}>
+                            <span
+                              className={`rb-lock-pill ${isCreative ? "neutral" : c.skyExposed ? "yellow" : "red"}`}
+                              style={{ padding: "1px 6px", fontSize: 11 }}
+                            >
+                              {c.skyExposed ? "夜间" : "常暗"}
+                            </span>
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {c.locationLabel}（{c.count} 处）
+                            </span>
+                          </div>
+                          <Button
+                            size="small"
+                            appearance="subtle"
+                            icon={<LocationRegular />}
+                            onClick={() => {
+                              wb.setShowDarkSpots(true);
+                              focusBox(c.bounds, `暗区：${c.locationLabel}`);
+                            }}
+                          >
+                            定位
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <Caption1 style={{ color: "var(--rb-lock-green-fg)" }}>
+                      建筑主体内未发现常暗刷怪死角
+                    </Caption1>
+                  )}
+
+                  {undergroundDark > 0 && (
+                    <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+                      另有 {undergroundDark} 处位于地下原有自然空洞（非建筑室内，已自动折叠）
+                    </Caption1>
+                  )}
+
+                  {darkSummary.coords.length > 0 && (
+                    <div>
+                      <Button size="small" appearance="subtle" onClick={() => setShowDarkCoords((v) => !v)}>
+                        {showDarkCoords ? "收起具体坐标明细" : `显示具体坐标明细 (${darkSummary.coords.length})`}
+                      </Button>
+                      {showDarkCoords && (
+                        <div className="rb-row" style={{ flexWrap: "wrap", maxHeight: 130, overflowY: "auto", marginTop: 4 }}>
+                          {darkSummary.coords.map(([x, y, z], i) => (
+                            <Button
+                              key={`${x},${y},${z},${i}`}
+                              size="small"
+                              appearance="subtle"
+                              className="rb-mono"
+                              onClick={() => {
+                                wb.setShowDarkSpots(true);
+                                focusPoint({ x, y, z }, `暗点 (${x}, ${y}, ${z})`);
+                              }}
+                            >
+                              ({x},{y},{z})
+                            </Button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2: 规则与配置 */}
+        {wb.inspectorTab === "rules" && (
+          <div key="rules" className="rb-tab-pane">
+            {/* Smooth collapsible 3D Box Draft / In-Place Rule Editor (zero jump of list below!) */}
+            <div className={`rb-strip-collapse ${wb.boxDraft !== null ? "open" : ""}`}>
+              <div>
+                {wb.boxDraft && (
+                  <div
+                    className="rb-section-card"
+                    style={{ borderColor: "var(--colorBrandStroke1)", background: "var(--colorBrandBackground2)", marginBottom: 2 }}
+                  >
+                    <div className="rb-row-between">
+                      <strong style={{ fontSize: 13 }}>
+                        {wb.editingRuleId ? "编辑 3D 区域规则" : "新建 3D 区域规则"}
+                      </strong>
+                      <Badge size="small" appearance="tint" color="brand" className="rb-mono">
+                        {wb.boxDraft.max.x - wb.boxDraft.min.x + 1}×{wb.boxDraft.max.y - wb.boxDraft.min.y + 1}×
+                        {wb.boxDraft.max.z - wb.boxDraft.min.z + 1} 格
+                      </Badge>
+                    </div>
+                    <div className="rb-row-between">
                       <Caption1 className="rb-mono" style={{ color: "var(--colorNeutralForeground2)" }}>
                         X {wb.boxDraft.min.x}..{wb.boxDraft.max.x} · Y {wb.boxDraft.min.y}..{wb.boxDraft.max.y} · Z{" "}
                         {wb.boxDraft.min.z}..{wb.boxDraft.max.z}
                       </Caption1>
+                    </div>
+                    <span className="rb-timing-tag ai" style={{ alignSelf: "flex-start" }}>
+                      物理锁定即时生效 · 改建要求下次施工生效
+                    </span>
 
-                      {/* Accessible 6-face outward/inward push-pull (native <button> face lock!) */}
-                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
-                        {FACE_ORDER.map((face) => {
-                          const isLocked = wb.lockedBoxFace === face;
-                          const shortFace = BOX_FACE_LABELS[face].replace("面 ", "");
-                          return (
-                            <div
-                              key={face}
-                              className="rb-row-between"
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
+                      {FACE_ORDER.map((face) => {
+                        const isLocked = wb.lockedBoxFace === face;
+                        const shortFace = BOX_FACE_LABELS[face].replace("面 ", "");
+                        return (
+                          <div
+                            key={face}
+                            className="rb-row-between"
+                            style={{
+                              fontSize: 12,
+                              padding: "2px 4px",
+                              borderRadius: "var(--borderRadiusMedium)",
+                              minWidth: 0,
+                              background: isLocked ? "var(--colorNeutralBackground1)" : "transparent",
+                            }}
+                            onMouseEnter={() => wb.setHoveredBoxFace(face)}
+                            onMouseLeave={() => wb.setHoveredBoxFace(null)}
+                          >
+                            <button
+                              type="button"
+                              className="rb-focusable"
                               style={{
-                                fontSize: 12,
+                                border: "none",
+                                background: "transparent",
                                 padding: "2px 4px",
-                                borderRadius: "var(--borderRadiusMedium)",
-                                minWidth: 0,
-                                background: isLocked ? "var(--colorNeutralBackground1)" : "transparent",
+                                fontFamily: "inherit",
+                                fontSize: 12,
+                                cursor: "pointer",
+                                whiteSpace: "nowrap",
+                                fontWeight: isLocked ? 700 : 500,
+                                color: isLocked ? "var(--colorBrandForeground1)" : "var(--colorNeutralForeground1)",
                               }}
-                              onMouseEnter={() => wb.setHoveredBoxFace(face)}
-                              onMouseLeave={() => wb.setHoveredBoxFace(null)}
+                              onClick={() => wb.setLockedBoxFace((prev) => (prev === face ? null : face))}
+                              title={`点击锁定${BOX_FACE_LABELS[face]}，用 Alt+滚轮 快捷推拉`}
                             >
-                              <button
-                                type="button"
-                                className="rb-focusable"
-                                style={{
-                                  border: "none",
-                                  background: "transparent",
-                                  padding: "2px 4px",
-                                  fontFamily: "inherit",
-                                  fontSize: 12,
-                                  cursor: "pointer",
-                                  whiteSpace: "nowrap",
-                                  fontWeight: isLocked ? 700 : 500,
-                                  color: isLocked ? "var(--colorBrandForeground1)" : "var(--colorNeutralForeground1)",
-                                }}
-                                onClick={() => wb.setLockedBoxFace((prev) => (prev === face ? null : face))}
-                                title={`点击锁定${BOX_FACE_LABELS[face]}，用 Alt+滚轮 快捷推拉`}
-                              >
-                                {shortFace}
-                              </button>
-                              <div className="rb-row" style={{ gap: 2, flexShrink: 0 }}>
-                                <Tooltip content="向内收 1 格" relationship="label">
-                                  <Button
-                                    size="small"
-                                    appearance="subtle"
-                                    icon={<SubtractRegular />}
-                                    aria-label={`${BOX_FACE_LABELS[face]}向内收 1 格`}
-                                    onClick={() => wb.nudgeBoxDraftFace(face, -1)}
-                                  />
-                                </Tooltip>
-                                <Tooltip content="向外扩 1 格" relationship="label">
-                                  <Button
-                                    size="small"
-                                    appearance="subtle"
-                                    icon={<AddRegular />}
-                                    aria-label={`${BOX_FACE_LABELS[face]}向外扩 1 格`}
-                                    onClick={() => wb.nudgeBoxDraftFace(face, 1)}
-                                  />
-                                </Tooltip>
-                              </div>
+                              {shortFace}
+                            </button>
+                            <div className="rb-row" style={{ gap: 2, flexShrink: 0 }}>
+                              <Tooltip content="向内收 1 格" relationship="label">
+                                <Button
+                                  size="small"
+                                  appearance="subtle"
+                                  icon={<SubtractRegular />}
+                                  aria-label={`${BOX_FACE_LABELS[face]}向内收 1 格`}
+                                  onClick={() => wb.nudgeBoxDraftFace(face, -1)}
+                                />
+                              </Tooltip>
+                              <Tooltip content="向外扩 1 格" relationship="label">
+                                <Button
+                                  size="small"
+                                  appearance="subtle"
+                                  icon={<AddRegular />}
+                                  aria-label={`${BOX_FACE_LABELS[face]}向外扩 1 格`}
+                                  onClick={() => wb.nudgeBoxDraftFace(face, 1)}
+                                />
+                              </Tooltip>
                             </div>
-                          );
-                        })}
-                      </div>
+                          </div>
+                        );
+                      })}
+                    </div>
 
-                      <Input
-                        size="small"
-                        aria-label="区域名称"
-                        value={draftLabel}
-                        onChange={(_, d) => setDraftLabel(d.value)}
-                        placeholder="区域名称（如：东侧花园 / 主塔屋顶）"
-                      />
+                    <Input
+                      size="small"
+                      aria-label="区域名称"
+                      value={draftLabel}
+                      onChange={(_, d) => setDraftLabel(d.value)}
+                      placeholder="区域名称（如：东侧花园 / 主塔屋顶）"
+                    />
+                    <Dropdown
+                      size="small"
+                      aria-label="改造强度"
+                      value={INTENSITY_LABELS[draftIntensity]}
+                      selectedOptions={[draftIntensity]}
+                      onOptionSelect={(_, d) => setDraftIntensity(d.optionValue as ZoneIntentRule["intensity"])}
+                    >
+                      {(Object.keys(INTENSITY_LABELS) as ZoneIntentRule["intensity"][]).map((k) => (
+                        <Option key={k} value={k}>
+                          {INTENSITY_LABELS[k]}
+                        </Option>
+                      ))}
+                    </Dropdown>
+                    {draftIntensity !== "locked" && (
                       <Dropdown
                         size="small"
-                        aria-label="改造强度"
-                        value={INTENSITY_LABELS[draftIntensity]}
-                        selectedOptions={[draftIntensity]}
-                        onOptionSelect={(_, d) => setDraftIntensity(d.optionValue as ZoneIntentRule["intensity"])}
+                        aria-label="地标保护等级"
+                        value={
+                          draftLandmark === "none"
+                            ? "地标保护：无"
+                            : draftLandmark === "strict"
+                              ? "地标保护：严格原样"
+                              : "地标保护：可微调质感"
+                        }
+                        selectedOptions={[draftLandmark]}
+                        onOptionSelect={(_, d) => setDraftLandmark(d.optionValue as LandmarkProtectionLevel)}
                       >
-                        {(Object.keys(INTENSITY_LABELS) as ZoneIntentRule["intensity"][]).map((k) => (
-                          <Option key={k} value={k}>
-                            {INTENSITY_LABELS[k]}
-                          </Option>
-                        ))}
+                        <Option value="none">地标保护：无</Option>
+                        <Option value="tweakable">地标保护：可微调质感</Option>
+                        <Option value="strict">地标保护：严格原样</Option>
                       </Dropdown>
-                      {draftIntensity !== "locked" && (
-                        <Dropdown
-                          size="small"
-                          aria-label="地标保护等级"
-                          value={
-                            draftLandmark === "none"
-                              ? "地标保护：无"
-                              : draftLandmark === "strict"
-                                ? "地标保护：严格原样"
-                                : "地标保护：可微调质感"
-                          }
-                          selectedOptions={[draftLandmark]}
-                          onOptionSelect={(_, d) => setDraftLandmark(d.optionValue as LandmarkProtectionLevel)}
-                        >
-                          <Option value="none">地标保护：无</Option>
-                          <Option value="tweakable">地标保护：可微调质感</Option>
-                          <Option value="strict">地标保护：严格原样</Option>
-                        </Dropdown>
-                      )}
-                      <Textarea
-                        size="small"
-                        rows={2}
-                        aria-label="批注给 AI"
-                        value={draftNote}
-                        onChange={(_, d) => setDraftNote(d.value)}
-                        placeholder="批注给 AI（如：此处外墙未覆盖，请补齐深板岩包边）"
-                      />
-                      <div className="rb-row">
-                        <Button size="small" appearance="primary" onClick={() => void saveBoxRule()}>
-                          {wb.editingRuleId ? "保存修改" : "保存规则"}
-                        </Button>
-                        <Button size="small" appearance="secondary" onClick={cancelDraft}>
-                          取消
-                        </Button>
-                      </div>
-                    </>
-                  )}
-                </div>
-              </HudPop>
+                    )}
+                    <Textarea
+                      size="small"
+                      rows={2}
+                      aria-label="给 AI 的修改说明"
+                      value={draftNote}
+                      onChange={(_, d) => setDraftNote(d.value)}
+                      placeholder="给 AI 的说明（如：此处外墙留有缺口，请补齐深板岩包边）"
+                    />
+                    <div className="rb-row">
+                      <Button size="small" appearance="primary" onClick={() => void saveBoxRule()}>
+                        {wb.editingRuleId ? "保存修改" : "保存规则"}
+                      </Button>
+                      <Button size="small" appearance="secondary" onClick={cancelDraft}>
+                        清除选框
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
 
-              {/* Zone rules list (keyboard accessible + Edit + Undo-on-delete!) */}
-              <div className="rb-section-card">
-                <div className="rb-row-between">
-                  <strong style={{ fontSize: 13 }}>{t("rules.zones")}</strong>
+            {/* Zone rules list (unified naming with Top-Left [2 3D 框选] + Clear All!) */}
+            <div className="rb-section-card">
+              <div className="rb-row-between">
+                <strong style={{ fontSize: 13 }}>{t("rules.zones")}</strong>
+                <div className="rb-row" style={{ gap: 4 }}>
+                  {record.zoneRules.length > 0 && (
+                    <Tooltip content="清空全部已保存的 3D 区域规则（支持 7 秒内一键撤销）" relationship="label">
+                      <Button size="small" appearance="subtle" onClick={() => void wb.clearAllZoneRules()}>
+                        清空全部
+                      </Button>
+                    </Tooltip>
+                  )}
                   <Button
                     size="small"
                     appearance={wb.toolMode === "box" ? "primary" : "outline"}
                     icon={<SelectObjectRegular />}
                     onClick={() => {
-                      wb.setBoxDraft(null);
-                      wb.setEditingRuleId(null);
-                      wb.setToolMode("box");
+                      if (wb.toolMode === "box") {
+                        cancelDraft();
+                      } else {
+                        wb.setBoxDraft(null);
+                        wb.setEditingRuleId(null);
+                        wb.setToolMode("box");
+                      }
                     }}
                   >
-                    3D 框选新增
+                    {wb.toolMode === "box" ? "退出框选" : "使用 3D 框选 (2)"}
                   </Button>
                 </div>
+              </div>
 
-                {record.zoneRules.length === 0 ? (
-                  <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
-                    切到「2 3D 框选」模式在建筑上点两个对角方块，即可添加锁定区、改造强度或挑刺批注。
-                  </Caption1>
-                ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {record.zoneRules.map((z) => {
-                      const focusRule = () => {
-                        wb.setSelectedRuleId(z.id);
-                        if (z.bounds) viewportApiRef.current?.flyToBounds(z.bounds);
-                      };
-                      return (
-                        <div
-                          key={z.id}
-                          role="button"
-                          tabIndex={0}
-                          className={`rb-rule-card ${wb.selectedRuleId === z.id || wb.editingRuleId === z.id ? "selected" : ""}`}
-                          onMouseEnter={() => wb.setHoveredRuleId(z.id)}
-                          onMouseLeave={() => wb.setHoveredRuleId(null)}
-                          onClick={focusRule}
-                          onKeyDown={(e) => onCardKey(e, focusRule)}
-                        >
-                          <div className="rb-row-between">
-                            <strong
-                              style={{
-                                fontSize: 12.5,
-                                minWidth: 0,
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={z.label ?? z.id}
-                            >
-                              {z.label ?? z.id}
-                            </strong>
-                            <div className="rb-row" style={{ gap: 2, flexShrink: 0 }}>
+              {record.zoneRules.length === 0 ? (
+                <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+                  按快捷键 2 或点上方按钮，在建筑上点两角拉出 3D 选框，即可加保护锁或给 AI 留修改说明。
+                </Caption1>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {record.zoneRules.map((z) => {
+                    const isAi = isAiRegisteredRule(z.note);
+                    const focusRule = () => {
+                      wb.setSelectedRuleId(z.id);
+                      if (z.bounds) focusBox(z.bounds, `规则区：${z.label ?? z.id}`);
+                    };
+                    return (
+                      <div
+                        key={z.id}
+                        role="button"
+                        tabIndex={0}
+                        className={`rb-rule-card ${wb.selectedRuleId === z.id || wb.editingRuleId === z.id ? "selected" : ""}`}
+                        onMouseEnter={() => wb.setHoveredRuleId(z.id)}
+                        onMouseLeave={() => wb.setHoveredRuleId(null)}
+                        onClick={focusRule}
+                        onKeyDown={(e) => onCardKey(e, focusRule)}
+                      >
+                        <div className="rb-row-between">
+                          <strong
+                            style={{
+                              fontSize: 12.5,
+                              minWidth: 0,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                            title={z.label ?? z.id}
+                          >
+                            {z.label ?? z.id}
+                          </strong>
+                          <div className="rb-row" style={{ gap: 2, flexShrink: 0 }}>
+                            <Tooltip content={INTENSITY_LABELS[z.intensity]} relationship="label">
                               <Badge
                                 size="small"
                                 appearance="tint"
@@ -848,390 +1082,521 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                                       : "brand"
                                 }
                               >
-                                {INTENSITY_LABELS[z.intensity].split("（")[0]}
+                                {INTENSITY_BADGE[z.intensity]}
                               </Badge>
-                              {z.bounds && (
-                                <Tooltip content="原地编辑此区域选框、强度与批注" relationship="label">
-                                  <Button
-                                    size="small"
-                                    appearance="subtle"
-                                    icon={<EditRegular />}
-                                    aria-label={`编辑规则 ${z.label ?? z.id}`}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      startEditRule(z);
-                                    }}
-                                  />
-                                </Tooltip>
-                              )}
-                              <Tooltip content="删除此区域规则（支持 7 秒内撤销）" relationship="label">
+                            </Tooltip>
+                            {z.bounds && (
+                              <Tooltip content="原地编辑此区域选框、强度与说明" relationship="label">
                                 <Button
                                   size="small"
                                   appearance="subtle"
-                                  icon={<DeleteRegular />}
-                                  aria-label={`删除规则 ${z.label ?? z.id}`}
+                                  icon={<EditRegular />}
+                                  aria-label={`编辑规则 ${z.label ?? z.id}`}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    void removeRule(z.id);
+                                    startEditRule(z);
                                   }}
                                 />
                               </Tooltip>
-                            </div>
+                            )}
+                            <Tooltip content="删除此区域规则（支持 7 秒内撤销）" relationship="label">
+                              <Button
+                                size="small"
+                                appearance="subtle"
+                                icon={<DeleteRegular />}
+                                aria-label={`删除规则 ${z.label ?? z.id}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void removeRule(z.id);
+                                }}
+                              />
+                            </Tooltip>
                           </div>
-                          {z.bounds && (
-                            <span className="rb-mono" style={{ color: "var(--colorNeutralForeground3)" }}>
-                              X {z.bounds.min.x}..{z.bounds.max.x} · Y {z.bounds.min.y}..{z.bounds.max.y} · Z{" "}
-                              {z.bounds.min.z}..{z.bounds.max.z}
-                            </span>
-                          )}
-                          {z.note && <Caption1>{formatRuleNote(z.note)}</Caption1>}
                         </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* Edge policy */}
-              <div className="rb-section-card">
-                <Field label={t("rules.edgePolicy")} hint="若蓝图边缘切到半截道路或邻房，告知 AI 如何处理边界" size="small">
-                  <Dropdown
-                    size="small"
-                    value={EDGE_POLICY_LABELS[record.edgePolicy ?? "ask_if_cut"]}
-                    selectedOptions={[record.edgePolicy ?? "ask_if_cut"]}
-                    onOptionSelect={(_, d) =>
-                      void wb.patchActiveProject(
-                        { edgePolicy: d.optionValue as ProjectEdgePolicy },
-                        "已更新建筑边缘衔接方式",
-                      )
-                    }
-                  >
-                    {(Object.keys(EDGE_POLICY_LABELS) as ProjectEdgePolicy[]).map((k) => (
-                      <Option key={k} value={k}>
-                        {EDGE_POLICY_LABELS[k]}
-                      </Option>
-                    ))}
-                  </Dropdown>
-                </Field>
-              </div>
-
-              {/* Survival Palette & Banned Blocks */}
-              <div className="rb-section-card">
-                <div className="rb-row-between">
-                  <strong style={{ fontSize: 13 }}>{t("rules.survival")}</strong>
-                  <Switch
-                    aria-label="开启或关闭生存选材过滤"
-                    checked={record.survivalFilter.enabled}
-                    onChange={(_, d) =>
-                      void wb.patchActiveProject(
-                        { survivalFilter: { enabled: d.checked } },
-                        d.checked ? "已开启生存选材过滤" : "已关闭生存选材过滤",
-                      )
-                    }
-                  />
-                </div>
-                <Dropdown
-                  size="small"
-                  aria-label="生存进度档位"
-                  disabled={!record.survivalFilter.enabled}
-                  value={SURVIVAL_PRESET_LABELS[record.survivalFilter.preset]}
-                  selectedOptions={[record.survivalFilter.preset]}
-                  onOptionSelect={(_, d) =>
-                    void wb.patchActiveProject(
-                      { survivalFilter: { preset: d.optionValue as SurvivalProgressPreset } },
-                      "已切换生存进度档位",
-                    )
-                  }
-                >
-                  {(Object.keys(SURVIVAL_PRESET_LABELS) as SurvivalProgressPreset[]).map((k) => (
-                    <Option key={k} value={k}>
-                      {SURVIVAL_PRESET_LABELS[k]}
-                    </Option>
-                  ))}
-                </Dropdown>
-                {!record.survivalFilter.enabled && record.survivalFilter.bannedBlockIds.length > 0 && (
-                  <Caption1 style={{ color: "var(--colorPaletteMarigoldForeground2)" }}>
-                    提示：禁用黑名单在任意模式下均生效；开启上方开关可额外过滤后期稀有方块。
-                  </Caption1>
-                )}
-
-                <div className="rb-row">
-                  <Input
-                    size="small"
-                    style={{ flex: 1 }}
-                    aria-label="输入方块 ID 加入黑名单"
-                    value={banInput}
-                    onChange={(_, d) => setBanInput(d.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") void addBanManually();
-                    }}
-                    placeholder="输入方块 ID 拉黑（如 diamond_block）"
-                  />
-                  <Tooltip content="添加到禁用黑名单" relationship="label">
-                    <Button size="small" appearance="outline" icon={<AddRegular />} aria-label="添加禁用方块" onClick={() => void addBanManually()} />
-                  </Tooltip>
-                  <Tooltip content="切到 3D 吸管模式点方块拉黑（快捷键 3）" relationship="description">
-                    <Button
-                      size="small"
-                      appearance={wb.toolMode === "eyedropper" ? "primary" : "outline"}
-                      icon={<EyedropperRegular />}
-                      aria-label="吸管拉黑模式"
-                      onClick={() => wb.setToolMode("eyedropper")}
-                    />
-                  </Tooltip>
-                </div>
-
-                {record.survivalFilter.bannedBlockIds.length > 0 && (
-                  <div className="rb-row" style={{ flexWrap: "wrap" }}>
-                    {record.survivalFilter.bannedBlockIds.map((bid) => (
-                      <Button
-                        key={bid}
-                        size="small"
-                        appearance="subtle"
-                        icon={<ProhibitedRegular />}
-                        className="rb-mono"
-                        onClick={() => void wb.toggleBlockBan(bid)}
-                        title={`点击将 ${bid} 移出禁用黑名单`}
-                      >
-                        {formatShortBlockId(bid)} ×
-                      </Button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Custom Resource Packs */}
-              <div className="rb-section-card">
-                <div className="rb-row-between">
-                  <strong style={{ fontSize: 13 }}>{t("rules.packs")}</strong>
-                  <Button
-                    size="small"
-                    appearance="outline"
-                    icon={<ArrowUploadRegular />}
-                    onClick={async () => {
-                      const picked = await browserPlatform.pickResourcePackZip();
-                      if (picked) await wb.uploadResourcePackZip(picked.fileName, picked.bytes);
-                    }}
-                  >
-                    上传 .zip
-                  </Button>
-                </div>
-                <div className="rb-row">
-                  <Input
-                    size="small"
-                    style={{ flex: 1 }}
-                    aria-label="本机资源包路径"
-                    value={packPathInput}
-                    onChange={(_, d) => setPackPathInput(d.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") void addPackByPath();
-                    }}
-                    placeholder="或粘贴本机资源包文件夹/.zip 路径"
-                  />
-                  <Button size="small" appearance="outline" onClick={() => void addPackByPath()}>
-                    挂载
-                  </Button>
-                </div>
-                {record.customPackPaths.length === 0 ? (
-                  <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
-                    当前使用原版 {record.versionId} 材质
-                  </Caption1>
-                ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                    {record.customPackPaths.map((p) => (
-                      <div key={p} className="rb-row-between">
-                        <span
-                          className="rb-mono"
-                          style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                          title={p}
-                        >
-                          {p.split(/[\\/]/).pop()}
-                        </span>
-                        <Tooltip content="移除资源包（支持 7 秒内撤销）" relationship="label">
-                          <Button
-                            size="small"
-                            appearance="subtle"
-                            icon={<DeleteRegular />}
-                            aria-label="移除资源包"
-                            onClick={() => void removePack(p)}
-                          />
-                        </Tooltip>
+                        <div className="rb-row-between">
+                          {z.bounds && (
+                            <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+                              {formatSpatialLocation(z.bounds.min, stories, builtBounds)} ·{" "}
+                              {z.bounds.max.x - z.bounds.min.x + 1}×{z.bounds.max.y - z.bounds.min.y + 1}×
+                              {z.bounds.max.z - z.bounds.min.z + 1} 格
+                            </Caption1>
+                          )}
+                          {isAi && <span className="rb-timing-tag ai">AI 自动保护</span>}
+                        </div>
+                        {z.note && <Caption1>{formatRuleNote(z.note)}</Caption1>}
                       </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* TAB 3: 导出 */}
-          {wb.inspectorTab === "export" && (
-            <div key="export" className="rb-tab-pane">
-              <div className="rb-section-card">
-                <strong style={{ fontSize: 13 }}>{t("export.title")}</strong>
-                <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
-                  导出范围：
-                  {detail.project.activeIteration !== null
-                    ? `当前生效迭代 #${detail.project.activeIteration}（已启用 ${enabledGroupsCount}/${activeGroups.length} 组）`
-                    : "原版基准（尚未应用翻新迭代）"}
-                </Caption1>
-                {isHistoricalPreview && (
-                  <Caption1 style={{ color: "var(--colorPaletteMarigoldForeground2)" }}>
-                    注意：你目前在只读回看历史迭代 #{wb.previewIter}，导出按钮导出的是「当前生效版」；若要导出 #{wb.previewIter}，请先点顶部「回滚到此版」。
-                  </Caption1>
-                )}
-                <Checkbox
-                  checked={recycleFirst}
-                  onChange={(_, d) => setRecycleFirst(Boolean(d.checked))}
-                  label={t("export.recycleFirst")}
-                />
-                <Input
-                  size="small"
-                  aria-label="可选自定义导出路径"
-                  value={exportPathInput}
-                  onChange={(_, d) => setExportPathInput(d.value)}
-                  placeholder="可选自定义输出路径（留空导出到工程 exports 目录）"
-                />
-                <Button
-                  appearance="primary"
-                  icon={<ArrowDownloadRegular />}
-                  onClick={() => void wb.exportDelivery(recycleFirst, exportPathInput.trim() || undefined)}
-                >
-                  {t("export.run")}
-                </Button>
-                {wb.lastExport && (
-                  <div
-                    style={{
-                      padding: "8px 10px",
-                      borderRadius: "var(--borderRadiusMedium)",
-                      background: "var(--rb-lock-green-bg)",
-                      color: "var(--rb-lock-green-fg)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 4,
-                    }}
-                  >
-                    <div className="rb-row-between">
-                      <strong style={{ fontSize: 12.5 }}>
-                        导出完成（{(wb.lastExport.byteLength / 1024).toFixed(1)} KB）
-                      </strong>
-                      <Tooltip content="复制导出文件路径" relationship="label">
-                        <Button
-                          size="small"
-                          appearance="subtle"
-                          icon={<CopyRegular />}
-                          aria-label="复制导出路径"
-                          onClick={async () => {
-                            await browserPlatform.copyText(wb.lastExport!.outputPath);
-                            wb.pushToast("success", "已复制导出文件路径");
-                          }}
-                        />
-                      </Tooltip>
-                    </div>
-                    <Caption1 className="rb-mono" style={{ overflowWrap: "anywhere", color: "inherit" }}>
-                      {wb.lastExport.outputPath}
-                    </Caption1>
-                  </div>
-                )}
-              </div>
-
-              {bom && (
-                <div className="rb-section-card">
-                  <div className="rb-row-between">
-                    <strong style={{ fontSize: 13 }}>生存净材料单</strong>
-                    <span className="rb-lock-pill green">回收省 {bom.recycleSavingsCount} 格</span>
-                  </div>
-                  <div className="rb-row">
-                    <Button size="small" appearance="outline" icon={<CopyRegular />} onClick={() => void copyBom("md")}>
-                      {t("export.copyBomMd")}
-                    </Button>
-                    <Button size="small" appearance="outline" icon={<CopyRegular />} onClick={() => void copyBom("csv")}>
-                      {t("export.copyBomCsv")}
-                    </Button>
-                  </div>
-                  <Divider />
-                  <Caption1 style={{ fontWeight: 600 }}>需新备方块（{bom.netPlace.length} 种）</Caption1>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 3, maxHeight: showAllBom ? 360 : 210, overflowY: "auto" }}>
-                    {(showAllBom ? bom.netPlace : bom.netPlace.slice(0, 30)).map((e) => (
-                      <div key={e.blockId} className="rb-row-between">
-                        <span className="rb-mono" title={e.blockId}>
-                          {formatShortBlockId(e.blockId)}
-                        </span>
-                        <Badge size="small" appearance="outline">
-                          ×{e.count}
-                        </Badge>
-                      </div>
-                    ))}
-                  </div>
-                  {bom.netPlace.length > 30 && (
-                    <Button size="small" appearance="subtle" onClick={() => setShowAllBom((v) => !v)}>
-                      {showAllBom ? "收起材料单" : `展开其余 ${bom.netPlace.length - 30} 种方块`}
-                    </Button>
-                  )}
-                  {bom.inPlaceToolConvert.length > 0 && (
-                    <>
-                      <Divider />
-                      <Caption1 style={{ fontWeight: 600 }}>
-                        原地工具加工（共 {bom.inPlaceToolConvert.reduce((s, e) => s + e.count, 0)} 格）
-                      </Caption1>
-                      <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-                        {bom.inPlaceToolConvert.map((e, i) => (
-                          <div key={`${e.fromBlockId}-${e.toBlockId}-${i}`} className="rb-row-between">
-                            <span className="rb-mono" style={{ fontSize: 12 }}>
-                              {formatShortBlockId(e.fromBlockId)} → {formatShortBlockId(e.toBlockId)}（{formatToolAction(e.tool)}）
-                            </span>
-                            <Badge size="small" appearance="outline">
-                              ×{e.count}
-                            </Badge>
-                          </div>
-                        ))}
-                      </div>
-                    </>
-                  )}
+                    );
+                  })}
                 </div>
               )}
             </div>
-          )}
-        </div>
 
-        {/* Sticky Footer: unified WinUI 3 surface & clean button hierarchy (F3!) */}
-        {wb.inspectorTab === "rules" && (
-          <div className="rb-inspector-footer">
-            <Tooltip content="把当前工程的全部 3D 区域规则、批注与拉黑清单写入本地 Markdown 文件，并自动复制文件路径和全文，直接粘贴发给 AI 即可" relationship="description">
-              <Button
-                size="medium"
-                appearance="primary"
-                icon={<DocumentTextRegular />}
-                onClick={() => void wb.exportAnnotationsMd(false)}
+            {/* Expander 1: AI Collaboration Gate + Edge Policy (fixes oversized standalone approval card!) */}
+            <div className="rb-section-card">
+              <button
+                type="button"
+                className="rb-expander-header"
+                onClick={() => setExpCollabOpen((v) => !v)}
               >
-                {t("rules.exportMd")}
-              </Button>
-            </Tooltip>
-            <div className="rb-row">
-              <Tooltip content="不写本地文件，仅复制一段精简文字提示让 AI 主动拉取最新约束" relationship="description">
-                <Button
-                  size="small"
-                  appearance="outline"
-                  icon={<ClipboardTextLtrRegular />}
-                  style={{ flex: 1 }}
-                  onClick={() => void wb.copyChangePrompt()}
-                >
-                  {t("rules.copyPrompt")}
-                </Button>
-              </Tooltip>
-              <Tooltip content="汇总工作台里所有工程的批注和黑名单到一份总文件" relationship="description">
-                <Button
-                  size="small"
-                  appearance="outline"
-                  onClick={() => void wb.exportAnnotationsMd(true)}
-                >
-                  全部工程
-                </Button>
-              </Tooltip>
+                <div className="rb-row">
+                  {expCollabOpen ? <ChevronDownRegular fontSize={14} /> : <ChevronRightRegular fontSize={14} />}
+                  <strong style={{ fontSize: 13 }}>AI 施工确认与边界策略</strong>
+                </div>
+                <span className="rb-timing-tag ai">下次施工生效</span>
+              </button>
+              <div className={`rb-expander-body ${expCollabOpen ? "open" : ""}`} aria-hidden={!expCollabOpen}>
+                <div>
+                  <div className="rb-row-between" style={{ paddingTop: 4 }}>
+                    <div style={{ display: "flex", flexDirection: "column" }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 600 }}>施工前要求在工作台点确认</span>
+                      <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+                        开启后，AI 必须先提交方案等你批准才能动手改方块
+                      </Caption1>
+                    </div>
+                    <Switch
+                      aria-label="施工前要求在工作台点确认"
+                      checked={Boolean(record.requireWebUiApproval)}
+                      onChange={(_, d) =>
+                        void wb.patchActiveProject(
+                          { requireWebUiApproval: d.checked },
+                          d.checked ? "已开启施工前审批确认" : "已切回 AI 直接施工",
+                        )
+                      }
+                    />
+                  </div>
+                  <Divider />
+                  <Field
+                    label={t("rules.edgePolicy")}
+                    hint="若蓝图边缘切到半截道路或邻房，提前告知 AI 如何收边"
+                    size="small"
+                  >
+                    <Dropdown
+                      size="small"
+                      value={EDGE_POLICY_LABELS[record.edgePolicy ?? "ask_if_cut"]}
+                      selectedOptions={[record.edgePolicy ?? "ask_if_cut"]}
+                      onOptionSelect={(_, d) =>
+                        void wb.patchActiveProject(
+                          { edgePolicy: d.optionValue as ProjectEdgePolicy },
+                          "已更新建筑边缘衔接方式",
+                        )
+                      }
+                    >
+                      {(Object.keys(EDGE_POLICY_LABELS) as ProjectEdgePolicy[]).map((k) => (
+                        <Option key={k} value={k}>
+                          {EDGE_POLICY_LABELS[k]}
+                        </Option>
+                      ))}
+                    </Dropdown>
+                  </Field>
+                </div>
+              </div>
+            </div>
+
+            {/* Expander 2: Survival / Creative Mode Coupled Palette Filter & Banned Blocks */}
+            <div className="rb-section-card">
+              <button
+                type="button"
+                className="rb-expander-header"
+                onClick={() => setExpPaletteOpen((v) => !v)}
+              >
+                <div className="rb-row">
+                  {expPaletteOpen ? <ChevronDownRegular fontSize={14} /> : <ChevronRightRegular fontSize={14} />}
+                  <strong style={{ fontSize: 13 }}>{t("rules.survival")}</strong>
+                </div>
+                <span className="rb-timing-tag ai">体检标红 · 下次生效</span>
+              </button>
+              <div className={`rb-expander-body ${expPaletteOpen ? "open" : ""}`} aria-hidden={!expPaletteOpen}>
+                <div style={{ paddingTop: 4 }}>
+                  {isCreative ? (
+                    <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
+                      当前为<strong>创造地标模式</strong>：已放开全部原版建材，仅下方「禁用方块清单」对 AI 生效。
+                    </Caption1>
+                  ) : (
+                    <>
+                      <div className="rb-row-between">
+                        <Caption1 style={{ fontWeight: 600 }}>过滤后期稀有与创造方块</Caption1>
+                        <Switch
+                          aria-label="开启或关闭生存选材过滤"
+                          checked={record.survivalFilter.enabled}
+                          onChange={(_, d) =>
+                            void wb.patchActiveProject(
+                              { survivalFilter: { enabled: d.checked } },
+                              d.checked ? "已开启生存选材过滤" : "已放开生存稀有方块限制",
+                            )
+                          }
+                        />
+                      </div>
+                      <Dropdown
+                        size="small"
+                        aria-label="生存进度档位"
+                        disabled={!record.survivalFilter.enabled}
+                        value={SURVIVAL_PRESET_LABELS[record.survivalFilter.preset]}
+                        selectedOptions={[record.survivalFilter.preset]}
+                        onOptionSelect={(_, d) =>
+                          void wb.patchActiveProject(
+                            { survivalFilter: { preset: d.optionValue as SurvivalProgressPreset } },
+                            "已切换生存进度档位",
+                          )
+                        }
+                      >
+                        {(Object.keys(SURVIVAL_PRESET_LABELS) as SurvivalProgressPreset[]).map((k) => (
+                          <Option key={k} value={k}>
+                            {SURVIVAL_PRESET_LABELS[k]}
+                          </Option>
+                        ))}
+                      </Dropdown>
+                    </>
+                  )}
+
+                  <div className="rb-row">
+                    <Input
+                      size="small"
+                      style={{ flex: 1 }}
+                      aria-label="输入方块 ID 加入禁用清单"
+                      value={banInput}
+                      onChange={(_, d) => setBanInput(d.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void addBanManually();
+                      }}
+                      placeholder="输入方块 ID 禁用（如 diamond_block）"
+                    />
+                    <Tooltip content="添加到禁用清单" relationship="label">
+                      <Button size="small" appearance="outline" icon={<AddRegular />} aria-label="添加禁用方块" onClick={() => void addBanManually()} />
+                    </Tooltip>
+                    <Tooltip content="切到吸管禁材模式（快捷键 3）：在 3D 画面上点方块直接禁用" relationship="description">
+                      <Button
+                        size="small"
+                        appearance={wb.toolMode === "eyedropper" ? "primary" : "outline"}
+                        icon={<EyedropperRegular />}
+                        aria-label="吸管禁材模式"
+                        onClick={() => wb.setToolMode((m) => (m === "eyedropper" ? "browse" : "eyedropper"))}
+                      />
+                    </Tooltip>
+                  </div>
+
+                  {record.survivalFilter.bannedBlockIds.length > 0 && (
+                    <div className="rb-row" style={{ flexWrap: "wrap" }}>
+                      {record.survivalFilter.bannedBlockIds.map((bid) => (
+                        <Button
+                          key={bid}
+                          size="small"
+                          appearance="subtle"
+                          icon={<ProhibitedRegular />}
+                          onClick={() => void wb.toggleBlockBan(bid)}
+                          title={`点击将 ${formatMcBlockName(bid)} (${bid}) 移出禁用清单`}
+                        >
+                          {formatMcBlockName(bid)} ×
+                        </Button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Expander 3: Global Custom Resource Packs (Dual Buttons Folder/.zip + Drag-drop + Enable/Disable Toggle, NO path input!) */}
+            <div className="rb-section-card">
+              <button
+                type="button"
+                className="rb-expander-header"
+                onClick={() => setExpPacksOpen((v) => !v)}
+              >
+                <div className="rb-row">
+                  {expPacksOpen ? <ChevronDownRegular fontSize={14} /> : <ChevronRightRegular fontSize={14} />}
+                  <strong style={{ fontSize: 13 }}>{t("rules.packs")}</strong>
+                </div>
+                <span className="rb-timing-tag now">全局即时生效</span>
+              </button>
+              <div className={`rb-expander-body ${expPacksOpen ? "open" : ""}`} aria-hidden={!expPacksOpen}>
+                <div style={{ paddingTop: 4 }}>
+                  <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+                    默认应用到全部工程（即时刷新 3D 质感并同步给 AI 配色），可按需开关无需重导
+                  </Caption1>
+                  <div className="rb-row">
+                    <Button
+                      size="small"
+                      appearance="outline"
+                      icon={<FolderOpenRegular />}
+                      style={{ flex: 1 }}
+                      onClick={() => void wb.importResourcePackFolder()}
+                    >
+                      导入文件夹
+                    </Button>
+                    <Button
+                      size="small"
+                      appearance="outline"
+                      icon={<ArrowUploadRegular />}
+                      style={{ flex: 1 }}
+                      onClick={async () => {
+                        const picked = await browserPlatform.pickResourcePackZip();
+                        if (picked) await wb.uploadResourcePackZip(picked.fileName, picked.bytes);
+                      }}
+                    >
+                      导入 .zip
+                    </Button>
+                  </div>
+
+                  <div
+                    className={`rb-pack-dropzone ${packDragOver ? "dragging" : ""}`}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setPackDragOver(true);
+                    }}
+                    onDragLeave={() => setPackDragOver(false)}
+                    onDrop={(e) => void handlePackDrop(e)}
+                  >
+                    <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+                      {packDragOver ? "松开鼠标导入资源包 (.zip)" : "也可直接将资源包 .zip 拖到这里"}
+                    </Caption1>
+                  </div>
+
+                  {wb.globalPacks.length === 0 && record.customPackPaths.length === 0 ? (
+                    <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+                      当前使用 MC {record.versionId} 原版材质
+                    </Caption1>
+                  ) : (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      {wb.globalPacks.map((pack) => (
+                        <div key={pack.id} className="rb-row-between" style={{ gap: 6 }}>
+                          <div className="rb-row" style={{ minWidth: 0, flex: 1 }}>
+                            <Switch
+                              aria-label={`启用或停用资源包 ${pack.name}`}
+                              checked={pack.enabled}
+                              onChange={(_, d) => void wb.toggleGlobalPack(pack.id, d.checked)}
+                            />
+                            <span
+                              style={{
+                                fontSize: 12.5,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                                opacity: pack.enabled ? 1 : 0.55,
+                              }}
+                              title={pack.sourcePath}
+                            >
+                              {pack.name}
+                            </span>
+                          </div>
+                          <div className="rb-row" style={{ gap: 2, flexShrink: 0 }}>
+                            <Badge size="small" appearance="tint" color="informative">
+                              {pack.kind === "dir" ? "文件夹" : ".zip"}
+                            </Badge>
+                            <Tooltip content="移除此资源包" relationship="label">
+                              <Button
+                                size="small"
+                                appearance="subtle"
+                                icon={<DeleteRegular />}
+                                aria-label={`移除资源包 ${pack.name}`}
+                                onClick={() => void wb.removeGlobalPack(pack.id)}
+                              />
+                            </Tooltip>
+                          </div>
+                        </div>
+                      ))}
+
+                      {/* Legacy per-project packs backward compatibility */}
+                      {record.customPackPaths.map((p) => (
+                        <div key={p} className="rb-row-between" style={{ gap: 6 }}>
+                          <span
+                            className="rb-mono"
+                            style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                            title={`仅本工程旧配置：${p}`}
+                          >
+                            {p.split(/[\\/]/).pop()}
+                          </span>
+                          <div className="rb-row" style={{ gap: 2, flexShrink: 0 }}>
+                            <Badge size="small" appearance="outline">仅本工程</Badge>
+                            <Button
+                              size="small"
+                              appearance="subtle"
+                              icon={<DeleteRegular />}
+                              aria-label="移除旧资源包"
+                              onClick={() => void removeLegacyProjectPack(p)}
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
             </div>
           </div>
         )}
-      </aside>
-    </PanelSlideRight>
+
+        {/* TAB 3: 导出 */}
+        {wb.inspectorTab === "export" && (
+          <div key="export" className="rb-tab-pane">
+            <div className="rb-section-card">
+              <div className="rb-row-between">
+                <strong style={{ fontSize: 13 }}>{t("export.title")}</strong>
+                <span className="rb-timing-tag export">仅导出生效</span>
+              </div>
+              <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
+                导出范围：
+                {detail.project.activeIteration !== null
+                  ? `当前生效版本 #${detail.project.activeIteration}（已启用 ${enabledGroupsCount}/${activeGroups.length} 组）`
+                  : "原版基准（尚未应用翻新版本）"}
+              </Caption1>
+              <Checkbox
+                checked={recycleFirst}
+                onChange={(_, d) => setRecycleFirst(Boolean(d.checked))}
+                label={
+                  isCreative
+                    ? "扣减拆下的原方块（创造模式下通常无需勾选）"
+                    : t("export.recycleFirst")
+                }
+              />
+              <Input
+                size="small"
+                aria-label="可选自定义导出路径"
+                value={exportPathInput}
+                onChange={(_, d) => setExportPathInput(d.value)}
+                placeholder="可选自定义输出路径（留空导出到工程 exports 目录）"
+              />
+              <Button
+                appearance="primary"
+                icon={<ArrowDownloadRegular />}
+                onClick={() => void wb.exportDelivery(recycleFirst, exportPathInput.trim() || undefined)}
+              >
+                {t("export.run")}
+              </Button>
+              {wb.lastExport && (
+                <div
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: "var(--borderRadiusMedium)",
+                    background: "var(--rb-lock-green-bg)",
+                    color: "var(--rb-lock-green-fg)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                  }}
+                >
+                  <div className="rb-row-between">
+                    <strong style={{ fontSize: 12.5 }}>
+                      导出完成（{(wb.lastExport.byteLength / 1024).toFixed(1)} KB）
+                    </strong>
+                    <Tooltip content="复制导出文件路径" relationship="label">
+                      <Button
+                        size="small"
+                        appearance="subtle"
+                        icon={<CopyRegular />}
+                        aria-label="复制导出路径"
+                        onClick={async () => {
+                          await browserPlatform.copyText(wb.lastExport!.outputPath);
+                          wb.pushToast("success", "已复制导出文件路径");
+                        }}
+                      />
+                    </Tooltip>
+                  </div>
+                  <Caption1 className="rb-mono" style={{ overflowWrap: "anywhere", color: "inherit" }}>
+                    {wb.lastExport.outputPath}
+                  </Caption1>
+                </div>
+              )}
+            </div>
+
+            {bom && (
+              <div className="rb-section-card">
+                <div className="rb-row-between">
+                  <strong style={{ fontSize: 13 }}>
+                    {isCreative ? "方块用量统计（参考）" : "生存施工净材料单"}
+                  </strong>
+                  {recycleFirst && bom.recycleSavingsCount > 0 && (
+                    <span className="rb-lock-pill green">回收省 {bom.recycleSavingsCount} 格</span>
+                  )}
+                </div>
+                <div className="rb-row">
+                  <Button size="small" appearance="outline" icon={<CopyRegular />} onClick={() => void copyBom("md")}>
+                    {t("export.copyBomMd")}
+                  </Button>
+                  <Button size="small" appearance="outline" icon={<CopyRegular />} onClick={() => void copyBom("csv")}>
+                    {t("export.copyBomCsv")}
+                  </Button>
+                </div>
+                <Divider />
+                <Caption1 style={{ fontWeight: 600 }}>需新备方块（{bom.netPlace.length} 种）</Caption1>
+                <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: showAllBom ? 360 : 210, overflowY: "auto" }}>
+                  {(showAllBom ? bom.netPlace : bom.netPlace.slice(0, 30)).map((e) => (
+                    <div key={e.blockId} className="rb-row-between">
+                      <span style={{ fontSize: 12.5 }} title={e.blockId}>
+                        {formatMcBlockName(e.blockId)}
+                      </span>
+                      <Badge size="small" appearance="outline">
+                        ×{e.count}
+                      </Badge>
+                    </div>
+                  ))}
+                </div>
+                {bom.netPlace.length > 30 && (
+                  <Button size="small" appearance="subtle" onClick={() => setShowAllBom((v) => !v)}>
+                    {showAllBom ? "收起材料单" : `展开其余 ${bom.netPlace.length - 30} 种方块`}
+                  </Button>
+                )}
+                {bom.inPlaceToolConvert.length > 0 && (
+                  <>
+                    <Divider />
+                    <Caption1 style={{ fontWeight: 600 }}>
+                      原地工具加工（共 {bom.inPlaceToolConvert.reduce((s, e) => s + e.count, 0)} 格）
+                    </Caption1>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                      {bom.inPlaceToolConvert.map((e, i) => (
+                        <div key={`${e.fromBlockId}-${e.toBlockId}-${i}`} className="rb-row-between">
+                          <span style={{ fontSize: 12 }} title={`${e.fromBlockId} -> ${e.toBlockId}`}>
+                            {formatMcBlockName(e.fromBlockId)} → {formatMcBlockName(e.toBlockId)}（{formatToolAction(e.tool)}）
+                          </span>
+                          <Badge size="small" appearance="outline">
+                            ×{e.count}
+                          </Badge>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Sticky Footer on Rules tab */}
+      {wb.inspectorTab === "rules" && (
+        <div className="rb-inspector-footer">
+          <Tooltip content="将当前工程的全部 3D 区域规则、说明与禁用清单写入本地文件，并自动复制给 AI" relationship="description">
+            <Button
+              size="medium"
+              appearance="primary"
+              icon={<DocumentTextRegular />}
+              onClick={() => void wb.exportAnnotationsMd(false)}
+            >
+              {t("rules.exportMd")}
+            </Button>
+          </Tooltip>
+          <div className="rb-row">
+            <Tooltip content="不写文件，仅复制一段简短提示让 AI 主动拉取最新约束" relationship="description">
+              <Button
+                size="small"
+                appearance="outline"
+                icon={<ClipboardTextLtrRegular />}
+                style={{ flex: 1 }}
+                onClick={() => void wb.copyChangePrompt()}
+              >
+                {t("rules.copyPrompt")}
+              </Button>
+            </Tooltip>
+            <Tooltip content="汇总工作台里所有工程的规则说明到一份总文件" relationship="description">
+              <Button
+                size="small"
+                appearance="outline"
+                onClick={() => void wb.exportAnnotationsMd(true)}
+              >
+                全部工程
+              </Button>
+            </Tooltip>
+          </div>
+        </div>
+      )}
+    </aside>
   );
 }

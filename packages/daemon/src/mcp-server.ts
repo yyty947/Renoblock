@@ -219,7 +219,14 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
       try {
         store.events.recordClientSeen(reqCtx.client, `projects:${args.action}`, args.projectId);
         if (args.action === "list") {
-          return formatToolResponse({ projects: store.listProjects() }, undefined, reqCtx);
+          return formatToolResponse(
+            {
+              activeWebUiProjectId: store.getActiveWebUiProject(),
+              projects: store.listProjects(),
+            },
+            undefined,
+            reqCtx,
+          );
         }
         if (args.action === "create") {
           if (!args.schematicPath) throw new Error('projects(action="create") requires `schematicPath`');
@@ -232,14 +239,13 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
             renderOverview: !args.skipRender,
             layout: args.layout ?? reqCtx.defaultLayout,
           });
-          const recScript = created.state.sourceDir
-            ? path.join(created.state.sourceDir, `renoblock_${created.state.record.projectId}.mjs`)
-            : `./renoblock_${created.state.record.projectId}.mjs`;
+          const recScript = store.getRecommendedScriptPath(created.state);
           return formatToolResponse(
             {
               projectId: created.state.record.projectId,
               displayName: created.state.record.displayName,
               syncHeader: created.syncHeader,
+              activeResourcePacks: store.getActiveResourcePacksSummary(created.state),
               compactSkeleton: created.compactSkeleton,
               analysisPaths: created.analysisPaths,
               vanillaAssetsMissing: created.vanillaAssetsMissing,
@@ -261,17 +267,18 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
             target: args.target,
             skipRender: args.skipRender,
           });
-          const recScript = ov.state.sourceDir
-            ? path.join(ov.state.sourceDir, `renoblock_${args.projectId}.mjs`)
-            : `./renoblock_${args.projectId}.mjs`;
+          const recScript = store.getRecommendedScriptPath(ov.state);
           return formatToolResponse(
             {
               syncHeader: ov.syncHeader,
+              isActiveInWebUi: store.getActiveWebUiProject() === args.projectId,
               buildProfile: ov.state.record.buildProfile,
               versionId: ov.state.record.versionId,
               zoneRules: ov.state.record.zoneRules,
               survivalFilter: ov.state.record.survivalFilter,
-              ...(ov.state.record.edgePolicy ? { edgePolicy: ov.state.record.edgePolicy } : {}),
+              edgePolicy: ov.state.record.edgePolicy ?? "ask_if_cut",
+              requireWebUiApproval: Boolean(ov.state.record.requireWebUiApproval),
+              activeResourcePacks: store.getActiveResourcePacksSummary(ov.state),
               activePlan: store.getActivePlan(ov.state),
               ...(ov.activeGroups ? { activeGroups: ov.activeGroups } : {}),
               latestAuditSummary: ov.latestAuditSummary,

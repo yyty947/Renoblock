@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   Bounds3,
   BuildProfile,
+  GlobalResourcePackEntry,
   ProjectEdgePolicy,
   ProjectId,
   SurvivalProgressPreset,
@@ -19,7 +20,8 @@ import {
   type VanillaAssetsStatus,
 } from "../client/api.js";
 import { browserPlatform } from "../client/platform.js";
-import type { BoxFace, ViewportToolMode } from "../engine/voxelEngine.js";
+import type { BoxFace, ViewportCameraMode, ViewportToolMode } from "../engine/voxelEngine.js";
+import { formatMcBlockName } from "../i18n/mcLabels.js";
 
 export type InspectorTabId = "review" | "rules" | "export";
 
@@ -30,6 +32,7 @@ export interface ToastNotice {
   readonly body?: string;
   readonly actionLabel?: string;
   readonly onAction?: () => void;
+  readonly leaving?: boolean;
 }
 
 function readHashProjectId(): ProjectId | null {
@@ -53,14 +56,19 @@ export function useWorkbench() {
   const [sseConnected, setSseConnected] = useState(false);
   const [vanillaAssets, setVanillaAssets] = useState<VanillaAssetsStatus | null>(null);
   const [activeClients, setActiveClients] = useState<readonly ActiveClientInfo[]>([]);
+  const [globalPacks, setGlobalPacks] = useState<readonly GlobalResourcePackEntry[]>([]);
   const [projects, setProjects] = useState<readonly ProjectListItem[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<ProjectId | null>(() => readHashProjectId());
   const [detail, setDetail] = useState<ProjectDetailResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [sceneRevisionTick, setSceneRevisionTick] = useState(0);
+  const [baseSceneRevisionTick, setBaseSceneRevisionTick] = useState(0);
 
   // Viewport controls
   const [toolMode, setToolMode] = useState<ViewportToolMode>("browse");
+  const [cameraMode, setCameraMode] = useState<ViewportCameraMode>("orbit");
+  const [flyPointerLocked, setFlyPointerLocked] = useState(false);
+  const [flySpeed, setFlySpeed] = useState(16);
   const [renderMode, setRenderMode] = useState<"textured" | "manmade" | "clay">("textured");
   const [hideFluids, setHideFluids] = useState(false);
   const [showBaseOnly, setShowBaseOnly] = useState(false);
@@ -68,9 +76,11 @@ export function useWorkbench() {
   const [curtainRatio, setCurtainRatio] = useState(0.5);
   const [diffEnabled, setDiffEnabled] = useState(false);
   const [nightMixTarget, setNightMixTarget] = useState(0);
+  const [nightTemp, setNightTemp] = useState(0); // -1 (cold) .. 0 (normal) .. +1 (warm)
   const [showLocks, setShowLocks] = useState(false);
   const [showDarkSpots, setShowDarkSpots] = useState(false);
   const [showEntities, setShowEntities] = useState(true);
+  const [showZoneRules, setShowZoneRules] = useState(true);
   const [previewIter, setPreviewIter] = useState<number | null>(null);
   const [clipMin, setClipMin] = useState<Vec3>({ x: 0, y: 0, z: 0 });
   const [clipMax, setClipMax] = useState<Vec3>({ x: 64, y: 64, z: 64 });
@@ -79,7 +89,7 @@ export function useWorkbench() {
     max: { x: 64, y: 64, z: 64 },
   });
 
-  // Selection & rules interaction
+  // Selection, rules, X-Ray Focus (Decision 3A) & Group highlight interaction
   const [boxCornerA, setBoxCornerA] = useState<Vec3 | null>(null);
   const [boxDraft, setBoxDraft] = useState<Bounds3 | null>(null);
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
@@ -88,6 +98,10 @@ export function useWorkbench() {
   const [pickedInfo, setPickedInfo] = useState<PickVoxelInfo | null>(null);
   const [hoveredRuleId, setHoveredRuleId] = useState<string | null>(null);
   const [selectedRuleId, setSelectedRuleId] = useState<string | null>(null);
+  const [focusBounds, setFocusBounds] = useState<Bounds3 | null>(null);
+  const [focusLabel, setFocusLabel] = useState<string | null>(null);
+  const [highlightedGroupId, setHighlightedGroupId] = useState<string | null>(null);
+  const [highlightedGroupBounds, setHighlightedGroupBounds] = useState<Bounds3 | null>(null);
 
   // Panels & Modals
   const [inspectorOpen, setInspectorOpen] = useState(true);
@@ -106,6 +120,19 @@ export function useWorkbench() {
   const eulaPromptedOnceRef = useRef(false);
   const activeProjectIdRef = useRef<ProjectId | null>(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
+  const detailRef = useRef<ProjectDetailResponse | null>(detail);
+  detailRef.current = detail;
+  const cameraModeRef = useRef<ViewportCameraMode>(cameraMode);
+  cameraModeRef.current = cameraMode;
+  const flyPointerLockedRef = useRef<boolean>(flyPointerLocked);
+  flyPointerLockedRef.current = flyPointerLocked;
+  const lastPointerLockExitMsRef = useRef<number>(0);
+  const focusBoundsRef = useRef<Bounds3 | null>(focusBounds);
+  focusBoundsRef.current = focusBounds;
+  const boxDraftRef = useRef<Bounds3 | null>(boxDraft);
+  boxDraftRef.current = boxDraft;
+  const boxCornerARef = useRef<Vec3 | null>(boxCornerA);
+  boxCornerARef.current = boxCornerA;
   const toastSeqRef = useRef(1);
   const toastTimersRef = useRef<Map<number, number>>(new Map());
 
@@ -115,7 +142,10 @@ export function useWorkbench() {
       window.clearTimeout(tid);
       toastTimersRef.current.delete(id);
     }
-    setToasts((prev) => prev.filter((item) => item.id !== id));
+    setToasts((prev) => prev.map((item) => (item.id === id ? { ...item, leaving: true } : item)));
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    }, 110);
   }, []);
 
   const scheduleToastDismiss = useCallback(
@@ -124,12 +154,32 @@ export function useWorkbench() {
       if (prev !== undefined) window.clearTimeout(prev);
       const tid = window.setTimeout(() => {
         toastTimersRef.current.delete(id);
-        setToasts((list) => list.filter((item) => item.id !== id));
+        setToasts((list) => list.map((item) => (item.id === id ? { ...item, leaving: true } : item)));
+        window.setTimeout(() => {
+          setToasts((list) => list.filter((item) => item.id !== id));
+        }, 110);
       }, delayMs);
       toastTimersRef.current.set(id, tid);
     },
     [],
   );
+
+  const handleFlyPointerLockChange = useCallback((locked: boolean) => {
+    if (!locked && flyPointerLockedRef.current) {
+      lastPointerLockExitMsRef.current = performance.now();
+    }
+    setFlyPointerLocked(locked);
+  }, []);
+
+  const enterXrayFocus = useCallback((bounds: Bounds3, label: string) => {
+    setFocusBounds(bounds);
+    setFocusLabel(label);
+  }, []);
+
+  const clearXrayFocus = useCallback(() => {
+    setFocusBounds(null);
+    setFocusLabel(null);
+  }, []);
 
   const pauseToast = useCallback((id: number) => {
     const tid = toastTimersRef.current.get(id);
@@ -182,6 +232,7 @@ export function useWorkbench() {
       try {
         const res = await renoblockApi.getProjectDetail(pid);
         setDetail(res);
+        if (res.globalPacks) setGlobalPacks(res.globalPacks);
         const minX = Math.min(0, -res.detail.baseOffset.x);
         const minY = Math.min(0, -res.detail.baseOffset.y);
         const minZ = Math.min(0, -res.detail.baseOffset.z);
@@ -203,6 +254,10 @@ export function useWorkbench() {
           setLockedBoxFace(null);
           setHoveredBoxFace(null);
           setPickedInfo(null);
+          setFocusBounds(null);
+          setFocusLabel(null);
+          setHighlightedGroupId(null);
+          setHighlightedGroupBounds(null);
           setLastExport(null);
           setShowBaseOnly(!res.detail.hasActiveIteration);
           setCurtainEnabled(false);
@@ -234,6 +289,7 @@ export function useWorkbench() {
         setDaemonVersion(boot.version);
         setVanillaAssets(boot.vanillaAssets);
         setActiveClients(boot.activeClients);
+        if (boot.globalPacks) setGlobalPacks(boot.globalPacks);
         setProjects(boot.projects);
 
         const hashId = readHashProjectId();
@@ -242,6 +298,7 @@ export function useWorkbench() {
         setActiveProjectId(chosen);
         writeHashProjectId(chosen);
         if (chosen) {
+          void renoblockApi.setActiveWebUiProject(chosen);
           await loadProjectDetail(chosen, true);
         }
       } catch (err) {
@@ -255,7 +312,7 @@ export function useWorkbench() {
 
     const unsub = renoblockApi.subscribeEvents(
       (ev) => {
-        if (ev.event === "client.seen") {
+        if (ev.type === "client.seen") {
           const client = String(ev.payload.client ?? "unknown");
           setActiveClients((prev) => {
             const others = prev.filter((c) => c.client !== client);
@@ -263,28 +320,54 @@ export function useWorkbench() {
           });
           return;
         }
+        if (ev.type === "packs.updated") {
+          const nextPacks = ev.payload.packs as readonly GlobalResourcePackEntry[] | undefined;
+          if (Array.isArray(nextPacks)) setGlobalPacks(nextPacks);
+          setBaseSceneRevisionTick((n) => n + 1);
+          setSceneRevisionTick((n) => n + 1);
+          if (activeProjectIdRef.current) void loadProjectDetail(activeProjectIdRef.current, false);
+          return;
+        }
+        if (ev.type === "assets.status") {
+          setVanillaAssets((prev) => (prev ? { ...prev, cached: Boolean(ev.payload.cached) } : prev));
+          setBaseSceneRevisionTick((n) => n + 1);
+          setSceneRevisionTick((n) => n + 1);
+          if (activeProjectIdRef.current) void loadProjectDetail(activeProjectIdRef.current, false);
+          return;
+        }
         void refreshProjectsList().then((list) => {
           const curId = activeProjectIdRef.current;
-          if (ev.event === "project.deleted" && ev.projectId === curId) {
+          if (ev.type === "project.deleted" && ev.projectId === curId) {
             const fallback = list[0]?.projectId ?? null;
             setActiveProjectId(fallback);
             writeHashProjectId(fallback);
+            void renoblockApi.setActiveWebUiProject(fallback);
             if (fallback) void loadProjectDetail(fallback, true);
             else setDetail(null);
             return;
           }
           if (curId && (!ev.projectId || ev.projectId === curId)) {
             void loadProjectDetail(curId, false);
-            setSceneRevisionTick((n) => n + 1);
-            if (ev.event === "iteration.applied") {
+            if (ev.type === "project.updated") {
+              const changed = (ev.payload.changedFields as readonly string[] | undefined) ?? [];
+              if (changed.includes("zoneRules") || changed.includes("customPackPaths") || changed.includes("buildProfile")) {
+                setBaseSceneRevisionTick((n) => n + 1);
+              }
+              if (changed.includes("customPackPaths") || changed.includes("zoneRules")) {
+                setSceneRevisionTick((n) => n + 1);
+              }
+            } else {
+              setSceneRevisionTick((n) => n + 1);
+            }
+            if (ev.type === "iteration.applied") {
               setPreviewIter(null);
               setShowBaseOnly(false);
               setDockOpen(true);
-              pushToast("success", "收到 AI 新一轮翻新成果", `已自动刷新 3D 场景与体检结果`);
-            } else if (ev.event === "plan.proposed") {
+              pushToast("success", "收到 AI 新一轮翻新成果", "已自动刷新 3D 场景与检查结果");
+            } else if (ev.type === "plan.proposed") {
               setInspectorOpen(true);
               setInspectorTab("review");
-              pushToast("info", "外部 AI 提交了改建方案", "可在右侧「审阅与方案」查看并审批");
+              pushToast("info", "外部 AI 提交了改建方案", "可在右侧「审阅与体检」查看并审批");
             }
           }
         });
@@ -311,30 +394,69 @@ export function useWorkbench() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const target = e.target as HTMLElement | null;
-      if (target) {
-        if (target.isContentEditable) return;
-        const interactive = target.closest(
-          'input, textarea, select, button, a, [role="button"], [role="switch"], [role="checkbox"], [role="radio"], [role="tab"], [role="combobox"], [role="menuitem"], [role="slider"]',
-        );
-        if (interactive) return;
-      }
       // Never intercept keys while any modal dialog is open
       if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
 
+      const target = e.target as HTMLElement | null;
+      const isTextOrMenuInput = Boolean(
+        target?.isContentEditable ||
+          target?.closest('input, textarea, select, [role="combobox"], [role="menuitem"], [role="option"], [role="listbox"]'),
+      );
+      if (isTextOrMenuInput) return;
+
+      // `Escape` must ALWAYS exit X-Ray Focus / box draft / Free-Fly even when a sidebar button still holds focus!
+      if (e.key === "Escape") {
+        if (performance.now() - lastPointerLockExitMsRef.current < 260) return;
+        if (cameraModeRef.current === "fly" && !flyPointerLockedRef.current) {
+          setCameraMode("orbit");
+          return;
+        }
+        if (focusBoundsRef.current) {
+          setFocusBounds(null);
+          setFocusLabel(null);
+          return;
+        }
+        if (boxDraftRef.current || boxCornerARef.current) {
+          setBoxCornerA(null);
+          setBoxDraft(null);
+          setEditingRuleId(null);
+          setLockedBoxFace(null);
+          setToolMode("browse");
+          return;
+        }
+        setHighlightedGroupId(null);
+        setHighlightedGroupBounds(null);
+        setHelpOpen(false);
+        return;
+      }
+
+      if (target) {
+        const interactive = target.closest(
+          'button, a, [role="button"], [role="switch"], [role="checkbox"], [role="radio"], [role="tab"], [role="slider"]',
+        );
+        if (interactive) return;
+      }
+
       const key = e.key.toLowerCase();
+      // In Free-Fly mode (or active Pointer Lock), reserve WASD/Space/Shift for 3D flight!
+      if (cameraModeRef.current === "fly" || flyPointerLockedRef.current) {
+        if (key === "f") {
+          setCameraMode("orbit");
+          return;
+        }
+        if (key === "w" || key === "a" || key === "s" || key === "d" || e.code === "Space" || e.key === "Shift") {
+          return;
+        }
+      }
+
       if (e.key === "1") {
         setToolMode("browse");
       } else if (e.key === "2") {
         setToolMode("box");
       } else if (e.key === "3") {
         setToolMode("eyedropper");
-      } else if (e.key === "Escape") {
-        setBoxCornerA(null);
-        setBoxDraft(null);
-        setEditingRuleId(null);
-        setLockedBoxFace(null);
-        setHelpOpen(false);
+      } else if (key === "f" && activeProjectIdRef.current) {
+        setCameraMode((m) => (m === "fly" ? "orbit" : "fly"));
       } else if (e.key === "?" || (e.shiftKey && key === "/")) {
         setHelpOpen((v) => !v);
       } else if (
@@ -407,6 +529,7 @@ export function useWorkbench() {
     async (pid: ProjectId) => {
       setActiveProjectId(pid);
       writeHashProjectId(pid);
+      void renoblockApi.setActiveWebUiProject(pid);
       await loadProjectDetail(pid, true);
     },
     [loadProjectDetail],
@@ -442,6 +565,7 @@ export function useWorkbench() {
       const pid = res.project.record.projectId;
       setActiveProjectId(pid);
       writeHashProjectId(pid);
+      void renoblockApi.setActiveWebUiProject(pid);
       await loadProjectDetail(pid, true);
       pushToast("success", "蓝图导入成功", `已创建工程「${res.project.record.displayName}」`);
     },
@@ -458,6 +582,7 @@ export function useWorkbench() {
       const pid = res.project.record.projectId;
       setActiveProjectId(pid);
       writeHashProjectId(pid);
+      void renoblockApi.setActiveWebUiProject(pid);
       await loadProjectDetail(pid, true);
       pushToast("success", "蓝图导入成功", `已创建工程「${res.project.record.displayName}」`);
     },
@@ -471,156 +596,265 @@ export function useWorkbench() {
         buildProfile?: BuildProfile;
         customPackPaths?: readonly string[];
         zoneRules?: readonly ZoneIntentRule[];
-        survivalFilter?: { enabled?: boolean; preset?: SurvivalProgressPreset; bannedBlockIds?: readonly string[] };
+        survivalFilter?: { enabled?: boolean; preset?: SurvivalProgressPreset; bannedBlockIds?: readonly string[]; recycleFirst?: boolean };
         edgePolicy?: ProjectEdgePolicy;
         requireWebUiApproval?: boolean;
       },
       successTitle?: string,
       triggerSceneReload = false,
+      guardProjectId?: ProjectId,
     ) => {
-      if (!activeProjectId || !detail) return false;
+      const pid = activeProjectIdRef.current;
+      if (guardProjectId && pid !== guardProjectId) {
+        pushToast("warning", "已切换工程，请切回原工程再撤销");
+        return false;
+      }
+      const curDetail = detailRef.current;
+      if (!pid || !curDetail) return false;
       const res = await runMutation("保存工程设置", () =>
-        renoblockApi.patchProject(activeProjectId, {
-          expectedRevision: detail.project.record.revision,
+        renoblockApi.patchProject(pid, {
+          expectedRevision: curDetail.project.record.revision,
           ...patch,
         }),
       );
       if (!res) return false;
-      await Promise.all([refreshProjectsList(), loadProjectDetail(activeProjectId, false)]);
-      if (triggerSceneReload) setSceneRevisionTick((n) => n + 1);
+      await Promise.all([refreshProjectsList(), loadProjectDetail(pid, false)]);
+      if (triggerSceneReload) {
+        setBaseSceneRevisionTick((n) => n + 1);
+        setSceneRevisionTick((n) => n + 1);
+      }
       if (successTitle) pushToast("success", successTitle);
       return true;
     },
-    [activeProjectId, detail, loadProjectDetail, pushToast, refreshProjectsList, runMutation],
+    [loadProjectDetail, pushToast, refreshProjectsList, runMutation],
   );
 
   const toggleBlockBan = useCallback(
     async (blockId: string) => {
-      if (!detail) return;
-      const cur = detail.project.record.survivalFilter.bannedBlockIds;
+      const curDetail = detailRef.current;
+      if (!curDetail) return;
+      const cur = curDetail.project.record.survivalFilter.bannedBlockIds;
       const exists = cur.includes(blockId);
       const next = exists ? cur.filter((b) => b !== blockId) : [...cur, blockId];
+      const zhName = formatMcBlockName(blockId);
       const ok = await patchActiveProject(
         { survivalFilter: { bannedBlockIds: next } },
-        exists ? `已移出禁用列表：${blockId}` : `已拉黑方块：${blockId}`,
+        exists ? `已移出禁用清单：${zhName}` : `已禁止 AI 使用：${zhName}`,
       );
       if (ok && pickedInfo && pickedInfo.blockId === blockId) {
         setPickedInfo({ ...pickedInfo, isBanned: !exists });
       }
     },
-    [detail, patchActiveProject, pickedInfo],
+    [patchActiveProject, pickedInfo],
   );
+
+  const clearAllZoneRules = useCallback(async () => {
+    const originPid = activeProjectIdRef.current;
+    const curDetail = detailRef.current;
+    if (!originPid || !curDetail || curDetail.project.record.zoneRules.length === 0) return;
+    const prevRules = [...curDetail.project.record.zoneRules];
+    setBoxDraft(null);
+    setBoxCornerA(null);
+    setEditingRuleId(null);
+    setSelectedRuleId(null);
+    const ok = await patchActiveProject({ zoneRules: [] }, undefined, true);
+    if (ok) {
+      pushToast("info", `已清空全部 ${prevRules.length} 条区域规则`, undefined, {
+        label: "撤销",
+        onClick: () => {
+          if (activeProjectIdRef.current !== originPid) {
+            pushToast("warning", "已切换工程，请切回原工程再撤销");
+            return;
+          }
+          void patchActiveProject({ zoneRules: prevRules }, "已恢复全部区域规则", true);
+        },
+      });
+    }
+  }, [patchActiveProject, pushToast]);
 
   const toggleGroupEnabled = useCallback(
     async (groupId: string, enabled: boolean) => {
-      if (!activeProjectId || !detail) return;
+      const pid = activeProjectIdRef.current;
+      const curDetail = detailRef.current;
+      if (!pid || !curDetail) return;
       const res = await runMutation("切换改造分组", () =>
-        renoblockApi.toggleGroup(activeProjectId, {
+        renoblockApi.toggleGroup(pid, {
           groupId,
           enabled,
-          expectedRevision: detail.project.record.revision,
+          expectedRevision: curDetail.project.record.revision,
         }),
       );
       if (!res) return;
       setPreviewIter(null);
-      await loadProjectDetail(activeProjectId, false);
+      await loadProjectDetail(pid, false);
       setSceneRevisionTick((n) => n + 1);
     },
-    [activeProjectId, detail, loadProjectDetail, runMutation],
+    [loadProjectDetail, runMutation],
   );
 
   const enableAllGroups = useCallback(async () => {
-    if (!activeProjectId || !detail) return;
-    const allIds = detail.detail.activeGroups.map((g) => g.groupId);
+    const pid = activeProjectIdRef.current;
+    const curDetail = detailRef.current;
+    if (!pid || !curDetail) return;
+    const allIds = curDetail.detail.activeGroups.map((g) => g.groupId);
     const res = await runMutation("恢复全部分组", () =>
-      renoblockApi.toggleGroup(activeProjectId, {
+      renoblockApi.toggleGroup(pid, {
         enabledGroupIds: allIds,
-        expectedRevision: detail.project.record.revision,
+        expectedRevision: curDetail.project.record.revision,
       }),
     );
     if (!res) return;
     setPreviewIter(null);
-    await loadProjectDetail(activeProjectId, false);
+    await loadProjectDetail(pid, false);
     setSceneRevisionTick((n) => n + 1);
     pushToast("success", "已恢复启用全部分组");
-  }, [activeProjectId, detail, loadProjectDetail, pushToast, runMutation]);
+  }, [loadProjectDetail, pushToast, runMutation]);
 
   const rollbackToIteration = useCallback(
     async (iteration: number) => {
-      if (!activeProjectId || !detail) return;
+      const pid = activeProjectIdRef.current;
+      const curDetail = detailRef.current;
+      if (!pid || !curDetail) return;
       const res = await runMutation(`回滚到迭代 #${iteration}`, () =>
-        renoblockApi.rollbackIteration(activeProjectId, iteration, detail.project.record.revision),
+        renoblockApi.rollbackIteration(pid, iteration, curDetail.project.record.revision),
       );
       if (!res) return;
       setPreviewIter(null);
       setShowBaseOnly(iteration === 0);
-      await Promise.all([refreshProjectsList(), loadProjectDetail(activeProjectId, false)]);
+      await Promise.all([refreshProjectsList(), loadProjectDetail(pid, false)]);
       setSceneRevisionTick((n) => n + 1);
       pushToast("success", iteration === 0 ? "已回滚到原版基准" : `已回滚并生效迭代 #${iteration}`);
     },
-    [activeProjectId, detail, loadProjectDetail, pushToast, refreshProjectsList, runMutation],
+    [loadProjectDetail, pushToast, refreshProjectsList, runMutation],
   );
 
   const decideActivePlan = useCallback(
     async (decision: "approved" | "changes_requested", feedback?: string) => {
-      if (!activeProjectId || !detail?.activePlan) return;
+      const pid = activeProjectIdRef.current;
+      const planId = detailRef.current?.activePlan?.planId;
+      if (!pid || !planId) return;
       const res = await runMutation(decision === "approved" ? "批准改建方案" : "退回修改方案", () =>
-        renoblockApi.decidePlan(activeProjectId, detail.activePlan!.planId, decision, feedback),
+        renoblockApi.decidePlan(pid, planId, decision, feedback),
       );
       if (!res) return;
-      await loadProjectDetail(activeProjectId, false);
+      await loadProjectDetail(pid, false);
       pushToast("success", decision === "approved" ? "已批准方案，AI 可按此继续施工" : "已退回修改意见");
     },
-    [activeProjectId, detail, loadProjectDetail, pushToast, runMutation],
+    [loadProjectDetail, pushToast, runMutation],
   );
 
   const cloneActiveProject = useCallback(async () => {
-    if (!activeProjectId) return;
-    const res = await runMutation("克隆工程副本", () => renoblockApi.cloneProject(activeProjectId));
+    const curPid = activeProjectIdRef.current;
+    if (!curPid) return;
+    const res = await runMutation("克隆工程副本", () => renoblockApi.cloneProject(curPid));
     if (!res) return;
     await refreshProjectsList();
     const pid = res.project.record.projectId;
     setActiveProjectId(pid);
     writeHashProjectId(pid);
+    void renoblockApi.setActiveWebUiProject(pid);
     await loadProjectDetail(pid, true);
     pushToast("success", "已克隆新工程", res.project.record.displayName);
-  }, [activeProjectId, loadProjectDetail, pushToast, refreshProjectsList, runMutation]);
+  }, [loadProjectDetail, pushToast, refreshProjectsList, runMutation]);
 
   const deleteActiveProject = useCallback(
     async (pidToDelete?: ProjectId) => {
-      const targetId = pidToDelete ?? activeProjectId;
+      const targetId = pidToDelete ?? activeProjectIdRef.current;
       if (!targetId) return;
       const res = await runMutation("删除工程", () => renoblockApi.deleteProject(targetId));
       if (!res) return;
       const list = await refreshProjectsList();
-      if (targetId === activeProjectId) {
+      if (targetId === activeProjectIdRef.current) {
         const nextId = list[0]?.projectId ?? null;
         setActiveProjectId(nextId);
         writeHashProjectId(nextId);
+        void renoblockApi.setActiveWebUiProject(nextId);
         if (nextId) await loadProjectDetail(nextId, true);
         else setDetail(null);
       }
       pushToast("info", "已删除工程（原蓝图文件不受影响）");
     },
-    [activeProjectId, loadProjectDetail, pushToast, refreshProjectsList, runMutation],
+    [loadProjectDetail, pushToast, refreshProjectsList, runMutation],
   );
 
   const uploadResourcePackZip = useCallback(
     async (fileName: string, bytes: Uint8Array) => {
-      if (!activeProjectId || !detail) return;
-      const res = await runMutation("加载自定义资源包", () =>
-        renoblockApi.uploadResourcePack(activeProjectId, {
-          bytes,
-          fileName,
-          expectedRevision: detail.project.record.revision,
-        }),
+      const res = await runMutation("导入全局资源包 (.zip)", () =>
+        renoblockApi.uploadGlobalPackZip({ bytes, fileName }),
       );
       if (!res) return;
-      await loadProjectDetail(activeProjectId, false);
+      setGlobalPacks(res.packs);
+      setBaseSceneRevisionTick((n) => n + 1);
       setSceneRevisionTick((n) => n + 1);
-      pushToast("success", "自定义资源包已生效", fileName);
+      if (activeProjectIdRef.current) await loadProjectDetail(activeProjectIdRef.current, false);
+      pushToast("success", "资源包已导入并全局启用", res.pack.name);
     },
-    [activeProjectId, detail, loadProjectDetail, pushToast, runMutation],
+    [loadProjectDetail, pushToast, runMutation],
+  );
+
+  const importResourcePackFolder = useCallback(async () => {
+    const res = await runMutation("打开文件夹选择框", () => renoblockApi.pickNativePackFolder(true));
+    if (!res || res.cancelled) return;
+    if (res.packs) setGlobalPacks(res.packs);
+    setBaseSceneRevisionTick((n) => n + 1);
+    setSceneRevisionTick((n) => n + 1);
+    if (activeProjectIdRef.current) await loadProjectDetail(activeProjectIdRef.current, false);
+    pushToast("success", "资源包文件夹已挂载并全局启用", res.pack?.name ?? res.path ?? "");
+  }, [loadProjectDetail, pushToast, runMutation]);
+
+  const addGlobalPackPath = useCallback(
+    async (packPath: string) => {
+      const res = await runMutation("挂载资源包", () => renoblockApi.addGlobalPackPath(packPath));
+      if (!res) return;
+      setGlobalPacks(res.packs);
+      setBaseSceneRevisionTick((n) => n + 1);
+      setSceneRevisionTick((n) => n + 1);
+      if (activeProjectIdRef.current) await loadProjectDetail(activeProjectIdRef.current, false);
+      pushToast("success", "资源包已挂载并全局启用", res.pack.name);
+    },
+    [loadProjectDetail, pushToast, runMutation],
+  );
+
+  const toggleGlobalPack = useCallback(
+    async (packId: string, enabled: boolean) => {
+      const res = await runMutation(enabled ? "启用资源包" : "停用资源包", () =>
+        renoblockApi.setGlobalPackEnabled(packId, enabled),
+      );
+      if (!res) return;
+      setGlobalPacks(res.packs);
+      setBaseSceneRevisionTick((n) => n + 1);
+      setSceneRevisionTick((n) => n + 1);
+      if (activeProjectIdRef.current) await loadProjectDetail(activeProjectIdRef.current, false);
+      pushToast("info", enabled ? `已启用资源包：${res.pack.name}` : `已停用资源包：${res.pack.name}`);
+    },
+    [loadProjectDetail, pushToast, runMutation],
+  );
+
+  const removeGlobalPack = useCallback(
+    async (packId: string) => {
+      const res = await runMutation("移除资源包", () => renoblockApi.removeGlobalPack(packId));
+      if (!res) return;
+      setGlobalPacks(res.packs);
+      setBaseSceneRevisionTick((n) => n + 1);
+      setSceneRevisionTick((n) => n + 1);
+      if (activeProjectIdRef.current) await loadProjectDetail(activeProjectIdRef.current, false);
+      const removedPath = res.removed.sourcePath;
+      const canReAdd = !res.removed.managedCopy;
+      pushToast(
+        "info",
+        `已移除资源包：${res.removed.name}`,
+        undefined,
+        canReAdd
+          ? {
+              label: "撤销",
+              onClick: () => {
+                void addGlobalPackPath(removedPath);
+              },
+            }
+          : undefined,
+      );
+    },
+    [addGlobalPackPath, loadProjectDetail, pushToast, runMutation],
   );
 
   const downloadVanillaAssets = useCallback(
@@ -635,8 +869,9 @@ export function useWorkbench() {
       if (!res) return false;
       setVanillaAssets((prev) => (prev ? { ...prev, cached: true } : null));
       setEulaModalOpen(false);
-      if (activeProjectId) {
-        await loadProjectDetail(activeProjectId, false);
+      if (activeProjectIdRef.current) {
+        await loadProjectDetail(activeProjectIdRef.current, false);
+        setBaseSceneRevisionTick((n) => n + 1);
         setSceneRevisionTick((n) => n + 1);
       }
       pushToast("success", "原版材质就绪", `来源：${res.mirrorUsed}（提取 ${res.extractedEntries} 项纹理模型）`);
@@ -667,9 +902,10 @@ export function useWorkbench() {
     ];
     if (r.edgePolicy) lines.push(`- 选区边界策略：${r.edgePolicy}`);
     if (r.survivalFilter.enabled) {
-      lines.push(
-        `- 生存选材预设：${r.survivalFilter.preset}${r.survivalFilter.bannedBlockIds.length > 0 ? `，拉黑方块：${r.survivalFilter.bannedBlockIds.join(", ")}` : ""}`,
-      );
+      lines.push(`- 生存选材预设：${r.survivalFilter.preset}`);
+    }
+    if (r.survivalFilter.bannedBlockIds.length > 0) {
+      lines.push(`- 禁用方块黑名单：${r.survivalFilter.bannedBlockIds.join(", ")}`);
     }
     if (r.zoneRules.length > 0) {
       lines.push(`- 3D 区域规则（共 ${r.zoneRules.length} 条）：`);
@@ -687,16 +923,16 @@ export function useWorkbench() {
   const exportAnnotationsMd = useCallback(
     async (allProjects: boolean) => {
       if (!allProjects && !activeProjectId) return null;
-      const res = await runMutation(allProjects ? "汇总全部工程批注" : "一键交卷写入批注文件", () =>
+      const res = await runMutation(allProjects ? "汇总全部工程修改单" : "导出修改单给 AI", () =>
         allProjects
           ? renoblockApi.exportAllAnnotationsMd()
           : renoblockApi.exportAnnotationsMd(activeProjectId!),
       );
       if (!res) return null;
       await browserPlatform.copyText(
-        `我在 Renoblock 3D 工作台导出了最新批注交卷单，请直接读取文件：${res.filePath}\n\n${res.markdown}`,
+        `我在 Renoblock 3D 工作台导出了最新修改单，请直接读取文件：${res.filePath}\n\n${res.markdown}`,
       );
-      pushToast("success", "一键交卷完成（已写盘并复制给 AI）", res.filePath);
+      pushToast("success", "修改单已写盘并复制给 AI", res.filePath);
       return res;
     },
     [activeProjectId, pushToast, runMutation],
@@ -709,13 +945,21 @@ export function useWorkbench() {
     sseConnected,
     vanillaAssets,
     activeClients,
+    globalPacks,
     projects,
     activeProjectId,
     detail,
     detailLoading,
     sceneRevisionTick,
+    baseSceneRevisionTick,
     toolMode,
     setToolMode,
+    cameraMode,
+    setCameraMode,
+    flyPointerLocked,
+    handleFlyPointerLockChange,
+    flySpeed,
+    setFlySpeed,
     renderMode,
     setRenderMode,
     hideFluids,
@@ -730,12 +974,16 @@ export function useWorkbench() {
     setDiffEnabled,
     nightMixTarget,
     setNightMixTarget,
+    nightTemp,
+    setNightTemp,
     showLocks,
     setShowLocks,
     showDarkSpots,
     setShowDarkSpots,
     showEntities,
     setShowEntities,
+    showZoneRules,
+    setShowZoneRules,
     previewIter,
     setPreviewIter,
     clipMin,
@@ -761,6 +1009,15 @@ export function useWorkbench() {
     setHoveredRuleId,
     selectedRuleId,
     setSelectedRuleId,
+    focusBounds,
+    focusLabel,
+    enterXrayFocus,
+    clearXrayFocus,
+    highlightedGroupId,
+    setHighlightedGroupId,
+    highlightedGroupBounds,
+    setHighlightedGroupBounds,
+    clearAllZoneRules,
     inspectorOpen,
     setInspectorOpen,
     inspectorTab,
@@ -798,6 +1055,10 @@ export function useWorkbench() {
     cloneActiveProject,
     deleteActiveProject,
     uploadResourcePackZip,
+    importResourcePackFolder,
+    addGlobalPackPath,
+    toggleGlobalPack,
+    removeGlobalPack,
     downloadVanillaAssets,
     exportDelivery,
     copyChangePrompt,

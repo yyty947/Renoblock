@@ -7,6 +7,8 @@ import {
   OVERLAY_LINE_FRAGMENT_SHADER,
   OVERLAY_LINE_VERTEX_SHADER,
   pickVoxelDDA,
+  SKY_FRAGMENT_SHADER,
+  SKY_VERTEX_SHADER,
   VOXEL_FRAGMENT_SHADER,
   VOXEL_VERTEX_SHADER,
   type DecodedBinaryScene,
@@ -17,25 +19,34 @@ import {
 import { easeOutCubic, lerp, lerpRgb, mat4Invert, mat4LookAt, mat4Mul, mat4Perspective, unprojectRay } from "./math.js";
 
 export type ViewportToolMode = "browse" | "box" | "eyedropper";
+export type ViewportCameraMode = "orbit" | "fly";
 export type BoxFace = "+x" | "-x" | "+y" | "-y" | "+z" | "-z";
 
 export interface ViewportRenderSettings {
   readonly colorMode: "light" | "dark";
   readonly reducedMotion: boolean;
   readonly toolMode: ViewportToolMode;
+  readonly cameraMode?: ViewportCameraMode;
   readonly showBaseOnly: boolean;
   readonly curtainEnabled: boolean;
   readonly curtainRatio: number; // 0..1
   readonly diffEnabled: boolean;
   readonly nightMixTarget: number; // 0..1
+  readonly nightTemp?: number; // -1 (cold) .. 0 (normal) .. +1 (warm)
+  readonly skyGradient?: boolean;
+  readonly smoothDayLight?: boolean;
+  readonly dprScale?: number; // 1.0 | 1.5 | 2.0
   readonly showLocks: boolean;
   readonly showDarkSpots: boolean;
   readonly showEntities: boolean;
+  readonly showZoneRules?: boolean;
   readonly clipMin: Vec3;
   readonly clipMax: Vec3; // inclusive voxel max
   readonly zoneRules: readonly ZoneIntentRule[];
   readonly hoveredRuleId: string | null;
   readonly selectedRuleId: string | null;
+  readonly focusBounds?: Bounds3 | null;
+  readonly highlightedGroupBounds?: Bounds3 | null;
   readonly boxCornerA: Vec3 | null;
   readonly boxDraft: Bounds3 | null;
   readonly lockedBoxFace: BoxFace | null;
@@ -92,6 +103,11 @@ export interface VoxelViewportCallbacks {
   onBoxFaceHover?: (face: BoxFace | null) => void;
   onBoxFaceClick?: (face: BoxFace) => void;
   onBoxFaceNudge?: (face: BoxFace, outwardDelta: number) => void;
+  onRuleHover?: (ruleId: string | null, clientPos?: { x: number; y: number }) => void;
+  onRuleClick?: (ruleId: string) => void;
+  onCameraModeChange?: (mode: ViewportCameraMode) => void;
+  onFlyPointerLockChange?: (locked: boolean) => void;
+  onFlySpeedChange?: (speed: number) => void;
   onCameraAnglesChange?: (yaw: number, pitch: number) => void;
 }
 
@@ -262,8 +278,8 @@ function pushThickBoxFrame(
   }
 }
 
-/** Exact Slab Ray-AABB intersection returning the hit face (supports both outside entry & inside exit!). */
-function intersectRayBoxFace(origin: Vec3, dir: Vec3, box: Bounds3): BoxFace | null {
+/** Exact Slab Ray-AABB intersection returning hit face & ray entry distance `t` (supports outside entry & inside exit). */
+function intersectRayBoxHit(origin: Vec3, dir: Vec3, box: Bounds3): { face: BoxFace; t: number } | null {
   const minX = box.min.x, minY = box.min.y, minZ = box.min.z;
   const maxX = box.max.x + 1, maxY = box.max.y + 1, maxZ = box.max.z + 1;
 
@@ -303,7 +319,13 @@ function intersectRayBoxFace(origin: Vec3, dir: Vec3, box: Bounds3): BoxFace | n
     return null;
   }
   if (tMax < 0) return null;
-  return tMin >= 0 ? enterFace : exitFace;
+  if (tMin >= 0 && enterFace) return { face: enterFace, t: tMin };
+  if (exitFace) return { face: exitFace, t: 0 };
+  return null;
+}
+
+function intersectRayBoxFace(origin: Vec3, dir: Vec3, box: Bounds3): BoxFace | null {
+  return intersectRayBoxHit(origin, dir, box)?.face ?? null;
 }
 
 function ruleWireColor(intensity: ZoneIntentRule["intensity"], emphasized: boolean): readonly [number, number, number, number] {
@@ -327,14 +349,31 @@ export class VoxelViewportEngine {
 
   private readonly voxelProg: WebGLProgram;
   private readonly lineProg: WebGLProgram;
+  private readonly skyProg: WebGLProgram;
+  private readonly skyVao: WebGLVertexArrayObject;
   private readonly uMvp: WebGLUniformLocation | null;
   private readonly uOffset: WebGLUniformLocation | null;
   private readonly uAtlas: WebGLUniformLocation | null;
   private readonly uAlphaCutoff: WebGLUniformLocation | null;
   private readonly uNightMix: WebGLUniformLocation | null;
+  private readonly uNightTemp: WebGLUniformLocation | null;
+  private readonly uDayLightMix: WebGLUniformLocation | null;
   private readonly uDiffDim: WebGLUniformLocation | null;
   private readonly uClipMin: WebGLUniformLocation | null;
   private readonly uClipMax: WebGLUniformLocation | null;
+  private readonly uFocusMode: WebGLUniformLocation | null;
+  private readonly uFocusMin: WebGLUniformLocation | null;
+  private readonly uFocusMax: WebGLUniformLocation | null;
+  private readonly uFocusGhostAlpha: WebGLUniformLocation | null;
+
+  private readonly uSkyZenith: WebGLUniformLocation | null;
+  private readonly uSkyHorizon: WebGLUniformLocation | null;
+  private readonly uSkyNadir: WebGLUniformLocation | null;
+  private readonly uSkyFwd: WebGLUniformLocation | null;
+  private readonly uSkyRight: WebGLUniformLocation | null;
+  private readonly uSkyUp: WebGLUniformLocation | null;
+  private readonly uSkyTanHalfFov: WebGLUniformLocation | null;
+  private readonly uSkyAspect: WebGLUniformLocation | null;
 
   private readonly uLineMvp: WebGLUniformLocation | null;
   private readonly uLineOffset: WebGLUniformLocation | null;
@@ -350,10 +389,19 @@ export class VoxelViewportEngine {
 
   private settings: ViewportRenderSettings;
   private cam: CameraState = { target: { x: 8, y: 6, z: 8 }, yaw: Math.PI * 0.25, pitch: 0.52, distance: 42 };
+  private cameraMode: ViewportCameraMode = "orbit";
+  private flyPos: Vec3 = { x: 24, y: 20, z: 24 };
+  private flyYaw = Math.PI * 0.25;
+  private flyPitch = 0.52;
+  private flySpeed = 16;
+  private savedOrbitDist = 42;
+  private readonly heldFlyKeys = new Set<string>();
+  private pointerLocked = false;
   private camAnim: CameraAnim | null = null;
   private pulse: PulseHighlight | null = null;
   private hoverHit: PickHit | null = null;
   private hoveredBoxFace: BoxFace | null = null;
+  private hoveredRuleIdInternal: string | null = null;
   private altWheelAccum = 0;
   private lastReportedYaw = Number.NaN;
   private lastReportedPitch = Number.NaN;
@@ -366,7 +414,7 @@ export class VoxelViewportEngine {
   private disposed = false;
   private hasFittedOnce = false;
 
-  private dragMode: "none" | "orbit" | "pan" = "none";
+  private dragMode: "none" | "orbit" | "pan" | "fly_look" = "none";
   private dragStartX = 0;
   private dragStartY = 0;
   private dragLastX = 0;
@@ -376,15 +424,21 @@ export class VoxelViewportEngine {
   private readonly resizeObserver: ResizeObserver;
   private lastMvp: Float32Array = new Float32Array(16);
 
-  constructor(canvas: HTMLCanvasElement, initialSettings: ViewportRenderSettings, callbacks: VoxelViewportCallbacks = {}) {
+  constructor(
+    canvas: HTMLCanvasElement,
+    initialSettings: ViewportRenderSettings,
+    callbacks: VoxelViewportCallbacks = {},
+    opts: { readonly antialias?: boolean } = {},
+  ) {
     this.canvas = canvas;
     this.settings = initialSettings;
     this.callbacks = callbacks;
+    this.cameraMode = initialSettings.cameraMode ?? "orbit";
     this.animNightMix = initialSettings.nightMixTarget;
     this.animDiffMix = initialSettings.diffEnabled ? 1 : 0;
 
     const gl = canvas.getContext("webgl2", {
-      antialias: true,
+      antialias: opts.antialias !== false,
       alpha: false,
       depth: true,
       preserveDrawingBuffer: true,
@@ -395,15 +449,34 @@ export class VoxelViewportEngine {
 
     this.voxelProg = linkProgram(gl, VOXEL_VERTEX_SHADER, VOXEL_FRAGMENT_SHADER);
     this.lineProg = linkProgram(gl, OVERLAY_LINE_VERTEX_SHADER, OVERLAY_LINE_FRAGMENT_SHADER);
+    this.skyProg = linkProgram(gl, SKY_VERTEX_SHADER, SKY_FRAGMENT_SHADER);
+    const skyVao = gl.createVertexArray();
+    if (!skyVao) throw new Error("Failed to allocate sky VAO");
+    this.skyVao = skyVao;
 
     this.uMvp = gl.getUniformLocation(this.voxelProg, "uMvp");
     this.uOffset = gl.getUniformLocation(this.voxelProg, "uOffset");
     this.uAtlas = gl.getUniformLocation(this.voxelProg, "uAtlas");
     this.uAlphaCutoff = gl.getUniformLocation(this.voxelProg, "uAlphaCutoff");
     this.uNightMix = gl.getUniformLocation(this.voxelProg, "uNightMix");
+    this.uNightTemp = gl.getUniformLocation(this.voxelProg, "uNightTemp");
+    this.uDayLightMix = gl.getUniformLocation(this.voxelProg, "uDayLightMix");
     this.uDiffDim = gl.getUniformLocation(this.voxelProg, "uDiffDim");
     this.uClipMin = gl.getUniformLocation(this.voxelProg, "uClipMin");
     this.uClipMax = gl.getUniformLocation(this.voxelProg, "uClipMax");
+    this.uFocusMode = gl.getUniformLocation(this.voxelProg, "uFocusMode");
+    this.uFocusMin = gl.getUniformLocation(this.voxelProg, "uFocusMin");
+    this.uFocusMax = gl.getUniformLocation(this.voxelProg, "uFocusMax");
+    this.uFocusGhostAlpha = gl.getUniformLocation(this.voxelProg, "uFocusGhostAlpha");
+
+    this.uSkyZenith = gl.getUniformLocation(this.skyProg, "uZenithCol");
+    this.uSkyHorizon = gl.getUniformLocation(this.skyProg, "uHorizonCol");
+    this.uSkyNadir = gl.getUniformLocation(this.skyProg, "uNadirCol");
+    this.uSkyFwd = gl.getUniformLocation(this.skyProg, "uCamFwd");
+    this.uSkyRight = gl.getUniformLocation(this.skyProg, "uCamRight");
+    this.uSkyUp = gl.getUniformLocation(this.skyProg, "uCamUp");
+    this.uSkyTanHalfFov = gl.getUniformLocation(this.skyProg, "uTanHalfFov");
+    this.uSkyAspect = gl.getUniformLocation(this.skyProg, "uAspect");
 
     this.uLineMvp = gl.getUniformLocation(this.lineProg, "uMvp");
     this.uLineOffset = gl.getUniformLocation(this.lineProg, "uOffset");
@@ -435,7 +508,13 @@ export class VoxelViewportEngine {
   }
 
   updateSettings(next: ViewportRenderSettings): void {
+    const prevDpr = this.settings.dprScale ?? 2;
+    const nextDpr = next.dprScale ?? 2;
+    const nextCamMode = next.cameraMode ?? "orbit";
     this.settings = next;
+    if (nextCamMode !== this.cameraMode) {
+      this.setCameraMode(nextCamMode);
+    }
     if (!next.boxDraft && this.hoveredBoxFace !== null) {
       this.hoveredBoxFace = null;
       this.callbacks.onBoxFaceHover?.(null);
@@ -444,7 +523,96 @@ export class VoxelViewportEngine {
       this.animNightMix = next.nightMixTarget;
       this.animDiffMix = next.diffEnabled ? 1 : 0;
     }
+    if (prevDpr !== nextDpr) {
+      this.resize();
+    }
     this.requestRender();
+  }
+
+  /** Seamlessly switches between Orbit and MC-style Free-Fly (`WASD` + `Space`/`Shift` + Pointer Lock) with 0 camera jump! */
+  setCameraMode(mode: ViewportCameraMode, notify = false): void {
+    if (mode === this.cameraMode) return;
+    this.camAnim = null;
+    this.heldFlyKeys.clear();
+    if (mode === "fly") {
+      this.flyPos = this.computeEye();
+      this.flyYaw = this.cam.yaw;
+      this.flyPitch = this.cam.pitch;
+      this.savedOrbitDist = this.cam.distance;
+      this.cameraMode = "fly";
+    } else {
+      if (document.pointerLockElement === this.canvas) {
+        document.exitPointerLock?.();
+      }
+      const cp = Math.cos(this.flyPitch);
+      const fwd: Vec3 = {
+        x: -Math.sin(this.flyYaw) * cp,
+        y: -Math.sin(this.flyPitch),
+        z: -Math.cos(this.flyYaw) * cp,
+      };
+      // Pick natural orbit target distance along current look ray so switching back never jumps!
+      let dist = Math.max(8, Math.min(36, this.savedOrbitDist));
+      const slot = this.settings.showBaseOnly ? (this.baseSlot ?? this.currentSlot) : (this.currentSlot ?? this.baseSlot);
+      if (slot) {
+        const hdr = slot.scene.header;
+        const hit = pickVoxelDDA(
+          this.flyPos,
+          fwd,
+          {
+            size: hdr.size,
+            baseOffset: hdr.baseOffset,
+            meshOffset: { x: -hdr.baseOffset.x, y: -hdr.baseOffset.y, z: -hdr.baseOffset.z },
+            occBits: slot.scene.occBits,
+          },
+          {
+            min: this.settings.clipMin,
+            max: { x: this.settings.clipMax.x + 1, y: this.settings.clipMax.y + 1, z: this.settings.clipMax.z + 1 },
+          },
+        );
+        if (hit && hit.t >= 3 && hit.t <= 80) {
+          dist = hit.t;
+        }
+      }
+      this.cam = {
+        target: {
+          x: this.flyPos.x + fwd.x * dist,
+          y: this.flyPos.y + fwd.y * dist,
+          z: this.flyPos.z + fwd.z * dist,
+        },
+        yaw: this.flyYaw,
+        pitch: this.flyPitch,
+        distance: dist,
+      };
+      this.cameraMode = "orbit";
+    }
+    if (notify) {
+      this.callbacks.onCameraModeChange?.(this.cameraMode);
+    }
+    this.requestRender();
+  }
+
+  requestFlyPointerLock(): void {
+    if (this.cameraMode === "fly" && document.pointerLockElement !== this.canvas) {
+      try {
+        this.canvas.requestPointerLock?.();
+      } catch {
+        // Ignore browser pointer lock rejection
+      }
+    }
+  }
+
+  exitPointerLock(): void {
+    if (document.pointerLockElement === this.canvas) {
+      document.exitPointerLock?.();
+    }
+  }
+
+  getFlySpeed(): number {
+    return this.flySpeed;
+  }
+
+  isPointerLocked(): boolean {
+    return this.pointerLocked;
   }
 
   setSceneSlot(slotKind: "base" | "current", scene: DecodedBinaryScene, atlasBitmap: ImageBitmap, autoFit = false): void {
@@ -470,10 +638,12 @@ export class VoxelViewportEngine {
   }
 
   resetCameraView(): void {
+    if (this.cameraMode === "fly") this.setCameraMode("orbit", true);
     this.fitCameraToBase(true);
   }
 
   setCameraPreset(preset: "isoSE" | "isoNW" | "isoNE" | "isoSW" | "top"): void {
+    if (this.cameraMode === "fly") this.setCameraMode("orbit", true);
     const slot = this.baseSlot ?? this.currentSlot;
     if (!slot) return;
     const bs = slot.scene.header.baseSize;
@@ -498,6 +668,7 @@ export class VoxelViewportEngine {
   }
 
   setCameraDirection(face: BoxFace): void {
+    if (this.cameraMode === "fly") this.setCameraMode("orbit", true);
     const map: Record<BoxFace, { yaw: number; pitch: number }> = {
       "+x": { yaw: Math.PI * 0.5, pitch: 0.24 },
       "-x": { yaw: -Math.PI * 0.5, pitch: 0.24 },
@@ -517,13 +688,19 @@ export class VoxelViewportEngine {
   /** Smoothly orbits camera by pointer delta (used by draggable 3D Axis Gizmo!). */
   orbitByDelta(dx: number, dy: number): void {
     this.camAnim = null;
-    this.cam.yaw -= dx * 0.011;
-    this.cam.pitch = Math.max(-1.48, Math.min(1.50, this.cam.pitch + dy * 0.011));
+    if (this.cameraMode === "fly") {
+      this.flyYaw -= dx * 0.011;
+      this.flyPitch = Math.max(-1.48, Math.min(1.50, this.flyPitch + dy * 0.011));
+    } else {
+      this.cam.yaw -= dx * 0.011;
+      this.cam.pitch = Math.max(-1.48, Math.min(1.50, this.cam.pitch + dy * 0.011));
+    }
     this.requestRender();
   }
 
   /** Zooms camera smoothly by a multiplicative factor (<1 zooms in, >1 zooms out). */
   zoomByFactor(factor: number): void {
+    if (this.cameraMode === "fly") this.setCameraMode("orbit", true);
     const nextDist = Math.max(3, Math.min(520, this.cam.distance * factor));
     this.animateCameraTo({
       target: { ...this.cam.target },
@@ -542,6 +719,9 @@ export class VoxelViewportEngine {
   }
 
   flyToBounds(bounds: Bounds3, overrideDist?: number): void {
+    if (this.cameraMode === "fly") {
+      this.setCameraMode("orbit", true);
+    }
     const cx = (bounds.min.x + bounds.max.x + 1) * 0.5;
     const cy = (bounds.min.y + bounds.max.y + 1) * 0.5;
     const cz = (bounds.min.z + bounds.max.z + 1) * 0.5;
@@ -549,7 +729,7 @@ export class VoxelViewportEngine {
     const dy = bounds.max.y - bounds.min.y + 1;
     const dz = bounds.max.z - bounds.min.z + 1;
     const dist = overrideDist ?? Math.max(10, Math.hypot(dx, dy, dz) * 1.55);
-    this.pulse = { bounds, startMs: performance.now(), durationMs: 2400 };
+    this.pulse = { bounds, startMs: performance.now(), durationMs: this.settings.reducedMotion ? 1600 : 2400 };
     this.animateCameraTo({
       target: { x: cx, y: cy, z: cz },
       yaw: this.cam.yaw,
@@ -588,7 +768,7 @@ export class VoxelViewportEngine {
       from: { target: { ...this.cam.target }, yaw: this.cam.yaw, pitch: this.cam.pitch, distance: this.cam.distance },
       to,
       startMs: performance.now(),
-      durationMs: 420,
+      durationMs: 360,
     };
     this.requestRender();
   }
@@ -702,7 +882,8 @@ export class VoxelViewportEngine {
   }
 
   private resize(): void {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const maxDpr = Math.max(0.75, Math.min(2.0, this.settings.dprScale ?? 2.0));
+    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
     const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
     const h = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
     if (this.canvas.width !== w || this.canvas.height !== h) {
@@ -754,9 +935,39 @@ export class VoxelViewportEngine {
       this.dirty = true;
     }
 
+    // Free-Fly continuous WASD / Space / Shift movement
+    if (this.cameraMode === "fly" && this.heldFlyKeys.size > 0) {
+      const cp = Math.cos(this.flyPitch);
+      const fwdX = -Math.sin(this.flyYaw) * cp;
+      const fwdY = -Math.sin(this.flyPitch);
+      const fwdZ = -Math.cos(this.flyYaw) * cp;
+      const rightX = Math.cos(this.flyYaw);
+      const rightZ = -Math.sin(this.flyYaw);
+      let mx = 0, my = 0, mz = 0;
+      if (this.heldFlyKeys.has("KeyW")) { mx += fwdX; my += fwdY; mz += fwdZ; }
+      if (this.heldFlyKeys.has("KeyS")) { mx -= fwdX; my -= fwdY; mz -= fwdZ; }
+      if (this.heldFlyKeys.has("KeyD")) { mx += rightX; mz += rightZ; }
+      if (this.heldFlyKeys.has("KeyA")) { mx -= rightX; mz -= rightZ; }
+      if (this.heldFlyKeys.has("Space")) { my += 1; }
+      if (this.heldFlyKeys.has("ShiftLeft") || this.heldFlyKeys.has("ShiftRight")) { my -= 1; }
+      const len = Math.hypot(mx, my, mz);
+      if (len > 1e-4) {
+        const step = this.flySpeed * dt;
+        this.flyPos = {
+          x: this.flyPos.x + (mx / len) * step,
+          y: this.flyPos.y + (my / len) * step,
+          z: this.flyPos.z + (mz / len) * step,
+        };
+        this.dirty = true;
+      }
+      keepAnimating = true;
+    }
+
+    // L4 Unified 200ms deterministic shader transitions
     const nightDelta = this.settings.nightMixTarget - this.animNightMix;
-    if (Math.abs(nightDelta) > 0.002) {
-      this.animNightMix += nightDelta * Math.min(1, dt * 8.5);
+    if (Math.abs(nightDelta) > 0.002 && !this.settings.reducedMotion) {
+      const step = Math.sign(nightDelta) * Math.min(Math.abs(nightDelta), dt * 5.0);
+      this.animNightMix += step;
       keepAnimating = true;
       this.dirty = true;
     } else {
@@ -765,8 +976,9 @@ export class VoxelViewportEngine {
 
     const diffTarget = this.settings.diffEnabled ? 1 : 0;
     const diffDelta = diffTarget - this.animDiffMix;
-    if (Math.abs(diffDelta) > 0.002) {
-      this.animDiffMix += diffDelta * Math.min(1, dt * 10);
+    if (Math.abs(diffDelta) > 0.002 && !this.settings.reducedMotion) {
+      const step = Math.sign(diffDelta) * Math.min(Math.abs(diffDelta), dt * 5.0);
+      this.animDiffMix += step;
       keepAnimating = true;
       this.dirty = true;
     } else {
@@ -779,7 +991,8 @@ export class VoxelViewportEngine {
         this.dirty = true;
       } else {
         keepAnimating = true;
-        this.dirty = true;
+        // Under reducedMotion, keep a static highlight (only redraw on start & clear — zero flicker!)
+        if (!this.settings.reducedMotion) this.dirty = true;
       }
     }
 
@@ -794,12 +1007,77 @@ export class VoxelViewportEngine {
   };
 
   private computeEye(): Vec3 {
+    if (this.cameraMode === "fly") return this.flyPos;
     const cp = Math.cos(this.cam.pitch);
     return {
       x: this.cam.target.x + Math.sin(this.cam.yaw) * cp * this.cam.distance,
       y: this.cam.target.y + Math.sin(this.cam.pitch) * this.cam.distance,
       z: this.cam.target.z + Math.cos(this.cam.yaw) * cp * this.cam.distance,
     };
+  }
+
+  private computeActiveYawPitch(): { yaw: number; pitch: number } {
+    return this.cameraMode === "fly"
+      ? { yaw: this.flyYaw, pitch: this.flyPitch }
+      : { yaw: this.cam.yaw, pitch: this.cam.pitch };
+  }
+
+  private computeLookTarget(eye: Vec3): Vec3 {
+    if (this.cameraMode !== "fly") return this.cam.target;
+    const cp = Math.cos(this.flyPitch);
+    return {
+      x: eye.x - Math.sin(this.flyYaw) * cp,
+      y: eye.y - Math.sin(this.flyPitch),
+      z: eye.z - Math.cos(this.flyYaw) * cp,
+    };
+  }
+
+  private renderSkyGradient(eye: Vec3, target: Vec3, aspect: number, fovRad: number): void {
+    const gl = this.gl;
+    let fx = target.x - eye.x, fy = target.y - eye.y, fz = target.z - eye.z;
+    const fl = Math.hypot(fx, fy, fz) || 1;
+    fx /= fl; fy /= fl; fz /= fl;
+    let upX = 0, upY = 1, upZ = 0;
+    if (Math.abs(fy) > 0.998) { upX = 0; upY = 0; upZ = fy > 0 ? -1 : 1; }
+    let rx = fy * upZ - fz * upY;
+    let ry = fz * upX - fx * upZ;
+    let rz = fx * upY - fy * upX;
+    const rl = Math.hypot(rx, ry, rz) || 1;
+    rx /= rl; ry /= rl; rz /= rl;
+    const ux = ry * fz - rz * fy;
+    const uy = rz * fx - rx * fz;
+    const uz = rx * fy - ry * fx;
+
+    const isLight = this.settings.colorMode === "light";
+    const dayZenith: readonly [number, number, number] = isLight ? [0.57, 0.76, 0.94] : [0.075, 0.095, 0.135];
+    const dayHorizon: readonly [number, number, number] = isLight ? [0.87, 0.92, 0.96] : [0.135, 0.165, 0.220];
+    const dayNadir: readonly [number, number, number] = isLight ? [0.76, 0.82, 0.88] : [0.085, 0.098, 0.125];
+    const nightZenith: readonly [number, number, number] = [0.020, 0.032, 0.080];
+    const nightHorizon: readonly [number, number, number] = [0.075, 0.118, 0.225];
+    const nightNadir: readonly [number, number, number] = [0.028, 0.038, 0.072];
+
+    const zCol = lerpRgb(dayZenith, nightZenith, this.animNightMix);
+    const hCol = lerpRgb(dayHorizon, nightHorizon, this.animNightMix);
+    const nCol = lerpRgb(dayNadir, nightNadir, this.animNightMix);
+
+    gl.disable(gl.DEPTH_TEST);
+    gl.depthMask(false);
+    gl.disable(gl.CULL_FACE);
+    gl.disable(gl.BLEND);
+    gl.useProgram(this.skyProg);
+    gl.uniform3f(this.uSkyZenith, zCol[0], zCol[1], zCol[2]);
+    gl.uniform3f(this.uSkyHorizon, hCol[0], hCol[1], hCol[2]);
+    gl.uniform3f(this.uSkyNadir, nCol[0], nCol[1], nCol[2]);
+    gl.uniform3f(this.uSkyFwd, fx, fy, fz);
+    gl.uniform3f(this.uSkyRight, rx, ry, rz);
+    gl.uniform3f(this.uSkyUp, ux, uy, uz);
+    gl.uniform1f(this.uSkyTanHalfFov, Math.tan(fovRad * 0.5));
+    gl.uniform1f(this.uSkyAspect, aspect);
+    gl.bindVertexArray(this.skyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindVertexArray(null);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
   }
 
   private renderSlot(slot: SceneGpuSlot, mvp: Float32Array, allowDiff: boolean): void {
@@ -814,10 +1092,24 @@ export class VoxelViewportEngine {
     const clipMaxY = cMax.y + 1;
     const clipMaxZ = cMax.z + 1;
 
+    // Auto-detect active GPU clipping: when unclipped, enable Spectator-mode backface culling (`CULL_FACE`) so underground caves look clean;
+    // when clipped via Cutaway sliders, disable `CULL_FACE` so sliced wall interiors remain solid-darkened instead of hollow slits!
+    const sceneMinX = Math.min(0, offX);
+    const sceneMinY = Math.min(0, offY);
+    const sceneMinZ = Math.min(0, offZ);
+    const sceneMaxX = Math.max(h.baseSize.x - 1, h.size.x - 1 + offX);
+    const sceneMaxY = Math.max(h.baseSize.y - 1, h.size.y - 1 + offY);
+    const sceneMaxZ = Math.max(h.baseSize.z - 1, h.size.z - 1 + offZ);
+    const isClipped =
+      cMin.x > sceneMinX || cMin.y > sceneMinY || cMin.z > sceneMinZ ||
+      cMax.x < sceneMaxX || cMax.y < sceneMaxY || cMax.z < sceneMaxZ;
+
     gl.useProgram(this.voxelProg);
     gl.uniformMatrix4fv(this.uMvp, false, mvp);
     gl.uniform1i(this.uAtlas, 0);
     gl.uniform1f(this.uNightMix, this.animNightMix);
+    gl.uniform1f(this.uNightTemp, this.settings.nightTemp ?? 0);
+    gl.uniform1f(this.uDayLightMix, this.settings.smoothDayLight === false ? 0 : 0.16);
     gl.uniform3f(this.uClipMin, cMin.x, cMin.y, cMin.z);
     gl.uniform3f(this.uClipMax, clipMaxX, clipMaxY, clipMaxZ);
     gl.activeTexture(gl.TEXTURE0);
@@ -843,22 +1135,72 @@ export class VoxelViewportEngine {
       }
     };
 
-    // Pass 1: Opaque geometry
-    gl.uniform3f(this.uOffset, offX, offY, offZ);
-    gl.uniform1f(this.uAlphaCutoff, 0.5);
-    gl.disable(gl.BLEND);
-    gl.depthMask(true);
-    drawMeshTwoPass(slot.opaque, h.opaqueUnchangedIdxCount);
+    const focus = this.settings.focusBounds ?? null;
+    if (focus) {
+      const spanX = focus.max.x - focus.min.x + 1;
+      const spanY = focus.max.y - focus.min.y + 1;
+      const spanZ = focus.max.z - focus.min.z + 1;
+      const pad = spanX <= 2 && spanY <= 2 && spanZ <= 2 ? 1.5 : 0.5;
+      gl.uniform3f(this.uFocusMin, focus.min.x - pad, focus.min.y - pad, focus.min.z - pad);
+      gl.uniform3f(this.uFocusMax, focus.max.x + 1 + pad, focus.max.y + 1 + pad, focus.max.z + 1 + pad);
 
-    // Pass 2: Transparent geometry (water/glass)
-    gl.uniform1f(this.uAlphaCutoff, 0.01);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    gl.depthMask(false);
-    drawMeshTwoPass(slot.transparent, h.transparentUnchangedIdxCount);
+      // Sub-pass 1A: Crisp solid target core (full depth write!)
+      gl.uniform1i(this.uFocusMode, 1);
+      gl.uniform3f(this.uOffset, offX, offY, offZ);
+      gl.uniform1f(this.uAlphaCutoff, 0.5);
+      if (isClipped) gl.disable(gl.CULL_FACE);
+      else { gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW); }
+      gl.disable(gl.BLEND);
+      gl.depthMask(true);
+      drawMeshTwoPass(slot.opaque, h.opaqueUnchangedIdxCount);
 
-    // Pass 3: Detached overlays (zero re-mesh 0ms toggles!)
+      // Sub-pass 1B: Translucent ghosted surrounding structure (lets user see cleanly through walls at 60fps!)
+      gl.uniform1i(this.uFocusMode, 2);
+      gl.uniform1f(this.uFocusGhostAlpha, 0.15);
+      gl.enable(gl.CULL_FACE);
+      gl.cullFace(gl.BACK);
+      gl.frontFace(gl.CCW);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      drawMeshTwoPass(slot.opaque, h.opaqueUnchangedIdxCount);
+
+      // Pass 2: Transparent geometry inside focus core, then faint ghost outside
+      gl.disable(gl.CULL_FACE);
+      gl.uniform1f(this.uAlphaCutoff, 0.01);
+      gl.uniform1i(this.uFocusMode, 1);
+      drawMeshTwoPass(slot.transparent, h.transparentUnchangedIdxCount);
+      gl.uniform1i(this.uFocusMode, 2);
+      gl.uniform1f(this.uFocusGhostAlpha, 0.12);
+      drawMeshTwoPass(slot.transparent, h.transparentUnchangedIdxCount);
+      gl.uniform1i(this.uFocusMode, 0);
+    } else {
+      gl.uniform1i(this.uFocusMode, 0);
+      // Pass 1: Opaque geometry (Spectator backface culling when unclipped!)
+      gl.uniform3f(this.uOffset, offX, offY, offZ);
+      gl.uniform1f(this.uAlphaCutoff, 0.5);
+      if (isClipped) gl.disable(gl.CULL_FACE);
+      else { gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW); }
+      gl.disable(gl.BLEND);
+      gl.depthMask(true);
+      drawMeshTwoPass(slot.opaque, h.opaqueUnchangedIdxCount);
+
+      // Pass 2: Transparent geometry (water first, then glass/custom translucent pack blocks)
+      gl.disable(gl.CULL_FACE);
+      gl.uniform1f(this.uAlphaCutoff, 0.01);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      drawMeshTwoPass(slot.transparent, h.transparentUnchangedIdxCount);
+    }
+
+    // Pass 3: Detached overlays (0ms toggles; CULL_FACE on solid lock/entity shells prevents double-blended backfaces)
     gl.uniform2f(this.uDiffDim, 0, 0);
+    gl.uniform1i(this.uFocusMode, 0);
+    gl.uniform1f(this.uNightMix, 0.0);
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.BACK);
+    gl.frontFace(gl.CCW);
     if (this.settings.showLocks && slot.locks && slot.locks.indexCount > 0) {
       gl.uniform3f(this.uOffset, 0, 0, 0);
       gl.bindVertexArray(slot.locks.vao);
@@ -869,15 +1211,16 @@ export class VoxelViewportEngine {
       gl.bindVertexArray(slot.entities.vao);
       gl.drawElements(gl.TRIANGLES, slot.entities.indexCount, gl.UNSIGNED_INT, 0);
     }
-    if (this.settings.showDarkSpots && slot.darkQuads && slot.darkQuads.indexCount > 0) {
-      gl.uniform3f(this.uOffset, offX, offY, offZ);
-      gl.bindVertexArray(slot.darkQuads.vao);
-      gl.drawElements(gl.TRIANGLES, slot.darkQuads.indexCount, gl.UNSIGNED_INT, 0);
-    }
     if (allowDiff && this.animDiffMix > 0.05 && slot.diffRemoved && slot.diffRemoved.indexCount > 0) {
       gl.uniform3f(this.uOffset, 0, 0, 0);
       gl.bindVertexArray(slot.diffRemoved.vao);
       gl.drawElements(gl.TRIANGLES, slot.diffRemoved.indexCount, gl.UNSIGNED_INT, 0);
+    }
+    gl.disable(gl.CULL_FACE);
+    if (this.settings.showDarkSpots && slot.darkQuads && slot.darkQuads.indexCount > 0) {
+      gl.uniform3f(this.uOffset, offX, offY, offZ);
+      gl.bindVertexArray(slot.darkQuads.vao);
+      gl.drawElements(gl.TRIANGLES, slot.darkQuads.indexCount, gl.UNSIGNED_INT, 0);
     }
 
     if (this.settings.showDarkSpots && slot.darkLines && slot.darkLines.vertexCount > 0) {
@@ -935,27 +1278,63 @@ export class VoxelViewportEngine {
       for (let k = 0; k < 8; k++) lineCol.push(gCol[0], gCol[1], gCol[2], gCol[3]);
     }
 
-    // Registered ZoneIntentRule boxes (thick 3D beams + subtle translucent tint when hovered/selected!)
-    for (const r of this.settings.zoneRules) {
-      if (!r.bounds) continue;
-      const emph = r.id === this.settings.hoveredRuleId || r.id === this.settings.selectedRuleId;
-      const pad = emph ? 0.055 : 0.025;
-      const col = ruleWireColor(r.intensity, emph);
+    // Registered ZoneIntentRule boxes (thick 3D beams + subtle translucent tint; toggleable via HUD!)
+    if (this.settings.showZoneRules !== false) {
+      for (const r of this.settings.zoneRules) {
+        if (!r.bounds) continue;
+        const emph =
+          r.id === this.settings.hoveredRuleId ||
+          r.id === this.settings.selectedRuleId ||
+          r.id === this.hoveredRuleIdInternal;
+        const pad = emph ? 0.055 : 0.025;
+        const col = ruleWireColor(r.intensity, emph);
+        pushThickBoxFrame(
+          beamPos,
+          beamCol,
+          facePos,
+          faceCol,
+          r.bounds.min.x - pad,
+          r.bounds.min.y - pad,
+          r.bounds.min.z - pad,
+          r.bounds.max.x + 1 + pad,
+          r.bounds.max.y + 1 + pad,
+          r.bounds.max.z + 1 + pad,
+          emph ? beamR * 1.15 : beamR * 0.72,
+          col,
+          null,
+          emph ? 0.14 : 0.05,
+        );
+      }
+    }
+
+    // BottomDock right-click / hover highlighted renovation group bounds
+    if (this.settings.highlightedGroupBounds) {
+      const gb = this.settings.highlightedGroupBounds;
+      const gEdge: readonly [number, number, number, number] = [0.10, 0.78, 0.62, 0.96];
+      const gXray: readonly [number, number, number, number] = [0.10, 0.78, 0.62, 0.34];
       pushThickBoxFrame(
-        beamPos,
-        beamCol,
-        facePos,
-        faceCol,
-        r.bounds.min.x - pad,
-        r.bounds.min.y - pad,
-        r.bounds.min.z - pad,
-        r.bounds.max.x + 1 + pad,
-        r.bounds.max.y + 1 + pad,
-        r.bounds.max.z + 1 + pad,
-        emph ? beamR * 1.15 : beamR * 0.72,
-        col,
-        null,
-        emph ? 0.14 : 0.05,
+        beamPos, beamCol, facePos, faceCol,
+        gb.min.x - 0.04, gb.min.y - 0.04, gb.min.z - 0.04,
+        gb.max.x + 1.04, gb.max.y + 1.04, gb.max.z + 1.04,
+        beamR * 1.1, gEdge, null, 0.11,
+      );
+      pushThickBoxFrame(
+        xrayBeamPos, xrayBeamCol, null, null,
+        gb.min.x - 0.04, gb.min.y - 0.04, gb.min.z - 0.04,
+        gb.max.x + 1.04, gb.max.y + 1.04, gb.max.z + 1.04,
+        beamR * 0.85, gXray, null, 0,
+      );
+    }
+
+    // X-Ray Focus persistent target highlight box (Decision 3A)
+    if (this.settings.focusBounds) {
+      const fb = this.settings.focusBounds;
+      const fEdge: readonly [number, number, number, number] = [0.98, 0.56, 0.14, 0.98];
+      pushThickBoxFrame(
+        beamPos, beamCol, facePos, faceCol,
+        fb.min.x - 0.035, fb.min.y - 0.035, fb.min.z - 0.035,
+        fb.max.x + 1.035, fb.max.y + 1.035, fb.max.z + 1.035,
+        beamR * 1.05, fEdge, null, 0.08,
       );
     }
 
@@ -1045,12 +1424,12 @@ export class VoxelViewportEngine {
       );
     }
 
-    // Animated pulse highlight when flying to audit issue / dark spot (visible even through walls!)
+    // Highlight when flying to audit issue / dark spot (static non-flashing frame under reducedMotion!)
     if (this.pulse) {
       const t = (nowMs - this.pulse.startMs) / this.pulse.durationMs;
-      const wave = 0.5 + 0.5 * Math.sin(t * Math.PI * 6);
-      const pad = 0.05 + wave * 0.14;
-      const fade = Math.max(0, 1 - t * 0.65);
+      const wave = this.settings.reducedMotion ? 0.35 : 0.5 + 0.5 * Math.sin(t * Math.PI * 6);
+      const pad = this.settings.reducedMotion ? 0.06 : 0.05 + wave * 0.14;
+      const fade = this.settings.reducedMotion ? 0.92 : Math.max(0, 1 - t * 0.65);
       const b = this.pulse.bounds;
       const pCol: readonly [number, number, number, number] = [1.0, 0.34, 0.18, fade];
       const pXray: readonly [number, number, number, number] = [1.0, 0.42, 0.24, fade * 0.55];
@@ -1126,19 +1505,27 @@ export class VoxelViewportEngine {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
     const eye = this.computeEye();
-    const proj = mat4Perspective((46 * Math.PI) / 180, w / Math.max(1, h), 0.25, 2500);
-    const view = mat4LookAt(eye, this.cam.target);
+    const lookTarget = this.computeLookTarget(eye);
+    const fovRad = (46 * Math.PI) / 180;
+    const aspect = w / Math.max(1, h);
+    const proj = mat4Perspective(fovRad, aspect, 0.25, 2500);
+    const view = mat4LookAt(eye, lookTarget);
     const mvp = mat4Mul(proj, view);
     this.lastMvp = mvp;
 
+    if (this.settings.skyGradient !== false) {
+      this.renderSkyGradient(eye, lookTarget, aspect, fovRad);
+    }
+
+    const { yaw: repYaw, pitch: repPitch } = this.computeActiveYawPitch();
     if (
-      Math.abs(this.cam.yaw - this.lastReportedYaw) > 0.002 ||
-      Math.abs(this.cam.pitch - this.lastReportedPitch) > 0.002 ||
+      Math.abs(repYaw - this.lastReportedYaw) > 0.002 ||
+      Math.abs(repPitch - this.lastReportedPitch) > 0.002 ||
       Number.isNaN(this.lastReportedYaw)
     ) {
-      this.lastReportedYaw = this.cam.yaw;
-      this.lastReportedPitch = this.cam.pitch;
-      this.callbacks.onCameraAnglesChange?.(this.cam.yaw, this.cam.pitch);
+      this.lastReportedYaw = repYaw;
+      this.lastReportedPitch = repPitch;
+      this.callbacks.onCameraAnglesChange?.(repYaw, repPitch);
     }
 
     const canCurtain = this.settings.curtainEnabled && this.baseSlot !== null && this.currentSlot !== null;
@@ -1214,8 +1601,76 @@ export class VoxelViewportEngine {
     return { hit, side: useBase ? "base" : "current" };
   }
 
+  /**
+   * Depth-aware, clip-aware & edge-aware 3D rule box picking:
+   * - Skips boxes fully clipped away by Cutaway sliders.
+   * - Ignores boxes hidden behind closer opaque walls (`ruleT > voxelT + 0.08`).
+   * - Requires hitting near the box wireframe perimeter when clicking inside/across a box so
+   *   whole-building rule boxes NEVER swallow normal block inspection clicks!
+   */
+  private pickRuleAtClientPos(clientX: number, clientY: number): { ruleId: string; t: number } | null {
+    if (this.settings.showZoneRules === false || this.settings.zoneRules.length === 0) return null;
+    const ray = this.rayAtClientPos(clientX, clientY);
+    if (!ray) return null;
+    const voxelPicked = this.pickAtClientPos(clientX, clientY);
+    const maxAllowedT = voxelPicked ? voxelPicked.hit.t + 0.08 : Infinity;
+    const cMin = this.settings.clipMin;
+    const cMax = this.settings.clipMax;
+    const edgeTol = Math.max(0.45, Math.min(1.6, this.cam.distance * 0.022));
+
+    let best: { ruleId: string; t: number } | null = null;
+    for (const r of this.settings.zoneRules) {
+      if (!r.bounds) continue;
+      // Clip rule bounds against active cutaway planes
+      const bMinX = Math.max(r.bounds.min.x, cMin.x);
+      const bMinY = Math.max(r.bounds.min.y, cMin.y);
+      const bMinZ = Math.max(r.bounds.min.z, cMin.z);
+      const bMaxX = Math.min(r.bounds.max.x, cMax.x);
+      const bMaxY = Math.min(r.bounds.max.y, cMax.y);
+      const bMaxZ = Math.min(r.bounds.max.z, cMax.z);
+      if (bMinX > bMaxX || bMinY > bMaxY || bMinZ > bMaxZ) continue;
+
+      const clippedBox: Bounds3 = {
+        min: { x: bMinX, y: bMinY, z: bMinZ },
+        max: { x: bMaxX, y: bMaxY, z: bMaxZ },
+      };
+      const hit = intersectRayBoxHit(ray.origin, ray.dir, clippedBox);
+      if (!hit || hit.t <= 0.01 || hit.t > maxAllowedT) continue;
+
+      // Test whether the hit point lies near one of the 12 visible edges of the box
+      const hx = ray.origin.x + ray.dir.x * hit.t;
+      const hy = ray.origin.y + ray.dir.y * hit.t;
+      const hz = ray.origin.z + ray.dir.z * hit.t;
+      const dxEdge = Math.min(Math.abs(hx - bMinX), Math.abs(hx - (bMaxX + 1)));
+      const dyEdge = Math.min(Math.abs(hy - bMinY), Math.abs(hy - (bMaxY + 1)));
+      const dzEdge = Math.min(Math.abs(hz - bMinZ), Math.abs(hz - (bMaxZ + 1)));
+      // On a box face one axis distance is ~0; an edge means at least TWO axes are within `edgeTol`!
+      const nearCount = (dxEdge <= edgeTol ? 1 : 0) + (dyEdge <= edgeTol ? 1 : 0) + (dzEdge <= edgeTol ? 1 : 0);
+      if (nearCount < 2) continue;
+
+      if (!best || hit.t < best.t) {
+        best = { ruleId: r.id, t: hit.t };
+      }
+    }
+    return best;
+  }
+
   private readonly onPointerDown = (e: PointerEvent): void => {
     this.camAnim = null;
+    if (this.cameraMode === "fly") {
+      if (e.button === 0 && !this.pointerLocked) {
+        this.requestFlyPointerLock();
+        return;
+      }
+      if (e.button === 2 || e.button === 0) {
+        this.dragMode = "fly_look";
+        this.dragStartX = this.dragLastX = e.clientX;
+        this.dragStartY = this.dragLastY = e.clientY;
+        this.dragMoved = false;
+        this.canvas.setPointerCapture(e.pointerId);
+      }
+      return;
+    }
     this.dragStartX = this.dragLastX = e.clientX;
     this.dragStartY = this.dragLastY = e.clientY;
     this.dragMoved = false;
@@ -1228,6 +1683,12 @@ export class VoxelViewportEngine {
   };
 
   private readonly onPointerMove = (e: PointerEvent): void => {
+    if (this.cameraMode === "fly" && this.pointerLocked) {
+      this.flyYaw -= e.movementX * 0.0024;
+      this.flyPitch = Math.max(-1.50, Math.min(1.50, this.flyPitch + e.movementY * 0.0024));
+      this.requestRender();
+      return;
+    }
     if (this.dragMode !== "none") {
       const dx = e.clientX - this.dragLastX;
       const dy = e.clientY - this.dragLastY;
@@ -1236,7 +1697,10 @@ export class VoxelViewportEngine {
       if (Math.hypot(e.clientX - this.dragStartX, e.clientY - this.dragStartY) > 4) {
         this.dragMoved = true;
       }
-      if (this.dragMode === "orbit") {
+      if (this.dragMode === "fly_look") {
+        this.flyYaw -= dx * 0.0045;
+        this.flyPitch = Math.max(-1.50, Math.min(1.50, this.flyPitch + dy * 0.0045));
+      } else if (this.dragMode === "orbit") {
         this.cam.yaw -= dx * 0.0065;
         this.cam.pitch = Math.max(-1.48, Math.min(1.50, this.cam.pitch + dy * 0.0065));
       } else if (this.dragMode === "pan") {
@@ -1268,6 +1732,23 @@ export class VoxelViewportEngine {
       this.requestRender();
     }
 
+    // Direct 3D Rule Box edge hover in browse mode (depth-occluded & clip-aware!)
+    if (this.settings.toolMode === "browse" && !this.settings.boxDraft && this.settings.showZoneRules !== false && this.settings.zoneRules.length > 0) {
+      const ruleHit = this.pickRuleAtClientPos(e.clientX, e.clientY);
+      const nextId = ruleHit?.ruleId ?? null;
+      if (nextId !== this.hoveredRuleIdInternal) {
+        this.hoveredRuleIdInternal = nextId;
+        this.callbacks.onRuleHover?.(nextId, nextId ? { x: e.clientX, y: e.clientY } : undefined);
+        this.requestRender();
+      } else if (nextId) {
+        this.callbacks.onRuleHover?.(nextId, { x: e.clientX, y: e.clientY });
+      }
+    } else if (this.hoveredRuleIdInternal !== null) {
+      this.hoveredRuleIdInternal = null;
+      this.callbacks.onRuleHover?.(null);
+      this.requestRender();
+    }
+
     if (this.settings.toolMode !== "browse" && !this.settings.boxDraft) {
       const picked = this.pickAtClientPos(e.clientX, e.clientY);
       const next = picked?.hit ?? null;
@@ -1290,10 +1771,12 @@ export class VoxelViewportEngine {
   private readonly onPointerUp = (e: PointerEvent): void => {
     const wasMoved = this.dragMoved;
     const wasLeft = e.button === 0 && !e.shiftKey;
+    const prevMode = this.dragMode;
     this.dragMode = "none";
     if (this.canvas.hasPointerCapture(e.pointerId)) {
       this.canvas.releasePointerCapture(e.pointerId);
     }
+    if (prevMode === "fly_look" || (this.cameraMode === "fly" && this.pointerLocked)) return;
     if (!wasMoved && wasLeft) {
       // If a boxDraft is open, clicking a box face locks/toggles that face (NEVER wipes boxDraft on stray clicks!)
       if (this.settings.boxDraft) {
@@ -1305,6 +1788,14 @@ export class VoxelViewportEngine {
         }
         if (this.settings.toolMode === "box") return;
       }
+      // In browse mode, clicking a visible 3D ZoneIntentRule box edge selects & inspects it directly!
+      if (this.settings.toolMode === "browse" && !this.settings.boxDraft && this.settings.showZoneRules !== false && this.settings.zoneRules.length > 0) {
+        const ruleHit = this.pickRuleAtClientPos(e.clientX, e.clientY);
+        if (ruleHit) {
+          this.callbacks.onRuleClick?.(ruleHit.ruleId);
+          return;
+        }
+      }
       const picked = this.pickAtClientPos(e.clientX, e.clientY);
       if (picked) {
         this.callbacks.onVoxelClick?.(picked.hit, picked.side);
@@ -1314,6 +1805,14 @@ export class VoxelViewportEngine {
 
   private readonly onWheel = (e: WheelEvent): void => {
     e.preventDefault();
+    if (this.cameraMode === "fly") {
+      const next = Math.max(4, Math.min(48, Math.round(this.flySpeed * Math.exp(-e.deltaY * 0.0012))));
+      if (next !== this.flySpeed) {
+        this.flySpeed = next;
+        this.callbacks.onFlySpeedChange?.(next);
+      }
+      return;
+    }
     // Alt + Wheel resizes the highlighted/locked box face cleanly without zooming the camera!
     if (e.altKey && this.settings.boxDraft) {
       const targetFace = this.settings.lockedBoxFace ?? this.hoveredBoxFace;
@@ -1338,6 +1837,53 @@ export class VoxelViewportEngine {
     this.requestRender();
   };
 
+  private readonly onFlyKeyDown = (e: KeyboardEvent): void => {
+    if (this.cameraMode !== "fly") return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const target = e.target as HTMLElement | null;
+    if (target) {
+      if (target.isContentEditable) return;
+      if (
+        target.closest(
+          'input, textarea, select, button, a, [role="button"], [role="switch"], [role="checkbox"], [role="radio"], [role="tab"], [role="combobox"], [role="menuitem"], [role="slider"]',
+        )
+      ) {
+        return;
+      }
+    }
+    if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+    if (
+      e.code === "KeyW" || e.code === "KeyA" || e.code === "KeyS" || e.code === "KeyD" ||
+      e.code === "Space" || e.code === "ShiftLeft" || e.code === "ShiftRight"
+    ) {
+      if (e.code === "Space") e.preventDefault();
+      this.heldFlyKeys.add(e.code);
+      this.requestRender();
+    }
+  };
+
+  private readonly onFlyKeyUp = (e: KeyboardEvent): void => {
+    if (this.heldFlyKeys.delete(e.code)) {
+      this.requestRender();
+    }
+  };
+
+  private readonly onWindowBlur = (): void => {
+    if (this.heldFlyKeys.size > 0) {
+      this.heldFlyKeys.clear();
+    }
+  };
+
+  private readonly onPointerLockChange = (): void => {
+    const locked = document.pointerLockElement === this.canvas;
+    if (locked !== this.pointerLocked) {
+      this.pointerLocked = locked;
+      if (!locked) this.heldFlyKeys.clear();
+      this.callbacks.onFlyPointerLockChange?.(locked);
+      this.requestRender();
+    }
+  };
+
   private readonly onContextMenu = (e: MouseEvent): void => {
     e.preventDefault();
   };
@@ -1348,6 +1894,10 @@ export class VoxelViewportEngine {
     this.canvas.addEventListener("pointerup", this.onPointerUp);
     this.canvas.addEventListener("wheel", this.onWheel, { passive: false });
     this.canvas.addEventListener("contextmenu", this.onContextMenu);
+    window.addEventListener("keydown", this.onFlyKeyDown);
+    window.addEventListener("keyup", this.onFlyKeyUp);
+    window.addEventListener("blur", this.onWindowBlur);
+    document.addEventListener("pointerlockchange", this.onPointerLockChange);
   }
 
   dispose(): void {
@@ -1359,12 +1909,21 @@ export class VoxelViewportEngine {
     this.canvas.removeEventListener("pointerup", this.onPointerUp);
     this.canvas.removeEventListener("wheel", this.onWheel);
     this.canvas.removeEventListener("contextmenu", this.onContextMenu);
+    window.removeEventListener("keydown", this.onFlyKeyDown);
+    window.removeEventListener("keyup", this.onFlyKeyUp);
+    window.removeEventListener("blur", this.onWindowBlur);
+    document.removeEventListener("pointerlockchange", this.onPointerLockChange);
+    if (document.pointerLockElement === this.canvas) {
+      document.exitPointerLock?.();
+    }
     if (this.baseSlot) this.disposeSlot(this.baseSlot);
     if (this.currentSlot) this.disposeSlot(this.currentSlot);
     this.gl.deleteVertexArray(this.dynLineVao);
+    this.gl.deleteVertexArray(this.skyVao);
     this.gl.deleteBuffer(this.dynLinePosBuf);
     this.gl.deleteBuffer(this.dynLineColBuf);
     this.gl.deleteProgram(this.voxelProg);
     this.gl.deleteProgram(this.lineProg);
+    this.gl.deleteProgram(this.skyProg);
   }
 }

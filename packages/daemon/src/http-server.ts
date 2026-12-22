@@ -14,6 +14,7 @@ import type {
 import type { AssetMirrorMode } from "@renoblock/render";
 import { ConflictRevisionStaleError } from "./concurrency.js";
 import { createRenoblockMcpServer, resolveMcpRequestContext } from "./mcp-server.js";
+import { pickNativeFolderDialog } from "./native-dialog.js";
 import {
   assertPathInside,
   atomicWriteJson,
@@ -387,6 +388,7 @@ export class RenoblockDaemonServer {
         csrfToken: this.csrfToken,
         vanillaAssets: this.store.getVanillaAssetsStatus(),
         activeClients: this.store.events.getActiveClients(),
+        globalPacks: this.store.listGlobalPacks(),
         projects: this.store.listProjects(),
       });
       return;
@@ -514,6 +516,80 @@ export class RenoblockDaemonServer {
         const exported = await this.store.exportAnnotationsMarkdown({ allProjects: true });
         sendJson(res, 200, exported);
         return;
+      }
+
+      if (pathname === "/api/ui/active-project" && method === "POST") {
+        const body = (await readJsonBody(req)) as { projectId?: string | null };
+        this.store.setActiveWebUiProject(typeof body.projectId === "string" ? (body.projectId as ProjectId) : null);
+        sendJson(res, 200, { ok: true, activeWebUiProjectId: this.store.getActiveWebUiProject() });
+        return;
+      }
+
+      // Global resource packs management (default across all projects, with per-pack enable/disable)
+      if (pathname === "/api/packs" && method === "GET") {
+        sendJson(res, 200, { packs: this.store.listGlobalPacks() });
+        return;
+      }
+
+      if (pathname === "/api/packs/upload" && method === "POST") {
+        const rawBytes = await readRawBody(req, MAX_PACK_UPLOAD_BYTES);
+        const fileName = decodeHeaderFilename(req.headers["x-renoblock-filename"], "custom_pack.zip");
+        const added = await this.store.addUploadedGlobalPack({ rawBytes, fileName });
+        sendJson(res, 201, added);
+        return;
+      }
+
+      if (pathname === "/api/packs/add-path" && method === "POST") {
+        const body = (await readJsonBody(req)) as { packPath?: string };
+        if (!body.packPath || typeof body.packPath !== "string") {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "packPath is required" });
+          return;
+        }
+        const added = await this.store.addGlobalPackPath(body.packPath);
+        sendJson(res, 201, added);
+        return;
+      }
+
+      if (pathname === "/api/dialog/pick-folder" && method === "POST") {
+        const body = (await readJsonBody(req).catch(() => ({}))) as { title?: string; autoMountPack?: boolean };
+        const picked = await pickNativeFolderDialog(
+          typeof body.title === "string" && body.title.trim() ? body.title.trim() : "选择 Minecraft 资源包文件夹",
+        );
+        if (picked.unsupported) {
+          sendJson(res, 501, { error: "UNSUPPORTED", message: "当前系统环境不支持本地弹窗选择文件夹" });
+          return;
+        }
+        if (picked.cancelled || !picked.path) {
+          sendJson(res, 200, { cancelled: true });
+          return;
+        }
+        if (body.autoMountPack) {
+          const added = await this.store.addGlobalPackPath(picked.path);
+          sendJson(res, 200, { cancelled: false, path: picked.path, ...added });
+          return;
+        }
+        sendJson(res, 200, { cancelled: false, path: picked.path });
+        return;
+      }
+
+      const globalPackMatch = /^\/api\/packs\/(pack_[0-9a-f]{8})$/.exec(pathname);
+      if (globalPackMatch) {
+        const packId = globalPackMatch[1]!;
+        if (method === "PATCH") {
+          const body = (await readJsonBody(req)) as { enabled?: boolean };
+          if (typeof body.enabled !== "boolean") {
+            sendJson(res, 400, { error: "BAD_REQUEST", message: "boolean `enabled` is required" });
+            return;
+          }
+          const updated = await this.store.setGlobalPackEnabled(packId, body.enabled);
+          sendJson(res, 200, updated);
+          return;
+        }
+        if (method === "DELETE") {
+          const removed = await this.store.removeGlobalPack(packId);
+          sendJson(res, 200, removed);
+          return;
+        }
       }
 
       if (pathname === "/api/projects/upload" && method === "POST") {

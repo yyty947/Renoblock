@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import {
   Button,
   Caption1,
@@ -13,6 +13,7 @@ import {
 import {
   ArrowBidirectionalLeftRightRegular,
   ArrowCounterclockwiseRegular,
+  BorderAllRegular,
   BoxMultipleRegular,
   ChevronDownRegular,
   ChevronUpRegular,
@@ -20,9 +21,11 @@ import {
   CutRegular,
   DismissRegular,
   DropRegular,
+  EyeRegular,
   EyedropperRegular,
   FlashlightRegular,
   LockClosedRegular,
+  NavigationRegular,
   OptionsRegular,
   PersonBoardRegular,
   ProhibitedRegular,
@@ -33,15 +36,24 @@ import {
   ZoomInRegular,
   ZoomOutRegular,
 } from "@fluentui/react-icons";
-import type { Bounds3, Vec3 } from "@renoblock/contracts";
+import type { Bounds3, Vec3, ZoneIntentRule } from "@renoblock/contracts";
 import type { PickHit } from "@renoblock/render/browser";
 import { renoblockApi } from "../client/api.js";
 import { VoxelViewportEngine, type BoxFace, type ViewportRenderSettings } from "../engine/voxelEngine.js";
 import { t } from "../i18n/index.js";
-import { formatLockLevel, formatLockReason, formatShortBlockId, formatStoryLabel } from "../i18n/mcLabels.js";
+import {
+  formatLockLevel,
+  formatLockReason,
+  formatMcBlockName,
+  formatRuleNote,
+  formatShortBlockId,
+  formatStoryLabel,
+  isAiRegisteredRule,
+} from "../i18n/mcLabels.js";
 import type { WorkbenchController } from "../state/useWorkbench.js";
+import { dprScaleForQuality, type ThemeConfig } from "../theme/themeConfig.js";
 import { AxisGizmo } from "./AxisGizmo.js";
-import { HudPop } from "./motion.js";
+import { HudPop, HudPopUp } from "./motion.js";
 
 export interface ViewportImperativeApi {
   flyToPoint(pos: Vec3): void;
@@ -51,6 +63,7 @@ export interface ViewportImperativeApi {
 
 interface ViewportCanvasProps {
   wb: WorkbenchController;
+  themeConfig: ThemeConfig;
   effectiveColorMode: "light" | "dark";
   reducedMotion: boolean;
   viewportApiRef: React.MutableRefObject<ViewportImperativeApi | null>;
@@ -64,8 +77,16 @@ const CAMERA_PRESET_LABELS: Readonly<Record<"isoSE" | "isoSW" | "isoNE" | "isoNW
   top: "俯视",
 };
 
+const RULE_INTENSITY_SHORT: Record<ZoneIntentRule["intensity"], string> = {
+  locked: "严格锁定·禁止改动",
+  reskin: "保留结构·仅换材质",
+  light_remodel: "轻度改建·可加细节",
+  deep_rebuild: "深度翻新·可重塑轮廓",
+};
+
 export function ViewportCanvas({
   wb,
+  themeConfig,
   effectiveColorMode,
   reducedMotion,
   viewportApiRef,
@@ -73,44 +94,63 @@ export function ViewportCanvas({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<VoxelViewportEngine | null>(null);
-  const [sceneLoading, setSceneLoading] = useState(false);
+  const [baseLoading, setBaseLoading] = useState(false);
+  const [currentLoading, setCurrentLoading] = useState(false);
   const [sceneStats, setSceneStats] = useState<{ changed: number; removed: number } | null>(null);
   const [draggingCurtain, setDraggingCurtain] = useState(false);
   const [camAngles, setCamAngles] = useState<{ yaw: number; pitch: number }>({ yaw: Math.PI * 0.25, pitch: 0.48 });
+  const [ruleHoverTip, setRuleHoverTip] = useState<{ ruleId: string; x: number; y: number } | null>(null);
 
   const wbRef = useRef(wb);
   wbRef.current = wb;
+  const themeConfigRef = useRef(themeConfig);
+  themeConfigRef.current = themeConfig;
 
   const hasCurrent = Boolean(wb.detail?.detail.hasActiveIteration) || (wb.previewIter !== null && wb.previewIter > 0);
   const projectId = wb.activeProjectId;
+  const isCreative = wb.detail?.project.record.buildProfile === "creative_landmark";
+  const zoneRules = wb.detail?.project.record.zoneRules ?? [];
+  const hoveredRuleObj = useMemo(
+    () => (ruleHoverTip ? zoneRules.find((r) => r.id === ruleHoverTip.ruleId) ?? null : null),
+    [ruleHoverTip, zoneRules],
+  );
 
   const buildSettings = (): ViewportRenderSettings => ({
     colorMode: effectiveColorMode,
     reducedMotion,
     toolMode: wb.toolMode,
+    cameraMode: wb.cameraMode,
     showBaseOnly: wb.showBaseOnly || !hasCurrent,
     curtainEnabled: wb.curtainEnabled && hasCurrent,
     curtainRatio: wb.curtainRatio,
     diffEnabled: wb.diffEnabled && hasCurrent,
     nightMixTarget: wb.nightMixTarget,
+    nightTemp: wb.nightTemp,
+    skyGradient: themeConfig.skyGradient,
+    smoothDayLight: themeConfig.smoothDayLight,
+    dprScale: dprScaleForQuality(themeConfig.renderQuality),
     showLocks: wb.showLocks,
     showDarkSpots: wb.showDarkSpots,
     showEntities: wb.showEntities,
+    showZoneRules: wb.showZoneRules,
     clipMin: wb.clipMin,
     clipMax: wb.clipMax,
-    zoneRules: wb.detail?.project.record.zoneRules ?? [],
+    zoneRules,
     hoveredRuleId: wb.hoveredRuleId,
     selectedRuleId: wb.selectedRuleId,
+    focusBounds: wb.focusBounds,
+    highlightedGroupBounds: wb.highlightedGroupBounds,
     boxCornerA: wb.boxCornerA,
     boxDraft: wb.boxDraft,
     lockedBoxFace: wb.lockedBoxFace,
     pickedBlock: wb.pickedInfo?.pos ?? null,
   });
 
-  // Keyboard `R` shortcut to reset camera (same full interactive control guard as useWorkbench!)
+  // Keyboard `R` shortcut to reset camera (guarded against inputs, dialogs & pointer lock)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey || e.key.toLowerCase() !== "r") return;
+      if (wbRef.current.flyPointerLocked) return;
       const target = e.target as HTMLElement | null;
       if (
         target?.isContentEditable ||
@@ -127,69 +167,101 @@ export function ViewportCanvas({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // Mount & dispose native WebGL2 engine once per canvas lifecycle
+  // Mount & dispose native WebGL2 engine once per canvas lifecycle (remounts cleanly only when MSAA toggles)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const engine = new VoxelViewportEngine(canvas, buildSettings(), {
-      onBoxFaceHover: (face) => {
-        wbRef.current.setHoveredBoxFace(face);
-      },
-      onBoxFaceClick: (face) => {
-        const cur = wbRef.current;
-        cur.setLockedBoxFace((prev) => (prev === face ? null : face));
-      },
-      onBoxFaceNudge: (face, outwardDelta) => {
-        wbRef.current.nudgeBoxDraftFace(face, outwardDelta);
-      },
-      onCameraAnglesChange: (yaw, pitch) => {
-        setCamAngles({ yaw, pitch });
-      },
-      onVoxelClick: (hit: PickHit, side: "base" | "current") => {
-        const cur = wbRef.current;
-        if (!cur.activeProjectId) return;
-        const pos = hit.baseCoord;
-        if (cur.toolMode === "box") {
-          if (cur.boxDraft) return;
-          if (!cur.boxCornerA) {
-            cur.setBoxCornerA(pos);
-            cur.pushToast("info", "已设框选起点", `(${pos.x}, ${pos.y}, ${pos.z}) — 请再点击对角方块生成 3D 区域框`);
+    const engine = new VoxelViewportEngine(
+      canvas,
+      buildSettings(),
+      {
+        onBoxFaceHover: (face) => {
+          wbRef.current.setHoveredBoxFace(face);
+        },
+        onBoxFaceClick: (face) => {
+          const cur = wbRef.current;
+          cur.setLockedBoxFace((prev) => (prev === face ? null : face));
+        },
+        onBoxFaceNudge: (face, outwardDelta) => {
+          wbRef.current.nudgeBoxDraftFace(face, outwardDelta);
+        },
+        onRuleHover: (ruleId, clientPos) => {
+          if (ruleId && clientPos) {
+            setRuleHoverTip({ ruleId, x: clientPos.x, y: clientPos.y });
           } else {
-            const a = cur.boxCornerA;
-            const draft: Bounds3 = {
-              min: { x: Math.min(a.x, pos.x), y: Math.min(a.y, pos.y), z: Math.min(a.z, pos.z) },
-              max: { x: Math.max(a.x, pos.x), y: Math.max(a.y, pos.y), z: Math.max(a.z, pos.z) },
-            };
-            cur.setBoxDraft(draft);
-            cur.setEditingRuleId(null);
-            cur.setLockedBoxFace(null);
-            cur.setBoxCornerA(null);
-            cur.setInspectorOpen(true);
-            cur.setInspectorTab("rules");
+            setRuleHoverTip(null);
           }
-          return;
-        }
-
-        void renoblockApi
-          .pickVoxelInfo(cur.activeProjectId, {
-            x: pos.x,
-            y: pos.y,
-            z: pos.z,
-            target: side,
-            iter: side === "current" && cur.previewIter !== null ? cur.previewIter : undefined,
-          })
-          .then(async (info) => {
-            const normalized = { ...info, pos: info.pos ?? pos };
-            cur.setPickedInfo(normalized);
-            if (cur.toolMode === "eyedropper" && normalized.blockId && normalized.blockId !== "minecraft:air") {
-              await cur.toggleBlockBan(normalized.blockId);
+        },
+        onRuleClick: (ruleId) => {
+          const cur = wbRef.current;
+          cur.setSelectedRuleId(ruleId);
+          cur.setInspectorOpen(true);
+          cur.setInspectorTab("rules");
+          const rule = cur.detail?.project.record.zoneRules.find((r) => r.id === ruleId);
+          if (rule?.bounds) {
+            cur.ensureBoundsVisible(rule.bounds);
+            engine.flyToBounds(rule.bounds);
+          }
+        },
+        onCameraModeChange: (mode) => {
+          wbRef.current.setCameraMode(mode);
+        },
+        onFlyPointerLockChange: (locked) => {
+          wbRef.current.handleFlyPointerLockChange(locked);
+        },
+        onFlySpeedChange: (speed) => {
+          wbRef.current.setFlySpeed(speed);
+        },
+        onCameraAnglesChange: (yaw, pitch) => {
+          setCamAngles({ yaw, pitch });
+        },
+        onVoxelClick: (hit: PickHit, side: "base" | "current") => {
+          const cur = wbRef.current;
+          if (!cur.activeProjectId) return;
+          const pos = hit.baseCoord;
+          if (cur.toolMode === "box") {
+            if (cur.boxDraft) return;
+            if (!cur.boxCornerA) {
+              cur.setBoxCornerA(pos);
+              cur.pushToast("info", "已设框选起点", `(${pos.x}, ${pos.y}, ${pos.z}) — 请再点击对角方块生成 3D 区域框`);
+            } else {
+              const a = cur.boxCornerA;
+              const draft: Bounds3 = {
+                min: { x: Math.min(a.x, pos.x), y: Math.min(a.y, pos.y), z: Math.min(a.z, pos.z) },
+                max: { x: Math.max(a.x, pos.x), y: Math.max(a.y, pos.y), z: Math.max(a.z, pos.z) },
+              };
+              cur.setBoxDraft(draft);
+              cur.setEditingRuleId(null);
+              cur.setLockedBoxFace(null);
+              cur.setBoxCornerA(null);
+              cur.setInspectorOpen(true);
+              cur.setInspectorTab("rules");
             }
-          })
-          .catch(() => {
-            // Ignore transient abort
-          });
+            return;
+          }
+
+          void renoblockApi
+            .pickVoxelInfo(cur.activeProjectId, {
+              x: pos.x,
+              y: pos.y,
+              z: pos.z,
+              target: side,
+              iter: side === "current" && cur.previewIter !== null ? cur.previewIter : undefined,
+            })
+            .then(async (info) => {
+              const normalized = { ...info, pos: info.pos ?? pos };
+              cur.setPickedInfo(normalized);
+              if (cur.toolMode === "eyedropper" && normalized.blockId && normalized.blockId !== "minecraft:air") {
+                await cur.toggleBlockBan(normalized.blockId);
+              }
+            })
+            .catch(() => {
+              // Ignore transient abort
+            });
+        },
       },
-    });
+      { antialias: themeConfigRef.current.antialias },
+    );
     engineRef.current = engine;
     viewportApiRef.current = {
       flyToPoint: (pos) => {
@@ -215,35 +287,43 @@ export function ViewportCanvas({
   }, [
     effectiveColorMode,
     reducedMotion,
+    themeConfig.renderQuality,
+    themeConfig.skyGradient,
+    themeConfig.smoothDayLight,
     wb.toolMode,
+    wb.cameraMode,
     wb.showBaseOnly,
     hasCurrent,
     wb.curtainEnabled,
     wb.curtainRatio,
     wb.diffEnabled,
     wb.nightMixTarget,
+    wb.nightTemp,
     wb.showLocks,
     wb.showDarkSpots,
     wb.showEntities,
+    wb.showZoneRules,
     wb.clipMin,
     wb.clipMax,
-    wb.detail?.project.record.zoneRules,
+    zoneRules,
     wb.hoveredRuleId,
     wb.selectedRuleId,
+    wb.focusBounds,
+    wb.highlightedGroupBounds,
     wb.boxCornerA,
     wb.boxDraft,
     wb.lockedBoxFace,
     wb.pickedInfo,
   ]);
 
-  // Fetch binary RBS3 scene(s) + content-addressed atlas
+  // Split Effect A: Fetch immutable `base` slot ONLY when project/renderMode/hideFluids/baseRevision changes!
   const prevLoadedProjectRef = useRef<string | null>(null);
   useEffect(() => {
     if (!projectId || !engineRef.current) return;
     const ac = new AbortController();
     const isNewProject = prevLoadedProjectRef.current !== projectId;
     prevLoadedProjectRef.current = projectId;
-    setSceneLoading(true);
+    setBaseLoading(true);
 
     (async () => {
       try {
@@ -256,41 +336,62 @@ export function ViewportCanvas({
         );
         if (ac.signal.aborted) return;
         eng.setSceneSlot("base", basePack.scene, basePack.atlasBitmap, isNewProject);
-
-        if (hasCurrent) {
-          const curPack = await renoblockApi.fetchBinaryScene(
-            projectId,
-            {
-              target: "current",
-              iter: wb.previewIter !== null ? wb.previewIter : undefined,
-              mode: wb.renderMode,
-              hideFluids: wb.hideFluids,
-            },
-            ac.signal,
-          );
-          if (ac.signal.aborted) return;
-          eng.setSceneSlot("current", curPack.scene, curPack.atlasBitmap, false);
-          setSceneStats({
-            changed: curPack.scene.header.diffChangedBlocks,
-            removed: curPack.scene.header.diffRemovedBlocks,
-          });
-        } else {
-          eng.clearCurrentSlot();
-          setSceneStats(null);
-        }
       } catch (err) {
         if (!ac.signal.aborted) {
-          wb.pushToast("error", "3D 场景加载失败", err instanceof Error ? err.message : String(err));
+          wb.pushToast("error", "原版 3D 场景加载失败", err instanceof Error ? err.message : String(err));
         }
       } finally {
-        if (!ac.signal.aborted) setSceneLoading(false);
+        if (!ac.signal.aborted) setBaseLoading(false);
       }
     })();
 
     return () => ac.abort();
-  }, [projectId, wb.renderMode, wb.hideFluids, wb.previewIter, wb.sceneRevisionTick, hasCurrent]);
+  }, [projectId, wb.renderMode, wb.hideFluids, wb.baseSceneRevisionTick]);
 
-  // Curtain drag + keyboard slider handler (F20!)
+  // Split Effect B: Fetch `current` / historical `iter` slot independently (zero redundant `base` downloads on group toggle!)
+  useEffect(() => {
+    if (!projectId || !engineRef.current) return;
+    if (!hasCurrent) {
+      engineRef.current.clearCurrentSlot();
+      setSceneStats(null);
+      return;
+    }
+    const ac = new AbortController();
+    setCurrentLoading(true);
+
+    (async () => {
+      try {
+        const eng = engineRef.current;
+        if (!eng) return;
+        const curPack = await renoblockApi.fetchBinaryScene(
+          projectId,
+          {
+            target: "current",
+            iter: wb.previewIter !== null ? wb.previewIter : undefined,
+            mode: wb.renderMode,
+            hideFluids: wb.hideFluids,
+          },
+          ac.signal,
+        );
+        if (ac.signal.aborted) return;
+        eng.setSceneSlot("current", curPack.scene, curPack.atlasBitmap, false);
+        setSceneStats({
+          changed: curPack.scene.header.diffChangedBlocks,
+          removed: curPack.scene.header.diffRemovedBlocks,
+        });
+      } catch (err) {
+        if (!ac.signal.aborted) {
+          wb.pushToast("error", "翻新 3D 场景加载失败", err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (!ac.signal.aborted) setCurrentLoading(false);
+      }
+    })();
+
+    return () => ac.abort();
+  }, [projectId, hasCurrent, wb.renderMode, wb.hideFluids, wb.previewIter, wb.sceneRevisionTick]);
+
+  // Curtain drag + keyboard slider handler
   const onCurtainPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
     setDraggingCurtain(true);
@@ -328,13 +429,17 @@ export function ViewportCanvas({
     wb.clipMax.y < lim.max.y ||
     wb.clipMax.z < lim.max.z;
 
-  const afterLabel = wb.previewIter !== null && wb.previewIter > 0 ? `迭代 #${wb.previewIter}` : t("hud.after");
+  const afterLabel = wb.previewIter !== null && wb.previewIter > 0 ? `版本 #${wb.previewIter}` : t("hud.after");
   const isShowingAfter = hasCurrent && !wb.curtainEnabled && !wb.showBaseOnly;
   const isShowingBefore = hasCurrent && !wb.curtainEnabled && wb.showBaseOnly;
+  const isSceneLoading = baseLoading || currentLoading || wb.detailLoading;
+
+  const nightTempLabel =
+    wb.nightTemp < -0.25 ? "冷白" : wb.nightTemp > 0.25 ? "暖黄" : "标准";
 
   const overlayButtons = (
     <>
-      <Tooltip content="水下建筑专用：隐藏水与岩浆，清晰查看水下玻璃与结构" relationship="description">
+      <Tooltip content="即时预览：隐藏水与岩浆，清晰查看水下玻璃与结构（不影响蓝图）" relationship="description">
         <Button
           size="small"
           appearance={wb.hideFluids ? "primary" : "subtle"}
@@ -346,31 +451,31 @@ export function ViewportCanvas({
       </Tooltip>
       <Popover trapFocus={false} positioning="below-end">
         <div className="rb-row" style={{ gap: 1 }}>
-          <Tooltip content="在日间自然光与夜景暖光之间切换（快捷键 N）" relationship="description">
+          <Tooltip content="即时预览：切换日间自然光与夜景灯光（快捷键 N）" relationship="description">
             <Button
               size="small"
               appearance={wb.nightMixTarget > 0.5 ? "primary" : "subtle"}
               icon={wb.nightMixTarget > 0.5 ? <WeatherMoonRegular /> : <WeatherSunnyRegular />}
               onClick={() => wb.setNightMixTarget((v) => (v > 0.5 ? 0 : 1))}
             >
-              {wb.nightMixTarget > 0.5 ? t("hud.night") : t("hud.day")}
+              {wb.nightMixTarget > 0.5 ? `夜景 · ${nightTempLabel}` : t("hud.day")}
             </Button>
           </Tooltip>
           <PopoverTrigger disableButtonEnhancement>
-            <Tooltip content="精细调节昼夜混合强度 (0–100%)" relationship="label">
+            <Tooltip content="调节夜景强度与光源色温（冷白 / 标准 / 暖黄）" relationship="label">
               <Button
                 size="small"
                 appearance="subtle"
                 icon={<ChevronDownRegular />}
-                aria-label="调节夜景强度"
+                aria-label="调节夜景强度与色温"
                 style={{ minWidth: 22, padding: "0 2px" }}
               />
             </Tooltip>
           </PopoverTrigger>
         </div>
-        <PopoverSurface style={{ padding: "10px 12px", width: 220 }}>
-          <div style={{ display: "grid", gridTemplateColumns: "54px 1fr 38px", alignItems: "center", gap: 6 }}>
-            <Caption1 style={{ fontWeight: 600 }}>夜景光</Caption1>
+        <PopoverSurface style={{ padding: "10px 12px", width: 256, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "56px 1fr 38px", alignItems: "center", gap: 6 }}>
+            <Caption1 style={{ fontWeight: 600 }}>夜景强度</Caption1>
             <Slider
               size="small"
               min={0}
@@ -381,9 +486,56 @@ export function ViewportCanvas({
             />
             <span className="rb-mono">{Math.round(wb.nightMixTarget * 100)}%</span>
           </div>
+          <Divider />
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div className="rb-row-between">
+              <Caption1 style={{ fontWeight: 600 }}>夜景光源色温</Caption1>
+              <div className="rb-row" style={{ gap: 3 }}>
+                {(
+                  [
+                    [-0.75, "冷"],
+                    [0, "正常"],
+                    [0.75, "暖"],
+                  ] as const
+                ).map(([val, lbl]) => {
+                  const active =
+                    val < 0 ? wb.nightTemp < -0.3 : val > 0 ? wb.nightTemp > 0.3 : Math.abs(wb.nightTemp) <= 0.3;
+                  return (
+                    <Button
+                      key={lbl}
+                      size="small"
+                      appearance={active ? "primary" : "outline"}
+                      style={{ minWidth: 38, padding: "0 6px" }}
+                      onClick={() => {
+                        wb.setNightTemp(val);
+                        if (wb.nightMixTarget < 0.2) wb.setNightMixTarget(1);
+                      }}
+                    >
+                      {lbl}
+                    </Button>
+                  );
+                })}
+              </div>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "24px 1fr 24px", alignItems: "center", gap: 6 }}>
+              <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>冷</Caption1>
+              <Slider
+                size="small"
+                min={-100}
+                max={100}
+                aria-label="夜景光源色温微调"
+                value={Math.round(wb.nightTemp * 100)}
+                onChange={(_, d) => {
+                  wb.setNightTemp(d.value / 100);
+                  if (wb.nightMixTarget < 0.2) wb.setNightMixTarget(1);
+                }}
+              />
+              <Caption1 style={{ color: "var(--colorNeutralForeground3)", textAlign: "right" }}>暖</Caption1>
+            </div>
+          </div>
         </PopoverSurface>
       </Popover>
-      <Tooltip content="透视显示红/橙/黄保护锁（快捷键 L）" relationship="description">
+      <Tooltip content="只读查看：透视显示红/橙/黄物理保护锁（快捷键 L，不修改建筑）" relationship="description">
         <Button
           size="small"
           appearance={wb.showLocks ? "primary" : "subtle"}
@@ -393,17 +545,24 @@ export function ViewportCanvas({
           {t("hud.locks")}
         </Button>
       </Tooltip>
-      <Tooltip content="标出光照不足的刷怪暗点（快捷键 M）" relationship="description">
+      <Tooltip
+        content={
+          isCreative
+            ? "创造模式光影参考：标出光照不足的偏暗位置（快捷键 M，创造下不强制防刷怪）"
+            : "只读查看：标出光照不足、生存模式可能刷怪的暗点（快捷键 M）"
+        }
+        relationship="description"
+      >
         <Button
           size="small"
           appearance={wb.showDarkSpots ? "primary" : "subtle"}
           icon={<FlashlightRegular />}
           onClick={() => wb.setShowDarkSpots((v) => !v)}
         >
-          {t("hud.darkSpots")}
+          {isCreative ? "暗区参考" : t("hud.darkSpots")}
         </Button>
       </Tooltip>
-      <Tooltip content="显示或隐藏挂画、展示框、潜影盒与生物保护框" relationship="description">
+      <Tooltip content="只读查看：显示或隐藏挂画、展示框、潜影盒与生物保护框" relationship="description">
         <Button
           size="small"
           appearance={wb.showEntities ? "primary" : "subtle"}
@@ -413,12 +572,24 @@ export function ViewportCanvas({
           {t("hud.entities")}
         </Button>
       </Tooltip>
+      {zoneRules.length > 0 && (
+        <Tooltip content="显示或隐藏 3D 区域规则框（点击画面里的框可直接查看/编辑规则）" relationship="description">
+          <Button
+            size="small"
+            appearance={wb.showZoneRules ? "primary" : "subtle"}
+            icon={<BorderAllRegular />}
+            onClick={() => wb.setShowZoneRules((v) => !v)}
+          >
+            {t("hud.zones")} ({zoneRules.length})
+          </Button>
+        </Tooltip>
+      )}
     </>
   );
 
   const renderModeButtons = (
     <>
-      <Tooltip content="正常贴图材质视图（包含自定义资源包）" relationship="description">
+      <Tooltip content="正常贴图材质视图（自动叠加已启用的全局资源包）" relationship="description">
         <Button
           size="small"
           appearance={wb.renderMode === "textured" ? "primary" : "subtle"}
@@ -427,7 +598,7 @@ export function ViewportCanvas({
           {t("hud.textured")}
         </Button>
       </Tooltip>
-      <Tooltip content="隐藏泥土、草地、树木与植被，专注查看人工建筑本体" relationship="description">
+      <Tooltip content="隐藏泥土、草地、树木与植被，专注查看建筑本体" relationship="description">
         <Button
           size="small"
           appearance={wb.renderMode === "manmade" ? "primary" : "subtle"}
@@ -436,7 +607,7 @@ export function ViewportCanvas({
           {t("hud.manmade")}
         </Button>
       </Tooltip>
-      <Tooltip content="去贴图纯色语义视图，方便一眼审视屋顶轮廓与体块比例" relationship="description">
+      <Tooltip content="去贴图纯色结构视图，一眼审视屋顶轮廓与体块比例" relationship="description">
         <Button
           size="small"
           appearance={wb.renderMode === "clay" ? "primary" : "subtle"}
@@ -455,30 +626,98 @@ export function ViewportCanvas({
     (wb.showDarkSpots ? 1 : 0) +
     (wb.nightMixTarget > 0.5 ? 1 : 0) +
     (!wb.showEntities ? 1 : 0) +
+    (zoneRules.length > 0 && !wb.showZoneRules ? 1 : 0) +
     (wb.renderMode !== "textured" ? 1 : 0);
 
-  // Cursor ONLY shows resize when pointer is literally hovering an active 3D box face (F26!)
   const canvasCursor =
-    wb.boxDraft && wb.hoveredBoxFace
-      ? wb.hoveredBoxFace === "+y" || wb.hoveredBoxFace === "-y"
-        ? "ns-resize"
-        : "ew-resize"
-      : wb.toolMode === "box" && !wb.boxDraft
-        ? "crosshair"
-        : wb.toolMode === "eyedropper"
-          ? "cell"
-          : "grab";
+    wb.cameraMode === "fly"
+      ? wb.flyPointerLocked
+        ? "none"
+        : "crosshair"
+      : wb.boxDraft && wb.hoveredBoxFace
+        ? wb.hoveredBoxFace === "+y" || wb.hoveredBoxFace === "-y"
+          ? "ns-resize"
+          : "ew-resize"
+        : hoveredRuleObj
+          ? "pointer"
+          : wb.toolMode === "box" && !wb.boxDraft
+            ? "crosshair"
+            : wb.toolMode === "eyedropper"
+              ? "cell"
+              : "grab";
 
   return (
     <div ref={wrapRef} className="rb-viewport-wrap">
       <canvas
         ref={canvasRef}
         className="rb-canvas"
-        aria-label="3D 建筑交互画布：左键拖动旋转，右键拖动平移，滚轮缩放"
+        aria-label="3D 建筑交互画布：轨道态左键旋转右键平移；按 F 切换游戏内 WASD 自由漫游"
         style={{ cursor: canvasCursor }}
       />
 
-      {/* Split Curtain interactive divider (keyboard-accessible slider + real Fluent icon!) */}
+      {/* Free-Fly center crosshair when Pointer Lock is active */}
+      {wb.cameraMode === "fly" && wb.flyPointerLocked && <div className="rb-fly-crosshair" aria-hidden="true" />}
+
+      {/* Top-center X-Ray Focus or Free-Fly status pill */}
+      {wb.focusBounds && (
+        <div className="rb-hud rb-viewport-banner" role="status">
+          <EyeRegular fontSize={15} style={{ color: "var(--colorBrandForeground1)", flexShrink: 0 }} />
+          <span>
+            <strong>透视聚焦</strong>：{wb.focusLabel ?? "目标区域"}（周边方块已半透明淡化）
+          </span>
+          <Button size="small" appearance="primary" onClick={() => wb.clearXrayFocus()}>
+            退出透视 (Esc)
+          </Button>
+        </div>
+      )}
+      {!wb.focusBounds && wb.cameraMode === "fly" && (
+        <div className="rb-hud rb-viewport-banner" role="status">
+          <NavigationRegular fontSize={15} style={{ color: "var(--colorBrandForeground1)", flexShrink: 0 }} />
+          <span style={{ whiteSpace: "nowrap" }}>
+            <strong>自由漫游</strong> ·{" "}
+            {wb.flyPointerLocked
+              ? `WASD / 空格 / Shift · 滚轮调速 (${wb.flySpeed}格/秒) · Esc 释放鼠标`
+              : "点画面锁视角 · WASD 移动 · 空格/Shift 升降"}
+          </span>
+          <Button
+            size="small"
+            appearance="secondary"
+            style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+            onClick={() => wb.setCameraMode("orbit")}
+          >
+            切回轨道 (F)
+          </Button>
+        </div>
+      )}
+
+      {/* Floating hover tag when pointing at any 3D ZoneIntentRule box in browse mode! */}
+      {hoveredRuleObj && ruleHoverTip && !wb.boxDraft && (
+        <div
+          className="rb-hud rb-rule-float-tag"
+          style={{
+            left: Math.min(window.innerWidth - 275, ruleHoverTip.x + 14),
+            top: Math.max(54, Math.min(window.innerHeight - 150, ruleHoverTip.y - 12)),
+          }}
+        >
+          <div className="rb-row-between" style={{ gap: 6 }}>
+            <strong style={{ fontSize: 12.5 }}>{hoveredRuleObj.label ?? hoveredRuleObj.id}</strong>
+            <span className="rb-timing-tag ai">
+              {isAiRegisteredRule(hoveredRuleObj.note) ? "AI 自动保护" : "手动框选"}
+            </span>
+          </div>
+          <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
+            权限：{RULE_INTENSITY_SHORT[hoveredRuleObj.intensity]}
+          </Caption1>
+          {hoveredRuleObj.note && (
+            <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>{formatRuleNote(hoveredRuleObj.note)}</Caption1>
+          )}
+          <Caption1 style={{ color: "var(--colorBrandForeground1)", fontWeight: 600 }}>
+            点击此框查看或编辑规则
+          </Caption1>
+        </div>
+      )}
+
+      {/* Split Curtain interactive divider (z-index 8/9: cleanly BELOW all corner HUDs at z-index 14!) */}
       {wb.curtainEnabled && hasCurrent && (
         <>
           <div
@@ -517,10 +756,10 @@ export function ViewportCanvas({
         </>
       )}
 
-      {/* TOP-LEFT HUD: [1/2/3] Tool Mode Capsule + Draft Compact Pill + Picked Block Card */}
+      {/* TOP-LEFT HUD: [1/2/3] Tool Mode Capsule + Draft Actions + Picked Block Card */}
       <div className="rb-hud-top-left">
         <div className="rb-hud rb-hud-bar" role="toolbar" aria-label="3D 交互工具模式">
-          <Tooltip content="浏览模式（快捷键 1）：左键旋转、右键平移、点击方块查属性与红石锁" relationship="description">
+          <Tooltip content="浏览模式（快捷键 1）：点击方块查名称与保护锁；点击 3D 区域框直接编辑" relationship="description">
             <Button
               size="small"
               appearance={wb.toolMode === "browse" ? "primary" : "subtle"}
@@ -530,7 +769,7 @@ export function ViewportCanvas({
               1 {t("mode.browse")}
             </Button>
           </Tooltip>
-          <Tooltip content="3D 框选模式（快捷键 2）：依次点两角生成粗棱柱选框" relationship="description">
+          <Tooltip content="3D 框选模式（快捷键 2）：依次点两角生成 3D 区域选框，添加保护锁或给 AI 写修改要求" relationship="description">
             <Button
               size="small"
               appearance={wb.toolMode === "box" ? "primary" : "subtle"}
@@ -540,7 +779,7 @@ export function ViewportCanvas({
               2 {t("mode.box")}
             </Button>
           </Tooltip>
-          <Tooltip content="吸管拉黑模式（快捷键 3）：点击任意方块立刻加入或移出禁用黑名单" relationship="description">
+          <Tooltip content="吸管禁材模式（快捷键 3）：点击建筑上任意方块，禁止 AI 在翻新中使用它" relationship="description">
             <Button
               size="small"
               appearance={wb.toolMode === "eyedropper" ? "primary" : "subtle"}
@@ -556,14 +795,14 @@ export function ViewportCanvas({
         <HudPop visible={wb.toolMode === "box" && wb.boxCornerA === null && wb.boxDraft === null} unmountOnExit>
           <div className="rb-hud" style={{ padding: "5px 10px", fontSize: 12 }}>
             <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
-              依次点建筑两个对角方块拉出 3D 选框
+              依次点建筑两个对角方块拉出 3D 选框（按 Esc 退出）
             </Caption1>
           </div>
         </HudPop>
         <HudPop visible={wb.toolMode === "eyedropper" && wb.pickedInfo === null} unmountOnExit>
           <div className="rb-hud" style={{ padding: "5px 10px", fontSize: 12 }}>
             <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
-              点击建筑上任意方块，即可一键加入或移出禁用黑名单
+              点击建筑上任意方块，即可一键加入或移出禁用材质清单
             </Caption1>
           </div>
         </HudPop>
@@ -577,25 +816,28 @@ export function ViewportCanvas({
                 <span className="rb-mono">
                   ({wb.boxCornerA?.x}, {wb.boxCornerA?.y}, {wb.boxCornerA?.z})
                 </span>
-                ，请点击对角方块
+                ，请点对角方块
               </span>
               <Button
                 size="small"
                 appearance="subtle"
                 icon={<DismissRegular />}
-                aria-label="取消起点"
-                onClick={() => wb.setBoxCornerA(null)}
+                aria-label="清除框选起点"
+                onClick={() => {
+                  wb.setBoxCornerA(null);
+                  wb.setToolMode("browse");
+                }}
               />
             </div>
           </div>
         </HudPop>
 
-        {/* Compact non-duplicated active draft bar (F26!) */}
+        {/* Active draft box bar with explicit Re-pick AND Clear actions */}
         <HudPop visible={wb.boxDraft !== null} unmountOnExit>
           <div className="rb-hud" style={{ padding: "5px 10px", fontSize: 12 }}>
-            <div className="rb-row-between">
+            <div className="rb-row" style={{ gap: 6 }}>
               <strong>
-                {wb.editingRuleId ? "编辑区域选框" : "3D 选区已就绪"}
+                {wb.editingRuleId ? "编辑区域选框" : "当前 3D 选框"}
                 {wb.boxDraft
                   ? ` · ${wb.boxDraft.max.x - wb.boxDraft.min.x + 1}×${wb.boxDraft.max.y - wb.boxDraft.min.y + 1}×${wb.boxDraft.max.z - wb.boxDraft.min.z + 1}`
                   : ""}
@@ -610,21 +852,39 @@ export function ViewportCanvas({
                   wb.setToolMode("box");
                 }}
               >
-                重新框选
+                重选
+              </Button>
+              <Button
+                size="small"
+                appearance="subtle"
+                onClick={() => {
+                  wb.setBoxDraft(null);
+                  wb.setBoxCornerA(null);
+                  wb.setEditingRuleId(null);
+                  wb.setLockedBoxFace(null);
+                  wb.setToolMode("browse");
+                }}
+              >
+                清除
               </Button>
             </div>
           </div>
         </HudPop>
 
-        {/* Picked voxel quick card (true semantic 4-tier lock pill!) */}
+        {/* Picked voxel quick card (Chinese official block name + secondary ID + Creative mode coupling!) */}
         <HudPop visible={wb.pickedInfo !== null} unmountOnExit>
-          <div className="rb-hud" style={{ padding: "8px 10px", display: "flex", flexDirection: "column", gap: 5 }}>
+          <div className="rb-hud" style={{ padding: "8px 10px", display: "flex", flexDirection: "column", gap: 4 }}>
             {wb.pickedInfo && pickedLockInfo && (
               <>
                 <div className="rb-row-between">
-                  <span className="rb-mono" style={{ fontWeight: 600 }} title={wb.pickedInfo.blockId ?? "minecraft:air"}>
-                    {formatShortBlockId(wb.pickedInfo.blockId)}
-                  </span>
+                  <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+                    <strong style={{ fontSize: 13 }} title={wb.pickedInfo.blockId ?? "minecraft:air"}>
+                      {formatMcBlockName(wb.pickedInfo.blockId)}
+                    </strong>
+                    <span className="rb-mono" style={{ fontSize: 11, color: "var(--colorNeutralForeground3)" }}>
+                      {formatShortBlockId(wb.pickedInfo.blockId)}
+                    </span>
+                  </div>
                   <div className="rb-row">
                     <Tooltip content={pickedLockInfo.hint} relationship="description">
                       <span className={`rb-lock-pill ${pickedLockInfo.tone}`}>{pickedLockInfo.label}</span>
@@ -639,8 +899,9 @@ export function ViewportCanvas({
                   </div>
                 </div>
                 <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
-                  坐标 X {wb.pickedInfo.pos.x} · Y {wb.pickedInfo.pos.y} · Z {wb.pickedInfo.pos.z} · 同类 {wb.pickedInfo.sameBlockCount} 格
-                  {wb.pickedInfo.isInRecycleStock ? " · 原房可回收" : ""}
+                  坐标 ({wb.pickedInfo.pos.x}, {wb.pickedInfo.pos.y}, {wb.pickedInfo.pos.z}) · 全图同类{" "}
+                  {wb.pickedInfo.sameBlockCount} 格
+                  {!isCreative && wb.pickedInfo.isInRecycleStock ? " · 原房可回收" : ""}
                 </Caption1>
                 {wb.pickedInfo.lock.reason && (
                   <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
@@ -649,14 +910,16 @@ export function ViewportCanvas({
                 )}
                 {wb.pickedInfo.blockId && wb.pickedInfo.blockId !== "minecraft:air" && (
                   <div className="rb-row" style={{ marginTop: 2 }}>
-                    <Button
-                      size="small"
-                      appearance={wb.pickedInfo.isBanned ? "secondary" : "outline"}
-                      icon={<ProhibitedRegular />}
-                      onClick={() => void wb.toggleBlockBan(wb.pickedInfo!.blockId!)}
-                    >
-                      {wb.pickedInfo.isBanned ? "移出黑名单" : "拉黑此方块"}
-                    </Button>
+                    <Tooltip content="加入禁用清单后，体检将立刻标红预警，并禁止下次 AI 使用" relationship="description">
+                      <Button
+                        size="small"
+                        appearance={wb.pickedInfo.isBanned ? "secondary" : "outline"}
+                        icon={<ProhibitedRegular />}
+                        onClick={() => void wb.toggleBlockBan(wb.pickedInfo!.blockId!)}
+                      >
+                        {wb.pickedInfo.isBanned ? "移出禁用清单" : "禁止 AI 使用此方块"}
+                      </Button>
+                    </Tooltip>
                   </div>
                 )}
               </>
@@ -665,13 +928,12 @@ export function ViewportCanvas({
         </HudPop>
       </div>
 
-      {/* TOP-RIGHT HUD (2B: crisp 2-row wide layout + clean Popover on narrow containers!) */}
+      {/* TOP-RIGHT HUD: Crisp 2-row wide layout + clean Popover on <=980px viewports */}
       <div className="rb-hud-top-right">
-        {/* Row 1: wraps cleanly onto 2 neat right-aligned pills on narrow viewports so it NEVER collides with top-left! */}
         <div className="rb-row" style={{ gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
           {hasCurrent && (
             <div className="rb-hud rb-hud-bar" role="toolbar" aria-label="版本对比控制">
-              <Tooltip content="查看未修改的原版基准（按空格键切换）" relationship="label">
+              <Tooltip content="查看未修改的原版基准（轨道态按空格键切换）" relationship="label">
                 <Button
                   size="small"
                   appearance={isShowingBefore ? "primary" : "subtle"}
@@ -683,7 +945,7 @@ export function ViewportCanvas({
                   {t("hud.before")}
                 </Button>
               </Tooltip>
-              <Tooltip content={`查看${afterLabel}效果（按空格键切换）`} relationship="label">
+              <Tooltip content={`查看${afterLabel}效果（轨道态按空格键切换）`} relationship="label">
                 <Button
                   size="small"
                   appearance={isShowingAfter ? "primary" : "subtle"}
@@ -746,7 +1008,7 @@ export function ViewportCanvas({
                   显示图层{nonDefaultLayersCount > 0 ? ` · ${nonDefaultLayersCount}` : ""}
                 </Button>
               </PopoverTrigger>
-              <PopoverSurface style={{ padding: 10, display: "flex", flexDirection: "column", gap: 8, maxWidth: 330 }}>
+              <PopoverSurface style={{ padding: 10, display: "flex", flexDirection: "column", gap: 8, maxWidth: 340 }}>
                 <Caption1 style={{ fontWeight: 600 }}>叠加层与光影</Caption1>
                 <div className="rb-row" style={{ flexWrap: "wrap" }}>{overlayButtons}</div>
                 <Divider />
@@ -757,15 +1019,14 @@ export function ViewportCanvas({
           </div>
         </div>
 
-        {/* Row 2 (wide only — 2B decision: keeps fluid/day-night/locks/darkspots/entities 1-click visible in 1 tidy row!) */}
         <div className="rb-hud rb-hud-bar rb-hud-wide-only" role="toolbar" aria-label="叠加层与光影开关">
           {overlayButtons}
         </div>
       </div>
 
-      {/* BOTTOM-LEFT HUD: Collapsible X/Y/Z aNorm Cutaway + Story Presets */}
+      {/* BOTTOM-LEFT HUD: Anchor-aware upward Cutaway drawer + tight-fit trigger button */}
       <div className="rb-hud-bottom-left">
-        <HudPop visible={wb.cutawayOpen} unmountOnExit>
+        <HudPopUp visible={wb.cutawayOpen} unmountOnExit>
           <div
             className="rb-hud"
             style={{
@@ -773,12 +1034,12 @@ export function ViewportCanvas({
               display: "flex",
               flexDirection: "column",
               gap: 8,
-              maxHeight: "min(330px, 50vh)",
+              maxHeight: "min(290px, 44cqh)",
               overflowY: "auto",
             }}
           >
             <div className="rb-row-between">
-              <span style={{ fontSize: 12, fontWeight: 600 }}>精准三轴剖切（保留顶面、净切天花板）</span>
+              <span style={{ fontSize: 12, fontWeight: 600 }}>楼层与剖切（切掉屋顶看室内，地板保持完整）</span>
               {isClipped && (
                 <Button
                   size="small"
@@ -873,10 +1134,13 @@ export function ViewportCanvas({
               <span className="rb-mono">{wb.clipMax.z}</span>
             </div>
           </div>
-        </HudPop>
+        </HudPopUp>
 
         <div className="rb-hud rb-hud-bar">
-          <Tooltip content="按楼层或三轴切开建筑查看室内结构与红石暗格（快捷键 X）" relationship="description">
+          <Tooltip
+            content={wb.cutawayOpen ? "" : "即时预览：按楼层或三轴切开建筑查看室内结构与红石暗格（快捷键 X）"}
+            relationship="description"
+          >
             <Button
               size="small"
               appearance={wb.cutawayOpen || isClipped ? "primary" : "subtle"}
@@ -904,15 +1168,16 @@ export function ViewportCanvas({
         </div>
       </div>
 
-      {/* BOTTOM-RIGHT HUD: Frameless Draggable 3D Axis Gizmo + Camera Presets + Zoom */}
-      <div className="rb-hud-bottom-right">
-        {(sceneLoading || wb.detailLoading) && (
-          <div className="rb-hud rb-row" style={{ padding: "4px 10px" }}>
-            <Spinner size="tiny" />
-            <Caption1>加载 3D 网格…</Caption1>
-          </div>
-        )}
+      {/* Bottom-center non-displacing loading spinner (NEVER shifts AxisGizmo!) */}
+      {isSceneLoading && (
+        <div className="rb-hud rb-loading-pill" role="status">
+          <Spinner size="tiny" />
+          <Caption1>正在更新 3D 场景…</Caption1>
+        </div>
+      )}
 
+      {/* BOTTOM-RIGHT HUD: Draggable 3D Axis Gizmo + Orbit/Free-Fly Switch + Camera Presets */}
+      <div className="rb-hud-bottom-right">
         <AxisGizmo
           yaw={camAngles.yaw}
           pitch={camAngles.pitch}
@@ -920,19 +1185,41 @@ export function ViewportCanvas({
           activeFace={wb.hoveredBoxFace}
           lockedFace={wb.lockedBoxFace}
           onOrbitDrag={(dx, dy) => engineRef.current?.orbitByDelta(dx, dy)}
-          onLookFromFace={(face: BoxFace) => engineRef.current?.setCameraDirection(face)}
+          onLookFromFace={(face: BoxFace) => {
+            engineRef.current?.setCameraDirection(face);
+          }}
           onToggleLockFace={(face: BoxFace) => wb.setLockedBoxFace((prev) => (prev === face ? null : face))}
           onHoverFace={(face: BoxFace | null) => wb.setHoveredBoxFace(face)}
           onNudgeFace={(face: BoxFace, delta: number) => wb.nudgeBoxDraftFace(face, delta)}
         />
 
-        <div className="rb-hud rb-hud-bar" role="toolbar" aria-label="视角与缩放控制">
+        <div className="rb-hud rb-hud-bar" role="toolbar" aria-label="视角、漫游与缩放控制">
+          <Tooltip
+            content={
+              wb.cameraMode === "fly"
+                ? "当前为游戏内自由漫游（WASD + 空格/Shift + 鼠标转视角），点击或按 F 切回轨道环绕"
+                : "切换到游戏内自由漫游（鼠标转视角 + WASD 飞进房间，快捷键 F）"
+            }
+            relationship="description"
+          >
+            <Button
+              size="small"
+              appearance={wb.cameraMode === "fly" ? "primary" : "subtle"}
+              icon={<NavigationRegular />}
+              onClick={() => wb.setCameraMode((m) => (m === "fly" ? "orbit" : "fly"))}
+            >
+              {wb.cameraMode === "fly" ? "漫游中" : "漫游"}
+            </Button>
+          </Tooltip>
+          <Divider vertical style={{ height: 16, margin: "0 2px" }} />
           {(["isoSE", "isoSW", "isoNE", "isoNW", "top"] as const).map((preset) => (
             <Tooltip key={preset} content={`切换至${CAMERA_PRESET_LABELS[preset]}视角`} relationship="label">
               <Button
                 size="small"
                 appearance="subtle"
-                onClick={() => engineRef.current?.setCameraPreset(preset)}
+                onClick={() => {
+                  engineRef.current?.setCameraPreset(preset);
+                }}
               >
                 {CAMERA_PRESET_LABELS[preset]}
               </Button>
@@ -962,7 +1249,9 @@ export function ViewportCanvas({
               appearance="subtle"
               icon={<ArrowCounterclockwiseRegular />}
               aria-label={t("hud.resetCam")}
-              onClick={() => engineRef.current?.resetCameraView()}
+              onClick={() => {
+                engineRef.current?.resetCameraView();
+              }}
             />
           </Tooltip>
         </div>

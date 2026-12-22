@@ -14,6 +14,7 @@ import {
   type CheckFinding,
   type DefectFingerprint,
   type DeliveryBom,
+  type GlobalResourcePackEntry,
   type HorizontalDir,
   type IntentPatchGroup,
   type LandmarkProtectionLevel,
@@ -98,6 +99,8 @@ import {
   atomicWriteBytes,
   atomicWriteJson,
   atomicWriteText,
+  getGlobalPacksConfigPath,
+  getGlobalPacksDir,
   getProjectDir,
   getProjectsRoot,
   MAX_EMBEDDED_SCHEMATIC_BYTES,
@@ -172,7 +175,11 @@ interface LoadedProjectCache {
   activeDarkSpots?: SpawnableDarkSpotSet;
   activeAudit?: VerifyAndDeliveryReport;
   activeBom?: DeliveryBom;
+  activeBomFull?: DeliveryBom;
   activeDiff?: CompactWriteDiff;
+  baseBlockLight?: Uint8Array;
+  baseSkyLight?: Uint8Array;
+  baseDarkSpots?: SpawnableDarkSpotSet;
   disabledKey: string;
   previewIterCache?: Map<number, HistoricalPreviewEntry>;
 }
@@ -217,7 +224,8 @@ function buildPalettePolicy(buildProfile: BuildProfile, filter: SurvivalPaletteF
     softPenalizeExpensive: active,
     survivalTier: mapSurvivalPresetToTier(filter.preset),
     recycleFirst: filter.recycleFirst ?? (buildProfile === "survival_base"),
-    excludedBlockIds: filter.enabled ? [...filter.bannedBlockIds] : [],
+    // Banned blocklist is ALWAYS enforced in both Survival & Creative modes regardless of survivalFilter.enabled!
+    excludedBlockIds: [...filter.bannedBlockIds],
     preferredBlockIds: filter.preferredBlockIds ? [...filter.preferredBlockIds] : [],
   };
 }
@@ -226,9 +234,19 @@ function applyZoneRulesToLocks(
   baseIr: CanonicalVoxelIR,
   baseLockResult: LockComputationResult,
   zoneRules: readonly ZoneIntentRule[],
+  clusters?: readonly { readonly clusterId: string; readonly bounds: Bounds3 }[],
 ): { readonly lockResult: LockComputationResult; readonly warnings: readonly string[] } {
   const warnings: string[] = [];
-  const hasHardZone = zoneRules.some((r) => r.bounds && (r.intensity === "locked" || r.landmarkProtection === "strict"));
+  const clusterById = new Map<string, { readonly clusterId: string; readonly bounds: Bounds3 }>();
+  if (clusters) {
+    for (const c of clusters) clusterById.set(c.clusterId, c);
+  }
+  const resolveBounds = (r: ZoneIntentRule): Bounds3 | undefined =>
+    r.bounds ?? (r.clusterId ? clusterById.get(r.clusterId)?.bounds : undefined);
+
+  const hasHardZone = zoneRules.some(
+    (r) => resolveBounds(r) !== undefined && (r.intensity === "locked" || r.landmarkProtection === "strict"),
+  );
   if (!hasHardZone) {
     for (const r of zoneRules) {
       const resolved = resolveZoneIntentRule(r);
@@ -245,7 +263,8 @@ function applyZoneRulesToLocks(
     const resolved = resolveZoneIntentRule(rawRule);
     if (resolved.downgradedWarning) warnings.push(resolved.downgradedWarning);
     const rule = resolved.rule;
-    if (!rule.bounds) continue;
+    const ruleBounds = resolveBounds(rule);
+    if (!ruleBounds) continue;
     const isHardLock = rule.intensity === "locked" || resolved.effectiveLandmarkProtection === "strict";
     if (!isHardLock) continue;
     const reasonTag =
@@ -253,12 +272,12 @@ function applyZoneRulesToLocks(
         ? `user_zone_locked:${rule.id}`
         : `user_landmark_strict:${rule.id}`;
 
-    const minX = Math.max(0, Math.trunc(rule.bounds.min.x));
-    const minY = Math.max(0, Math.trunc(rule.bounds.min.y));
-    const minZ = Math.max(0, Math.trunc(rule.bounds.min.z));
-    const maxX = Math.min(size.x - 1, Math.trunc(rule.bounds.max.x));
-    const maxY = Math.min(size.y - 1, Math.trunc(rule.bounds.max.y));
-    const maxZ = Math.min(size.z - 1, Math.trunc(rule.bounds.max.z));
+    const minX = Math.max(0, Math.trunc(ruleBounds.min.x));
+    const minY = Math.max(0, Math.trunc(ruleBounds.min.y));
+    const minZ = Math.max(0, Math.trunc(ruleBounds.min.z));
+    const maxX = Math.min(size.x - 1, Math.trunc(ruleBounds.max.x));
+    const maxY = Math.min(size.y - 1, Math.trunc(ruleBounds.max.y));
+    const maxZ = Math.min(size.z - 1, Math.trunc(ruleBounds.max.z));
 
     for (let y = minY; y <= maxY; y++) {
       for (let z = minZ; z <= maxZ; z++) {
@@ -275,11 +294,22 @@ function applyZoneRulesToLocks(
     }
   }
 
+  let red = 0, yellow = 0, orangeReskin = 0, customState = 0, green = 0;
+  for (let i = 0; i < mask.length; i++) {
+    const p = mask[i]!;
+    if (p === PermissionCode.RED) red++;
+    else if (p === PermissionCode.YELLOW) yellow++;
+    else if (p === PermissionCode.ORANGE_RESKIN) orangeReskin++;
+    else if (p === PermissionCode.CUSTOM_STATE) customState++;
+    else green++;
+  }
+
   return {
     lockResult: {
       ...baseLockResult,
       permissionMask: mask,
       lockReasons: reasons,
+      stats: { red, yellow, orangeReskin, customState, green },
     },
     warnings,
   };
@@ -572,6 +602,8 @@ export class ProjectStore {
   private readonly binarySceneCache = new Map<string, { readonly bytes: Uint8Array; readonly atlasKey: string }>();
   private renderer: PersistentWebGLRenderer | null = null;
   private browserUnavailable: boolean;
+  private activeWebUiProjectId: ProjectId | null = null;
+  private globalPacks: GlobalResourcePackEntry[] = [];
 
   constructor(opts: ProjectStoreOptions) {
     this.homeDir = path.resolve(opts.homeDir);
@@ -580,6 +612,242 @@ export class ProjectStore {
     this.mcSnapshot = loadMc12111Snapshot();
     this.browserUnavailable = Boolean(opts.disableBrowserRender);
     fs.mkdirSync(getProjectsRoot(this.homeDir), { recursive: true });
+    this.globalPacks = this.readGlobalPacksFromDisk();
+  }
+
+  setActiveWebUiProject(projectId: ProjectId | null): void {
+    this.activeWebUiProjectId = projectId && isValidProjectId(projectId) ? projectId : null;
+  }
+
+  getActiveWebUiProject(): ProjectId | null {
+    return this.activeWebUiProjectId;
+  }
+
+  /** Always returns an absolute script path so external Agents in any cwd never hit `scriptPath not found`. */
+  getRecommendedScriptPath(state: PersistedProjectState): string {
+    const fileName = `renoblock_${state.record.projectId}.mjs`;
+    if (state.sourceDir && fs.existsSync(state.sourceDir)) {
+      return path.resolve(state.sourceDir, fileName);
+    }
+    const wsDir = path.join(getProjectDir(this.homeDir, state.record.projectId), "workspace");
+    fs.mkdirSync(wsDir, { recursive: true });
+    return path.resolve(wsDir, fileName);
+  }
+
+  private readGlobalPacksFromDisk(): GlobalResourcePackEntry[] {
+    const cfgPath = getGlobalPacksConfigPath(this.homeDir);
+    if (!fs.existsSync(cfgPath)) return [];
+    try {
+      const raw = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as unknown;
+      if (!Array.isArray(raw)) return [];
+      const out: GlobalResourcePackEntry[] = [];
+      for (const item of raw) {
+        if (!item || typeof item !== "object") continue;
+        const e = item as Partial<GlobalResourcePackEntry>;
+        if (typeof e.id === "string" && typeof e.sourcePath === "string" && typeof e.name === "string") {
+          out.push({
+            id: e.id,
+            name: e.name,
+            sourcePath: path.resolve(e.sourcePath),
+            kind: e.kind === "dir" ? "dir" : "zip",
+            managedCopy: Boolean(e.managedCopy),
+            enabled: e.enabled !== false,
+            ...(typeof e.fileCount === "number" ? { fileCount: e.fileCount } : {}),
+            addedAtIso: typeof e.addedAtIso === "string" ? e.addedAtIso : new Date().toISOString(),
+          });
+        }
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  private async saveGlobalPacksToDisk(): Promise<void> {
+    await atomicWriteJson(getGlobalPacksConfigPath(this.homeDir), this.globalPacks);
+  }
+
+  listGlobalPacks(): readonly GlobalResourcePackEntry[] {
+    return this.globalPacks.map((p) => ({ ...p }));
+  }
+
+  /** Effective ordered resource pack paths for a project: enabled global packs + legacy per-project custom packs (deduped). */
+  resolveEffectivePackPaths(state: PersistedProjectState): readonly string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const gp of this.globalPacks) {
+      if (!gp.enabled) continue;
+      const abs = path.resolve(gp.sourcePath);
+      if (!seen.has(abs)) {
+        seen.add(abs);
+        out.push(abs);
+      }
+    }
+    for (const p of state.record.customPackPaths) {
+      const abs = path.resolve(p);
+      if (!seen.has(abs)) {
+        seen.add(abs);
+        out.push(abs);
+      }
+    }
+    return out;
+  }
+
+  getActiveResourcePacksSummary(state: PersistedProjectState): readonly {
+    readonly name: string;
+    readonly kind: "zip" | "dir";
+    readonly sourcePath: string;
+    readonly scope: "global" | "project";
+  }[] {
+    const seen = new Set<string>();
+    const out: Array<{ name: string; kind: "zip" | "dir"; sourcePath: string; scope: "global" | "project" }> = [];
+    for (const gp of this.globalPacks) {
+      if (!gp.enabled) continue;
+      const abs = path.resolve(gp.sourcePath);
+      if (seen.has(abs)) continue;
+      seen.add(abs);
+      out.push({ name: gp.name, kind: gp.kind, sourcePath: abs, scope: "global" });
+    }
+    for (const p of state.record.customPackPaths) {
+      const abs = path.resolve(p);
+      if (seen.has(abs)) continue;
+      seen.add(abs);
+      let kind: "zip" | "dir" = abs.toLowerCase().endsWith(".zip") ? "zip" : "dir";
+      try {
+        if (fs.existsSync(abs) && fs.statSync(abs).isDirectory()) kind = "dir";
+      } catch {
+        // ignore
+      }
+      out.push({ name: path.basename(abs), kind, sourcePath: abs, scope: "project" });
+    }
+    return out;
+  }
+
+  async addUploadedGlobalPack(opts: {
+    readonly rawBytes: Uint8Array;
+    readonly fileName: string;
+  }): Promise<{ readonly pack: GlobalResourcePackEntry; readonly packs: readonly GlobalResourcePackEntry[] }> {
+    return await this.mutex.runExclusive("__global_packs__", async () => {
+      const MAX_PACK_BYTES = 64 * 1024 * 1024;
+      if (opts.rawBytes.byteLength === 0) throw new Error("上传的资源包为空文件。");
+      if (opts.rawBytes.byteLength > MAX_PACK_BYTES) throw new Error("资源包体积超过 64 MiB 上限。");
+
+      const packsDir = getGlobalPacksDir(this.homeDir);
+      fs.mkdirSync(packsDir, { recursive: true });
+      const hash8 = crypto.createHash("sha256").update(opts.rawBytes).digest("hex").slice(0, 8);
+      const baseName = path.basename(opts.fileName || "pack.zip");
+      const safeSlug =
+        baseName
+          .replace(/\.zip$/i, "")
+          .replace(/[^a-zA-Z0-9._-]+/g, "_")
+          .replace(/^_+|_+$/g, "")
+          .slice(0, 40) || "pack";
+      const dstPath = assertPathInside(packsDir, path.join(packsDir, `${safeSlug}_${hash8}.zip`));
+      await atomicWriteBytes(dstPath, opts.rawBytes);
+      let layer: PackAssetLayer;
+      try {
+        layer = loadPackLayer(dstPath);
+        if (layer.files.size === 0) {
+          throw new Error("该 .zip 中未找到有效的 Minecraft 材质文件（需包含 assets/minecraft/ 目录）。");
+        }
+      } catch (err) {
+        fs.rmSync(dstPath, { force: true });
+        throw err;
+      }
+
+      const existingIdx = this.globalPacks.findIndex((p) => path.resolve(p.sourcePath) === path.resolve(dstPath));
+      const entry: GlobalResourcePackEntry = {
+        id: existingIdx >= 0 ? this.globalPacks[existingIdx]!.id : `pack_${crypto.randomBytes(4).toString("hex")}`,
+        name: baseName,
+        sourcePath: dstPath,
+        kind: "zip",
+        managedCopy: true,
+        enabled: true,
+        fileCount: layer.files.size,
+        addedAtIso: new Date().toISOString(),
+      };
+      if (existingIdx >= 0) this.globalPacks[existingIdx] = entry;
+      else this.globalPacks.push(entry);
+
+      await this.saveGlobalPacksToDisk();
+      this.packStackCache.clear();
+      this.binarySceneCache.clear();
+      this.events.emit("packs.updated", { action: "added", packId: entry.id, packs: this.listGlobalPacks() });
+      return { pack: entry, packs: this.listGlobalPacks() };
+    });
+  }
+
+  async addGlobalPackPath(packPath: string): Promise<{ readonly pack: GlobalResourcePackEntry; readonly packs: readonly GlobalResourcePackEntry[] }> {
+    return await this.mutex.runExclusive("__global_packs__", async () => {
+      const absPath = path.resolve(packPath.trim());
+      if (!fs.existsSync(absPath)) {
+        throw new Error(`资源包路径不存在：${absPath}`);
+      }
+      const st = fs.statSync(absPath);
+      const kind: "zip" | "dir" = st.isDirectory() ? "dir" : "zip";
+      if (kind === "zip" && !absPath.toLowerCase().endsWith(".zip")) {
+        throw new Error("仅支持 .zip 压缩包或解压后的资源包文件夹。");
+      }
+      const layer = loadPackLayer(absPath);
+      if (layer.files.size === 0) {
+        throw new Error("该文件夹或压缩包中未找到有效的 Minecraft 材质文件（需包含 assets/minecraft/ 目录）。");
+      }
+      const existingIdx = this.globalPacks.findIndex((p) => path.resolve(p.sourcePath) === absPath);
+      const entry: GlobalResourcePackEntry = {
+        id: existingIdx >= 0 ? this.globalPacks[existingIdx]!.id : `pack_${crypto.randomBytes(4).toString("hex")}`,
+        name: path.basename(absPath),
+        sourcePath: absPath,
+        kind,
+        managedCopy: false,
+        enabled: true,
+        fileCount: layer.files.size,
+        addedAtIso: new Date().toISOString(),
+      };
+      if (existingIdx >= 0) this.globalPacks[existingIdx] = entry;
+      else this.globalPacks.push(entry);
+
+      await this.saveGlobalPacksToDisk();
+      this.packStackCache.clear();
+      this.binarySceneCache.clear();
+      this.events.emit("packs.updated", { action: "added", packId: entry.id, packs: this.listGlobalPacks() });
+      return { pack: entry, packs: this.listGlobalPacks() };
+    });
+  }
+
+  async setGlobalPackEnabled(packId: string, enabled: boolean): Promise<{ readonly pack: GlobalResourcePackEntry; readonly packs: readonly GlobalResourcePackEntry[] }> {
+    return await this.mutex.runExclusive("__global_packs__", async () => {
+      const idx = this.globalPacks.findIndex((p) => p.id === packId);
+      if (idx < 0) throw new Error(`未找到资源包：${packId}`);
+      const updated: GlobalResourcePackEntry = { ...this.globalPacks[idx]!, enabled };
+      this.globalPacks[idx] = updated;
+      await this.saveGlobalPacksToDisk();
+      this.packStackCache.clear();
+      this.binarySceneCache.clear();
+      this.events.emit("packs.updated", { action: "toggled", packId, enabled, packs: this.listGlobalPacks() });
+      return { pack: updated, packs: this.listGlobalPacks() };
+    });
+  }
+
+  async removeGlobalPack(packId: string): Promise<{ readonly removed: GlobalResourcePackEntry; readonly packs: readonly GlobalResourcePackEntry[] }> {
+    return await this.mutex.runExclusive("__global_packs__", async () => {
+      const idx = this.globalPacks.findIndex((p) => p.id === packId);
+      if (idx < 0) throw new Error(`未找到资源包：${packId}`);
+      const [removed] = this.globalPacks.splice(idx, 1);
+      await this.saveGlobalPacksToDisk();
+      if (removed!.managedCopy && fs.existsSync(removed!.sourcePath)) {
+        try {
+          const packsDir = getGlobalPacksDir(this.homeDir);
+          const safe = assertPathInside(packsDir, removed!.sourcePath);
+          fs.rmSync(safe, { force: true });
+        } catch {
+          // ignore outside managed dir
+        }
+      }
+      this.packStackCache.clear();
+      this.binarySceneCache.clear();
+      this.events.emit("packs.updated", { action: "removed", packId, packs: this.listGlobalPacks() });
+      return { removed: removed!, packs: this.listGlobalPacks() };
+    });
   }
 
   private getIdempotencyRing(projectId: ProjectId): IdempotencyRing<unknown> {
@@ -658,7 +926,19 @@ export class ProjectStore {
         if (fs.existsSync(p)) {
           const st = fs.statSync(p);
           existingPacks.push(p);
-          parts.push(`${p}@${Math.trunc(st.mtimeMs)}:${st.size}`);
+          if (st.isDirectory()) {
+            let subStamp = `${Math.trunc(st.mtimeMs)}`;
+            for (const relProbe of ["pack.mcmeta", path.join("assets", "minecraft", "textures", "block")]) {
+              const probePath = path.join(p, relProbe);
+              if (fs.existsSync(probePath)) {
+                const pst = fs.statSync(probePath);
+                subStamp += `/${Math.trunc(pst.mtimeMs)}:${pst.size}`;
+              }
+            }
+            parts.push(`${p}@dir:${subStamp}`);
+          } else {
+            parts.push(`${p}@${Math.trunc(st.mtimeMs)}:${st.size}`);
+          }
         }
       } catch {
         // Ignore vanished external pack
@@ -751,6 +1031,26 @@ export class ProjectStore {
     };
   }
 
+  private ensureBaseLightCache(cache: LoadedProjectCache): {
+    readonly blockLight: Uint8Array;
+    readonly skyLight: Uint8Array;
+    readonly darkSpots: SpawnableDarkSpotSet;
+  } {
+    if (!cache.baseBlockLight || !cache.baseSkyLight || !cache.baseDarkSpots) {
+      const bl = computeBlockLight3D(cache.baseIr, this.mcSnapshot);
+      const sl = computeSkyColumnLight(cache.baseIr, this.mcSnapshot);
+      const ds = computeSpawnableDarkSpots(cache.baseIr, bl, sl, this.mcSnapshot);
+      cache.baseBlockLight = bl;
+      cache.baseSkyLight = sl;
+      cache.baseDarkSpots = ds;
+    }
+    return {
+      blockLight: cache.baseBlockLight,
+      skyLight: cache.baseSkyLight,
+      darkSpots: cache.baseDarkSpots,
+    };
+  }
+
   private async ensureProjectCache(state: PersistedProjectState): Promise<LoadedProjectCache> {
     const { record } = state;
     const projectDir = getProjectDir(this.homeDir, record.projectId);
@@ -758,10 +1058,13 @@ export class ProjectStore {
       throw new Error(`Unsupported storage mode "${record.source.mode}" in v0.1a`);
     }
     const basePath = assertPathInside(projectDir, path.join(projectDir, record.source.relativeBasePath));
+    const effectivePacks = this.resolveEffectivePackPaths(state);
+    const { stamp: packStamp } = this.getPackCacheStamp(effectivePacks, record.versionId);
     const analysisKey = JSON.stringify({
       buildProfile: record.buildProfile,
       zoneRules: record.zoneRules,
       survivalFilter: record.survivalFilter,
+      packStamp,
     });
 
     let existing = this.cacheByProject.get(record.projectId);
@@ -776,8 +1079,14 @@ export class ProjectStore {
         palettePolicy,
         baseDefectFingerprints,
         snapshot: this.mcSnapshot,
+        customPackPaths: effectivePacks,
       });
-      const appliedLocks = applyZoneRulesToLocks(baseIr, baseBuilt.lockResult, record.zoneRules);
+      const appliedLocks = applyZoneRulesToLocks(
+        baseIr,
+        baseBuilt.lockResult,
+        record.zoneRules,
+        baseBuilt.snapshot.skeleton.clusters,
+      );
       const effectiveSnapshot: BaseAnalysisSnapshot = {
         ...baseBuilt.snapshot,
         permissionMask: appliedLocks.lockResult.permissionMask,
@@ -810,8 +1119,14 @@ export class ProjectStore {
           palettePolicy,
           baseDefectFingerprints: cache.baseDefectFingerprints,
           snapshot: this.mcSnapshot,
+          customPackPaths: effectivePacks,
         });
-        const appliedLocks = applyZoneRulesToLocks(cache.baseIr, baseBuilt.lockResult, record.zoneRules);
+        const appliedLocks = applyZoneRulesToLocks(
+          cache.baseIr,
+          baseBuilt.lockResult,
+          record.zoneRules,
+          baseBuilt.snapshot.skeleton.clusters,
+        );
         cache.lockResult = appliedLocks.lockResult;
         cache.baseSnapshot = {
           ...baseBuilt.snapshot,
@@ -841,6 +1156,7 @@ export class ProjectStore {
       cache.activeDarkSpots = undefined;
       cache.activeAudit = undefined;
       cache.activeBom = undefined;
+      cache.activeBomFull = undefined;
       cache.activeDiff = undefined;
       cache.disabledKey = "";
     } else if (cache.activeIterationLoaded !== state.activeIteration || cache.disabledKey !== disabledKey) {
@@ -893,7 +1209,8 @@ export class ProjectStore {
       precomputedBlockLight: blockLight,
     });
 
-    if (state.record.survivalFilter.enabled && state.record.survivalFilter.bannedBlockIds.length > 0) {
+    // Enforce user-banned blocklist in ALL modes (Survival AND Creative, independent of survivalFilter.enabled!)
+    if (state.record.survivalFilter.bannedBlockIds.length > 0) {
       const bannedFindings = checkBannedBlocksPlaced(
         cache.baseIr,
         mat.ir,
@@ -917,12 +1234,12 @@ export class ProjectStore {
       cache.activeAudit = audit;
     }
 
-    const recycleFirst = state.record.survivalFilter.recycleFirst ?? (state.record.buildProfile === "survival_base");
     cache.activeMat = mat;
     cache.activeBlockLight = blockLight;
     cache.activeSkyLight = skyLight;
     cache.activeDarkSpots = darkSpots;
-    cache.activeBom = computeDeliveryBom(cache.baseIr, mat.ir, recycleFirst, mat.baseOffset);
+    cache.activeBom = computeDeliveryBom(cache.baseIr, mat.ir, true, mat.baseOffset);
+    cache.activeBomFull = computeDeliveryBom(cache.baseIr, mat.ir, false, mat.baseOffset);
     cache.activeDiff = computeCompactWriteDiff(cache.baseIr, mat.ir, groups, { baseOffset: mat.baseOffset });
   }
 
@@ -1047,6 +1364,10 @@ export class ProjectStore {
     readonly iterationCount: number;
     readonly updatedAtIso: string;
     readonly originalFileName?: string;
+    readonly lastWriter?: { readonly client: string; readonly updatedAtIso: string };
+    readonly isActiveInWebUi: boolean;
+    readonly activePacksCount: number;
+    readonly edgePolicy: ProjectEdgePolicy;
     readonly syncHeader: StatelessSyncHeader;
   }[] {
     const root = getProjectsRoot(this.homeDir);
@@ -1070,6 +1391,10 @@ export class ProjectStore {
           ...(state.record.source.mode === "embedded_schematic"
             ? { originalFileName: state.record.source.originalFileName }
             : {}),
+          ...(state.record.lastWriter ? { lastWriter: state.record.lastWriter } : {}),
+          isActiveInWebUi: state.record.projectId === this.activeWebUiProjectId,
+          activePacksCount: this.resolveEffectivePackPaths(state).length,
+          edgePolicy: state.record.edgePolicy ?? "ask_if_cut",
           syncHeader: buildStatelessSyncHeader(state.record, this.getActivePlan(state), state.revisionLog),
         });
       } catch {
@@ -1338,13 +1663,20 @@ export class ProjectStore {
   }> {
     const useCurrent = opts.target !== "base" && cache.activeMat !== undefined;
     const ir = useCurrent ? cache.activeMat!.ir : cache.baseIr;
-    const { stack, vanillaAssetsMissing } = this.getResourceStack(state.record.customPackPaths, state.record.versionId);
-    const blockLight = useCurrent ? cache.activeBlockLight : computeBlockLight3D(ir, this.mcSnapshot);
-    const skyLight = useCurrent ? cache.activeSkyLight : computeSkyColumnLight(ir, this.mcSnapshot);
-    const darkSpots =
-      useCurrent && cache.activeDarkSpots
-        ? cache.activeDarkSpots
-        : computeSpawnableDarkSpots(ir, blockLight!, skyLight!, this.mcSnapshot);
+    const { stack, vanillaAssetsMissing } = this.getResourceStack(
+      this.resolveEffectivePackPaths(state),
+      state.record.versionId,
+    );
+    const baseLights = useCurrent ? null : this.ensureBaseLightCache(cache);
+    const blockLight = useCurrent
+      ? (cache.activeBlockLight ?? computeBlockLight3D(ir, this.mcSnapshot))
+      : baseLights!.blockLight;
+    const skyLight = useCurrent
+      ? (cache.activeSkyLight ?? computeSkyColumnLight(ir, this.mcSnapshot))
+      : baseLights!.skyLight;
+    const darkSpots = useCurrent
+      ? (cache.activeDarkSpots ?? computeSpawnableDarkSpots(ir, blockLight, skyLight, this.mcSnapshot))
+      : baseLights!.darkSpots;
 
     const card = await this.mutex.runExclusive("__webgl_renderer__", async () => {
       const renderer = await this.getRenderer(opts.forceCpuFallback);
@@ -1608,6 +1940,9 @@ export class ProjectStore {
         throw new Error(`Project not found: ${projectId}`);
       }
       fs.rmSync(dir, { recursive: true, force: true });
+      if (this.activeWebUiProjectId === projectId) {
+        this.activeWebUiProjectId = null;
+      }
       this.cacheByProject.delete(projectId);
       this.idempotencyByProject.delete(projectId);
       for (const key of [...this.binarySceneCache.keys()]) {
@@ -1899,7 +2234,10 @@ export class ProjectStore {
     if (blockIds.length === 0) {
       throw new Error('inspect_space(mode="pack_blocks") requires non-empty `blockIds[]`');
     }
-    const { stack, vanillaAssetsMissing } = this.getResourceStack(state.record.customPackPaths, state.record.versionId);
+    const { stack, vanillaAssetsMissing } = this.getResourceStack(
+      this.resolveEffectivePackPaths(state),
+      state.record.versionId,
+    );
     const sheet = inspectPackBlocks(stack, blockIds);
     const saved = await this.saveRenderImages(opts.projectId, "analysis/render", "pack_blocks", [
       {
@@ -1970,13 +2308,20 @@ export class ProjectStore {
 
     const ir = useCurrent ? cache.activeMat!.ir : cache.baseIr;
     const baseOff = useCurrent ? cache.activeMat!.baseOffset : { x: 0, y: 0, z: 0 };
-    const { stack, vanillaAssetsMissing } = this.getResourceStack(state.record.customPackPaths, state.record.versionId);
-    const blockLight = useCurrent && cache.activeBlockLight ? cache.activeBlockLight : computeBlockLight3D(ir, this.mcSnapshot);
-    const skyLight = useCurrent && cache.activeSkyLight ? cache.activeSkyLight : computeSkyColumnLight(ir, this.mcSnapshot);
-    const darkSpots =
-      useCurrent && cache.activeDarkSpots
-        ? cache.activeDarkSpots
-        : computeSpawnableDarkSpots(ir, blockLight, skyLight, this.mcSnapshot);
+    const { stack, vanillaAssetsMissing } = this.getResourceStack(
+      this.resolveEffectivePackPaths(state),
+      state.record.versionId,
+    );
+    const baseLights = useCurrent ? null : this.ensureBaseLightCache(cache);
+    const blockLight = useCurrent
+      ? (cache.activeBlockLight ?? computeBlockLight3D(ir, this.mcSnapshot))
+      : baseLights!.blockLight;
+    const skyLight = useCurrent
+      ? (cache.activeSkyLight ?? computeSkyColumnLight(ir, this.mcSnapshot))
+      : baseLights!.skyLight;
+    const darkSpots = useCurrent
+      ? (cache.activeDarkSpots ?? computeSpawnableDarkSpots(ir, blockLight, skyLight, this.mcSnapshot))
+      : baseLights!.darkSpots;
 
     const stories = cache.baseSnapshot.skeleton.stories ?? [];
     const shiftedViews: CustomViewRequest[] = opts.views.slice(0, 4).map((rawV) => {
@@ -2288,6 +2633,9 @@ export class ProjectStore {
               candidates.push(path.resolve(parentDir, opts.scriptPath));
             }
           }
+          candidates.push(
+            path.resolve(getProjectDir(this.homeDir, opts.projectId), "workspace", opts.scriptPath),
+          );
           candidates.push(path.resolve(opts.scriptPath));
         }
         const resolvedPath = candidates.find((p) => fs.existsSync(p));
@@ -2871,11 +3219,15 @@ export class ProjectStore {
     const useCurrent = target !== "base" && cache.activeMat !== undefined;
     const ir = useCurrent ? cache.activeMat!.ir : cache.baseIr;
     const baseOffset = useCurrent ? cache.activeMat!.baseOffset : { x: 0, y: 0, z: 0 };
-    const { stack, vanillaAssetsMissing } = this.getResourceStack(state.record.customPackPaths, state.record.versionId);
+    const { stack, vanillaAssetsMissing } = this.getResourceStack(
+      this.resolveEffectivePackPaths(state),
+      state.record.versionId,
+    );
+    const baseLights = useCurrent ? null : this.ensureBaseLightCache(cache);
     const scene = buildSceneMeshes(ir, stack, {
       mode: "textured",
-      blockLight: useCurrent ? cache.activeBlockLight : undefined,
-      skyLight: useCurrent ? cache.activeSkyLight : undefined,
+      blockLight: useCurrent ? cache.activeBlockLight : baseLights!.blockLight,
+      skyLight: useCurrent ? cache.activeSkyLight : baseLights!.skyLight,
     });
     return {
       size: ir.size,
@@ -2949,30 +3301,86 @@ export class ProjectStore {
     const vanillaAssetsMissing = !this.getVanillaAssetsStatus(state.record.versionId).cached;
 
     const disabledSet = new Set(state.disabledGroupIds);
-    const activeGroups = (cache.activeGroups ?? []).map((g) => ({
-      groupId: g.groupId,
-      order: g.order,
-      opCount: g.ops.length,
-      enabled: !disabledSet.has(g.groupId),
-    }));
+    const activeGroups = (cache.activeGroups ?? []).map((g) => {
+      let minX = 1e9, minY = 1e9, minZ = 1e9;
+      let maxX = -1e9, maxY = -1e9, maxZ = -1e9;
+      for (const op of g.ops) {
+        const { x, y, z } = op.pos;
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+      }
+      const bounds: Bounds3 | null =
+        g.ops.length > 0 && minX <= maxX
+          ? { min: { x: minX, y: minY, z: minZ }, max: { x: maxX, y: maxY, z: maxZ } }
+          : null;
+      return {
+        groupId: g.groupId,
+        order: g.order,
+        opCount: g.ops.length,
+        enabled: !disabledSet.has(g.groupId),
+        bounds,
+      };
+    });
 
-    const baseBl = computeBlockLight3D(cache.baseIr, this.mcSnapshot);
-    const baseSl = computeSkyColumnLight(cache.baseIr, this.mcSnapshot);
-    const baseDs = computeSpawnableDarkSpots(cache.baseIr, baseBl, baseSl, this.mcSnapshot);
+    const baseLights = this.ensureBaseLightCache(cache);
+    const baseDs = baseLights.darkSpots;
     const activeDs = cache.activeDarkSpots ?? baseDs;
     const baseOffset = cache.activeMat?.baseOffset ?? { x: 0, y: 0, z: 0 };
 
-    const darkSpotSamples = queryDarkSpots(activeDs, {
-      baseOffset,
-      limit: 60,
-    });
-
     const skel = cache.baseSnapshot.skeleton;
+    const ab = skel.activeBuiltBounds;
+    const cb = cache.activeDiff?.changedBounds ?? null;
+    const builtCheckBox: Bounds3 = {
+      min: {
+        x: Math.min(ab.min.x, cb ? cb.min.x : ab.min.x) - 2,
+        y: Math.min(ab.min.y, cb ? cb.min.y : ab.min.y) - 1,
+        z: Math.min(ab.min.z, cb ? cb.min.z : ab.min.z) - 2,
+      },
+      max: {
+        x: Math.max(ab.max.x, cb ? cb.max.x : ab.max.x) + 2,
+        y: Math.max(ab.max.y, cb ? cb.max.y : ab.max.y) + 2,
+        z: Math.max(ab.max.z, cb ? cb.max.z : ab.max.z) + 2,
+      },
+    };
+
+    const builtEnclosed: Array<{ x: number; y: number; z: number; skyExposed: boolean; inBuiltArea: boolean }> = [];
+    const builtNight: Array<{ x: number; y: number; z: number; skyExposed: boolean; inBuiltArea: boolean }> = [];
+    const outsideSamples: Array<{ x: number; y: number; z: number; skyExposed: boolean; inBuiltArea: boolean }> = [];
+    let builtEnclosedCount = 0;
+    let builtNightCount = 0;
+    let inheritedUndergroundCount = 0;
+    for (let i = 0; i < activeDs.count; i++) {
+      const bx = activeDs.coords[i * 3]! - baseOffset.x;
+      const by = activeDs.coords[i * 3 + 1]! - baseOffset.y;
+      const bz = activeDs.coords[i * 3 + 2]! - baseOffset.z;
+      const skyExposed = activeDs.skyExposed[i]! === 1;
+      const inBuiltArea =
+        bx >= builtCheckBox.min.x && bx <= builtCheckBox.max.x &&
+        by >= builtCheckBox.min.y && by <= builtCheckBox.max.y &&
+        bz >= builtCheckBox.min.z && bz <= builtCheckBox.max.z;
+      if (inBuiltArea) {
+        if (skyExposed) {
+          builtNightCount++;
+          if (builtNight.length < 80) builtNight.push({ x: bx, y: by, z: bz, skyExposed, inBuiltArea });
+        } else {
+          builtEnclosedCount++;
+          if (builtEnclosed.length < 100) builtEnclosed.push({ x: bx, y: by, z: bz, skyExposed, inBuiltArea });
+        }
+      } else {
+        if (!skyExposed) inheritedUndergroundCount++;
+        if (outsideSamples.length < 40) outsideSamples.push({ x: bx, y: by, z: bz, skyExposed, inBuiltArea });
+      }
+    }
+    const samples = [...builtEnclosed, ...builtNight, ...outsideSamples].slice(0, 160);
+    const darkCoords: Array<readonly [number, number, number]> = samples.slice(0, 60).map((s) => [s.x, s.y, s.z]);
+
     return {
       project: state,
       activePlan,
       syncHeader,
       vanillaAssetsMissing,
+      globalPacks: this.listGlobalPacks(),
       detail: {
         baseSize: cache.baseIr.size,
         currentSize: cache.activeMat?.ir.size ?? cache.baseIr.size,
@@ -2995,12 +3403,20 @@ export class ProjectStore {
             }
           : null,
         activeBom: cache.activeBom ?? null,
+        activeBomFull: cache.activeBomFull ?? null,
         activeDiff: cache.activeDiff ?? null,
         darkSpotsSummary: {
           total: activeDs.count,
           enclosed: activeDs.enclosedCount,
           nightOnly: activeDs.nightOnlyCount,
-          coords: darkSpotSamples.coords,
+          builtArea: {
+            total: builtEnclosedCount + builtNightCount,
+            enclosed: builtEnclosedCount,
+            nightOnly: builtNightCount,
+          },
+          inheritedUnderground: inheritedUndergroundCount,
+          coords: darkCoords,
+          samples,
         },
         baseDarkSpotsSummary: {
           total: baseDs.count,
@@ -3057,7 +3473,7 @@ export class ProjectStore {
     }
 
     const { stack, vanillaAssetsMissing, packStamp } = this.getResourceStack(
-      state.record.customPackPaths,
+      this.resolveEffectivePackPaths(state),
       state.record.versionId,
     );
     const disabledPart = isHistoricalPreview || effectiveTarget === "base" ? "" : cache.disabledKey;
@@ -3076,9 +3492,10 @@ export class ProjectStore {
     if (effectiveTarget === "base") {
       ir = cache.baseIr;
       baseOffset = { x: 0, y: 0, z: 0 };
-      blockLight = computeBlockLight3D(ir, this.mcSnapshot);
-      skyLight = computeSkyColumnLight(ir, this.mcSnapshot);
-      darkSpots = computeSpawnableDarkSpots(ir, blockLight, skyLight, this.mcSnapshot);
+      const baseLights = this.ensureBaseLightCache(cache);
+      blockLight = baseLights.blockLight;
+      skyLight = baseLights.skyLight;
+      darkSpots = baseLights.darkSpots;
     } else if (isHistoricalPreview && requestedIter !== null) {
       const prev = await this.resolveReadOnlyIterationPreview(state, cache, requestedIter);
       ir = prev.mat.ir;

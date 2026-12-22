@@ -4,6 +4,8 @@
  * - Future Tauri v2: swap in `@tauri-apps/plugin-dialog` returning native OS paths & Win11 Mica / Win10 Acrylic hooks.
  */
 
+import { renoblockApi } from "./api.js";
+
 export interface PickedLocalFile {
   readonly fileName: string;
   readonly bytes: Uint8Array;
@@ -14,6 +16,7 @@ export interface PlatformAdapter {
   readonly isDesktopShell: boolean;
   pickSchematicFile(): Promise<PickedLocalFile | null>;
   pickResourcePackZip(): Promise<PickedLocalFile | null>;
+  pickResourcePackFolder(): Promise<{ readonly path: string; readonly packs?: readonly unknown[] } | null>;
   copyText(text: string): Promise<boolean>;
 }
 
@@ -49,6 +52,11 @@ export const browserPlatform: PlatformAdapter = {
   isDesktopShell: false,
   pickSchematicFile: () => triggerBrowserFilePicker(".litematic"),
   pickResourcePackZip: () => triggerBrowserFilePicker(".zip"),
+  async pickResourcePackFolder() {
+    const res = await renoblockApi.pickNativePackFolder(true);
+    if (res.cancelled || !res.path) return null;
+    return { path: res.path, packs: res.packs };
+  },
   async copyText(text: string): Promise<boolean> {
     try {
       await navigator.clipboard.writeText(text);

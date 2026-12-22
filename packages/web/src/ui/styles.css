@@ -6,8 +6,16 @@
   --rb-hud-blur: blur(18px) saturate(145%);
   --rb-canvas-bg: #dde5ee;
   --rb-control-bevel: inset 0 -1px 0 rgba(15, 28, 46, 0.10);
-  --rb-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-  --rb-ease-std: cubic-bezier(0.2, 0, 0, 1);
+  /* Unified 4-Tier WinUI 3 Motion Grammar (docs/UI_DESIGN_SYSTEM.md §6) */
+  --rb-dur-micro: 100ms;
+  --rb-dur-fast: 150ms;
+  --rb-dur-normal: 200ms;
+  --rb-ease-enter: cubic-bezier(0, 0, 0, 1);
+  --rb-ease-exit: cubic-bezier(1, 0, 1, 1);
+  --rb-ease-std: cubic-bezier(0.33, 0, 0.67, 1);
+  --rb-ease-out: var(--rb-ease-enter);
+  --rb-inspector-w: 360px;
+  --rb-dock-h: 204px;
   --rb-lock-red-bg: #fee2e2;
   --rb-lock-red-fg: #991b1b;
   --rb-lock-orange-bg: #ffedd5;
@@ -64,7 +72,7 @@ body,
   background: var(--rb-scrollbar-thumb-hover);
 }
 
-/* Uniform transitions for Fluent controls that otherwise default to 0s */
+/* Uniform L1 micro transitions for Fluent controls that otherwise default to 0s */
 .fui-Tab,
 .fui-Switch__input,
 .fui-Switch__indicator,
@@ -72,11 +80,11 @@ body,
 .fui-Textarea__textarea,
 .fui-Button {
   transition:
-    background-color 150ms var(--rb-ease-std),
-    border-color 150ms var(--rb-ease-std),
-    color 150ms var(--rb-ease-std),
-    box-shadow 150ms var(--rb-ease-std),
-    transform 120ms var(--rb-ease-std);
+    background-color var(--rb-dur-micro) var(--rb-ease-std),
+    border-color var(--rb-dur-micro) var(--rb-ease-std),
+    color var(--rb-dur-micro) var(--rb-ease-std),
+    box-shadow var(--rb-dur-micro) var(--rb-ease-std),
+    transform var(--rb-dur-micro) var(--rb-ease-std);
 }
 
 /* WinUI 3 subtle control bevel on outline/secondary buttons */
@@ -156,9 +164,9 @@ body,
   min-width: 0;
   overflow-x: auto;
   scrollbar-width: none;
-  mask-image: linear-gradient(to right, #000 0%, #000 94%, transparent 100%);
-  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 94%, transparent 100%);
-  padding-right: 14px;
+  mask-image: linear-gradient(to right, #000 0%, #000 96%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 96%, transparent 100%);
+  padding-right: 18px;
 }
 
 .rb-tabs-strip::-webkit-scrollbar {
@@ -217,7 +225,12 @@ body,
   display: grid;
   grid-template-rows: 0fr;
   opacity: 0;
-  transition: grid-template-rows 190ms var(--rb-ease-out), opacity 160ms var(--rb-ease-std);
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    grid-template-rows var(--rb-dur-normal) var(--rb-ease-enter),
+    opacity var(--rb-dur-fast) var(--rb-ease-std),
+    visibility 0s linear var(--rb-dur-normal);
   flex-shrink: 0;
   z-index: 18;
 }
@@ -225,6 +238,12 @@ body,
 .rb-strip-collapse.open {
   grid-template-rows: 1fr;
   opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition:
+    grid-template-rows var(--rb-dur-normal) var(--rb-ease-enter),
+    opacity var(--rb-dur-fast) var(--rb-ease-std),
+    visibility 0s linear 0s;
 }
 
 .rb-strip-collapse > div {
@@ -273,7 +292,7 @@ body,
 }
 
 .rb-viewport-wrap {
-  container-type: inline-size;
+  container-type: size;
   position: relative;
   flex: 1;
   min-height: 0;
@@ -305,9 +324,13 @@ body,
   left: 10px;
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 7px;
-  z-index: 10;
-  max-width: min(320px, 44cqi);
+  z-index: 14;
+  max-width: min(320px, calc(44cqi - 14px));
+  max-height: calc(100% - 76px);
+  overflow-y: auto;
+  overflow-x: visible;
 }
 
 .rb-hud-top-right {
@@ -318,26 +341,27 @@ body,
   flex-direction: column;
   align-items: flex-end;
   gap: 6px;
-  z-index: 10;
-  max-width: min(640px, 56cqi);
+  z-index: 14;
+  max-width: min(680px, calc(56cqi - 14px));
 }
 
 .rb-hud-bottom-left {
   position: absolute;
   bottom: 10px;
   left: 10px;
-  z-index: 10;
+  z-index: 14;
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 6px;
-  max-width: min(340px, 52cqi);
+  max-width: min(340px, calc(52cqi - 14px));
 }
 
 .rb-hud-bottom-right {
   position: absolute;
   bottom: 10px;
   right: 10px;
-  z-index: 10;
+  z-index: 14;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
@@ -347,8 +371,15 @@ body,
 .rb-hud-bar {
   display: inline-flex;
   align-items: center;
+  align-self: flex-start;
+  width: fit-content;
   gap: 3px;
   padding: 3px;
+}
+
+.rb-hud-top-right .rb-hud-bar,
+.rb-hud-bottom-right .rb-hud-bar {
+  align-self: flex-end;
 }
 
 .rb-hud-bar button {
@@ -364,8 +395,8 @@ body,
   display: none;
 }
 
-/* Container-query safety for narrow 3D viewports (<880px 3D width / side-pane browsers) */
-@container (max-width: 880px) {
+/* Container-query safety for narrow 3D viewports (<=980px 3D width / side-pane browsers) */
+@container (max-width: 980px) {
   .rb-hud-wide-only {
     display: none;
   }
@@ -373,10 +404,100 @@ body,
     display: inline-flex;
   }
   .rb-hud-top-left {
-    max-width: 48cqi;
+    max-width: min(330px, calc(66cqi - 12px));
   }
   .rb-hud-top-right {
-    max-width: 48cqi;
+    max-width: calc(34cqi - 12px);
+  }
+  .rb-viewport-banner {
+    top: 52px;
+  }
+}
+
+/* Top-center non-displacing viewport mode banners (strictly below 2-row wide HUD at top:92px, top:52px on narrow!) */
+.rb-viewport-banner {
+  position: absolute;
+  top: 92px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 13;
+  padding: 5px 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  max-width: min(560px, 88cqi);
+  animation: rbFadeIn var(--rb-dur-fast) var(--rb-ease-enter);
+}
+
+/* Bottom-center non-displacing loading spinner (NEVER shifts AxisGizmo!) */
+.rb-loading-pill {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 12;
+  padding: 4px 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+  animation: rbFadeIn var(--rb-dur-fast) var(--rb-ease-enter);
+}
+
+/* Free-Fly subtle center crosshair */
+.rb-fly-crosshair {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 14px;
+  height: 14px;
+  z-index: 12;
+  pointer-events: none;
+}
+
+.rb-fly-crosshair::before,
+.rb-fly-crosshair::after {
+  content: "";
+  position: absolute;
+  background: rgba(255, 255, 255, 0.88);
+  box-shadow: 0 0 2px rgba(0, 0, 0, 0.8);
+}
+
+.rb-fly-crosshair::before {
+  left: 6px;
+  top: 0;
+  width: 2px;
+  height: 14px;
+}
+
+.rb-fly-crosshair::after {
+  top: 6px;
+  left: 0;
+  width: 14px;
+  height: 2px;
+}
+
+/* Floating tooltip tag when hovering an AI/User 3D ZoneIntentRule box */
+.rb-rule-float-tag {
+  position: fixed;
+  z-index: 22;
+  pointer-events: none;
+  padding: 6px 10px;
+  max-width: 260px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: rbFadeIn var(--rb-dur-micro) var(--rb-ease-enter);
+}
+
+@keyframes rbFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
   }
 }
 
@@ -386,9 +507,12 @@ body,
   bottom: 0;
   width: 2px;
   background: var(--colorBrandBackground);
-  z-index: 12;
+  z-index: 8;
   cursor: ew-resize;
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.55), 0 0 12px rgba(0, 0, 0, 0.35);
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 54px, #000 calc(100% - 54px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 54px, #000 calc(100% - 54px), transparent 100%);
+  animation: rbFadeIn var(--rb-dur-fast) var(--rb-ease-enter);
 }
 
 .rb-curtain-handle {
@@ -406,7 +530,10 @@ body,
   justify-content: center;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
   cursor: ew-resize;
-  transition: transform 120ms var(--rb-ease-out), background-color 140ms var(--rb-ease-std), box-shadow 140ms var(--rb-ease-std);
+  transition:
+    transform var(--rb-dur-micro) var(--rb-ease-std),
+    background-color var(--rb-dur-micro) var(--rb-ease-std),
+    box-shadow var(--rb-dur-micro) var(--rb-ease-std);
 }
 
 .rb-curtain-handle:hover {
@@ -426,9 +553,10 @@ body,
   border-radius: 999px;
   font-size: 12px;
   font-weight: 600;
-  z-index: 11;
+  z-index: 9;
   pointer-events: none;
   white-space: nowrap;
+  animation: rbFadeIn var(--rb-dur-fast) var(--rb-ease-enter);
 }
 
 /* Frameless draggable 3D Axis Gizmo (Blender/WinUI craft: transparent at rest, soft glass disc on hover/drag!) */
@@ -474,16 +602,133 @@ body,
   transform: scale(1.12);
 }
 
-/* Bottom Dock: WinUI 3 Layer + compact 28px group chips + right-edge fade mask on timeline */
-.rb-bottom-dock {
+/* Smooth collapsible + user-resizable Bottom Dock & Right Inspector slots (visibility hidden when closed prevents Tab traps!) */
+.rb-dock-slot {
+  position: relative;
   flex-shrink: 0;
+  height: 0;
+  overflow: hidden;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    height var(--rb-dur-normal) var(--rb-ease-enter),
+    opacity var(--rb-dur-fast) var(--rb-ease-std),
+    visibility 0s linear var(--rb-dur-normal);
+  z-index: 15;
+}
+
+.rb-dock-slot.open {
+  height: min(var(--rb-dock-h, 204px), 42vh);
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition:
+    height var(--rb-dur-normal) var(--rb-ease-enter),
+    opacity var(--rb-dur-fast) var(--rb-ease-std),
+    visibility 0s linear 0s;
+}
+
+.rb-inspector-slot {
+  position: relative;
+  flex-shrink: 0;
+  width: 0;
+  overflow: hidden;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  display: flex;
+  min-height: 0;
+  transition:
+    width var(--rb-dur-normal) var(--rb-ease-enter),
+    opacity var(--rb-dur-fast) var(--rb-ease-std),
+    visibility 0s linear var(--rb-dur-normal);
+  z-index: 16;
+}
+
+.rb-inspector-slot.open {
+  width: min(var(--rb-inspector-w, 360px), 42vw);
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition:
+    width var(--rb-dur-normal) var(--rb-ease-enter),
+    opacity var(--rb-dur-fast) var(--rb-ease-std),
+    visibility 0s linear 0s;
+}
+
+@media (max-width: 1080px) {
+  .rb-inspector-slot.open {
+    width: min(var(--rb-inspector-w, 360px), 320px);
+  }
+}
+
+.rb-resizing .rb-dock-slot,
+.rb-resizing .rb-inspector-slot {
+  transition: none !important;
+}
+
+.rb-splitter-h {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 6px;
+  cursor: ns-resize;
+  z-index: 25;
+}
+
+.rb-splitter-h::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: transparent;
+  transition: background-color var(--rb-dur-micro) var(--rb-ease-std);
+}
+
+.rb-splitter-h:hover::after,
+.rb-splitter-h.active::after {
+  background: var(--colorBrandBackground);
+}
+
+.rb-splitter-v {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 6px;
+  cursor: ew-resize;
+  z-index: 25;
+}
+
+.rb-splitter-v::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 2px;
+  background: transparent;
+  transition: background-color var(--rb-dur-micro) var(--rb-ease-std);
+}
+
+.rb-splitter-v:hover::after,
+.rb-splitter-v.active::after {
+  background: var(--colorBrandBackground);
+}
+
+/* Bottom Dock: WinUI 3 Layer + compact 28px group chips */
+.rb-bottom-dock {
+  height: 100%;
   border-top: 1px solid var(--colorNeutralStroke2);
   background: var(--colorNeutralBackground2);
   display: flex;
   flex-direction: column;
-  max-height: 212px;
-  z-index: 15;
-  transition: background-color 180ms var(--rb-ease-std), border-color 180ms var(--rb-ease-std);
+  min-height: 0;
+  transition: background-color var(--rb-dur-fast) var(--rb-ease-std), border-color var(--rb-dur-fast) var(--rb-ease-std);
 }
 
 .rb-dock-header {
@@ -498,17 +743,14 @@ body,
 
 .rb-dock-body {
   display: grid;
-  grid-template-columns: minmax(0, 1.48fr) minmax(0, 1fr);
-  gap: 14px;
+  grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr);
+  gap: 12px;
   padding: 8px 14px 10px;
   overflow: hidden;
   min-height: 0;
 }
 
 @media (max-width: 1080px) {
-  .rb-bottom-dock {
-    max-height: 276px;
-  }
   .rb-dock-body {
     display: flex;
     flex-direction: column;
@@ -532,16 +774,18 @@ body,
   align-items: stretch;
   gap: 8px;
   overflow-x: auto;
-  padding: 2px 12px 6px 2px;
+  padding: 2px 14px 6px 2px;
   min-width: 0;
+  mask-image: linear-gradient(to right, #000 0%, #000 95%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 95%, transparent 100%);
 }
 
 .rb-iter-card {
   font-family: inherit;
   text-align: left;
-  min-width: 158px;
-  max-width: 196px;
-  padding: 8px 10px;
+  min-width: 144px;
+  max-width: 168px;
+  padding: 7px 9px;
   border-radius: var(--borderRadiusLarge);
   border: 1px solid var(--colorNeutralStroke2);
   background: var(--colorNeutralBackground1);
@@ -635,21 +879,129 @@ body,
 
 /* Right Inspector: WinUI 3 Mica frame + elevated pure-white Layer cards */
 .rb-inspector {
-  width: 360px;
-  flex-shrink: 0;
+  width: 100%;
+  min-width: 280px;
+  flex: 1;
   border-left: 1px solid var(--colorNeutralStroke2);
   background: var(--colorNeutralBackground2);
   display: flex;
   flex-direction: column;
   min-height: 0;
-  z-index: 16;
-  transition: background-color 180ms var(--rb-ease-std), border-color 180ms var(--rb-ease-std);
+  transition: background-color var(--rb-dur-fast) var(--rb-ease-std), border-color var(--rb-dur-fast) var(--rb-ease-std);
 }
 
-@media (max-width: 1120px) {
-  .rb-inspector {
-    width: 316px;
-  }
+/* Effect-Timing Micro Tags (docs/UI_DESIGN_SYSTEM.md §4) */
+.rb-timing-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--borderRadiusSmall);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.rb-timing-tag.now {
+  background: var(--rb-lock-green-bg);
+  color: var(--rb-lock-green-fg);
+}
+
+.rb-timing-tag.ai {
+  background: var(--colorBrandBackground2);
+  color: var(--colorBrandForeground1);
+}
+
+.rb-timing-tag.export {
+  background: var(--rb-lock-yellow-bg);
+  color: var(--rb-lock-yellow-fg);
+}
+
+/* WinUI 3 Expander card for low-frequency settings (smooth grid-template-rows collapse!) */
+.rb-expander-header {
+  font-family: inherit;
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--colorNeutralForeground1);
+  cursor: pointer;
+  text-align: left;
+}
+
+.rb-expander-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    grid-template-rows var(--rb-dur-normal) var(--rb-ease-enter),
+    opacity var(--rb-dur-fast) var(--rb-ease-std),
+    visibility 0s linear var(--rb-dur-normal);
+}
+
+.rb-expander-body.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition:
+    grid-template-rows var(--rb-dur-normal) var(--rb-ease-enter),
+    opacity var(--rb-dur-fast) var(--rb-ease-std),
+    visibility 0s linear 0s;
+}
+
+.rb-expander-body > div {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rb-plan-chip-btn {
+  font-family: inherit;
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorNeutralBackground2);
+  color: var(--colorNeutralForeground1);
+  padding: 2px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition:
+    border-color var(--rb-dur-micro) var(--rb-ease-std),
+    background-color var(--rb-dur-micro) var(--rb-ease-std),
+    color var(--rb-dur-micro) var(--rb-ease-std);
+}
+
+.rb-plan-chip-btn:hover {
+  border-color: var(--colorBrandStroke1);
+  background: var(--colorBrandBackground2);
+  color: var(--colorBrandForeground1);
+}
+
+.rb-pack-dropzone {
+  border: 1.5px dashed var(--colorNeutralStroke1);
+  border-radius: var(--borderRadiusMedium);
+  padding: 8px 10px;
+  text-align: center;
+  background: var(--colorNeutralBackground2);
+  transition:
+    border-color var(--rb-dur-micro) var(--rb-ease-std),
+    background-color var(--rb-dur-micro) var(--rb-ease-std);
+}
+
+.rb-pack-dropzone.dragging {
+  border-color: var(--colorBrandStroke1);
+  background: var(--colorBrandBackground2);
 }
 
 .rb-inspector-scroll {
@@ -835,7 +1187,14 @@ body,
   display: flex;
   flex-direction: column;
   gap: 4px;
-  animation: rbToastIn 180ms var(--rb-ease-out);
+  animation: rbToastIn var(--rb-dur-fast) var(--rb-ease-enter);
+  transition: opacity var(--rb-dur-micro) var(--rb-ease-exit), transform var(--rb-dur-micro) var(--rb-ease-exit);
+}
+
+.rb-toast-card.leaving {
+  opacity: 0;
+  transform: translate3d(0, -6px, 0) scale(0.98);
+  pointer-events: none;
 }
 
 @keyframes rbToastIn {

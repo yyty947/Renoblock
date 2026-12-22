@@ -3,6 +3,7 @@ import type {
   BuildProfile,
   CheckFinding,
   DeliveryBom,
+  GlobalResourcePackEntry,
   HabitableStory,
   PlanProposal,
   ProjectEdgePolicy,
@@ -37,7 +38,10 @@ export interface ProjectListItem {
   readonly revision: number;
   readonly activeIteration: number | null;
   readonly iterationCount: number;
-  readonly lastWriter: { readonly client: string; readonly updatedAtIso: string };
+  readonly lastWriter?: { readonly client: string; readonly updatedAtIso: string };
+  readonly isActiveInWebUi?: boolean;
+  readonly activePacksCount?: number;
+  readonly edgePolicy?: ProjectEdgePolicy;
 }
 
 export interface IterationRecord {
@@ -95,6 +99,7 @@ export interface ProjectDetailData {
     readonly order: number;
     readonly opCount: number;
     readonly enabled: boolean;
+    readonly bounds?: Bounds3 | null;
   }[];
   readonly activeAudit: {
     readonly passed: boolean;
@@ -103,17 +108,33 @@ export interface ProjectDetailData {
     readonly advisories: readonly CheckFinding[];
   } | null;
   readonly activeBom: DeliveryBom | null;
+  readonly activeBomFull?: DeliveryBom | null;
   readonly activeDiff: {
-    readonly netChanged: number;
-    readonly added: number;
-    readonly removed: number;
-    readonly replaced: number;
+    readonly totalChangedVoxels?: number;
+    readonly changedBounds?: Bounds3 | null;
+    readonly netChanged?: number;
+    readonly added?: number;
+    readonly removed?: number;
+    readonly replaced?: number;
   } | null;
   readonly darkSpotsSummary: {
     readonly total: number;
     readonly enclosed: number;
     readonly nightOnly: number;
+    readonly builtArea?: {
+      readonly total: number;
+      readonly enclosed: number;
+      readonly nightOnly: number;
+    };
+    readonly inheritedUnderground?: number;
     readonly coords: readonly (readonly [number, number, number])[];
+    readonly samples?: readonly {
+      readonly x: number;
+      readonly y: number;
+      readonly z: number;
+      readonly skyExposed: boolean;
+      readonly inBuiltArea: boolean;
+    }[];
   };
   readonly baseDarkSpotsSummary: {
     readonly total: number;
@@ -126,6 +147,7 @@ export interface ProjectDetailResponse {
   readonly project: PersistedProjectState;
   readonly activePlan?: PlanProposal;
   readonly vanillaAssetsMissing: boolean;
+  readonly globalPacks?: readonly GlobalResourcePackEntry[];
   readonly detail: ProjectDetailData;
 }
 
@@ -135,6 +157,7 @@ export interface BootstrapResponse {
   readonly csrfToken: string;
   readonly vanillaAssets: VanillaAssetsStatus;
   readonly activeClients: readonly ActiveClientInfo[];
+  readonly globalPacks?: readonly GlobalResourcePackEntry[];
   readonly projects: readonly ProjectListItem[];
 }
 
@@ -179,7 +202,7 @@ export interface ExportAnnotationsResponse {
 }
 
 export interface SseEventMessage {
-  readonly event: string;
+  readonly type: string;
   readonly timestampIso: string;
   readonly projectId?: string;
   readonly payload: Record<string, unknown>;
@@ -349,6 +372,72 @@ export class RenoblockApiClient {
     });
   }
 
+  async uploadGlobalPackZip(opts: {
+    bytes: Uint8Array;
+    fileName: string;
+  }): Promise<{ pack: GlobalResourcePackEntry; packs: readonly GlobalResourcePackEntry[] }> {
+    const bodyBuf = new Uint8Array(opts.bytes);
+    return await this.requestJson("/api/packs/upload", {
+      method: "POST",
+      headers: this.mutHeaders({
+        "Content-Type": "application/octet-stream",
+        "X-Renoblock-Filename": encodeURIComponent(opts.fileName),
+      }),
+      body: bodyBuf,
+    });
+  }
+
+  async addGlobalPackPath(
+    packPath: string,
+  ): Promise<{ pack: GlobalResourcePackEntry; packs: readonly GlobalResourcePackEntry[] }> {
+    return await this.requestJson("/api/packs/add-path", {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ packPath }),
+    });
+  }
+
+  async setGlobalPackEnabled(
+    packId: string,
+    enabled: boolean,
+  ): Promise<{ pack: GlobalResourcePackEntry; packs: readonly GlobalResourcePackEntry[] }> {
+    return await this.requestJson(`/api/packs/${encodeURIComponent(packId)}`, {
+      method: "PATCH",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ enabled }),
+    });
+  }
+
+  async removeGlobalPack(
+    packId: string,
+  ): Promise<{ removed: GlobalResourcePackEntry; packs: readonly GlobalResourcePackEntry[] }> {
+    return await this.requestJson(`/api/packs/${encodeURIComponent(packId)}`, {
+      method: "DELETE",
+      headers: this.mutHeaders(),
+    });
+  }
+
+  async pickNativePackFolder(autoMountPack = true): Promise<{
+    cancelled: boolean;
+    path?: string;
+    pack?: GlobalResourcePackEntry;
+    packs?: readonly GlobalResourcePackEntry[];
+  }> {
+    return await this.requestJson("/api/dialog/pick-folder", {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ autoMountPack }),
+    });
+  }
+
+  async setActiveWebUiProject(projectId: ProjectId | null): Promise<void> {
+    await this.requestJson("/api/ui/active-project", {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ projectId }),
+    }).catch(() => {});
+  }
+
   async uploadResourcePack(
     projectId: ProjectId,
     opts: { bytes: Uint8Array; fileName: string; expectedRevision: number },
@@ -469,13 +558,22 @@ export class RenoblockApiClient {
       "iteration.applied",
       "plan.proposed",
       "plan.decided",
+      "groups.updated",
+      "packs.updated",
+      "assets.status",
       "client.seen",
     ];
     es.onopen = () => onStatus?.(true);
     es.onerror = () => onStatus?.(false);
     const handler = (e: MessageEvent) => {
       try {
-        const parsed = JSON.parse(String(e.data)) as SseEventMessage;
+        const raw = JSON.parse(String(e.data)) as Partial<SseEventMessage> & { event?: string };
+        const parsed: SseEventMessage = {
+          type: raw.type ?? raw.event ?? e.type,
+          timestampIso: raw.timestampIso ?? new Date().toISOString(),
+          ...(raw.projectId ? { projectId: raw.projectId } : {}),
+          payload: raw.payload ?? {},
+        };
         onEvent(parsed);
       } catch {
         // Ignore malformed SSE keep-alive

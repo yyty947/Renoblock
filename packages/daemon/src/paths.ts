@@ -37,6 +37,14 @@ export function getProjectsRoot(home: string): string {
   return path.join(home, "projects");
 }
 
+export function getGlobalPacksConfigPath(home: string): string {
+  return path.join(home, "global-packs.json");
+}
+
+export function getGlobalPacksDir(home: string): string {
+  return path.join(home, "packs");
+}
+
 export function getProjectDir(home: string, projectId: ProjectId): string {
   if (!isValidProjectId(projectId)) {
     throw new Error(`Invalid projectId "${projectId}": expected ASCII slug matching proj_<8hex>`);

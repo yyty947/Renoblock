@@ -64,11 +64,35 @@ export function isRedstoneComponent(blockId: string): boolean {
     blockId === "minecraft:lectern" ||
     blockId.includes("copper_bulb") ||
     blockId.includes("sculk_sensor") ||
-    blockId.endsWith("rail") ||
+    blockId === "minecraft:powered_rail" ||
+    blockId === "minecraft:detector_rail" ||
+    blockId === "minecraft:activator_rail" ||
     blockId.endsWith("_button") ||
     blockId.endsWith("_pressure_plate")
   );
 }
+
+export function isOrdinaryRail(blockId: string): boolean {
+  return blockId === "minecraft:rail";
+}
+
+const RAIL_SLOPE_BACKING_DIR: Readonly<Record<string, readonly [number, number]>> = {
+  ascending_north: [0, -1],
+  ascending_south: [0, 1],
+  ascending_east: [1, 0],
+  ascending_west: [-1, 0],
+};
+
+const RAIL_CONN_12: readonly (readonly [number, number, number])[] = [
+  [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1],
+  [1, 1, 0], [-1, 1, 0], [0, 1, 1], [0, 1, -1],
+  [1, -1, 0], [-1, -1, 0], [0, -1, 1], [0, -1, -1],
+];
+
+const RAIL_SLOPE_8: readonly (readonly [number, number, number])[] = [
+  [1, 1, 0], [-1, 1, 0], [0, 1, 1], [0, 1, -1],
+  [1, -1, 0], [-1, -1, 0], [0, -1, 1], [0, -1, -1],
+];
 
 export function isProtectedFunctionalBlock(blockId: string): boolean {
   return (
@@ -691,13 +715,21 @@ export function computeTopologicalPermissionMask(
     if (isRedstoneComponent(id)) {
       setPerm(x, y, z, PermissionCode.RED, `redstone:${id}`);
 
-      // Floor support under dust, rails, repeaters, comparators, plates, standing redstone torch
+      // Floor support under dust, active rails, repeaters, comparators, plates, standing redstone torch
       if (
         id === "minecraft:redstone_wire" || id === "minecraft:repeater" || id === "minecraft:comparator" ||
         id === "minecraft:redstone_torch" || id.endsWith("rail") || id.endsWith("_pressure_plate") ||
         id === "minecraft:lever" || id.endsWith("_button")
       ) {
         setReskinOrStrict(x, y - 1, z, PermissionCode.RED, "redstone_support_floor", false);
+      }
+
+      // Sloped active rail backing block protection (removing backing breaks ascending rail!)
+      if (id.endsWith("rail") && spec.properties.shape) {
+        const backDir = RAIL_SLOPE_BACKING_DIR[spec.properties.shape];
+        if (backDir) {
+          setReskinOrStrict(x + backDir[0], y, z + backDir[1], PermissionCode.RED, "rail_slope_backing", false);
+        }
       }
 
       // Ceiling & wall attachment for redstone_wall_torch / lever / button / tripwire_hook
@@ -836,6 +868,108 @@ export function computeTopologicalPermissionMask(
     }
   }
 
+  // 6b. Decision 1A: Ordinary `minecraft:rail` 12-neighbor connected BFS.
+  // Any rail network connected to powered/detector/activator rails, redstone, hoppers, or minecart entities stays RED;
+  // isolated decorative `minecraft:rail` stays GREEN so AI can safely renovate/adjust it.
+  const ordinaryRailSet = new Set<number>();
+  for (let i = 0; i < vol; i++) {
+    if (presence[i] !== VoxelPresence.BLOCK) continue;
+    if (isOrdinaryRail(palette[paletteIndices[i]!]!.blockId)) {
+      ordinaryRailSet.add(i);
+    }
+  }
+  if (ordinaryRailSet.size > 0) {
+    const minecartCells = new Set<number>();
+    for (const ent of ir.sidecar.entities) {
+      if (!ent.meta.id.endsWith("minecart")) continue;
+      const ap = ent.meta.anchor.pos;
+      if (inBounds(ap.x, ap.y, ap.z)) minecartCells.add(voxelIndex(ap.x, ap.y, ap.z, size));
+      if (inBounds(ap.x, ap.y - 1, ap.z)) minecartCells.add(voxelIndex(ap.x, ap.y - 1, ap.z, size));
+    }
+
+    const activeRailVisited = new Set<number>();
+    const railQueue: number[] = [];
+
+    for (const idx of ordinaryRailSet) {
+      const { x, y, z } = coordsFromIndex(idx, size);
+      let isSeed = minecartCells.has(idx);
+      if (!isSeed) {
+        for (const [dx, dy, dz] of DIRS6) {
+          const nb = blockAt(x + dx, y + dy, z + dz);
+          if (nb && isRedstoneComponent(nb.blockId)) {
+            isSeed = true;
+            break;
+          }
+        }
+      }
+      if (!isSeed) {
+        for (const [dx, dy, dz] of RAIL_SLOPE_8) {
+          const nb = blockAt(x + dx, y + dy, z + dz);
+          if (
+            nb &&
+            (nb.blockId === "minecraft:powered_rail" ||
+              nb.blockId === "minecraft:detector_rail" ||
+              nb.blockId === "minecraft:activator_rail")
+          ) {
+            isSeed = true;
+            break;
+          }
+        }
+      }
+      if (!isSeed) {
+        const below2 = blockAt(x, y - 2, z);
+        if (below2 && below2.blockId === "minecraft:hopper") {
+          isSeed = true;
+        }
+      }
+      if (!isSeed) {
+        for (const [dx, dy, dz] of DIRS6) {
+          const cx = x + dx, cy = y + dy, cz = z + dz;
+          const cond = blockAt(cx, cy, cz);
+          if (!cond || !getBlockPhysics(snapshot, cond).isRedstoneConductor) continue;
+          for (const [pdx, pdy, pdz] of DIRS6) {
+            const px = cx + pdx, py = cy + pdy, pz = cz + pdz;
+            if (px === x && py === y && pz === z) continue;
+            const pNb = blockAt(px, py, pz);
+            if (pNb && isRedstoneComponent(pNb.blockId)) {
+              isSeed = true;
+              break;
+            }
+          }
+          if (isSeed) break;
+        }
+      }
+      if (isSeed) {
+        activeRailVisited.add(idx);
+        railQueue.push(idx);
+      }
+    }
+
+    let head = 0;
+    while (head < railQueue.length) {
+      const curIdx = railQueue[head++]!;
+      const { x, y, z } = coordsFromIndex(curIdx, size);
+      const spec = palette[paletteIndices[curIdx]!]!;
+      setPerm(x, y, z, PermissionCode.RED, "active_rail_network");
+      setReskinOrStrict(x, y - 1, z, PermissionCode.RED, "redstone_support_floor", false);
+      if (spec.properties.shape) {
+        const backDir = RAIL_SLOPE_BACKING_DIR[spec.properties.shape];
+        if (backDir) {
+          setReskinOrStrict(x + backDir[0], y, z + backDir[1], PermissionCode.RED, "rail_slope_backing", false);
+        }
+      }
+      for (const [dx, dy, dz] of RAIL_CONN_12) {
+        const nx = x + dx, ny = y + dy, nz = z + dz;
+        if (!inBounds(nx, ny, nz)) continue;
+        const nIdx = voxelIndex(nx, ny, nz, size);
+        if (ordinaryRailSet.has(nIdx) && !activeRailVisited.has(nIdx)) {
+          activeRailVisited.add(nIdx);
+          railQueue.push(nIdx);
+        }
+      }
+    }
+  }
+
   let red = 0, yellow = 0, orangeReskin = 0, customState = 0, green = 0;
   for (let i = 0; i < vol; i++) {
     const p = mask[i]!;
@@ -864,6 +998,7 @@ export interface BuildSnapshotOptions {
   readonly pins?: readonly SpatialIntentPin[];
   readonly baseDefectFingerprints?: ReadonlySet<DefectFingerprint>;
   readonly snapshot?: McVersionSnapshot;
+  readonly customPackPaths?: readonly string[];
 }
 
 export function createBaseAnalysisSnapshot(
@@ -889,7 +1024,7 @@ export function createBaseAnalysisSnapshot(
     edition: ir.edition,
     versionId: ir.versionId,
     targetDataVersion: ir.dataVersion,
-    renderAssetSource: { customPackPaths: [], isProceduralFallback: false },
+    renderAssetSource: { customPackPaths: options.customPackPaths ? [...options.customPackPaths] : [], isProceduralFallback: false },
   };
 
   // Pre-screen available vanilla blocks by role (never creative-only when survival filter active)

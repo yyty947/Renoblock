@@ -196,6 +196,9 @@ const uOffsetLoc = gl.getUniformLocation(prog, 'uOffset');
 const uAtlasLoc = gl.getUniformLocation(prog, 'uAtlas');
 const uAlphaLoc = gl.getUniformLocation(prog, 'uAlphaCutoff');
 const uNightMixLoc = gl.getUniformLocation(prog, 'uNightMix');
+const uNightTempLoc = gl.getUniformLocation(prog, 'uNightTemp');
+const uDayLightMixLoc = gl.getUniformLocation(prog, 'uDayLightMix');
+const uFocusModeLoc = gl.getUniformLocation(prog, 'uFocusMode');
 const uClipMinLoc = gl.getUniformLocation(prog, 'uClipMin');
 const uClipMaxLoc = gl.getUniformLocation(prog, 'uClipMax');
 
@@ -394,6 +397,9 @@ function drawScenePass(opts) {
   gl.uniform3f(uOffsetLoc, offset[0], offset[1], offset[2]);
   gl.uniform3f(uClipMinLoc, clipMin[0], clipMin[1], clipMin[2]);
   gl.uniform3f(uClipMaxLoc, clipMax[0], clipMax[1], clipMax[2]);
+  if (uNightTempLoc) gl.uniform1f(uNightTempLoc, 0.0);
+  if (uDayLightMixLoc) gl.uniform1f(uDayLightMixLoc, 0.0);
+  if (uFocusModeLoc) gl.uniform1i(uFocusModeLoc, 0);
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, atlasTex);
   gl.uniform1i(uAtlasLoc, 0);
@@ -402,7 +408,7 @@ function drawScenePass(opts) {
   if (sceneBuffers.opaque) {
     gl.disable(gl.BLEND);
     gl.depthMask(true);
-    gl.uniform1f(uAlphaLoc, 0.15);
+    gl.uniform1f(uAlphaLoc, 0.5);
     gl.uniform1f(uNightMixLoc, nightMix);
     gl.bindVertexArray(sceneBuffers.opaque.vao);
     gl.drawElements(gl.TRIANGLES, sceneBuffers.opaque.indexCount, gl.UNSIGNED_INT, 0);

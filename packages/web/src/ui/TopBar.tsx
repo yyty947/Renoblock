@@ -49,12 +49,13 @@ interface TopBarProps {
 const SHORTCUTS: readonly [string, string][] = [
   ["左键拖拽 / 拖罗盘", "旋转 3D 视角"],
   ["右键 / Shift+左键", "平移画布"],
-  ["1 / 2 / 3", "浏览 / 3D 框选 / 吸管拉黑"],
+  ["F", "切换 轨道环绕 ↔ 自由漫游（游戏内视角）"],
+  ["WASD / 空格 / Shift", "自由漫游移动与升降（滚轮调移速）"],
+  ["1 / 2 / 3", "浏览 / 3D 框选 / 吸管禁材"],
   ["Alt + 滚轮", "推拉高亮选框面（+Shift 每次 5 格）"],
-  ["空格键", "快速切换原版与翻新"],
-  ["C / D", "同屏拉帘 / 改动高亮"],
-  ["L / M / N", "红石锁 / 刷怪暗点 / 日夜暖光"],
-  ["X / R", "剖切抽屉 / 重置视角"],
+  ["空格键（轨道态）", "快速切换原版与翻新"],
+  ["C / D / L / M / N", "拉帘 / 改动 / 红石锁 / 暗点 / 日夜光"],
+  ["X / R / Esc", "剖切 / 重置视角 / 退出聚焦或取消选框"],
   ["B / I / ?", "底栏 / 检查器 / 打开本速查"],
 ];
 
@@ -109,19 +110,21 @@ export function TopBar({ wb }: TopBarProps) {
             </button>
           );
         })}
-
-        <Tooltip content={t("topbar.newProject")} relationship="label">
-          <Button
-            size="small"
-            appearance="subtle"
-            icon={<AddRegular />}
-            aria-label={t("topbar.newProject")}
-            onClick={() => wb.setNewProjectModalOpen(true)}
-          >
-            {wb.projects.length === 0 ? t("topbar.newProject") : undefined}
-          </Button>
-        </Tooltip>
       </div>
+
+      {/* Pinned outside scroll fade mask so "+ 新建" is NEVER clipped on multi-project overflow! */}
+      <Tooltip content={t("topbar.newProject")} relationship="label">
+        <Button
+          size="small"
+          appearance="subtle"
+          icon={<AddRegular />}
+          aria-label={t("topbar.newProject")}
+          style={{ flexShrink: 0 }}
+          onClick={() => wb.setNewProjectModalOpen(true)}
+        >
+          {wb.projects.length === 0 ? t("topbar.newProject") : undefined}
+        </Button>
+      </Tooltip>
 
       <div className="rb-row" style={{ flexShrink: 0 }}>
         {wb.busyMessage && (
@@ -221,19 +224,19 @@ export function TopBar({ wb }: TopBarProps) {
             <strong style={{ fontSize: 12.5 }}>四档物理保护锁说明</strong>
             <div style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12 }}>
               <div className="rb-row">
-                <span className="rb-lock-pill red">红锁</span>
+                <span className="rb-lock-pill red">红锁·禁改</span>
                 <span>红石核心、容器与实体区，禁止修改</span>
               </div>
               <div className="rb-row">
-                <span className="rb-lock-pill orange">橙换皮</span>
+                <span className="rb-lock-pill orange">橙锁·仅改面皮</span>
                 <span>背墙与防水壳，仅可原地换实心方块</span>
               </div>
               <div className="rb-row">
-                <span className="rb-lock-pill yellow">黄锁</span>
+                <span className="rb-lock-pill yellow">黄锁·慎改</span>
                 <span>功能水/岩浆与生物围栏，仅限碰撞等价</span>
               </div>
               <div className="rb-row">
-                <span className="rb-lock-pill green">绿自由</span>
+                <span className="rb-lock-pill green">绿灯·自由改</span>
                 <span>无物理依赖，可自由塑形改造</span>
               </div>
             </div>

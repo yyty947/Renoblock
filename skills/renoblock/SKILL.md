@@ -7,6 +7,17 @@ description: 通过本地 Renoblock HTTP MCP 服务对既有 Minecraft Java 建�
 
 Renoblock 用于**改造既有建筑**，绝不破坏红石、箱库、村民、实体或生存可玩性。核心纪律：**先看透结构与锁区 → 尊重原建筑 `styleDna` → 原生编辑完整脚本 → 视觉与审计双重验收**。
 
+## 零、接手工作台已建工程（尊重预设，少问废话）
+
+当用户已在 Renoblock 3D 工作台导入蓝图并做好前置设置，回到对话直接说「帮我翻新刚导入的建筑 / 翻新当前工程」时：
+1. **自动定位目标工程**：先调 `projects(action="list")`，优先锁定 `isActiveInWebUi === true`（工作台当前打开标签）的工程，若无则取排第一（最近更新）的工程，再用该 `projectId` 调 `projects(action="overview")` 读取完整配置。
+2. **静默遵守已设项（绝不重复追问）**：工作台已填好的 `buildProfile`（生存/创造）、`survivalFilter`（进度档与禁材黑名单）、`edgePolicy`（只要不是 `ask_if_cut`）、`activeResourcePacks`（已启用资源包）、`zoneRules`（每条 3D 锁区/强度/中文批注）与 `requireWebUiApproval` 门禁，全部直接生效——开场 1 句话复述确认已收到即可，**绝不再把已配项重问一遍**。
+3. **仅合并追问缺失的关键意图（至多 1 次、<= 3 条且均给默认推荐）**：
+   - 翻新风格方向与改造幅度（默认：延续原建筑 `styleDna` 血统做分层精修，保住原轮廓）；
+   - 若建筑含可居住室内且 `zoneRules` 未限定室内规则：确认是否允许微调室内布局/内饰；
+   - 仅当 `edgePolicy === "ask_if_cut"` **且** `boundaryCutInterfaces` 确实检测到被裁断的道路/铁轨/邻房断面时，补问 1 句是要无缝贴回原位还是独立收边。
+4. **始终使用绝对脚本路径**：`script_apply` 传入 `recommendedScriptPath` 返回的**完整绝对路径**，避免因工作目录不同导致找不到脚本。
+
 ## 一、标准 5 步闭环
 
 1. **建立或载入工程**：调 `projects(action="list"|"create"|"overview")`。

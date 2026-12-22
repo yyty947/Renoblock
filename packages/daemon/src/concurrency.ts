@@ -193,6 +193,7 @@ export interface DaemonSseEvent {
     | "plan.decided"
     | "iteration.applied"
     | "groups.updated"
+    | "packs.updated"
     | "client.seen"
     | "assets.status";
   readonly projectId?: ProjectId;
