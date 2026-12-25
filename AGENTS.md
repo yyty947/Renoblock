@@ -2,12 +2,12 @@
 
 Renoblock (`renovate + block`, formerly codenamed Renovox; **GPL-3.0**) is a solo-developed, open-source Minecraft workbench for renovating existing modern Java builds (1.14–26.x `.litematic` / `.schem` / `.nbt`) while preserving original silhouette, soul, redstone, entities, and containers.
 
-## 0. Product North Star & Dual-Pillar Differentiation
+## 0. Product North Star & Dual-Pillar Differentiation (`D-27` Unified)
 
-Every architectural choice, feature, and periodic blind review must strengthen one of two defensible moats (do NOT compete with general builders like Archivox on from-scratch single monuments):
-- **Pillar A (M0 + v0.1 Core Moat — Long-Running Survival Playability)**: Make old survival saves genuinely playable long-term after renovation — 4-tier red/orange/yellow/green topological physics locks (`ORANGE_RESKIN` inert-solid swaps + `YELLOW` mob-enclosure collision-equivalent swaps), 100% lossless entities (`1.21.5+` `block_pos` aware) & containers with post-edit survival safety checks, user-toggled survival block obtainability/cost filters, true custom resource-pack rendering (OKLab), per-building/per-group independent revert, and zero-waste survival BOMs.
-- **Pillar B (v0.2 Scale Moat — `2000×2000+` Mega Cities & Multi-Agent Collaboration)**: Multi-core streaming `.mca` → 2D semantic & underground redstone X-Ray tile overview → on-demand `<=192³` 3D renovation, `RBush` irregular building matching, and artery-first freeze + exclusive 3D spatial leases + sparse `.vpatch` + shared blackboard MCP primitives.
-- **Anti-Bloat Discipline**: Keep M0 razor-thin (single-version `.litematic` proof of value), **never** drag v0.1/v0.2 infrastructure into M0 prematurely, and **never** introduce M0 shortcuts that break sparse `IntentPatch` or hierarchical `groupId` needed by Pillar B.
+Every architectural choice, feature, and periodic blind review must strengthen our **Living-World Evolution & Lossless Renovation** moat (never compete with greenfield CAD builders like Archivox on empty-flat monuments):
+- **Pillar A (Living Survival & Playable Makeover Moat)**: Make existing survival worlds & creative shells genuinely playable long-term after renovation — 4-tier red/orange/yellow/green topological physics locks (+ `SHARED_1BLOCK_PARTITION`), 100% lossless entities (`1.21.5+` `block_pos` aware) & container NBT, legacy redstone breakage scanning/repair + explicit real-MC `RedstoneTestContract` verification, true custom resource-pack & Mod Tier 1 static rendering (OKLab), restrained World Chronicle & dynamic multi-direction proposals (plus new-version gameplay anchors & Creative-to-Survival habitation), per-group independent revert, and micro-playable `Recycle-First` survival BOMs.
+- **Pillar B (Multi-Scale Living Worlds & Multi-Agent Collaboration Moat)**: Multi-version `1.14–26.x` lossless `.mca` CoW read/write with generic `DimensionId` (Overworld, Nether, End, Mod dimensions, and 2027 `The Sift`), L0/L1 palette-only sparse survival settlement discovery, `(s,d,h)` 2D SDF linear corridor/railway renovation, `16³` sparse EDF Room Graph for `2000×2000+` dense interiors & empty-shell interior furnishing, and coarse-grained spatial-lease multi-agent collaboration.
+- **Anti-Bloat & Stage-Gating Discipline**: Keep **ONE** authoritative roadmap in `docs/IMPLEMENTATION_PLAN.md` (Milestones A → E). Validate frontier model capability ceilings (Milestone B) before writing heavy infrastructure, freeze each internal milestone cleanly even when deferring public launch marketing, and keep WebUI frozen until Milestone E.
 
 ## 1. Context Pointers (Read On Demand)
 
@@ -77,5 +77,6 @@ After every small milestone (every 3–5 merged tasks), dispatch a fresh read-on
 
 A task is complete only when all apply:
 1. Relevant checks pass and visual/run-bundle proof is attached when behavior is visual or spatial.
-2. `docs/STATUS.md` is updated in place (directory lock released, milestone & next focus refreshed); `docs/ARCHITECTURE.md`, `docs/RENOVATION_METHODOLOGY.md`, `docs/DECISIONS.md`, or `THIRD_PARTY_NOTICES.md` is updated in the same commit if contracts, decisions, or dependencies changed.
-3. Final handoff to the user ends with 3 concise lines: **改了什么 / 怎么验的 / 下一步建议**.
+2. `docs/STATUS.md` is updated in place (directory lock released, milestone & next focus refreshed); `docs/IMPLEMENTATION_PLAN.md`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`, `docs/UI_DESIGN_SYSTEM.md`, or `THIRD_PARTY_NOTICES.md` is updated in the same commit if contracts, roadmap, decisions, or dependencies changed.
+3. **Cloud Git Sync (`D-27` standing rule)**: never let verified commits pile up locally; push every completed green slice/milestone (or session-end checkpoint, using feature branches for large refactors) to `origin`.
+4. Final handoff to the user ends with 3 concise lines: **改了什么 / 怎么验的 / 下一步建议**.

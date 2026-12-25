@@ -1,17 +1,17 @@
-# Renoblock 架构设计文档（Architecture Specification v0.5）
+# Renoblock 架构设计文档（Architecture Specification v0.6）
 
-- **状态**：已完成 Q1–Q10 决策、双对抗性评审、Stage 0.5 建筑理解深研、Step 0 识图体检收尾、`D-14` 战略校准与 **`D-15` 开工前压力测试及三路调研校准定稿**；正式定名 **Renoblock** 并采用 **`GPL-3.0`** 协议，实施蓝图见 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)（准备启动 Step 1）
-- **日期**：2026-12-16
-- **关联底稿**：[交接总纲](research/NEW_PROJECT_HANDOFF.md) · [PI 运行时复用指南](research/PI_RUNTIME_SHARING_GUIDE.md) · [外部对抗性评审](ARCHITECTURE_REVIEW_20261213.md) · [Gate 3 成本与评测方案](GATE3_COST_AND_EVAL_PLAN.md) · [第三方开源声明](../THIRD_PARTY_NOTICES.md)
+- **状态**：已完成 M0 与 `v0.1a`（切片 1–3.7.2）落地，并按 **`D-27`（2026-12-25）** 完成竞品校准与终极路线收拢；正式定名 **Renoblock** 并采用 **`GPL-3.0-only`** 协议，唯一活跃施工蓝图见 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)
+- **日期**：2026-12-25
+- **关联底稿**：[实时看板](STATUS.md) · [关键决策 D-01..D-27](DECISIONS.md) · [UI 设计规范](UI_DESIGN_SYSTEM.md) · [Gate 3 成本与评测基线](GATE3_COST_AND_EVAL_PLAN.md) · [第三方开源声明](../THIRD_PARTY_NOTICES.md)
 
 ---
 
-## 1. 产品定位与双支柱差异化总览（v0.4）
+## 1. 产品定位与双支柱差异化总览（v0.6 · `D-27` 校准）
 
-Renoblock（`renovate + block`，原内部代号 Renovox）是一款 **GPL-3.0** 开源、**玩家全权掌控**的 Minecraft 既有建筑与老存档现代化翻新工作台：
-- **反“AI 黑盒拆了重盖”，聚焦两大难以被短期追上的差异化支柱**：
-  - **Pillar A（M0 + v0.1 口碑护城河）——老生存存档翻新完真正能长久玩下去**：确定性红/黄/绿物理锁 + 实体（含 `1.21.5+ block_pos`）与容器 100% 无损防暴毙体检 + 玩家手动开关生存方块过滤/高难块软降权 + 玩家资源包真渲染（OKLab）+ 按栋/按部位独立退回与零浪费施工单；
-  - **Pillar B（v0.2 技术护城河 · M0 仅轻预留）——`2000×2000+` 超大创造城市群与多 Agent 协同**：多核流式 `.mca`/`.mcc` → 2D 语义与地下红石 X-Ray 瓦片地图 → 按需 `<=192³` 3D 精修 + `RBush` 不规则建筑批贴 + 动脉先冻/独占 3D 空间租约/稀疏 `.vpatch`/共享黑板 MCP 原语。
+Renoblock（`renovate + block`，原内部代号 Renovox）是一款 **GPL-3.0-only** 开源、**玩家全权掌控**的 Minecraft **活体世界演化与无损爆改工作台**（覆盖真实生存老存档、创造老奇观与服务器主城）：
+- **彻底区别于“空地参数化造物 CAD”，聚焦两大难以被短期追上的差异化支柱**：
+  - **Pillar A（活体老建筑与生存长久可玩护城河）**：四档红/橙/黄/绿物理拓扑锁（含 1 格共享薄墙锁 `SHARED_1BLOCK_PARTITION`）+ 100% 无损实体（`1.21.5+ block_pos`）与容器 NBT + 生存体检与 1 小时微切片就地回收施工单 + 老红石 Top 10 静默断代病灶修复与显式真机契约验货 + 资源包/Mod Tier 1 静态贴图渲染 + 存档考古编年史与动态演化提案（含新版玩法设施锚点与创造奇观一键生存可居化）；
+  - **Pillar B（超大尺度活体世界与多 Agent 协同护城河）**：5 代 `.mca` 安全 Copy-on-Write 读写（通用 `DimensionId` 通吃主世界/下界/末地/Mod 维度及 2027 第四维度 `The Sift`）+ L0/L1 免解包稀疏生存大世界快筛 + `(s,d,h)` 2D SDF 连续长铁路/高架桥翻新 + `16³` 稀疏流式 EDF 密集迷宫/空壳合理内饰建造 + 跨聚落/街区粗粒度多 Agent 空间租约。
 - **核心设计信条**：
   1. **不自造跨版本世界/蓝图升级器**：1.14–26.x 现代蓝图按**输入文件自身版本**原地同版本无损翻新（锁死该版本方块白名单）；1.12 及以前远古 `.schematic` 与旧存档外包/引导至 `Chunker` / `je2be` / `Harusarri` 与游戏内 3 步无损教程，彻底甩掉历史 DFU 兼容与跨 1.20.5 清空箱子的雷区；
   2. **画面与结构分离，供给而非死模板**：给 AI 拆开喂“大字零叠字 `2×2` 诊断卡 + 100% 纯程序自动硬事实骨架 JSON”与 L1/L2/L3 分级规则，兼顾前沿旗舰上限与快模型稳定性；
@@ -60,9 +60,9 @@ flowchart TB
     Deepslate["增强版 deepslate WebGL\n4邻域顶点AO + 10类BE/实体代理模型 + 双通道(素模/实材)"]
   end
 
-  WebUI <-->|WebSocket + 会话签权| Bus
-  NativeHarness <-->|stdio/HTTP MCP 或 CLI| MCP --> Bus
-  BYOK --> Tools --> Bus
+  WebUI <-->|HTTP + SSE + 隐形内存 CSRF| Bus
+  NativeHarness <-->|无状态 HTTP MCP 或 CLI| MCP --> Bus
+  MCP --> Tools --> Bus
 
   Bus --> IR
   IR <--> BKG
@@ -73,13 +73,12 @@ flowchart TB
 ```
 
 ### 2.1 权限、并发与实用安全防线
-1. **三类权限严格分离**：按项目签发 `read`、`propose`、`approve`；模型（含原生 Harness 走 CLI 与内置 PI）只有只读与提交提议权，**彻底删除 CLI 修改锁掩码或关闭门禁的命令**，锁与最终导出路径仅限人类在 Web UI 确认（批准绑定差异摘要与版本，内容变更即失效）。
-2. **可靠并发控制**：命令携带 `(project_id, instance_gen, base_revision, op_id, input_hash)`；锁、选区、画像、撤销均推进版本使过期快照失效；计算在后台可信计算线程完成，串行区仅做短事务校验落账，重复 `op_id` 幂等返回收据。
-3. **内置 PI 高能力 + 低依赖安全（面向 Windows 普通玩家）**：
-   - 导入蓝图立即拷贝至隔离工作区，**原蓝图与 `.minecraft/saves` 永远只读**；
-   - 文件读取/检索收敛为内置结构化工具 + 预编译 Rust `@vscode/ripgrep`（零编译链），脚本执行优先用自带 Node（并自动探测已有 `Git Bash` / `pwsh`，避开 PS 5.1 多行引号坑）；
-   - 通过 `@earendil-works/pi-agent-core` 的 `beforeToolCall` 钩子实现**工作区内放手跑、工作区外写删/联网/高危命令弹 UI 二次确认**；API Key 与批准令牌仅存主进程内存不透传子进程，子进程挂 Windows Job Objects 控进程树与超时；
-   - **间接提示词注入防护**：仅向模型暴露脱敏元数据（箱子/熔炉 `isNonEmpty`/`filledSlots`、告示牌 `hasSignText` 与实体坐标/依附面），默认彻底屏蔽外部蓝图中的告示牌原文、成书内容、箱子/物品 `CustomName`、子区域非白名单字符、资源包自由文本及参考图嵌入文字。
+1. **三类权限严格分离**：模型与外部宿主只有只读、提议与脚本试跑权，**彻底删除 CLI 修改锁掩码或关闭门禁的命令**，锁规则、世界回写与最终导出路径仅限人类在工作台确认（批准绑定差异摘要与版本，内容变更即失效）。
+2. **可靠并发控制**：命令携带 `(project_id, expectedRevision, opId)`；每工程 `KeyedMutex` + 128 项幂等环 + `revisionLog` 冲突回吐；AI 施工期 SSE `ai.busy` 自动轻锁前端配置编辑，杜绝人机竞态。
+3. **极简实用安全与防注入（已按 `D-22` 永久移除内置 PI 面板与自建 Harness）**：
+   - 原蓝图与 `.minecraft/saves` 永远只读，本地存档回写严格走 **Copy-on-Write 区块级自动备份 + `session.lock` 占用检测 + 一键还原**；
+   - 本地守护进程仅绑定 `127.0.0.1:19417`，叠加 `Host`/`Origin` 与 WebUI 隐形内存 CSRF 校验（零手动 Bearer Token 负担）；脚本在独立隔离 Node 子进程运行（`v8` 序列化 `<115ms` + 18s 硬中止 + 静态 Linter）；
+   - **间接提示词注入防护**：仅向模型暴露脱敏元数据（箱子/熔炉 `isNonEmpty`/`filledSlots`、告示牌 `hasSignText` 与原版物品大类桶分布），默认彻底屏蔽外部蓝图与存档中的告示牌原文、成书内容、物品 `CustomName`、资源包自由文本及参考图嵌入文字。
 
 ---
 
@@ -167,10 +166,13 @@ flowchart TB
 
 ---
 
-## 6. 演进路线（详尽分步施工见 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)）
+## 6. 演进路线（唯一权威施工表见 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)）
 
-- **Stage 0.5 & Step 0（已完成）**：建筑理解、改建方法论、WorldSmith/TuffViewer/PixelBuilder/Archivox 拆解、Step 0 识图体检收尾与 6 路战略校准（`D-14`）全部收口。
-- **Milestone 0（Step 1 → Step 4 · 单版 `1.21.11` `.litematic` 极速证伪/证实）**：冻死 `packages/contracts`、离线 `1.21.11` 物理谓词快照（`net.minestom:data` + `mcmeta`）、`nbtify`+`fflate` `.litematic` v7 原位对齐读写与保守中性聚类（+5 分钟真 JSON 回归）→ 极简 Mojang/BMCLAPI 现下抽壳 + 瘦身 3 层零着色器渲染 + 最近邻 2D 原版/资源包对照图与 `inspect_pack_blocks` → 4 项刚需生存检（含创造空腔通行豁免）+ 校准后原语 + `golden_script.ts` → 本地 Node 子进程跑 `pi-ai` 预检、完整 `runs/` 黑匣子、单阶段回放、Java 21 无头 GameTest 与陌生房双面盲选。
-- **v0.1a（Step 5a · Pillar A 最小口碑首版）**：无头 `<10` 工具 `MCP 2026-07-28` Daemon + 极薄浏览器 WebGL 3D 审阅/涂锁/拉帘/夜景/暗点/切片/导出视口（优先服务已有订阅 Agent 玩家快速验证口碑），落地完整 `auditSurvival` v2、老家人体工学动线体检、冰道/水电梯/交易所保护、`Recycle-First` 净材料单、Litematica 状态防假缺料与可选“零拆毁 15 分钟快捷包”。
-- **v0.1b（Step 5b · 全民工作台与几何拓展）**：补齐内置 PI 面板、`QuickJS-NG` 16K 沙盒、剪影/4 阶明度与其余 5 类 BE 代理、Java 21 多版本物理导出器、`.schem`/`.nbt`、`smoothSkirt`、`draft_component` + `RenovationSwatch`、`mods/*.jar` 静态渲染与正负点选分割。
-- **v0.2（Pillar B 大城与跨端扩展）**：多核 `worker_threads` 流式 `.mca`/`.mcc`（基于相对地表 `DTM` 的多高度层 Multi-Strata 扫描、安全克隆回写 + 1-chunk 清光环）+ 2D 语义/地下红石 X-Ray 与下钻缩微定位包 + 大城美学 4 层闭环（`CityMasterplanJSON` 2D 色框/屋顶锚点 + 动脉与样板房配方双冻结 + 保魂优先双轨 [原城各异保轮廓 / `RBush` 克隆盒 70/30 变奏+相邻互斥] + 按完整街道/街区岛切租约与软过渡带 + 跨界统计闸门与 Hillshade/45°鸟瞰/1.62m 街景盲审）+ 多 Agent 4 原语 + 基岩外包 Rust `bedrock-leveldb`/`bedrock-world` 单文件 CLI + 外部 Showcase + Python SDK + OptiFine CTM。
+- **已完成**：Stage 0.5 / Step 0、Milestone 0（Step 1–4）与 Step 5a（`v0.1a` 切片 1–3.7.2，含多工程 `19417` 守护进程、9 工具 HTTP MCP、中文 Skill 与冻结的 WinUI 3 WebGL2 工作台）。
+- **活跃主线（`D-27` 里程碑 A → E）**：
+  - **里程碑 A（内部封桩）**：`v0.1a` 切片 4 最小单包验证 + `1.21.11` 200t 回归打基线 Tag；
+  - **里程碑 B（强模型能力摸底）**：`Neon XHigh` + `GPT-6.3 Astra` + 可选 `DeepSeek max` 跑 4 组 A/B 探针定死表征与宏模块边界；
+  - **里程碑 C（多版本/多格式/Mod Tier 1/桌面壳底座）**：36 文件版本解耦 + 通用 `DimensionId`（主世界/下界/末地/Mod 维度/2027 `The Sift` 筛界）→ `/swarm` 并行落地 5 代 `.mca` 安全 CoW 读写、`1.14–26.x` 精确物理表（`Minestom` + `ArticData` + 反向投影）、`.schem`/`.nbt`、`deepslate` 移植 Mod Tier 1 静态渲染与 Tauri v2 薄壳；
+  - **里程碑 D（四大护城河）**：稀疏大世界与 `(s,d,h)` SDF 长铁路、`16³` 稀疏迷宫/空壳内饰/一键生存可居化、老红石断代扫描修复与双锚点真机契约验货（`gametest.Main` + 可选 `fabric-carpet`）、客观世界编年史与动态演化提案及粗粒度多 Agent 租约；
+  - **里程碑 E（终盘总验与公开首秀）**：一次性解冻 WebUI 落 5 层防眼晕 UX 与小巧思、全链路实机验收并发布正式版与宣传片。
+- **已永久排除 / 归入 `Post-v1.0` 冰柜**：详见 [IMPLEMENTATION_PLAN.md §3](IMPLEMENTATION_PLAN.md)。

@@ -1,63 +1,46 @@
-# Renoblock 开工实施计划（Milestone 0 → v0.1 → v0.2 防打地鼠蓝图）
+# Renoblock 唯一主实施蓝图（`D-27` 统一收拢版 · 终极单路线）
 
-- **状态**：**Milestone 0 全部通关；Step 5a（v0.1a）切片 1 已验收收口（`D-21` 方案 A+ `4×1280×960` 独立图 + 1080p 2× 超采样落地，`47/47` 单测全绿，`B3` `0.75–0.86s` & 4 独立图 `536 KiB`）**，待命启动 **Step 5a 切片 2**
-- **双支柱北极星**：**Pillar A（M0+v0.1）**“老生存存档翻新后长久可玩”；**Pillar B（v0.2）**“`2000×2000+` 超大创造城市群与多 Agent 协同”（M0 仅轻预留，绝不提前重开发）
-- **关联文档**：[AGENTS.md](../AGENTS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [RENOVATION_METHODOLOGY.md](RENOVATION_METHODOLOGY.md) · [GATE3_COST_AND_EVAL_PLAN.md](GATE3_COST_AND_EVAL_PLAN.md) · [DECISIONS.md](DECISIONS.md) · [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)
-
----
-
-## 1. 纸面封顶与 M0 瘦身防膨胀声明（严禁提前编码）
-
-以下模块已在 [ARCHITECTURE.md](ARCHITECTURE.md) 与 `D-14` 定义清边界，**在 Milestone 0 验证过关前严禁提前塞入 M0**：
-- QuickJS-NG Wasm 沙盒 + 16K `Int32Array` 批量缓冲（M0 本地验证直接走 Node 子进程省 1–2 天，v0.1 守护进程对外时再接入）；
-- 6 项深度生存体检（村民 24 挤压/POI、农田 `9×9` 含水、岩浆/避雷针火灾盒、冰雪融化、信标遮光玻璃、铜氧化漂移）与 3D 夜景暖光烘焙 / MiniHUD 3D 红框叠层（均排 v0.1）；
-- `.mca` 流式引擎、2D 城市瓦片图、多 Agent 租约守护进程与基岩版 LevelDB/Rust 编解码（均排 v0.2）；
-- **极简非阻塞与非实证项延后**：M0 Step 2 暂不做未经实证的黑白剪影图、4 阶眯眼明度图与 5 类低频方块实体代理（留待端到端过线后在 v0.1b 补齐）；Step 5 明确拆为 **v0.1a（先拿生存口碑的最小闭环）** 与 **v0.1b（内置 PI 面板与外围扩展）**。
-- 复杂抽象空壳接口（`WorldChunkStore`、`EditionRuleset`、`leaseId`、`StyleContractRef` 等）、全自动重型园林分割、`smoothSkirt` 双边滤波与其余 4 复杂原语、`.schem`/`.nbt` 与 OptiFine CTM。
+- **状态**：**Milestone 0 + Step 5a（`v0.1a` 切片 1–3.7.2）已全部完成并冻结 WebUI**（`65/65` 单测全绿，`origin/main` 已同步至 `3785fe2`）。经 `2026-12-25` 竞品核查、`Carbon High` 挑刺与 `Helium XHigh` 双路调研，全仓旧规划已按 `D-27` 统一收拢为本文件唯一主线（**不再存在多份并行未执行计划**）。
+- **核心北极星**：「活体世界演化与无损爆改工作台」——对外宣传留到终盘里程碑 E 统一发布，**对内严格按里程碑 A → E 封舱门验收**，避免底座与实验混改。
+- **关联文档**：[AGENTS.md](../AGENTS.md) · [STATUS.md](STATUS.md) · [DECISIONS.md](DECISIONS.md) (`D-01`–`D-27`) · [UI_DESIGN_SYSTEM.md](UI_DESIGN_SYSTEM.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [RENOVATION_METHODOLOGY.md](RENOVATION_METHODOLOGY.md) · [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)
 
 ---
 
-## 2. 开工第 0 步必须优先冻死的 5 大核心接口（`packages/contracts`，严控 `<= 220` 行纯 TS）
+## 1. 已完成里程碑归档（锁定不动，仅作回归基线）
 
-写任何业务实现前，由主代理独占先落盘并冻死 `packages/contracts/src/index.ts` 与唯一标准体素下标函数 `voxelIndex(x, y, z, size)`，避免并行开发合码打架：
-
-1. **`CanonicalVoxelIR` & `OriginalSchematicFrame`**
-   - 统一右手坐标系（`+X 东 / +Y 上 / +Z 南`）、四态体素（`UNSET | AIR | BLOCK | SKIP`）；
-   - **铁律**：所有方块状态属性键值一律为纯 `string`（`Readonly<Record<string, string>>`，严禁 `boolean`/`number` 混用），区分 `blockId`（比材料）与 `stateStr`（核状态）；
-   - 保留 `RawNbtSidecar`（含普通实体双版兼容 `1.21.5+ block_pos`/`sleeping_pos` 与旧版 `TileX/Y/Z`，以及脱敏 BE 元数据 `isNonEmpty`/`hasSignText` 与原版物品大类桶分布，**绝不暴露告示牌/改名原文**）、预留 `TransformD4`、回 Litematica 原位 1:1 对齐的 **`originalFrame: { format, sourceDataVersion, regionName, originalPosition, originalSignedSize, negativeShift }`**，以及超轻未来预留字段（`edition: "java" | "bedrock"`、`versionId`、`PalettePolicy`、`<clusterId>/<part>` 层次 `groupId`）。
-2. **`BaseAnalysisSnapshot` & `ProjectVersionPair`**
-   - 解耦 `targetDataVersion`（严格锁 `mcmeta` + 离线物理谓词快照规则）与 `renderAssetSource`（Mojang/BMCLAPI 现下原版缓存 + 任意自定义 `.zip`/文件夹资源包，全线不碰用户本地 `.minecraft` 目录，附 `isProceduralFallback` 与按方块 `visualDrift` 偏移标）；
-   - 不可变导入快照包含：`EffectivePermissionMask`（`RED | YELLOW | CUSTOM_STATE | READONLY | GREEN`）、**`baseDefectFingerprint`（按 `(ruleId, posKey, causeSignature)` 键控豁免原房既有旧伤与原不可达空腔）**、按目标版本物理表与用户手动进度档/`PalettePolicy` 预筛的 `AvailablePaletteByRole`、以及 3D 锚定的 **`SpatialIntentPin[]`**。
-3. **`TopologySkeletonJSON` (`02`) & `ComprehensionReceiptJSON` (`03`)**
-   - **100% 纯程序自动派生的折叠式硬事实索引（不倾倒裸方块流，严禁手写冗余摘要防矛盾）**：精确尺寸、`schematicBounds / activeBuiltBounds`、剥离 `persistent=false` 天然树叶后的 **6-邻接保守中性聚类 `clusters[]`**、**4 格受限人工走廊地下空腔 `undergroundVoids[]`**、**普通未明绿灯小构造 `smallClusters[]`（不提前冻结，放权模型决定并自动隔离至独立可撤回图层组 `misc/cleanup`）**、楼板密度峰与 `verticalTiers[]`、正交立面片 `FacadePatch[]`（含 `innerClearance`、`prominence?`、外侧贴山/贴邻楼阻塞掩码 **`blockedOutwardFaces`** 及贴墙功能块/门/楼梯/悬挂实体精确坐标）、脱敏容器物品大类指纹与 5 类防翻车拓扑边；配套按需轻探针 `probe_region(bbox)`（压缩摘要，限 `<=5` 次）、`trace_network(pos)` 与 `inspect_pack_blocks(ids)`。
-4. **`RenoblockScriptContext` (`ctx`) & 纯函数 `materialize()`**
-   - 5 层正交 TS 脚本 API（见 [ARCHITECTURE.md §5.3](ARCHITECTURE.md)）：`base/current` 只读查询 + `withFrame(D4)`/`withWallFrame(u,v,d)`/多格复合件 + **单次原子删旧+改新** + 三态 **`writePolicy: "air_only" | "green_replace" | "replace_matching"`**（挑檐/挂灯/外框默认 `air_only`）+ WE/Axiom 式 `mask.*` / `pat.preserve` / `pat.cluster(60/30/10)` / `pat.autoshade` + **校准后的 M0 核心原语（增 `recladAndExtendRoof` 与可选安全补灯，原语为快捷键不限制强模型手写自由代码）** + `ctx.inGroup(groupId, meta, fn)`（固化组叠加序，预留 `draftRef?`）+ 显式种子 `ctx.rng(salt)`（**严禁 `Math.random()`**）；
-   - 无状态纯函数 `materialize(snapshot, enabledGroupIds, manualPatch?)`：按确定性组序叠合稀疏 `IntentPatch`，在脏块上跑硬夹断 2-hop `updateShape`（严禁改写 `RED | YELLOW | CUSTOM_STATE` 与侦测器观察面）；退回任意组时**试退重跑 `materialize()` 并对保留组写入区做局部支撑/生存/光照复核**。
-5. **`RunBundleManifest` (`00`) & `VerifyAndDeliveryReport` (`05`)**
-   - 固化 `{ schema_ver, renderer_hash, primitives_ver, prompt_hash, seed }` 与 **4 阶段断点回执 `StageReceipt`**（`S1_COMPREHENSION` 绑 `baseVolumeHash` 永久缓存，`S2_BAY_PREVIEW` 默认低成本试手暂停点）；
-   - 强制拆分 **`offline_checks`**（区分 `new_regressions` 新增回归 与 `inherited_warnings` 原房旧伤，且**通行/人体工学检查按 `Build Profile` 分级：`Creative Landmark` 仅非阻塞提醒允许模型忽略并豁免装饰空腔，`Survival Base` 仅对原可达核心生活动线硬保护**）与 **`live_mc_verified`**（真机/GameTest 实测）；施工单按 `groupId` 区分 `demolish[]`（带含水/塌方隐患标）、`inPlaceToolConvert[]`（原地去皮/涂蜡）与开启 **`Recycle-First` 就地回收折算**后按潜影盒打包的 `netPlace[]`。
+- ✅ **Step 0 – Step 4（Milestone 0 通关）**：`packages/contracts` 冻结、`1.21.11` 离线物理表、`nbtify`+`fflate` `.litematic` v7 无损读写、2× SSAA 渲染与自定义资源包、四档锁与 4 项基础生存检、MC `1.21.11` 200t 无头 GameTest、`建筑5` 盲选过线与跨模型基准收官。
+- ✅ **Step 5a 切片 1 – 3.7.2（`v0.1a` 核心引擎与 WebUI 初版冻结）**：`19417` 多工程隔离守护服务 + 9 工具无状态 HTTP MCP + 4 份中文技法卡 + Fluent UI v9.75 WinUI 3 WebGL2 工作台（平滑光照/斜向流水/真双箱子/全局资源包/铁轨松绑/WASD 漫游/透视聚焦/AI 施工轻锁/`impeccable` 0 告警）。WebUI 保持冻结直至里程碑 E 统一解冻收口。
 
 ---
 
-## 3. 分步实施蓝图（Step 0 → Step 5 → v0.2，防打地鼠 + 每步肉眼验收）
+## 2. 唯一活跃主线（里程碑 A → E）
 
-> **版本与格式收敛纪律**：Milestone 0 **死锁单版本单格式**（已实测锁定 **`1.21.11` / `DataVersion 4671` / Litematic v7**，原生支持本机 Java 21 官方无头 GameTest）；v0.1 Tier-1 黄金真机支持收敛为 **`1.20.1`、`1.21.1/1.21.4`、`1.21.5+–26.x`** 的 `.litematic` + `.schem`；`1.14–1.19` 走离线 `mcmeta` 兼容档。
-
-| 步骤 | 目标与严格范围 | 冻结代码 / 产物 | 单人肉眼直觉验收物证（不靠“单测全绿”） | 硬收口 / 止损线 |
-|---|---|---|---|---|
-| **Step 0**<br>*(✅ 已收尾 · 零代码)* | 在 3 栋真实 `1.21.11` `.litematic` 上完成 4 档盲测（0 上下文 `neon-xhigh` vs PI `deepseek-flash max`）并结合竞品实测校准收口 | `runs/step0_comprehension/STEP0_VERDICT_REPORT.md` + 锁定方案 ④ | 双模型在方案 ④ 均 `10.0/10` 且 DeepSeek 思考 Token 降 69%、3 栋仅 `$0.043`；同步复核抓出切图标题防叠字与纯自动硬事实 JSON 纪律 | 已收尾；直接在 Step 1/2 正式代码落实“纯自动硬事实 JSON + 大字零重叠排版” |
-| **Step 1**<br>*(1–1.5 天)* | 主代理独占冻死 `packages/contracts`（`<=250` 行）+ 离线打包 `1.21.11`（`4671`）`mcmeta` 白名单与 **`net.minestom:data:1.21.11-rv2` 物理谓词快照**（1A 路线：~30 分钟拼装，边缘差由 Step 3 GameTest 兜底）+ 3 个 `16³` 合成黄金夹具 + `nbtify`+`fflate` `.litematic` v7 无损读写（含负尺寸、`negativeShift`、`1.21.5+ block_pos`、Litematica 瞬态状态归一化）+ 64 组合手性单测 + **纯物理保守中性聚类（6-邻接 + 4 格受限人工走廊地下 BFS + 脱敏物品大类指纹）**；同步备齐 4 样本基准（补 1 栋老生存斜顶房 + 1 栋封存留出房 + 1 块红石实体样块，`B2` 降为 I/O 与高层切片压测件） | `packages/contracts`、`packages/io`、`fixtures/synthetic/`、`1.21.11` 物理快照 + 真自动 JSON 回归报告 | ① `建筑1/2/3` 原样与外挑 1 格导出回 `1.21.11` Litematica 原位叠图：**旧墙 100% 重合零红框、箱子/熔炉/附魔台/告示牌/实体完好、挂画不镜像、零误报橙框假缺料**；② 完工立用真实自动 JSON 对 `B1/B3` 补跑一次 5 分钟 Step 0 识图回归排除假通关 | 严禁顺手写 `.schem`/`.nbt`/`.mca`；不做重型园林分割；单格式打穿即锁死 |
-| **Step 2**<br>*(2 天 · 硬限时)* | 按瘦身版 3 层零着色器架构实现 `packages/render`：① **直接做极简 Mojang/BMCLAPI 现下 `client.jar` 抽壳缓存**（CLI `--accept-mojang-eula`，~150 行纯 TS，核验 SHA-1 仅抽 `assets/minecraft/` 并立删 `.jar`，全线不碰用户本地游戏目录）；② 支持 `.zip` 与文件夹版资源包叠层（同版原版贴图自动兜底、过滤 `*_e.png`、兼容 `min_format/max_format` 与 `.mcmeta` 第 0 帧）+ **`fast-png` OKLab 采色与粗糙度惩罚**；③ **2D 最近邻放大（Nearest-Neighbor）“原版 vs 当前资源包”高频方块并排对照图** + `visualDrift` 偏移标 + 按 ID 按需查图 `inspect_pack_blocks`；④ 单张 `4096²` CPU 图集 + 45 行 AO + **5 类高频代理（箱/床/告示牌/画/展示框；盔甲架/潜影盒画半透明朝向框）** + `cutY` 室内水平剖切 + 大字零重叠排版与自动构图 | `packages/render` + `cli render-card` + `inspect-pack-blocks` | 肉眼并排看 `建筑1/2/3` 真机 `未来概念2` 截图 vs 生成的**实材图 + 素模/锁叠层 + `cutY` 室内剖面 + 最近邻“原版 vs 资源包”高频方块对照图**：1 格凹凸有明暗、111 个机柜材质准确、最近邻对比像素锐利无糊边、文字零重叠、远景栅栏不黑不消失 | **硬限时 2 天**：M0 砍掉未经实证的剪影图、4 阶眯眼明度图与剩余 5 类低频 BE 代理（挪至 v0.1b）；3D 夜景延后 v0.1a |
-| **Step 3**<br>*(2 天)* | 纯函数 `BaseAnalysisSnapshot`（红黄绿三色锁 + 冰道/水电梯/交易所/门厅卸货区保护 + 实体保护 + `customStateMask` + 旧伤指纹 + 折叠硬事实索引 + `probe_region`/`trace_network`）+ **原子删旧+改新 & 三态 `writePolicy`** + **校准后的 M0 原语**（`preserveReplace`、`planarFrameAndBand`、`recessedOpening`、**`recladAndExtendRoof`** [仅斜脊透缝垫底]、`distanceFieldRoof`、可选安全檐下 **`autoSpawnProofLight`**、`postEditSnap2Hop`）+ `materialize()`（固化组序 + 试退重物化支撑复核）+ **M0 4 项刚需生存检与 `Build Profile` 分级通行检查**（创造巨构仅提醒豁免装饰空腔）；**手写 2 栋老房 `<=35` 行 `golden_script.ts`（Layer 0.5 门禁）** | `packages/core` + 2 份 `golden_script.ts` | 并排看 **原房 vs `$0` 规则换材 vs `golden_script` 成品图** + 红黄绿锁高亮图 + 进真机/Java 21 无头 GameTest 跑 200 tick 验红石箱子、“单退屋顶组”与物理表边界准确度 | 6 项深度生存检延后 v0.1；原语与自动补灯仅为可选快捷键不限制强模型自由代码；手写脚本赢不了换材则**立刻停下修原语** |
-| **Step 4**<br>*(2 天)* | 跑 `pi-ai` 随机色块短码视觉预检 → 接通 `03` 读图闸门（永久缓存，资源包显著改绘时加 1 句识包确认）→ 轻探针按需钻取（`probe_region` `<=5` 次/`trace_network`/`inspect_pack_blocks`）→ 首开间试改 → 2 轮盲审重编译完整 `runs/` 黑匣子 + `renoblock replay --from=03\|04\|05`；**M0 本地脚本用 Node 子进程**，严守 **1 栋 1 请求 + `max_output_tokens >= 32000`** 与 **L1/L2/L3 分级**；跑资源包换色反转 + 封存陌生老房**双面盲选** + 真机验收 | `packages/runner` + 完整 `runs/` 归档与双面盲选计分表 | 匿名乱序**双面盲选拼板**（外景 + 室内 `cutY` + 暗点标注 + 去标签施工账单，混入原样 / `$0` 换材 / 旗舰 / 快模型 / 单退一组后）+ 真实账单 `Cost per Accepted Delivery` | 持续赢不了 `$0` 换材则停在原型重审表征；仅单类建筑胜出则 v0.1a 收窄只做该类 |
-| **Step 5a (v0.1a · Pillar A 最小口碑首版)**<br>*(切片 1 ✅ · 切片 2 ✅ 已收口 · 待命切片 3 → 4，见 `D-20`/`D-21`/`D-22`)* | **面向 6 大带终端宿主，落地“收敛版 Option B+ 单守护进程（端口 `19417`）+ 9 工具无状态 HTTP MCP（`scriptPath` 工作区原生文件编辑，零 `mcp-stdio`、零 Hook）+ 4 层解耦 Vite/React19/WebGL2 多工程工作台”**：<br>① **切片 1（✅ 已完成 · 提速 `<6s` + 方案 A+ 独立高清多图/1080p 2× SSAA + 宿主底座）**：共享着色器（`aLight`/`uNightMix`/GPU 裁剪）、天空光与无上限暗点、动态叠层拆分 + 1-bit DDA 底座、方案 A+（`layout: "separate"` 4×`1280×960` 2× SSAA 独立图总计 `<=600 KiB` + `layout: "grid"` `1624×1338` `<=350 KiB` JPEG + `focusBounds` 局部聚焦 + 弱机保护 + 无浏览器 2D 降级）、正交 2D 立面图、`skylight_deck`、`ctx.copyState`、静态 Linter 与紧凑 Diff、5 处 `resource-pack.ts` 修复、2 项高频生存检（岩浆近木 + 村民交易格 `y+1`）；<br>② **切片 2（✅ 已完成 · Daemon + 多工程隔离 + 9 MCP + 短 Skill/4 份原创技法卡 + 极薄 CLI）**：`proj_<8hex>` 隔离 + 自定义 `displayName` + `embedded_schematic` 零冗余存储、`Host`/`Origin` + 隐形 CSRF + `KeyedMutex`/`expectedRevision`/`opId` 环 + `?client=<h>&images=inline\|path&layout=separate\|grid`（OpenCode 自动 `path`、`dsh` 自动 `grid`）+ 无 Hook 三层同步（`revisionLog` 冲突回吐 + 无状态 `syncHeader`）+ 完整报告/原图双通道落盘 + SSE、`v8` 序列化 `<115ms` 隔离脚本 Worker、9 MCP 工具、~850 tok `SKILL.md` + 4 份原创 `references/*.md`、`start/stop/status/setup/gametest/call` CLI（`50/50` 单测绿，`B3` 端到端 `0.98–1.13s`）；<br>③ **切片 3（下一步 · `packages/web`，开工前先定型成熟 UI 库）**：4 层解耦 + 多工程选项卡、懒触发 Mojang EULA（带 BMCLAPI）、DDA 框选批注（含 `locked`/3 档强度/点缀强度/地标保护/外扩滑块）+ 一键复制变更提示、拉帘/夜景暖光/暗点红框/楼层切片/按组开关、接入教程 + 5 行复制给 AI 提示词、导出原位投影与 `Recycle-First` 净材料单；<br>④ **切片 4**：单包 `npm pack` 洁净机验证 + 200-tick GameTest + 盲审 + 4 栋跨档位复测（复测后联网精读建筑文献净室扩充技法卡） | `packages/daemon`、`packages/web`、`skills/renoblock/`、单包 `renoblock` | 玩家 `npx.cmd -y renoblock` 打开 `19417` → 建工程（或让 Agent 一条龙 `projects.create`）→ 仅需原版素材时勾选 EULA → 框选/审阅拉帘+夜景+暗点+按组开关 → 导出原位对齐投影与省料施工单；`B3`（`100³`）单次 MCP `script_apply <= 6s` & `<= 350 KiB` | 严守 `D-20`/`D-21`/`D-22` 瘦身红线：不自研内置聊天 Harness，不迁就无终端宿主，不引入 Hooks，不把 350 行模型求解器、4 项次要生存检、15 分钟快捷包、`.glb` 导出或大城 `.mca` 塞进 v0.1a |
-| **Step 5b (v0.1b · 桌面安装包、多版本与几何拓展)**<br>*(v0.1a 口碑验证后启动，按 `D-22` 永久砍掉内置 PI 聊天面板/自建 Harness)* | 补齐跨版本与桌面端体验：**Tauri v2（系统 WebView2）+ NSIS/MSI 桌面安装包与系统托盘**（可选成熟 UI 库换皮）+ 补齐剪影/4 阶明度与其余 5 类 BE 代理 + Java 21 多版本物理谓词导出器（覆盖 `1.20.1/1.21.1–1.21.4/1.21.5+–26.x`）+ `.schem`/`.nbt` + `~350 行 block-model-solver.ts` + 其余 4 项深度生存检 + `smoothSkirt` 与 4 拓展几何原语 + `draft_component` & `RenovationSwatch` + `mods/*.jar` 静态渲染 + 正负点选分割 | 桌面安装包、`packages/web`、多格式/模型求解/草稿组件模块 | 玩家双击安装 Renoblock 桌面端，托盘常驻 `19417` 对接任意外部 AI 宿主，或在无 AI 模式下独立完成多版本 3D 看房、体检、框选与省料导出 | 严守 `D-22` 不自研聊天 Harness；绝不提前把 `2000×2000` `.mca` 流式引擎或多 Agent 租约合并塞进 v0.1b |
-| **v0.2 (Pillar B 大城与跨端)**<br>*(v0.1 站稳后启动)* | 多核 `worker_threads` 流式 `.mca`/`.mcc`（**基于相对地表 `DTM` 的多高度层 Multi-Strata 扫描**、含 `26.1` 目录与 `entities/*.mca`、安全克隆回写 + 1-chunk 清光环）+ 2D 语义/地下红石 X-Ray 瓦片与**下钻缩微定位包** + **大城美学 4 层闭环**（`CityMasterplanJSON` 2D 色框/屋顶锚点 + 动脉与街区样板房配方双冻结 + 保魂优先双轨 [原城各异保原轮廓 / `RBush` 克隆盒 70/30 变奏+相邻互斥] + **按完整街道/街区岛切租约 + 软过渡带** + 0 成本跨界 OKLab/方差闸门 + Hillshade/45°鸟瞰/1.62m 街景盲审）+ 多 Agent 4 原语 + 基岩外包 Rust `bedrock-leveldb`/`bedrock-world` 单文件 CLI + 外部 Showcase（`TuffViewer`/`Chunky`/`BlueMap`）+ Python SDK | `packages/world-mca`、`packages/collab`、可选 Rust/Showcase 适配器 | 打开 `2000×2000` 城市存档 `<150 MB` 常驻内存秒览多层 2D/红石 X-Ray → 下钻 `<=192³` 街区保持全城上下文精修 → 多 Agent 并行零马赛克接缝、宏观与近景兼具回写副本 | 永久禁止自研 WebGL SVO、`DreamCubed` 扩散或硬套 `Overviewer`/`BlueMap` 进编辑循环 |
+| 里程碑 | 目标与硬范围 | 核心交付物与开源轮子 | 内部封板验收标准（不达标不进下一阶段） |
+|---|---|---|---|
+| **里程碑 A**<br>*(1 天 · 内部底盘封桩)* | 完成 `v0.1a` 切片 4 最小封板：单包 `renoblock` `npm pack` 洁净机安装启动 + `1.21.11` 200t GameTest 回归 + 打内部回归基线 `git tag`（**不做公开宣传**） | 根/单包发布脚本、`v0.1a-baseline` tag、回归记录 | 洁净目录 `npm pack` 安装后 `renoblock start`/`setup`/`gametest` 与 `65/65` 单测全绿，推云端固化回归防线 |
+| **里程碑 B**<br>*(3–4 天 · 强模型能力全方面摸底)* | 在外部隔离环境用旗舰（**`Neon XHigh` + `GPT-6.3 Astra`**）与可选快模型（**`DeepSeek max`**）跑 **4 组 A/B 对照探针**：<br>① **红石升级与设计上限**：4 处静默断代坏例修复 + 简/中/复 3 档自主设计（裸跑 vs 静态病灶+视觉图卡+真机断言）；<br>② **密集 `1×2` 迷宫 & 大型空壳合理内饰**：现有骨架 vs `EDF Room Graph`+`1×1` 竖井+1 格薄墙锁；手写坐标摆家具 vs GVD 禁放区+窗退界+关系约束求解器；<br>③ **稀疏大世界 & `350×15` 含 45° 斜弯铁路**：裸坐标 vs `(s,d,h)` SDF 走廊原语 + 真实 `.mca` L0/L1 免解包调色板快筛；<br>④ **考古克制度 & 动态多分支提案**（2 小时轻量实测） | 《强模型能力边界与工具降耗白皮书》（实测成功率、Token/轮次降幅、失败归因、自由设计 vs 宏模块分水岭） | 每组探针产出量化对照表与 Go/Kill 裁决，明确哪些直接交给模型、哪些下沉确定性工具/锁/宏模块，再冻死里程碑 C/D 契约 |
+| **里程碑 C**<br>*(底座解耦 + `/swarm` 批量并行周)* | **主线程先串行解耦**：抽离全仓 36 处 `1.21.11/4671` 硬编码为 `VersionedPhysicsRegistry`，冻死通用 **`DimensionId` (`namespace:path`) + 动态 `DimensionEnvProfile`**（原生通吃主世界/下界/末地/Mod 维度与 2027 第四维度 **The Sift 筛界**）与 `26.1` `dimensions/<ns>/<dim>/` 路径解析。<br>**随后 `/swarm` 并行批量生产**：<br>① **5 代 `.mca` 安全 Copy-on-Write 读写**（`1.14–1.15` / `1.16–1.17` / `1.18–20.4` / `1.20.5–21.11` / `26.1+`；纯 TS `nbtify`+`fflate`，含位打包断代、`.mcc` `0x80`、`entities/`、`poi/`、`session.lock`、`Heightmaps`/清 `isLightOn`、未改 BE/战利品箱原字节零重编）；<br>② **`1.14–26.x` 精确离线物理快照**（`1.20–26.3+` `net.minestom:data` + `1.17–1.19` `Articdive/ArticData` + `1.14–1.16` 反向投影补丁）+ `.schem`/`.nbt` 编解码；<br>③ **Mod Tier 1**：按 MIT 择优移植 `deepslate` `BlockDefinition`/`BlockModel`（~400 行并补 `uvlock`）渲染本地 `mods/*.jar` + 红锁无损透传 NBT + 装饰 Mod 块手动解锁；<br>④ **Tauri v2 极薄桌面壳**（复用现有 `19417` Daemon + 官方 `window-vibrancy` / `plugin-dialog` / `plugin-updater` / `plugin-shell` + `stdin.close` 防孤儿）+ 其余 4 项深度生存体检 | 多版本快照包、`packages/io` 多格式/5 代 `.mca` 模块、Mod Tier 1 静态模型器、Tauri v2 安装包 | 5 代 `.mca` 合成与真实存档往返真机开档零坏档/零丢实体/零黑影；Tauri Win11 Mica / Win10 Acrylic 启动与退出无孤儿进程；特性分支日推云端、绿灯合入 `main` |
+| **里程碑 D**<br>*(四大核心护城河逐一闭环，按里程碑 B 实测数据落位)* | ① **稀疏生存大世界 & 长走廊**：L0 元数据（`hasVanillaStructure` 标而不删）+ L1 免解包 `Palette` 快筛 → 2D 聚落关系图 + 地形水系；`1000×9` 含 45° 斜弯铁路走铁轨红锁 + `(s,d,h)` SDF 带状路基 + 自动分段避障桥墩（32–64 格分组）；超大存档按需挂 Rust `fastanvil`+`fastnbt`（补 `.mcc` 与目录路由）；<br>② **密集创造巨构、空壳内饰 & 一键生存可居化**：`16³` 稀疏流式 EDF Room Graph（含 `1×1` 竖井、剔假空腔）+ **`SHARED_1BLOCK_PARTITION` 1 格薄墙锁** + 空壳合理内饰求解器（GVD 通行区+窗退界）+ 创造奇观一键生存可居化（隐形防刷怪补光+核心生活舱）+ 烂尾背面/地基补完；<br>③ **老红石升级与双锚点真机契约验货**：Top 5/10 静默断代静态扫描器（含 `1.21.9` 出生点常加载移除、`1.16` 孤立粉等）+ 版本变更视觉图卡 + 突破 `48³` 上限的 `.mca` 裁剪子世界 `RedstoneTestContract` 真机验货（`1.21.11` Java 21 + `26.1` Java 25，按需接 `fabric-carpet` 补 `1.14–1.21.4` 与假人/加速）+ 简单自由设计/中复杂预验证宏模块；<br>④ **游玩动力、千人千面 & 粗粒度多 Agent**：客观《世界编年事实表》+ 3–5 题克制确认 + **Agent 动态生成 2–3 条演化方向** + 版本玩法锚点（乐魂空中停泊站、合成器工坊、1 小时微切片任务单与玩家留白位）；单 Agent 全稳态后再开**跨聚落/跨街区/车站区间粗粒度多 Agent 空间租约**（与 `draft_component`/`smoothSkirt` 视 B 实测收益决定合入） | 四大护城河完整 MCP 工具、表征引擎与中文 `SKILL.md` / 技法卡扩充 | 真实老生存存档、密集创造巨构、空壳城堡与含 45° 斜弯铁路均跑通端到端真机零坏档验收，Token 降耗符合里程碑 B 目标 |
+| **里程碑 E**<br>*(终盘 WebUI 统一收口、总验与公开首秀)* | 一次性解冻 `packages/web`，按 [UI_DESIGN_SYSTEM.md §9](UI_DESIGN_SYSTEM.md) 落地 **5 层防眼晕 + 高发现度 UX**（自适应主屏、开场 3 张推荐起点卡、数据驱动主动发现胶囊、3 档认知深度抽屉 + `Ctrl+K`、`driver.js` 3 步导览、`mediabunny`+`modern-gif` 前后对比视频/动图导出、2D 世界/地下红石 X-Ray 视图与小巧思积木）；跨版本真实存档终盘全链路验收 + 决定公开宣传片与发版 | 正式版桌面安装包、重写后的 [README.md](../README.md)、真实对比案例与发版片 | 新手 30 秒上手无眼晕，跨版本真实老存档 CoW 回写与生存施工单全链路零回归，正式公开发布 |
 
 ---
 
-## 4. 单人 + Swarm / 多对话并行开发防返工 3 条硬规矩
+## 3. 旧计划遗留项统一处置表（零悬空、零多份并存）
 
-1. **先冻接口再并发**：Step 1 由主代理独占先提交冻结的 `packages/contracts` 与 3 个 `16³` 合成黄金夹具；此后才允许并行开 2–3 个 Worker（如分别负责 `packages/io`、`packages/render`、`packages/core`）。
-2. **禁止并行 Worker 碰公共根文件**：并行 Worker（尤其是 Swarm `workspace: "share"` 独立副本）**严禁修改**根目录 `package.json`、`package-lock.json`、`tsconfig.json`、`THIRD_PARTY_NOTICES.md` 与 `docs/STATUS.md`；统一由主代理预装依赖、登记/释放目录锁并合码验收。
-3. **100% 确定性与单变量回放**：全仓禁止在算法中使用 `Math.random()`（全部走显式种子 PRNG）；每次调优或修 Bug 借助 `renoblock replay` 只改单一变量（渲染 / 骨架 / 提示词 / 原语），杜绝“改了一通分不清是变好还是运气好”的兜圈子。
+| 原旧文档中的未执行项 | 统一处置归属 |
+|---|---|
+| Step 5a 切片 4（`npm pack` / GameTest / 回归） | → **里程碑 A**（内部封桩，不发宣传） |
+| 4 项次要生存体检、楼梯分面挡光、15 分钟零拆毁快捷包、防删检查点刷绿审计 | → **里程碑 C/D** 随底座与体检一并收口 |
+| `v0.1b` 单建筑 `.mca`、Tauri v2、多版本快照、`.schem`/`.nbt`、`block-model-solver`、Mod 静态渲染 | → **里程碑 C**（由 `/swarm` 批量并行完成） |
+| `D-26` `v0.2` 大世界、稀疏聚落、长铁路、多 Agent、红石升级与验货 | → **里程碑 D**（经 `D-27` 校准重构，砍掉无上限复杂红石盲造） |
+| 新手引导、对比导出、小巧思体验与防眼晕 UX | → **里程碑 E**（终盘一次性解冻 WebUI 收口） |
+| **正式归入 `Post-v1.0 远期冰柜`（当前不投入）** | RPG/解密/跑酷专项地图模式、剪影/4 阶明度图与剩余 5 类低频 BE 代理、`.glb`/`.obj` 导出、可选 Hook 插件、`QuickJS-NG` 第三方脚本沙盒、基岩版 Rust CLI、Python SDK、外部 Showcase（`TuffViewer`/`Chunky`/`BlueMap`）、OptiFine CTM |
+| **永久排除（不再反复讨论）** | 内置 PI 聊天面板/自建 Agent Harness（`D-22`）、跨版本存档/蓝图升级器（`D-02`）、**Mod Tier 2 功能机械动力学改写**（`D-27`） |
+
+---
+
+## 4. 并行开发与 Git 云端同步铁律
+
+1. **先冻接口再放 `/swarm`**：全仓 36 处单版本耦合解耦、`packages/contracts` 契约与 `DimensionId` 由主线程串行锁死后，才允许 `/swarm` 多 Worker 分目录并行；并行 Worker 严禁碰根 `package.json`、`tsconfig.json`、`THIRD_PARTY_NOTICES.md` 与 `docs/STATUS.md`。
+2. **100% 确定性与单变量对照**：算法全仓禁 `Math.random()`；摸底与调优严守 A/B 单变量对照与盲测隔离。
+3. **Git 小步常推云端**：每完成一个编测全绿的里程碑/切片或每次收工前必须推送远端；探索与大底座重构走特性分支日推云端，验收绿灯再合入 `main`。
