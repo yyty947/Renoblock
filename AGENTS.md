@@ -2,12 +2,12 @@
 
 Renoblock (`renovate + block`, formerly codenamed Renovox; **GPL-3.0**) is a solo-developed, open-source Minecraft workbench for renovating existing modern Java builds (1.14–26.x `.litematic` / `.schem` / `.nbt`) while preserving original silhouette, soul, redstone, entities, and containers.
 
-## 0. Product North Star & Dual-Pillar Differentiation (`D-27` Unified)
+## 0. Product North Star & Dual-Pillar Differentiation (`D-27` with `D-28` revisions)
 
 Every architectural choice, feature, and periodic blind review must strengthen our **Living-World Evolution & Lossless Renovation** moat (never compete with greenfield CAD builders like Archivox on empty-flat monuments):
 - **Pillar A (Living Survival & Playable Makeover Moat)**: Make existing survival worlds & creative shells genuinely playable long-term after renovation — 4-tier red/orange/yellow/green topological physics locks (+ `SHARED_1BLOCK_PARTITION`), 100% lossless entities (`1.21.5+` `block_pos` aware) & container NBT, legacy redstone breakage scanning/repair + explicit real-MC `RedstoneTestContract` verification, true custom resource-pack & Mod Tier 1 static rendering (OKLab), restrained World Chronicle & dynamic multi-direction proposals (plus new-version gameplay anchors & Creative-to-Survival habitation), per-group independent revert, and micro-playable `Recycle-First` survival BOMs.
-- **Pillar B (Multi-Scale Living Worlds & Multi-Agent Collaboration Moat)**: Multi-version `1.14–26.x` lossless `.mca` CoW read/write with generic `DimensionId` (Overworld, Nether, End, Mod dimensions, and 2027 `The Sift`), L0/L1 palette-only sparse survival settlement discovery, `(s,d,h)` 2D SDF linear corridor/railway renovation, `16³` sparse EDF Room Graph for `2000×2000+` dense interiors & empty-shell interior furnishing, and coarse-grained spatial-lease multi-agent collaboration.
-- **Anti-Bloat & Stage-Gating Discipline**: Keep **ONE** authoritative roadmap in `docs/IMPLEMENTATION_PLAN.md` (Milestones A → E). Validate frontier model capability ceilings (Milestone B) before writing heavy infrastructure, freeze each internal milestone cleanly even when deferring public launch marketing, and keep WebUI frozen until Milestone E.
+- **Pillar B (Multi-Scale Living Worlds & Host Collaboration)**: Target same-version `1.14–26.x` world copies with generic `DimensionId`, sparse settlement discovery (palette matches are candidates only), rail corridors, dense interiors and empty-shell furnishing. Keep project constraints, reusable artifacts and renovation history tied to the current build. The host chooses whether to delegate. Renoblock validates revisions, protected areas and combined changes before delivery. Concurrent writers and spatial leases remain conditional on measured need.
+- **Anti-Bloat & Stage-Gating Discipline**: Keep **ONE** authoritative roadmap in `docs/IMPLEMENTATION_PLAN.md` (Milestones A → E). Check prior experiments before testing gaps in each flagship's native host (Milestone B). Freeze each internal milestone, keep WebUI frozen until E and choose marketing examples only after validation on varied real inputs.
 
 ## 1. Context Pointers (Read On Demand)
 
@@ -17,8 +17,8 @@ Read only the file whose trigger matches the current task:
 - **WebUI / Desktop Studio layout, hierarchy, copy/effect-timing, motion, mode coupling & 3D viewport UX rules**: read `docs/UI_DESIGN_SYSTEM.md`.
 - **Architecture, I/O, rendering, redstone locks, daemon, security**: read `docs/ARCHITECTURE.md`.
 - **Build comprehension, 2×2 diagnostic views, 9 delta primitives, L1/L2/L3 prompt tiers, anti-patterns**: read `docs/RENOVATION_METHODOLOGY.md`.
-- **Evaluation, cost caps, blind selection, Milestone 0 gates**: read `docs/GATE3_COST_AND_EVAL_PLAN.md`.
-- **Questioning a settled choice or avoiding ruled-out dead ends**: read `docs/DECISIONS.md` (`D-01`–`D-16`).
+- **Evaluation, cost caps, blind selection**: read `docs/GATE3_COST_AND_EVAL_PLAN.md` §5 for Milestone B and §§1–4 for historical Milestone 0 baselines.
+- **Questioning a settled choice or avoiding ruled-out dead ends**: read `docs/DECISIONS.md` (`D-01`–`D-28`).
 - **Wiring `@earendil-works/pi-ai` / local model endpoints**: read `docs/research/PI_RUNTIME_SHARING_GUIDE.md`.
 - **Third-party licenses & attribution**: read/update `THIRD_PARTY_NOTICES.md` whenever dependencies or ported references change.
 - **Historical evidence or prior reviews** (read-only archive): `docs/research/` and `docs/ARCHITECTURE_REVIEW_20261213.md`.
@@ -52,7 +52,7 @@ When a run fails or looks worse, diagnose top-down across the **6 gates** before
 3. **Intent** (`04` plan) → style guardrail / prompt gap
 4. **Execution** (`04` script vs `05`/`06`) → delta primitive or API cheatsheet bug
 5. **Preview vs Real MC** (`06` render vs real paste) → exporter / `updateShape` / physics gate bug
-6. **Clean Tech, Weak Aesthetics** (`06` vs original & rule-based retexture) → compare flagship vs fast model on the identical `02` bundle to separate model ceiling from renovation strategy
+6. **Clean Tech, Weak Aesthetics** (`06` vs original & rule-based retexture) → compare matched runs on the identical `02` bundle. For Milestone B, change one input or tool within the same model and native host. Report cross-host results by workflow. Keep the earlier flagship vs fast-model results as historical evidence.
 
 ## 5. Periodic Blind Review
 
