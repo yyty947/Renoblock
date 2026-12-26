@@ -1,12 +1,12 @@
 # Renoblock Agent Operating Guide
 
-Renoblock (`renovate + block`, formerly codenamed Renovox; **GPL-3.0**) is a solo-developed, open-source Minecraft workbench for renovating existing modern Java builds (1.14–26.x `.litematic` / `.schem` / `.nbt`) while preserving original silhouette, soul, redstone, entities, and containers.
+Renoblock (`renovate + block`, formerly codenamed Renovox; **GPL-3.0**) is a solo-developed, open-source Minecraft workbench for renovating existing modern Java builds (targeting 1.18+ `.litematic` / `.schem` / `.nbt`) while preserving original silhouette, soul, redstone, entities, and containers.
 
 ## 0. Product North Star & Dual-Pillar Differentiation (`D-27` with `D-28` revisions)
 
 Every architectural choice, feature, and periodic blind review must strengthen our **Living-World Evolution & Lossless Renovation** moat (never compete with greenfield CAD builders like Archivox on empty-flat monuments):
 - **Pillar A (Living Survival & Playable Makeover Moat)**: Make existing survival worlds & creative shells genuinely playable long-term after renovation — 4-tier red/orange/yellow/green topological physics locks (+ `SHARED_1BLOCK_PARTITION`), 100% lossless entities (`1.21.5+` `block_pos` aware) & container NBT, legacy redstone breakage scanning/repair + explicit real-MC `RedstoneTestContract` verification, true custom resource-pack & Mod Tier 1 static rendering (OKLab), restrained World Chronicle & dynamic multi-direction proposals (plus new-version gameplay anchors & Creative-to-Survival habitation), per-group independent revert, and micro-playable `Recycle-First` survival BOMs.
-- **Pillar B (Multi-Scale Living Worlds & Host Collaboration)**: Target same-version `1.14–26.x` world copies with generic `DimensionId`, sparse settlement discovery (palette matches are candidates only), rail corridors, dense interiors and empty-shell furnishing. Keep project constraints, reusable artifacts and renovation history tied to the current build. The host chooses whether to delegate. Renoblock validates revisions, protected areas and combined changes before delivery. Concurrent writers and spatial leases remain conditional on measured need.
+- **Pillar B (Multi-Scale Living Worlds & Host Collaboration)**: Target same-version `1.18+` world copies with generic `DimensionId`, sparse settlement discovery (palette matches are candidates only), rail corridors, dense interiors and empty-shell furnishing. Keep project constraints, reusable artifacts and renovation history tied to the current build. The host chooses whether to delegate. Renoblock validates revisions, protected areas and combined changes before delivery. Concurrent writers and spatial leases remain conditional on measured need.
 - **Anti-Bloat & Stage-Gating Discipline**: Keep **ONE** authoritative roadmap in `docs/IMPLEMENTATION_PLAN.md` (Milestones A → E). Check prior experiments before testing gaps in each flagship's native host (Milestone B). Freeze each internal milestone, keep WebUI frozen until E and choose marketing examples only after validation on varied real inputs.
 
 ## 1. Context Pointers (Read On Demand)
@@ -63,7 +63,7 @@ After every small milestone (every 3–5 merged tasks), dispatch a fresh read-on
 
 ## 6. Hard Guardrails
 
-- **Same-version only**: renovate 1.14–26.x blueprints in their source `DataVersion` locked to `misode/mcmeta` block whitelists; never build an in-house cross-version world/schematic upgrader (guide users to external converters or in-game upgrade).
+- **Same-version only**: renovate supported Java 1.18+ blueprints in their source `DataVersion` locked to `misode/mcmeta` block whitelists; never build an in-house cross-version world/schematic upgrader (guide users to external converters or in-game upgrade).
 - **Zero asset redistribution & clean-room ethics**: never commit Mojang vanilla `.png` textures, `client.jar`, or copyrighted resource packs; fetch official Mojang/BMCLAPI assets on-demand after explicit EULA opt-in (extracting `assets/minecraft/` only and deleting `.jar`) or load user packs at runtime. Never copy code/prompts/assets from `Archivox`, `pixelbuilder-building-design`, or paid/ARR tools (`Amulet` 2026, `Axiom`, `Voxy`).
 - **Non-destructive & secure by default**: copy user blueprints into an isolated workspace and treat originals and `.minecraft/saves` as read-only; never add CLI flags that bypass locks or gates; expose only desensitized metadata (`isNonEmpty`, `hasSignText`) and strip untrusted blueprint text (signs, books, item `CustomName`, pack prose) before sending to models; keep API keys and approval tokens in main-process memory only; never couple to or modify `AIMCTextureGen`.
 - **Learned MC / render / Windows invariants**:

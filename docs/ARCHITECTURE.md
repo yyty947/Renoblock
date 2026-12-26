@@ -13,7 +13,7 @@ Renoblock 是玩家掌控的 Minecraft Java 既有建筑翻新工作台（GPL-3.
 - **保留原作和玩法**。保护轮廓、地标、实体、容器与红石。分别说明静态检查和实机动作验证的范围。按需提供分组取舍、装饰 Mod 静态预览、内饰辅助、材料回收和持续游玩目标。
 - **大范围规划与局部接手**。以同版本副本、通用维度标识、按需索引和工程记录支持聚落、铁路和复杂内部。宿主可按任务调用子代理，工程在统一提交点校验版本与保护条件。
 - **核心设计信条**：
-  1. **不自造跨版本世界/蓝图升级器**：1.14–26.x 现代蓝图按**输入文件自身版本**原地同版本无损翻新（锁死该版本方块白名单）；1.12 及以前远古 `.schematic` 与旧存档外包/引导至 `Chunker` / `je2be` / `Harusarri` 与游戏内 3 步无损教程，彻底甩掉历史 DFU 兼容与跨 1.20.5 清空箱子的雷区；
+  1. **同版本翻新**。主支持目标为 Java 1.18+。按输入文件自身版本锁定方块白名单，旧版转换交给游戏或外部工具，保留原件。
   2. **画面与结构分离，供给而非死模板**：给 AI 拆开喂“大字零叠字 `2×2` 诊断卡 + 100% 纯程序自动硬事实骨架 JSON”与 L1/L2/L3 分级规则，兼顾前沿旗舰上限与快模型稳定性；
   3. **不强猜模糊边界**：生存方块过滤、亮度底线、箱子挪位、人工造景归属、黄灯红石边界一律提供清晰默认策略 + 玩家一键覆写。
 
@@ -50,7 +50,7 @@ flowchart TB
 
   subgraph Core["packages/core (100% 纯 TypeScript, 零 Python 依赖)"]
     IR["三段无损 IR (16³ Chunked COW Uint16Array)\n区分: 未采集 / 空气 / 实块 / 刻意跳过 + Raw NBT/Entity Sidecar"]
-    BKG["目标版方块知识图谱 BKG\nmcmeta (1.14-26.x) + MinestomDataGenerator + 规则补丁"]
+    BKG["目标版方块知识图谱 BKG\nmcmeta (1.18+) + MinestomDataGenerator + 规则补丁"]
     Ana["建筑解剖与红石三色拓扑\n粗骨架 + 墙面局部 (u,v,d) 深度 + 红/黄/绿掩码"]
     Verify["确定性验证与重算\n2-hop updateShape (保 customStateMask) + 通行/支撑/光照/流体"]
   end
@@ -118,7 +118,7 @@ flowchart LR
 
 ### 3.1 同版本策略与格式处理细节
 - **不做跨版本升级器**：
-  - 导入 **1.14–26.x** `.litematic` / `.schem` (v2/v3) / `.nbt` 时，读取其 `DataVersion`，锁定对应版本的 `misode/mcmeta` 方块注册表白名单（并自动适配版本规则，如 `<=1.17` 刷怪光照 `>= 8`、`>=1.18` 光照 `>= 1`），翻新后按**同一 `DataVersion`** 导出，100% 原样保活所有容器物品与实体 NBT；同时在界面提供升级到更高版本（如 1.21+）的外部工具链接（[masa.harusarri.kr](https://masa.harusarri.kr/)、[Bloxelizer](https://bloxelizer.com/)）与 3 步无损教程。
+  - 目标为支持 Java 1.18+ 的 `.litematic`、`.schem` (v2/v3) 与 `.nbt`。按 `DataVersion` 锁定对应 `misode/mcmeta` 方块注册表，逐版核准读写路径与容器、实体保真。1.14–1.17 专项适配延后。世界中混有旧区块时按区块识别，无法安全处理的范围禁止写入。
   - 导入 **1.12 及以前 `.schematic`** 或旧存档时，直接弹出引导卡，指引玩家先用高版本游戏打开存档、[Chunker](https://chunker.app/) 或“游戏内 WorldEdit 粘贴 + Litematica 重存”转成目标现代版本再翻新。
 - **二进制读写铁律（修补双评审指出的全部暗礁）**：
   - **四态体素语义**：IR 严格区分 `UNSET（未采集/裁框外）`、`AIR（明确空气）`、`BLOCK（明确实块）`、`SKIP（刻意跳过）`，防止多区域间空白误导出为空气删掉桥或周边；
@@ -202,4 +202,4 @@ flowchart LR
 ## 6. 演进路线（唯一权威施工表见 [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)）
 
 - **已完成**：Stage 0.5 / Step 0、Milestone 0（Step 1–4）与 Step 5a（`v0.1a` 切片 1–3.7.2，含多工程 `19417` 守护进程、9 工具 HTTP MCP、中文 Skill 与冻结的 WinUI 3 WebGL2 工作台）。
-- **当前边界**。D-28 延续 A → E 及 WebUI 冻结规则。各能力的开发顺序、待裁决范围和发布后项目见[唯一实施路线](IMPLEMENTATION_PLAN.md)，实验口径见[评测协议 §5](GATE3_COST_AND_EVAL_PLAN.md)。
+- **当前边界**。D-28 延续 A → E 及 WebUI 冻结规则。各能力的开发顺序、已确认范围和发布后项目见[唯一实施路线](IMPLEMENTATION_PLAN.md)，实验口径见[评测协议 §5](GATE3_COST_AND_EVAL_PLAN.md)。
