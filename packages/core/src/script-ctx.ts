@@ -307,7 +307,7 @@ export function trialRevertGroup(
   groupIdToRemove: string,
   lockResult?: LockComputationResult,
   mcSnapshot: McVersionSnapshot = loadMc12111Snapshot(),
-  precomputedFullMat?: MaterializeResult,
+  precomputedBeforeMat?: MaterializeResult,
   options?: {
     readonly currentlyEnabledGroupIds?: ReadonlySet<string>;
     readonly bannedBlockIds?: readonly string[];
@@ -316,13 +316,13 @@ export function trialRevertGroup(
   const beforeIds = options?.currentlyEnabledGroupIds
     ? new Set(groups.map((g) => g.groupId).filter((id) => options.currentlyEnabledGroupIds!.has(id)))
     : new Set(groups.map((g) => g.groupId));
-  const fullMat =
-    precomputedFullMat ?? materialize(baseSnapshot, baseIr, groups, beforeIds, lockResult, mcSnapshot);
+  const beforeMat =
+    precomputedBeforeMat ?? materialize(baseSnapshot, baseIr, groups, beforeIds, lockResult, mcSnapshot);
   const keepIds = new Set([...beforeIds].filter((id) => id !== groupIdToRemove));
   const revertedMat = materialize(baseSnapshot, baseIr, groups, keepIds, lockResult, mcSnapshot);
 
   // Compare in original base-anchored coordinates strictly across edited + 2-hop updateShape candidates
-  const fOff = fullMat.baseOffset;
+  const fOff = beforeMat.baseOffset;
   const rOff = revertedMat.baseOffset;
 
   const stateAt = (ir: CanonicalVoxelIR, off: Vec3, x: number, y: number, z: number): string => {
@@ -353,8 +353,8 @@ export function trialRevertGroup(
   if (removedGroup && beforeIds.has(groupIdToRemove)) {
     for (const op of removedGroup.ops) addWith2Hop(op.pos.x, op.pos.y, op.pos.z);
   }
-  for (const fi of fullMat.editedIndices) {
-    const p = coordsFromIndex(fi, fullMat.ir.size);
+  for (const fi of beforeMat.editedIndices) {
+    const p = coordsFromIndex(fi, beforeMat.ir.size);
     addCoord(p.x - fOff.x, p.y - fOff.y, p.z - fOff.z);
   }
   for (const ri of revertedMat.editedIndices) {
@@ -364,7 +364,7 @@ export function trialRevertGroup(
 
   let impacted = 0;
   for (const p of candidates.values()) {
-    if (stateAt(fullMat.ir, fOff, p.x, p.y, p.z) !== stateAt(revertedMat.ir, rOff, p.x, p.y, p.z)) {
+    if (stateAt(beforeMat.ir, fOff, p.x, p.y, p.z) !== stateAt(revertedMat.ir, rOff, p.x, p.y, p.z)) {
       impacted++;
     }
   }

@@ -211,9 +211,22 @@ export function computeSpawnableDarkSpots(
   };
 }
 
+function isThinBarrierBlock(blockId: string): boolean {
+  return (
+    blockId.endsWith("_pane") ||
+    blockId === "minecraft:iron_bars" ||
+    blockId.endsWith("_wall") ||
+    blockId.endsWith("_fence") ||
+    blockId === "minecraft:glass" ||
+    blockId === "minecraft:tinted_glass" ||
+    blockId.endsWith("_stained_glass")
+  );
+}
+
 function isPassableAirOrDoor(ir: CanonicalVoxelIR, idx: number, snapshot: McVersionSnapshot): boolean {
   if (ir.presence[idx] !== VoxelPresence.BLOCK) return true;
   const spec = ir.palette[ir.paletteIndices[idx]!]!;
+  if (isThinBarrierBlock(spec.blockId)) return false;
   if (spec.blockId === "minecraft:iron_door") {
     return spec.properties.open === "true";
   }
@@ -224,7 +237,7 @@ function isPassableAirOrDoor(ir: CanonicalVoxelIR, idx: number, snapshot: McVers
   return phys.isAir || (!phys.occludes && !phys.isFaceSturdyUp && !phys.isFluid);
 }
 
-/** Computes set of core functional block keys reachable by a 2-tall player walking from exterior perimeter entries (interior doors are traversal edges only, never teleport seeds!). */
+/** Computes set of core functional block keys reachable by a 2-tall player walking from exterior perimeter entries (cannot leak through 1-block windows, glass panes, or interior doors!). */
 function computeReachableFunctionalKeys(ir: CanonicalVoxelIR, snapshot: McVersionSnapshot): Set<string> {
   const { size, presence, palette, paletteIndices } = ir;
   const vol = size.x * size.y * size.z;
@@ -235,23 +248,29 @@ function computeReachableFunctionalKeys(ir: CanonicalVoxelIR, snapshot: McVersio
   const isExteriorOpenAir = (idx: number): boolean => {
     if (presence[idx] !== VoxelPresence.BLOCK) return true;
     const spec = palette[paletteIndices[idx]!]!;
+    if (isThinBarrierBlock(spec.blockId)) return false;
     if (spec.blockId.endsWith("_door") || spec.blockId.endsWith("_fence_gate")) return false;
     const phys = getBlockPhysics(snapshot, spec);
     return phys.isAir || (!phys.occludes && !phys.isFaceSturdyUp && !phys.isFluid);
   };
 
-  // Flood-fill open exterior air from the 4 horizontal perimeter faces so recessed exterior doors can be recognized
-  // without ever treating an interior door inside a sealed enclosure as an exterior entry!
-  const exteriorAir = new Uint8Array(vol);
+  const is2TallExteriorAir = (x: number, y: number, z: number): boolean => {
+    if (x < 0 || y < 0 || z < 0 || x >= size.x || y + 1 >= size.y || z >= size.z) return false;
+    return isExteriorOpenAir(voxelIndex(x, y, z, size)) && isExteriorOpenAir(voxelIndex(x, y + 1, z, size));
+  };
+
+  // Flood-fill 2-tall exterior walkable air columns from the 4 horizontal perimeter faces:
+  // a 1-block-high window or 2-tall glass pane barrier strictly blocks exteriorAir2Tall from leaking indoors!
+  const exteriorAir2Tall = new Uint8Array(vol);
   const airQueue = new Int32Array(vol);
   let aqh = 0, aqt = 0;
-  for (let y = 0; y < size.y; y++) {
+  for (let y = 0; y < size.y - 1; y++) {
     for (let z = 0; z < size.z; z++) {
       for (let x = 0; x < size.x; x++) {
         if (x !== 0 && z !== 0 && x !== size.x - 1 && z !== size.z - 1) continue;
         const i = voxelIndex(x, y, z, size);
-        if (!exteriorAir[i] && isExteriorOpenAir(i)) {
-          exteriorAir[i] = 1;
+        if (!exteriorAir2Tall[i] && is2TallExteriorAir(x, y, z)) {
+          exteriorAir2Tall[i] = 1;
           airQueue[aqt++] = i;
         }
       }
@@ -262,10 +281,10 @@ function computeReachableFunctionalKeys(ir: CanonicalVoxelIR, snapshot: McVersio
     const { x, y, z } = coordsFromIndex(cur, size);
     for (const [dx, dy, dz] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const) {
       const nx = x + dx, ny = y + dy, nz = z + dz;
-      if (nx < 0 || ny < 0 || nz < 0 || nx >= size.x || ny >= size.y || nz >= size.z) continue;
+      if (nx < 0 || ny < 0 || nz < 0 || nx >= size.x || ny + 1 >= size.y || nz >= size.z) continue;
       const ni = voxelIndex(nx, ny, nz, size);
-      if (!exteriorAir[ni] && isExteriorOpenAir(ni)) {
-        exteriorAir[ni] = 1;
+      if (!exteriorAir2Tall[ni] && is2TallExteriorAir(nx, ny, nz)) {
+        exteriorAir2Tall[ni] = 1;
         airQueue[aqt++] = ni;
       }
     }
@@ -283,15 +302,14 @@ function computeReachableFunctionalKeys(ir: CanonicalVoxelIR, snapshot: McVersio
   };
 
   // Seed strictly from:
-  // 1) standable cells on the outer perimeter OR inside 2-tall exterior open air (handles expandBounds eaves & open archways without entering sealed enclosures),
-  // 2) verified exterior doors/fence gates directly touching 2-tall exterior open air (never interior doors inside a sealed box!).
+  // 1) standable cells on the outer perimeter OR inside 2-tall exterior walkable air (handles expandBounds eaves & open archways without entering 1-block windows or glass-sealed doors),
+  // 2) verified exterior doors/fence gates directly touching 2-tall exterior walkable air.
   for (let y = 1; y < size.y - 1; y++) {
     for (let z = 0; z < size.z; z++) {
       for (let x = 0; x < size.x; x++) {
         const i = voxelIndex(x, y, z, size);
-        const headIdx = voxelIndex(x, y + 1, z, size);
         const onEdge = x === 0 || z === 0 || x === size.x - 1 || z === size.z - 1;
-        const inExteriorOpenAir = exteriorAir[i] === 1 && exteriorAir[headIdx] === 1;
+        const inExteriorOpenAir = exteriorAir2Tall[i] === 1;
         let isExteriorPortalCell = false;
         if (!onEdge && !inExteriorOpenAir && presence[i] === VoxelPresence.BLOCK) {
           const bid = palette[paletteIndices[i]!]!.blockId;
@@ -299,7 +317,7 @@ function computeReachableFunctionalKeys(ir: CanonicalVoxelIR, snapshot: McVersio
             for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
               const nx = x + dx, nz = z + dz;
               if (nx < 0 || nz < 0 || nx >= size.x || nz >= size.z) continue;
-              if (exteriorAir[voxelIndex(nx, y, nz, size)] && exteriorAir[voxelIndex(nx, y + 1, nz, size)]) {
+              if (exteriorAir2Tall[voxelIndex(nx, y, nz, size)] === 1) {
                 isExteriorPortalCell = true;
                 break;
               }
@@ -1138,17 +1156,22 @@ export function auditSurvival(
         for (let ex = 0; ex < size.x && bannedCount < 24; ex++) {
           const ei = voxelIndex(ex, ey, ez, size);
           if (presence[ei] !== VoxelPresence.BLOCK) continue;
-          const newId = palette[paletteIndices[ei]!]!.blockId;
+          const newSpec = palette[paletteIndices[ei]!]!;
+          const newId = newSpec.blockId;
           if (!bannedSet.has(newId)) continue;
           const bx = ex - ox, by = ey - oy, bz = ez - oz;
-          let wasSameInBase = false;
+          let exemptedByExistingCount = false;
           if (bx >= 0 && by >= 0 && bz >= 0 && bx < baseIr.size.x && by < baseIr.size.y && bz < baseIr.size.z) {
             const bi = voxelIndex(bx, by, bz, baseIr.size);
-            if (baseIr.presence[bi] === VoxelPresence.BLOCK && baseIr.palette[baseIr.paletteIndices[bi]!]!.blockId === newId) {
-              wasSameInBase = true;
+            if (baseIr.presence[bi] === VoxelPresence.BLOCK) {
+              const oldSpec = baseIr.palette[baseIr.paletteIndices[bi]!]!;
+              // Only exempt if blockId matches AND no additional banned items were added (e.g., single->double slab or candle 1->4 MUST fire!)
+              if (oldSpec.blockId === newId && itemCountForBlockSpec(newSpec) <= itemCountForBlockSpec(oldSpec)) {
+                exemptedByExistingCount = true;
+              }
             }
           }
-          if (wasSameInBase) continue;
+          if (exemptedByExistingCount) continue;
           // Pass editedIr coords to pushFinding (normalizeToBaseFinding subtracts baseOffset exactly once!)
           const editedPos = { x: ex, y: ey, z: ez };
           pushFinding({
@@ -1225,15 +1248,37 @@ interface CraftingRecycleOutput {
   readonly outputPerBatch: number;
 }
 
+function itemCountForBlockSpec(spec: BlockStateSpec): number {
+  if (spec.blockId.endsWith("_slab") && spec.properties.type === "double") return 2;
+  if (spec.properties.half === "upper") return 0;
+  if (spec.blockId.endsWith("_bed") && spec.properties.part === "head") return 0;
+  for (const multiKey of ["candles", "pickles", "eggs", "flower_amount"] as const) {
+    const raw = spec.properties[multiKey];
+    if (raw !== undefined) {
+      const n = Number(raw);
+      if (Number.isInteger(n) && n >= 1) return n;
+    }
+  }
+  return 1;
+}
+
 // Exact non-Silk-Touch demolished drop -> survival crafting unit pool
 function getSourceCraftingInputs(demolishedId: string): CraftingRecycleInput[] {
   const id = demolishedId.replace(/^minecraft:/, "");
   if (id === "cobblestone" || id === "stone") return [{ pool: "stone_crafted", unitsPerBlock: 1 }];
   if (id === "cobbled_deepslate" || id === "deepslate") return [{ pool: "deepslate_crafted", unitsPerBlock: 1 }];
   for (const wood of WOOD_TYPES) {
-    if (id === `${wood}_log` || id === `${wood}_wood`) {
+    // Log (4-sided bark) vs Wood (6-sided bark) are DISTINCT pools:
+    // 1 log -> 1 stripped_log (axe) OR 4 planks; 4 logs -> 3 wood (cannot 1:1 swap log <-> wood!)
+    if (id === `${wood}_log`) {
       return [
         { pool: `wood_log_${wood}`, unitsPerBlock: 1 },
+        { pool: `wood_planks_${wood}`, unitsPerBlock: 4 },
+      ];
+    }
+    if (id === `${wood}_wood`) {
+      return [
+        { pool: `wood_bark_${wood}`, unitsPerBlock: 1 },
         { pool: `wood_planks_${wood}`, unitsPerBlock: 4 },
       ];
     }
@@ -1289,8 +1334,11 @@ function getTargetCraftingOutput(placedId: string): CraftingRecycleOutput | null
     return { pool: "deepslate_crafted", inputPerBatch: 1, outputPerBatch: 1 };
   }
   for (const wood of WOOD_TYPES) {
-    if (id === `stripped_${wood}_log` || id === `stripped_${wood}_wood`) {
+    if (id === `stripped_${wood}_log`) {
       return { pool: `wood_log_${wood}`, inputPerBatch: 1, outputPerBatch: 1 };
+    }
+    if (id === `stripped_${wood}_wood`) {
+      return { pool: `wood_bark_${wood}`, inputPerBatch: 1, outputPerBatch: 1 };
     }
     if (id === `${wood}_planks`) {
       return { pool: `wood_planks_${wood}`, inputPerBatch: 1, outputPerBatch: 1 };
@@ -1338,13 +1386,7 @@ export function computeDeliveryBom(
   const { size: bSize } = baseIr;
   const ox = baseOffset.x, oy = baseOffset.y, oz = baseOffset.z;
 
-  const itemCountForSpec = (spec: BlockStateSpec): number => {
-    if (spec.blockId.endsWith("_slab") && spec.properties.type === "double") return 2;
-    // All two-tall blocks in MC (doors, tall flowers/grass, pitcher plant) use half="upper" on the top voxel
-    if (spec.properties.half === "upper") return 0;
-    if (spec.blockId.endsWith("_bed") && spec.properties.part === "head") return 0;
-    return 1;
-  };
+  const itemCountForSpec = itemCountForBlockSpec;
 
   for (let ey = 0; ey < eSize.y; ey++) {
     for (let ez = 0; ez < eSize.z; ez++) {
@@ -1360,7 +1402,18 @@ export function computeDeliveryBom(
         if ((oldSpec?.stateStr ?? "AIR") === (newSpec?.stateStr ?? "AIR")) continue;
         const oldId = oldSpec?.blockId ?? null;
         const newId = newSpec?.blockId ?? null;
-        if (oldId === newId && oldSpec && newSpec && itemCountForSpec(oldSpec) === itemCountForSpec(newSpec)) continue;
+        if (oldId && newId && oldId === newId && oldSpec && newSpec) {
+          const oldCnt = itemCountForSpec(oldSpec);
+          const newCnt = itemCountForSpec(newSpec);
+          if (newCnt > oldCnt) {
+            placeMap.set(newId, (placeMap.get(newId) ?? 0) + (newCnt - oldCnt));
+          } else if (oldCnt > newCnt) {
+            const cur = demolishMap.get(oldId) ?? { count: 0 };
+            cur.count += oldCnt - newCnt;
+            demolishMap.set(oldId, cur);
+          }
+          continue;
+        }
 
         if (oldId && newId) {
           const tool = detectInPlaceTool(oldId, newId);
@@ -1444,12 +1497,12 @@ export function computeDeliveryBom(
     }
   }
 
-  // Stage 2a: log-only targets (stripped_*_log / stripped_*_wood) consume discrete logs 1:1 first
+  // Stage 2a: discrete 1:1 log/bark targets (stripped_*_log from *_log, stripped_*_wood from *_wood) consume first
   const afterLogStage = new Map<string, number>();
   for (const [blockId, rawNeeded] of remainingPlace.entries()) {
     let needed = rawNeeded;
     const recipe = recycleFirst ? getTargetCraftingOutput(blockId) : null;
-    if (recipe && recipe.pool.startsWith("wood_log_")) {
+    if (recipe && (recipe.pool.startsWith("wood_log_") || recipe.pool.startsWith("wood_bark_"))) {
       for (const [srcId, availBlocks] of remainingLeftovers.entries()) {
         if (availBlocks <= 0 || needed <= 0) continue;
         if (!getSourceCraftingInputs(srcId).some((inp) => inp.pool === recipe.pool)) continue;
@@ -1468,7 +1521,7 @@ export function computeDeliveryBom(
     for (const [srcId, availBlocks] of remainingLeftovers.entries()) {
       if (availBlocks <= 0) continue;
       for (const inp of getSourceCraftingInputs(srcId)) {
-        if (inp.pool.startsWith("wood_log_")) continue;
+        if (inp.pool.startsWith("wood_log_") || inp.pool.startsWith("wood_bark_")) continue;
         unitPools.set(inp.pool, (unitPools.get(inp.pool) ?? 0) + availBlocks * inp.unitsPerBlock);
       }
     }
@@ -1479,7 +1532,7 @@ export function computeDeliveryBom(
     let needed = rawNeeded;
     if (recycleFirst) {
       const recipe = getTargetCraftingOutput(blockId);
-      if (recipe && !recipe.pool.startsWith("wood_log_")) {
+      if (recipe && !recipe.pool.startsWith("wood_log_") && !recipe.pool.startsWith("wood_bark_")) {
         const availUnits = unitPools.get(recipe.pool) ?? 0;
         const maxBatchesFromAvail = Math.floor(availUnits / recipe.inputPerBatch);
         const maxCraftable = maxBatchesFromAvail * recipe.outputPerBatch;

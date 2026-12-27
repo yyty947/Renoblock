@@ -765,8 +765,248 @@ test("Milestone A · Carbon High Review P0/P1 regressions (lectern/hopper GameTe
     const cloned = await store.cloneProject(pid, "Cloned Multi");
     assert.equal(cloned.selectedRegionName, "RegionB");
     assert.equal(cloned.record.edgePolicy, "standalone_framed");
+
+    // S1: Cloned project MUST refuse overwriting parent's original schematic OR parent's base.litematic!
+    await assert.rejects(
+      async () =>
+        await store.exportDelivery({
+          projectId: cloned.record.projectId,
+          outputPath: origPath,
+          expectedRevision: cloned.record.revision,
+        }),
+      /EXPORT_FILE_EXISTS|EXPORT_PROTECTED_PATH/,
+    );
+    const parentBasePath = path.join(tmpHome, "projects", pid, "source", "base.litematic");
+    await assert.rejects(
+      async () =>
+        await store.exportDelivery({
+          projectId: cloned.record.projectId,
+          outputPath: parentBasePath,
+          expectedRevision: cloned.record.revision,
+        }),
+      /EXPORT_PROTECTED_PATH/,
+    );
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
     fs.rmSync(srcDir, { recursive: true, force: true });
+  }
+});
+
+test("Milestone A-Patch · External Review counterexamples (P1/S2/S3/P2/P3/P4/P5/P6/S5/GameTest XML+timeout)", async () => {
+  const snap = loadMc12111Snapshot();
+
+  // --- P4: 9x4x5 sealed stone box with 1-block high window (2,2,0) OR 2-tall glass_pane door plug MUST STILL trigger BLOCKED_CORE_ROUTE ---
+  const buildStoneBox = (mode: "open" | "high_window" | "glass_pane_plug") => {
+    const { ir, set } = makeIr({ x: 9, y: 4, z: 5 });
+    for (let x = 0; x < 9; x++) {
+      for (let z = 0; z < 5; z++) {
+        set(x, 0, z, "minecraft:stone");
+        set(x, 3, z, "minecraft:stone");
+        if (x === 0 || x === 8 || z === 0 || z === 4) {
+          set(x, 1, z, "minecraft:stone");
+          set(x, 2, z, "minecraft:stone");
+        }
+      }
+    }
+    if (mode === "open") {
+      set(0, 1, 2, "minecraft:air");
+      set(0, 2, 2, "minecraft:air");
+      set(2, 2, 0, "minecraft:air"); // 1-block high window already present in base
+    } else if (mode === "high_window") {
+      set(2, 2, 0, "minecraft:air"); // Only 1-block high window remains open!
+    } else if (mode === "glass_pane_plug") {
+      set(0, 1, 2, "minecraft:glass_pane", { north: "true", south: "true", east: "false", west: "false", waterlogged: "false" });
+      set(0, 2, 2, "minecraft:glass_pane", { north: "true", south: "true", east: "false", west: "false", waterlogged: "false" });
+    }
+    set(7, 1, 2, "minecraft:chest", { facing: "west", type: "single", waterlogged: "false" });
+    set(6, 1, 2, "minecraft:torch");
+    return ir;
+  };
+  const baseBox = buildStoneBox("open");
+  const baseBoxSnap = createBaseAnalysisSnapshot(baseBox, {
+    buildProfile: "survival_base",
+    baseDefectFingerprints: collectBaseDefectFingerprints(baseBox, snap),
+    snapshot: snap,
+  }).snapshot;
+  for (const mode of ["high_window", "glass_pane_plug"] as const) {
+    const sealed = buildStoneBox(mode);
+    const rep = auditSurvival(
+      baseBox,
+      sealed,
+      baseBoxSnap,
+      new Set([voxelIndex(0, 1, 2, sealed.size), voxelIndex(0, 2, 2, sealed.size)]),
+      snap,
+    );
+    assert.equal(
+      rep.offline_checks.new_regressions.some((r) => r.ruleId === "BLOCKED_CORE_ROUTE"),
+      true,
+      `Mode "${mode}" MUST trigger BLOCKED_CORE_ROUTE`,
+    );
+  }
+
+  // --- P5: Single->Double slab upgrade when slab is banned MUST trigger USER_BANNED_BLOCK ---
+  const slabA = makeIr({ x: 5, y: 4, z: 5 });
+  const slabB = makeIr({ x: 5, y: 4, z: 5 });
+  for (let x = 0; x < 5; x++) for (let z = 0; z < 5; z++) { slabA.set(x, 0, z, "minecraft:stone"); slabB.set(x, 0, z, "minecraft:stone"); }
+  slabA.set(2, 1, 2, "minecraft:oak_slab", { type: "bottom", waterlogged: "false" });
+  slabB.set(2, 1, 2, "minecraft:oak_slab", { type: "double", waterlogged: "false" });
+  const slabSnap = createBaseAnalysisSnapshot(slabA.ir, {
+    buildProfile: "survival_base",
+    baseDefectFingerprints: collectBaseDefectFingerprints(slabA.ir, snap),
+    snapshot: snap,
+  }).snapshot;
+  const slabAudit = auditSurvival(slabA.ir, slabB.ir, slabSnap, new Set([voxelIndex(2, 1, 2, slabB.ir.size)]), snap, {
+    bannedBlockIds: ["minecraft:oak_slab"],
+  });
+  assert.equal(
+    slabAudit.offline_checks.new_regressions.some((r) => r.ruleId === "USER_BANNED_BLOCK"),
+    true,
+    "Upgrading existing single slab to double slab must trigger USER_BANNED_BLOCK",
+  );
+
+  // --- P6: Log vs 6-sided Wood must NOT 1:1 cross-cancel, and Candle 1->4 / air->4 counts exact candles ---
+  const woodA = makeIr({ x: 5, y: 2, z: 3 });
+  const woodB = makeIr({ x: 5, y: 2, z: 3 });
+  woodA.set(0, 0, 0, "minecraft:oak_log", { axis: "y" });
+  woodB.set(0, 0, 0, "minecraft:stripped_oak_wood", { axis: "y" }); // log -> stripped_wood is NOT 1:1!
+  woodA.set(1, 0, 0, "minecraft:candle", { candles: "1", lit: "false", waterlogged: "false" });
+  woodB.set(1, 0, 0, "minecraft:candle", { candles: "4", lit: "false", waterlogged: "false" }); // +3 candles!
+  woodB.set(2, 0, 0, "minecraft:candle", { candles: "4", lit: "false", waterlogged: "false" }); // +4 candles!
+  const woodBom = computeDeliveryBom(woodA.ir, woodB.ir, true);
+  assert.equal(woodBom.recycleSavingsCount, 0);
+  assert.equal(woodBom.netPlace.some((x) => x.blockId === "minecraft:stripped_oak_wood" && x.count === 1), true);
+  assert.equal(woodBom.netPlace.some((x) => x.blockId === "minecraft:candle" && x.count === 7), true);
+
+  // --- GameTest XML strictness: timeout, empty <failure/>, classname hijack, and trailing truncated <testcase ---
+  const xmlTimeout = `<testsuite><testcase name="renoblock:t_to" time="0.6"><failure message="Didn't succeed or fail within 12 ticks"/></testcase></testsuite>`;
+  const parsedTo = parseJunitXml(xmlTimeout);
+  assert.equal(parsedTo[0]!.status, "timeout");
+  assert.equal(evaluateJunitCasesAgainstPlan(parsedTo, [{ testId: "t_to", expectPass: false }]).passed, false);
+
+  const xmlEmptyFail = `<testsuite><testcase name="renoblock:t_ef" time="0.5"><failure/></testcase></testsuite>`;
+  assert.equal(evaluateJunitCasesAgainstPlan(parseJunitXml(xmlEmptyFail), [{ testId: "t_ef", expectPass: false }]).passed, false);
+
+  const xmlClassHijack = `<testsuite><testcase classname="renoblock:planned_ok" name="renoblock:wrong_name" time="0.5"/></testsuite>`;
+  assert.equal(evaluateJunitCasesAgainstPlan(parseJunitXml(xmlClassHijack), [{ testId: "planned_ok", expectPass: true }]).passed, false);
+
+  const xmlTrunc = `<testsuite><testcase name="renoblock:ok" time="0.5"/><testcase name="renoblock:cut" time="0.1"`;
+  assert.equal(evaluateJunitCasesAgainstPlan(parseJunitXml(xmlTrunc), [{ testId: "ok", expectPass: true }]).passed, false);
+
+  // --- P2 + S2 + S3 + P1 + P3: Full Daemon HTTP/ProjectStore counterexamples ---
+  const tmpHome = makeTempDir("rb-ma-ext-");
+  const uploadOriginDir = makeTempDir("rb-ma-up-");
+  const server = new RenoblockDaemonServer({ homeDir: tmpHome, port: 0 });
+  const info = await server.start();
+  try {
+    const baseUrl = `http://127.0.0.1:${info.port}`;
+    const csrf = ((await (await fetch(`${baseUrl}/api/bootstrap`)).json()) as { csrfToken: string }).csrfToken;
+
+    const { ir, set } = makeIr({ x: 7, y: 6, z: 7 });
+    for (let x = 0; x < 7; x++) for (let z = 0; z < 7; z++) set(x, 0, z, "minecraft:stone");
+    const baseBytes = await writeLitematic(ir);
+    const uploadedOriginalFile = path.join(uploadOriginDir, "user_orig.litematic");
+    fs.writeFileSync(uploadedOriginalFile, baseBytes);
+
+    const upRes = await fetch(`${baseUrl}/api/projects/upload`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Renoblock-Csrf": csrf,
+        "X-Renoblock-Filename": encodeURIComponent("user_orig.litematic"),
+      },
+      body: baseBytes,
+    });
+    assert.equal(upRes.status, 201);
+    const upBody = (await upRes.json()) as { project: { record: { projectId: string; revision: number } } };
+    const pid = upBody.project.record.projectId;
+    let rev = upBody.project.record.revision;
+
+    // P2: Commit A+B -> disable A -> commit B only -> commit A+B -> A MUST remain disabled! And rollback to iter 1 MUST NOT resurrect A!
+    const scriptAB = `export function renovate(ctx) {
+  ctx.inGroup("grp/a", () => { ctx.set(2, 1, 3, "minecraft:oak_planks"); });
+  ctx.inGroup("grp/b", () => { ctx.set(4, 1, 3, "minecraft:stone_bricks"); });
+}`;
+    const scriptBOnly = `export function renovate(ctx) {
+  ctx.inGroup("grp/b", () => { ctx.set(4, 1, 3, "minecraft:stone_bricks"); });
+}`;
+    const it1 = await server.store.applyScript({ projectId: pid, scriptSource: scriptAB, expectedRevision: rev, actor: "t", skipRender: true });
+    rev = it1.syncHeader.currentRevision;
+    const tog = await server.store.manageGroups({ projectId: pid, action: "toggle", groupId: "grp/a", enabled: false, expectedRevision: rev, actor: "t" });
+    rev = (tog.syncHeader as { currentRevision: number }).currentRevision;
+    const it2 = await server.store.applyScript({ projectId: pid, scriptSource: scriptBOnly, expectedRevision: rev, actor: "t", skipRender: true });
+    rev = it2.syncHeader.currentRevision;
+    const it3 = await server.store.applyScript({ projectId: pid, scriptSource: scriptAB, expectedRevision: rev, actor: "t", skipRender: true });
+    rev = it3.syncHeader.currentRevision;
+    assert.deepEqual(server.store.getPersistedProject(pid).disabledGroupIds, ["grp/a"], "grp/a MUST NOT resurrect after temporarily absent iteration!");
+
+    // Rollback to iter 1 MUST still keep grp/a disabled!
+    const rb = await server.store.getScriptHistory({ projectId: pid, action: "rollback", iteration: 1, expectedRevision: rev, actor: "t" });
+    rev = (rb.syncHeader as { currentRevision: number }).currentRevision;
+    assert.deepEqual(server.store.getPersistedProject(pid).disabledGroupIds, ["grp/a"], "Rollback MUST NOT resurrect grp/a!");
+
+    // Verify exported file actually has air (NOT oak_planks) at (2,1,3) AND P3 two rapid exports in same millisecond get unique files!
+    const [exp1, exp2] = await Promise.all([
+      server.store.exportDelivery({ projectId: pid, expectedRevision: rev, recycleFirst: true }),
+      server.store.exportDelivery({ projectId: pid, expectedRevision: rev, recycleFirst: false }),
+    ]);
+    assert.notEqual(exp1.deliveryId, exp2.deliveryId);
+    assert.notEqual(exp1.litematicPath, exp2.litematicPath);
+    const rt1 = await readLitematic(new Uint8Array(fs.readFileSync(exp1.litematicPath)));
+    assert.equal(rt1.presence[voxelIndex(2, 1, 3, rt1.size)], VoxelPresence.AIR, "Disabled grp/a must stay air in exported litematic");
+
+    // P1: Browser-uploaded project MUST refuse overwriting existing user_orig.litematic!
+    await assert.rejects(
+      async () => await server.store.exportDelivery({ projectId: pid, outputPath: uploadedOriginalFile, expectedRevision: rev }),
+      /EXPORT_FILE_EXISTS/,
+    );
+    assert.deepEqual(new Uint8Array(fs.readFileSync(uploadedOriginalFile)), baseBytes, "Original file bytes MUST remain untouched!");
+
+    // S2 + P3: HTTP export rejects missing expectedRevision AND string `"false"` allowDiagnosticDraft with HTTP 400!
+    const missingRevRes = await fetch(`${baseUrl}/api/projects/${pid}/export`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Renoblock-Csrf": csrf },
+      body: JSON.stringify({ recycleFirst: true }),
+    });
+    assert.equal(missingRevRes.status, 400);
+
+    const strBoolRes = await fetch(`${baseUrl}/api/projects/${pid}/export`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Renoblock-Csrf": csrf },
+      body: JSON.stringify({ expectedRevision: rev, allowDiagnosticDraft: "false" }),
+    });
+    assert.equal(strBoolRes.status, 400);
+
+    // S2: Diagnostic draft cannot write outside project exports directory!
+    const badFloat = await server.store.applyScript({
+      projectId: pid,
+      scriptSource: `export function renovate(ctx) { ctx.inGroup("bad/f", () => { ctx.set(3, 4, 3, "minecraft:stone"); }); }`,
+      expectedRevision: rev,
+      actor: "t",
+      skipRender: true,
+    });
+    rev = badFloat.syncHeader.currentRevision;
+    await assert.rejects(
+      async () =>
+        await server.store.exportDelivery({
+          projectId: pid,
+          expectedRevision: rev,
+          allowDiagnosticDraft: true,
+          outputPath: path.join(uploadOriginDir, "outside_draft.litematic"),
+        }),
+      /EXPORT_DIAGNOSTIC_PATH_ISOLATED/,
+    );
+
+    // S3: Tampering with saved script on disk (even into another valid script!) MUST fail SHA-256 integrity on cold reload!
+    const savedScriptPath = path.join(tmpHome, "projects", pid, badFloat.iteration!.scriptRelPath);
+    fs.writeFileSync(savedScriptPath, scriptBOnly);
+    const coldStore = new ProjectStore({ homeDir: tmpHome });
+    await assert.rejects(
+      async () => await coldStore.exportDelivery({ projectId: pid, expectedRevision: rev }),
+      /SCRIPT_INTEGRITY_MISMATCH|EXPORT_REPLAY_FAILED/,
+    );
+  } finally {
+    await server.stop();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(uploadOriginDir, { recursive: true, force: true });
   }
 });

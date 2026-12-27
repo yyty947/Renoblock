@@ -184,7 +184,7 @@ function formatToolError(err: unknown): CallToolResult {
  */
 export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequestContext): McpServer {
   const server = new McpServer(
-    { name: "renoblock", version: "0.0.1" },
+    { name: "renoblock", version: "0.1.0-alpha.1" },
     { capabilities: { tools: {} } },
   );
   const actor = `mcp:${reqCtx.client}`;
@@ -742,9 +742,9 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         "Export the current materialized build (respecting active groups, auto-trimmed air bounds, and exact negativeShift alignment) as a lossless .litematic alongside Recycle-First survival BOM (JSON & Markdown).",
       inputSchema: {
         projectId: z.string().min(1),
+        expectedRevision: z.number().int().min(1),
         outputPath: z.string().optional(),
         recycleFirst: z.boolean().optional(),
-        expectedRevision: z.number().int().min(1).optional(),
         allowDiagnosticDraft: z.boolean().optional(),
       },
     },
@@ -753,9 +753,9 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         store.events.recordClientSeen(reqCtx.client, "export_delivery", args.projectId);
         const res = await store.exportDelivery({
           projectId: args.projectId,
+          expectedRevision: args.expectedRevision,
           outputPath: args.outputPath,
           recycleFirst: args.recycleFirst,
-          expectedRevision: args.expectedRevision,
           allowDiagnosticDraft: args.allowDiagnosticDraft,
         });
         return formatToolResponse(res as unknown as Record<string, unknown>, undefined, reqCtx);

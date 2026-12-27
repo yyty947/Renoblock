@@ -75,7 +75,7 @@ async function main() {
   }
   if (cmd === "gametest") {
     const litPath = path.resolve(String(flags.build ?? ""));
-    const ir = await readLitematic(new Uint8Array(fs.readFileSync(litPath)));
+    const ir = await readLitematic(new Uint8Array(fs.readFileSync(litPath)), { requireSupportedDataVersion: true });
     const workDir = path.resolve(String(flags.workdir ?? path.join("temp", "gametest_work")));
     const res = await runHeadlessGameTests({
       builds: [{ testId: String(flags.id ?? path.basename(litPath, ".litematic")), ir, expectPass: !flags["expect-fail"] }],

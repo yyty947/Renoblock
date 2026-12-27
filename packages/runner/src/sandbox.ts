@@ -271,5 +271,5 @@ export async function runTrialRevertChecks(
 }
 
 export async function loadLitematicFile(filePath: string): Promise<CanonicalVoxelIR> {
-  return readLitematic(new Uint8Array(fs.readFileSync(filePath)));
+  return readLitematic(new Uint8Array(fs.readFileSync(filePath)), { requireSupportedDataVersion: true });
 }

@@ -57,7 +57,7 @@ async function main() {
 
   try {
     const mcSnap = loadMc12111Snapshot();
-    const baseIr = await readLitematic(new Uint8Array(fs.readFileSync(basePath)));
+    const baseIr = await readLitematic(new Uint8Array(fs.readFileSync(basePath)), { requireSupportedDataVersion: true });
     const baseDefects = collectBaseDefectFingerprints(baseIr, mcSnap);
     const { snapshot, lockResult } = createBaseAnalysisSnapshot(baseIr, {
       buildProfile: profile,

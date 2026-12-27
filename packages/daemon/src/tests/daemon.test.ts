@@ -318,7 +318,7 @@ test("Step 5a Slice 2: 9 stateless HTTP MCP tools, scriptPath workflow, zero-red
     rev = (toggleRes.json.syncHeader as { currentRevision: number }).currentRevision;
 
     // 9. Export delivery (.litematic + bom.json + bom.md)
-    const expRes = await callMcpTool(agyUrl, "export_delivery", { projectId });
+    const expRes = await callMcpTool(agyUrl, "export_delivery", { projectId, expectedRevision: rev });
     assert.equal(expRes.isError, false, expRes.rawText);
     const litematicPath = String(expRes.json.litematicPath);
     assert.ok(fs.existsSync(litematicPath));

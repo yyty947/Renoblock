@@ -463,7 +463,7 @@ export async function runRenovationPipeline(opts: RunPipelineOptions): Promise<R
   // --- Stage 01 & 02: Load Schematic, Locks, Skeleton, Renders & $0 Baseline ---
   log(`[Stage 01-02] Analyzing ${opts.buildName}...`);
   const mcSnap = loadMc12111Snapshot();
-  const baseIr = await readLitematic(new Uint8Array(fs.readFileSync(opts.buildPath)));
+  const baseIr = await readLitematic(new Uint8Array(fs.readFileSync(opts.buildPath)), { requireSupportedDataVersion: true });
   const baseDefects = collectBaseDefectFingerprints(baseIr, mcSnap);
   const { snapshot, lockResult } = createBaseAnalysisSnapshot(baseIr, {
     buildProfile,

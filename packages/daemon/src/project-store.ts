@@ -124,6 +124,7 @@ export interface IterationRecord {
   readonly summary: string;
   readonly seed: number;
   readonly scriptRelPath: string;
+  readonly scriptSha256?: string;
   readonly auditRelPath: string;
   readonly renderRelPaths: readonly string[];
   readonly groupIds: readonly string[];
@@ -155,6 +156,8 @@ export interface PersistedProjectState {
   readonly selectedRegionName?: string;
   readonly activeIteration: number | null;
   readonly disabledGroupIds: readonly string[];
+  /** Persistent set of groupIds explicitly disabled by the user (survives intermediate iterations omitting a group & rollbacks!). */
+  readonly rejectedGroupIds?: readonly string[];
   readonly iterations: readonly IterationRecord[];
   readonly plans: readonly PlanProposal[];
   readonly activePlanId?: string;
@@ -168,6 +171,7 @@ interface HistoricalPreviewEntry {
   readonly darkSpots: SpawnableDarkSpotSet;
   readonly groups: readonly IntentPatchGroup[];
   readonly analysisKey: string;
+  readonly rejectedKey: string;
 }
 
 interface LoadedProjectCache {
@@ -326,6 +330,28 @@ function applyZoneRulesToLocks(
     },
     warnings,
   };
+}
+
+function resolveRealPathBestEffort(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  const parts: string[] = [];
+  let cur = abs;
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    parts.unshift(path.basename(cur));
+    cur = parent;
+  }
+  try {
+    const realAncestor = fs.realpathSync(cur);
+    return path.join(realAncestor, ...parts);
+  } catch {
+    return abs;
+  }
+}
+
+function getPersistentRejectedSet(state: PersistedProjectState): Set<string> {
+  return new Set([...(state.rejectedGroupIds ?? []), ...state.disabledGroupIds]);
 }
 
 function formatBomMarkdown(
@@ -1226,6 +1252,14 @@ export class ProjectStore {
     let cache: LoadedProjectCache;
     if (!existing) {
       const baseBytes = new Uint8Array(fs.readFileSync(basePath));
+      if (record.source.sha256) {
+        const actualBaseSha = crypto.createHash("sha256").update(baseBytes).digest("hex");
+        if (actualBaseSha !== record.source.sha256) {
+          throw new Error(
+            `BASE_INTEGRITY_MISMATCH: Project base schematic on disk (${actualBaseSha.slice(0, 12)}) does not match recorded SHA-256 (${record.source.sha256.slice(0, 12)}).`,
+          );
+        }
+      }
       const baseIr = await readLitematic(baseBytes, {
         regionName: state.selectedRegionName,
         requireSupportedDataVersion: true,
@@ -1324,25 +1358,17 @@ export class ProjectStore {
       if (iterRec) {
         if (cache.activeIterationLoaded !== state.activeIteration || !cache.activeGroups) {
           const scriptFullPath = assertPathInside(projectDir, path.join(projectDir, iterRec.scriptRelPath));
-          const workerRes = await runScriptInWorker({
-            cachePath: cache.workerCachePath,
-            scriptPath: scriptFullPath,
-            seed: iterRec.seed,
-            maxExpandBlocks: record.maxExpandBlocks,
-          });
-          if (workerRes.ok) {
-            cache.activeReplayError = undefined;
-            cache.activeGroups = workerRes.groups;
-            cache.activeFullMat = materialize(
-              cache.baseSnapshot,
-              cache.baseIr,
-              workerRes.groups,
-              undefined,
-              cache.lockResult,
-              this.mcSnapshot,
-            );
-          } else {
-            cache.activeReplayError = workerRes.error ?? `Active iteration #${iterRec.iteration} replay failed`;
+          let scriptTamperedError: string | undefined;
+          if (!fs.existsSync(scriptFullPath)) {
+            scriptTamperedError = `SCRIPT_INTEGRITY_MISMATCH: Saved script for iteration #${iterRec.iteration} is missing on disk.`;
+          } else if (iterRec.scriptSha256) {
+            const actualScriptSha = crypto.createHash("sha256").update(fs.readFileSync(scriptFullPath)).digest("hex");
+            if (actualScriptSha !== iterRec.scriptSha256) {
+              scriptTamperedError = `SCRIPT_INTEGRITY_MISMATCH: Saved script for iteration #${iterRec.iteration} was modified on disk (${actualScriptSha.slice(0, 12)} != ${iterRec.scriptSha256.slice(0, 12)}).`;
+            }
+          }
+          if (scriptTamperedError) {
+            cache.activeReplayError = scriptTamperedError;
             cache.activeGroups = undefined;
             cache.activeFullMat = undefined;
             cache.activeMat = undefined;
@@ -1350,6 +1376,34 @@ export class ProjectStore {
             cache.activeBom = undefined;
             cache.activeBomFull = undefined;
             cache.activeDiff = undefined;
+          } else {
+            const workerRes = await runScriptInWorker({
+              cachePath: cache.workerCachePath,
+              scriptPath: scriptFullPath,
+              seed: iterRec.seed,
+              maxExpandBlocks: record.maxExpandBlocks,
+            });
+            if (workerRes.ok) {
+              cache.activeReplayError = undefined;
+              cache.activeGroups = workerRes.groups;
+              cache.activeFullMat = materialize(
+                cache.baseSnapshot,
+                cache.baseIr,
+                workerRes.groups,
+                undefined,
+                cache.lockResult,
+                this.mcSnapshot,
+              );
+            } else {
+              cache.activeReplayError = workerRes.error ?? `Active iteration #${iterRec.iteration} replay failed`;
+              cache.activeGroups = undefined;
+              cache.activeFullMat = undefined;
+              cache.activeMat = undefined;
+              cache.activeAudit = undefined;
+              cache.activeBom = undefined;
+              cache.activeBomFull = undefined;
+              cache.activeDiff = undefined;
+            }
           }
         }
         if (cache.activeGroups) {
@@ -2856,6 +2910,7 @@ export class ProjectStore {
       const savedScriptRel = `${iterDirRel}/script.mjs`;
       const savedScriptAbs = path.join(projectDir, savedScriptRel);
       await atomicWriteText(savedScriptAbs, source);
+      const scriptSha256 = crypto.createHash("sha256").update(fs.readFileSync(savedScriptAbs)).digest("hex");
 
       const seed = opts.seed ?? 42;
       const workerRes = await runScriptInWorker({
@@ -2896,13 +2951,17 @@ export class ProjectStore {
       cache.activeReplayError = undefined;
       cache.activeGroups = workerRes.groups;
       cache.activeFullMat = fullMat;
-      // Preserve previously disabled groupIds that still exist in the new iteration instead of silently reviving rejected groups!
-      const newGroupIdSet = new Set(workerRes.groups.map((g) => g.groupId));
-      const preservedDisabled = state.disabledGroupIds.filter((id) => newGroupIdSet.has(id)).sort();
+      // Preserve ALL previously rejected groupIds (even if an intermediate iteration temporarily omitted a group!)
+      const rejectedSet = getPersistentRejectedSet(state);
+      const preservedDisabled = workerRes.groups
+        .map((g) => g.groupId)
+        .filter((id) => rejectedSet.has(id))
+        .sort();
       const nextStateDraft: PersistedProjectState = {
         ...state,
         activeIteration: nextIterNum,
         disabledGroupIds: preservedDisabled,
+        rejectedGroupIds: [...rejectedSet].sort(),
       };
       this.recomputeActiveDerivedState(nextStateDraft, cache);
       cache.activeIterationLoaded = nextIterNum;
@@ -2964,6 +3023,7 @@ export class ProjectStore {
         summary: opts.summary?.trim() || `Iteration ${nextIterNum} (${diff.totalChangedVoxels} changed voxels)`,
         seed,
         scriptRelPath: savedScriptRel,
+        scriptSha256,
         auditRelPath,
         renderRelPaths: images.map((im) => im.relPath),
         groupIds: workerRes.groups.map((g) => g.groupId),
@@ -2996,6 +3056,7 @@ export class ProjectStore {
         {
           activeIteration: nextIterNum,
           disabledGroupIds: preservedDisabled,
+          rejectedGroupIds: [...rejectedSet].sort(),
           iterations: [...state.iterations, iterRec],
         },
       );
@@ -3139,13 +3200,19 @@ export class ProjectStore {
         nextActive = opts.iteration;
       }
 
+      const rejectedSet = getPersistentRejectedSet(state);
+      const targetIter = nextActive !== null ? state.iterations.find((i) => i.iteration === nextActive) : undefined;
+      const nextDisabled = targetIter
+        ? targetIter.groupIds.filter((id) => rejectedSet.has(id)).sort()
+        : [];
+
       const nextState = this.appendRevision(
         state,
         opts.actor ?? "mcp:unknown",
         nextActive === null ? "Rolled back to unmodified base build" : `Rolled back active iteration to #${nextActive}`,
-        ["activeIteration"],
+        ["activeIteration", "disabledGroupIds"],
         {},
-        { activeIteration: nextActive, disabledGroupIds: [] },
+        { activeIteration: nextActive, disabledGroupIds: nextDisabled, rejectedGroupIds: [...rejectedSet].sort() },
       );
       await this.writePersistedState(nextState);
       await this.ensureProjectCache(nextState);
@@ -3286,31 +3353,43 @@ export class ProjectStore {
       }
 
       const disabled = new Set(state.disabledGroupIds);
+      const rejected = getPersistentRejectedSet(state);
       if (opts.enabledGroupIds !== undefined) {
         const keep = new Set(opts.enabledGroupIds);
         disabled.clear();
         for (const id of allGroupIds) {
-          if (!keep.has(id)) disabled.add(id);
+          if (!keep.has(id)) {
+            disabled.add(id);
+            rejected.add(id);
+          } else {
+            rejected.delete(id);
+          }
         }
       } else if (opts.groupId) {
         if (!allGroupIds.includes(opts.groupId)) {
           throw new Error(`Group not found: ${opts.groupId}`);
         }
         const shouldEnable = opts.enabled ?? disabled.has(opts.groupId);
-        if (shouldEnable) disabled.delete(opts.groupId);
-        else disabled.add(opts.groupId);
+        if (shouldEnable) {
+          disabled.delete(opts.groupId);
+          rejected.delete(opts.groupId);
+        } else {
+          disabled.add(opts.groupId);
+          rejected.add(opts.groupId);
+        }
       } else {
         throw new Error('manage_groups(action="toggle") requires `groupId` or `enabledGroupIds`');
       }
 
       const nextDisabled = [...disabled].sort();
+      const nextRejected = [...rejected].sort();
       const nextState = this.appendRevision(
         state,
         opts.actor ?? "mcp:unknown",
         `Toggled groups (disabled=${nextDisabled.length}/${allGroupIds.length})`,
         ["disabledGroupIds"],
         {},
-        { disabledGroupIds: nextDisabled },
+        { disabledGroupIds: nextDisabled, rejectedGroupIds: nextRejected },
       );
       await this.writePersistedState(nextState);
       this.recomputeActiveDerivedState(nextState, cache);
@@ -3344,14 +3423,19 @@ export class ProjectStore {
     readonly projectId: ProjectId;
     readonly outputPath?: string;
     readonly recycleFirst?: boolean;
-    readonly expectedRevision?: number;
+    readonly expectedRevision: number;
     readonly allowDiagnosticDraft?: boolean;
   }): Promise<ExportDeliveryReceipt & { readonly syncHeader: StatelessSyncHeader }> {
     return await this.mutex.runExclusive(opts.projectId, async () => {
-      const state = this.readPersistedState(opts.projectId);
-      if (opts.expectedRevision !== undefined) {
-        this.checkExpectedRevision(state, opts.expectedRevision);
+      if (typeof opts.expectedRevision !== "number" || !Number.isInteger(opts.expectedRevision) || opts.expectedRevision < 1) {
+        throw new Error("EXPORT_REVISION_REQUIRED: exportDelivery requires an explicit integer `expectedRevision`.");
       }
+      if (opts.allowDiagnosticDraft !== undefined && typeof opts.allowDiagnosticDraft !== "boolean") {
+        throw new Error("EXPORT_INVALID_OPTION: `allowDiagnosticDraft` must be a strict boolean.");
+      }
+      const allowDiagnosticDraft = opts.allowDiagnosticDraft === true;
+      const state = this.readPersistedState(opts.projectId);
+      this.checkExpectedRevision(state, opts.expectedRevision);
       assertSupportedRenovationVersion(state.record.dataVersion, "export_delivery");
       const cache = await this.ensureProjectCache(state);
       const syncHeader = this.buildSyncHeader(state);
@@ -3378,7 +3462,7 @@ export class ProjectStore {
           ? "passed"
           : "failed";
 
-      if (!auditPassed && !opts.allowDiagnosticDraft) {
+      if (!auditPassed && !allowDiagnosticDraft) {
         const topReasons = cache.activeAudit!.offline_checks.new_regressions
           .slice(0, 3)
           .map((r) => `${r.ruleId}@(${r.pos.x},${r.pos.y},${r.pos.z})`)
@@ -3405,31 +3489,49 @@ export class ProjectStore {
       const projectDir = getProjectDir(this.homeDir, opts.projectId);
       const exportsDir = path.join(projectDir, "exports");
       fs.mkdirSync(exportsDir, { recursive: true });
-      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      const stampMs = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 23);
+      const rand4 = crypto.randomBytes(2).toString("hex");
       const kindSuffix = deliveryKind === "diagnostic_draft" ? "_DRAFT" : "";
-      const deliveryId = `${state.record.projectId}_r${state.record.revision}_${stamp}${kindSuffix}`;
+      const deliveryId = `${state.record.projectId}_r${state.record.revision}_${stampMs}_${rand4}${kindSuffix}`;
       const litematicPath = opts.outputPath ? path.resolve(opts.outputPath) : path.join(exportsDir, `${deliveryId}.litematic`);
 
-      // Non-destructive guardrail (AGENTS.md §6): NEVER overwrite project immutable base, original user schematic, or .minecraft/saves!
-      const normForCmp = (p: string) =>
-        process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p);
-      const targetNorm = normForCmp(litematicPath);
-      if (state.record.source.mode === "embedded_schematic") {
-        const immutableBasePath = path.join(projectDir, state.record.source.relativeBasePath);
-        if (targetNorm === normForCmp(immutableBasePath)) {
-          throw new Error("EXPORT_PROTECTED_PATH: Refusing to overwrite immutable project base schematic.");
-        }
-        if (state.sourceDir) {
-          const origSourcePath = path.join(state.sourceDir, state.record.source.originalFileName);
-          if (targetNorm === normForCmp(origSourcePath)) {
-            throw new Error(
-              "EXPORT_PROTECTED_PATH: Refusing to overwrite the read-only original user schematic. Choose a new output path.",
-            );
-          }
+      // Realpath-aware non-destructive guardrails (defeats Windows junctions, parent/sibling project overwrites, and browser-upload original overwrites!)
+      const normReal = (p: string) => {
+        const rp = resolveRealPathBestEffort(p);
+        return process.platform === "win32" ? rp.toLowerCase() : rp;
+      };
+      const targetRealNorm = normReal(litematicPath);
+      const projectsRootNorm = normReal(getProjectsRoot(this.homeDir));
+      const exportsDirNorm = normReal(exportsDir);
+      const isInsideDir = (child: string, dir: string) =>
+        child === dir || child.startsWith(dir + path.sep);
+
+      if (deliveryKind === "diagnostic_draft" && !isInsideDir(targetRealNorm, exportsDirNorm)) {
+        throw new Error(
+          "EXPORT_DIAGNOSTIC_PATH_ISOLATED: Unverified diagnostic drafts can only be written inside the project's isolated exports directory.",
+        );
+      }
+      if (isInsideDir(targetRealNorm, projectsRootNorm) && !isInsideDir(targetRealNorm, exportsDirNorm)) {
+        throw new Error(
+          "EXPORT_PROTECTED_PATH: Refusing to write inside protected Renoblock project storage (own/parent/sibling project files).",
+        );
+      }
+      if (state.record.source.mode === "embedded_schematic" && state.sourceDir) {
+        const origSourcePath = path.join(state.sourceDir, state.record.source.originalFileName);
+        if (targetRealNorm === normReal(origSourcePath)) {
+          throw new Error(
+            "EXPORT_PROTECTED_PATH: Refusing to overwrite the read-only original user schematic. Choose a new output path.",
+          );
         }
       }
-      if (/[\\/]\.minecraft[\\/]saves(?:[\\/]|$)/i.test(litematicPath)) {
+      if (/[\\/]\.minecraft[\\/]saves(?:[\\/]|$)/i.test(litematicPath) || /[\\/]\.minecraft[\\/]saves(?:[\\/]|$)/i.test(targetRealNorm)) {
         throw new Error("EXPORT_PROTECTED_PATH: Refusing to write directly inside read-only .minecraft/saves.");
+      }
+      // Strict new-file-only policy (S1/P1): NEVER silently overwrite an existing file (protects browser-uploaded or cloned-parent originals!).
+      if (fs.existsSync(litematicPath)) {
+        throw new Error(
+          `EXPORT_FILE_EXISTS: Target output path already exists (${litematicPath}). Refusing to overwrite existing files; choose a new output filename.`,
+        );
       }
 
       const bomJsonPath = path.join(exportsDir, `${deliveryId}_bom.json`);
@@ -3537,8 +3639,10 @@ export class ProjectStore {
     iteration: number,
   ): Promise<HistoricalPreviewEntry> {
     if (!cache.previewIterCache) cache.previewIterCache = new Map();
+    const rejectedSet = getPersistentRejectedSet(state);
+    const rejectedKey = [...rejectedSet].sort().join(",");
     const existing = cache.previewIterCache.get(iteration);
-    if (existing && existing.analysisKey === cache.analysisKey) {
+    if (existing && existing.analysisKey === cache.analysisKey && existing.rejectedKey === rejectedKey) {
       return existing;
     }
     const iterRec = state.iterations.find((it) => it.iteration === iteration);
@@ -3547,6 +3651,12 @@ export class ProjectStore {
     }
     const projectDir = getProjectDir(this.homeDir, state.record.projectId);
     const scriptFullPath = assertPathInside(projectDir, path.join(projectDir, iterRec.scriptRelPath));
+    if (iterRec.scriptSha256) {
+      const actualSha = crypto.createHash("sha256").update(fs.readFileSync(scriptFullPath)).digest("hex");
+      if (actualSha !== iterRec.scriptSha256) {
+        throw new Error(`SCRIPT_INTEGRITY_MISMATCH: Historical iteration #${iteration} script was modified on disk.`);
+      }
+    }
     const workerRes = await runScriptInWorker({
       cachePath: cache.workerCachePath,
       scriptPath: scriptFullPath,
@@ -3556,11 +3666,15 @@ export class ProjectStore {
     if (!workerRes.ok) {
       throw new Error(`Failed to materialize preview for iteration #${iteration}: ${workerRes.error ?? "worker failed"}`);
     }
+    const enabledSet =
+      rejectedSet.size > 0
+        ? new Set(workerRes.groups.map((g) => g.groupId).filter((id) => !rejectedSet.has(id)))
+        : undefined;
     const mat = materialize(
       cache.baseSnapshot,
       cache.baseIr,
       workerRes.groups,
-      undefined,
+      enabledSet,
       cache.lockResult,
       this.mcSnapshot,
     );
@@ -3574,6 +3688,7 @@ export class ProjectStore {
       darkSpots,
       groups: workerRes.groups,
       analysisKey: cache.analysisKey,
+      rejectedKey,
     };
     if (cache.previewIterCache.size >= 3) {
       const oldest = cache.previewIterCache.keys().next().value;

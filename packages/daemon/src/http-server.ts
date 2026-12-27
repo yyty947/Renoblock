@@ -27,7 +27,7 @@ import {
 import { ProjectStore } from "./project-store.js";
 import { buildCopyPasteAiPrompt, getHostSetupPlan, SUPPORTED_HOSTS } from "./setup.js";
 
-export const DAEMON_VERSION = "0.0.1";
+export const DAEMON_VERSION = "0.1.0-alpha.1";
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB JSON cap
 const MAX_SCHEMATIC_UPLOAD_BYTES = 16 * 1024 * 1024; // 16 MiB D-20 embedded_schematic cap
 const MAX_PACK_UPLOAD_BYTES = 64 * 1024 * 1024; // 64 MiB resource pack cap
@@ -740,12 +740,35 @@ export class RenoblockDaemonServer {
       }
 
       if (sub === "export" && method === "POST") {
-        const body = (await readJsonBody(req)) as {
-          outputPath?: string;
-          recycleFirst?: boolean;
-          expectedRevision?: number;
-          allowDiagnosticDraft?: boolean;
-        };
+        const body = (await readJsonBody(req)) as Record<string, unknown>;
+        if (body.allowDiagnosticDraft !== undefined && typeof body.allowDiagnosticDraft !== "boolean") {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "EXPORT_INVALID_OPTION: allowDiagnosticDraft must be a boolean.",
+          });
+          return;
+        }
+        if (body.recycleFirst !== undefined && typeof body.recycleFirst !== "boolean") {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "EXPORT_INVALID_OPTION: recycleFirst must be a boolean.",
+          });
+          return;
+        }
+        if (body.outputPath !== undefined && typeof body.outputPath !== "string") {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "EXPORT_INVALID_OPTION: outputPath must be a string.",
+          });
+          return;
+        }
+        if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision) || body.expectedRevision < 1) {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "EXPORT_REVISION_REQUIRED: expectedRevision (positive integer) is required for export.",
+          });
+          return;
+        }
         const result = await this.store.exportDelivery({
           projectId,
           outputPath: body.outputPath,

@@ -173,7 +173,7 @@ export interface GameTestBuildSpec {
   readonly assertBlocks?: readonly { readonly x: number; readonly y: number; readonly z: number; readonly blockId: string }[];
 }
 
-export type JunitCaseStatus = "passed" | "failed" | "error" | "skipped" | "missing" | "unexpected" | "duplicate";
+export type JunitCaseStatus = "passed" | "failed" | "timeout" | "error" | "skipped" | "missing" | "unexpected" | "duplicate";
 
 export interface GameTestCaseResult {
   readonly testId: string;
@@ -189,6 +189,7 @@ export interface HeadlessGameTestSummary {
   readonly passed: boolean;
   readonly engine: "gametest";
   readonly ticksRun: number;
+  readonly plannedTicks: number;
   readonly cases: readonly GameTestCaseResult[];
   readonly junitXmlPath: string;
   readonly notes: string;
@@ -542,12 +543,14 @@ export async function buildGameTestStructureAndFunction(
   };
 }
 
+const TIMEOUT_FAILURE_RE = /didn't succeed or fail within\s+(\d+)\s+ticks|timed out/i;
+
 export function parseJunitXml(
   xmlText: string,
-): Array<{ name: string; status: "passed" | "failed" | "error" | "skipped"; passed: boolean; durationSec: number; failureMessage?: string }> {
+): Array<{ name: string; status: "passed" | "failed" | "timeout" | "error" | "skipped"; passed: boolean; durationSec: number; failureMessage?: string }> {
   const results: Array<{
     name: string;
-    status: "passed" | "failed" | "error" | "skipped";
+    status: "passed" | "failed" | "timeout" | "error" | "skipped";
     passed: boolean;
     durationSec: number;
     failureMessage?: string;
@@ -557,28 +560,30 @@ export function parseJunitXml(
   while ((m = re.exec(xmlText)) !== null) {
     const attrs = m[1] ?? "";
     const body = m[2] ?? "";
-    const nameM = /name="([^"]+)"/.exec(attrs);
-    const timeM = /time="([^"]+)"/.exec(attrs);
+    // Strict attribute word-boundary so `classname="..."` NEVER hijacks `name="..."`!
+    const nameM = /(?:^|\s)name="([^"]+)"/.exec(attrs);
+    const timeM = /(?:^|\s)time="([^"]+)"/.exec(attrs);
     const failM = /<failure\b([^>]*?)(?:\/>|>([\s\S]*?)<\/failure>)/.exec(body);
     const errM = /<error\b([^>]*?)(?:\/>|>([\s\S]*?)<\/error>)/.exec(body);
     const skipM = /<skipped\b([^>]*?)(?:\/>|>([\s\S]*?)<\/skipped>)/.exec(body);
     const name = nameM ? nameM[1]! : "unknown";
     const durationSec = timeM ? Number(timeM[1]) || 0 : 0;
 
-    let status: "passed" | "failed" | "error" | "skipped" = "passed";
+    let status: "passed" | "failed" | "timeout" | "error" | "skipped" = "passed";
     let failureMessage: string | undefined;
     if (errM) {
       status = "error";
-      const attrMsg = /message="([^"]*)"/.exec(errM[1] ?? "")?.[1];
-      failureMessage = (attrMsg || errM[2] || "GameTest error").trim();
+      const attrMsg = /(?:^|\s)message="([^"]*)"/.exec(errM[1] ?? "")?.[1];
+      failureMessage = (attrMsg ?? errM[2] ?? "").trim() || "GameTest error";
     } else if (failM) {
-      status = "failed";
-      const attrMsg = /message="([^"]*)"/.exec(failM[1] ?? "")?.[1];
-      failureMessage = (attrMsg || failM[2] || "GameTest failure").trim();
+      const attrMsg = /(?:^|\s)message="([^"]*)"/.exec(failM[1] ?? "")?.[1];
+      const rawMsg = (attrMsg ?? failM[2] ?? "").trim();
+      status = TIMEOUT_FAILURE_RE.test(rawMsg) ? "timeout" : "failed";
+      failureMessage = rawMsg; // Preserve empty string on bare `<failure/>` so judge rejects empty negative failures!
     } else if (skipM) {
       status = "skipped";
-      const attrMsg = /message="([^"]*)"/.exec(skipM[1] ?? "")?.[1];
-      failureMessage = (attrMsg || skipM[2] || "GameTest skipped").trim();
+      const attrMsg = /(?:^|\s)message="([^"]*)"/.exec(skipM[1] ?? "")?.[1];
+      failureMessage = (attrMsg ?? skipM[2] ?? "").trim() || "GameTest skipped";
     }
 
     results.push({
@@ -586,9 +591,22 @@ export function parseJunitXml(
       status,
       passed: status === "passed",
       durationSec,
-      ...(failureMessage ? { failureMessage } : {}),
+      ...(failureMessage !== undefined ? { failureMessage } : {}),
     });
   }
+
+  // Detect truncated/unclosed trailing `<testcase` tags so malformed XML can NEVER slip past as clean!
+  const totalOpeningTags = (xmlText.match(/<testcase\b/g) ?? []).length;
+  if (totalOpeningTags !== results.length) {
+    results.push({
+      name: "__malformed_junit_xml__",
+      status: "error",
+      passed: false,
+      durationSec: 0,
+      failureMessage: `Malformed or truncated junit.xml: found ${totalOpeningTags} <testcase> openers but only ${results.length} complete elements`,
+    });
+  }
+
   return results;
 }
 
@@ -608,12 +626,12 @@ export function evaluateJunitCasesAgainstPlan(
       hasIntegrityIssue = true;
       cases.push({
         testId: cleanId,
-        status: "unexpected",
+        status: c.status === "error" ? "error" : "unexpected",
         passed: false,
         expectedPass: false,
         matchesExpectation: false,
         durationSec: c.durationSec,
-        failureMessage: `Unexpected testcase "${cleanId}" not in planned suite`,
+        failureMessage: c.failureMessage || `Unexpected testcase "${cleanId}" not in planned suite`,
       });
       continue;
     }
@@ -632,15 +650,18 @@ export function evaluateJunitCasesAgainstPlan(
     }
     seenIds.add(cleanId);
 
-    // Errors and skipped tests NEVER satisfy either expectPass=true OR expectPass=false!
+    // Errors, skipped tests, timeouts, and empty `<failure/>` NEVER satisfy negative-control expectations!
     let matchesExpectation = false;
     if (c.status === "passed") {
       matchesExpectation = plan.expectPass === true;
     } else if (c.status === "failed") {
       if (plan.expectPass === false) {
-        matchesExpectation = plan.expectedFailureMatch
-          ? (c.failureMessage ?? "").includes(plan.expectedFailureMatch)
-          : Boolean(c.failureMessage && c.failureMessage.length > 0);
+        const msg = (c.failureMessage ?? "").trim();
+        if (msg.length > 0 && !TIMEOUT_FAILURE_RE.test(msg)) {
+          matchesExpectation = plan.expectedFailureMatch
+            ? msg.includes(plan.expectedFailureMatch)
+            : msg.includes(`FAIL:${cleanId}`);
+        }
       }
     }
 
@@ -781,7 +802,7 @@ export async function runHeadlessGameTests(opts: {
 
   const srv = await ensureVanillaServerJar({
     versionId: "1.21.11",
-    acceptMojangEula: opts.acceptMojangEula ?? true,
+    acceptMojangEula: opts.acceptMojangEula === true,
     mirror: opts.mirror ?? "auto",
     log,
   });
@@ -842,14 +863,25 @@ export async function runHeadlessGameTests(opts: {
   const parsedCases = parseJunitXml(fs.readFileSync(junitXmlPath, "utf8"));
   const evaluated = evaluateJunitCasesAgainstPlan(parsedCases, plannedSpecs);
   const expectAllPass = plannedSpecs.every((p) => p.expectPass);
-  const exitCodeOk = !expectAllPass || exitCode === 0;
+  const exitCodeOk = expectAllPass ? exitCode === 0 : exitCode === 0 || exitCode === 1;
+  // Reflect actual ticks observed when any test timed out early instead of misreporting planned setupTicks!
+  let ticksRun = setupTicks;
+  for (const c of evaluated.cases) {
+    if (c.status === "timeout" && c.failureMessage) {
+      const tm = TIMEOUT_FAILURE_RE.exec(c.failureMessage);
+      if (tm && tm[1]) {
+        ticksRun = Math.min(ticksRun, Number(tm[1]));
+      }
+    }
+  }
   const passed = evaluated.passed && exitCodeOk;
   return {
     passed,
     engine: "gametest",
-    ticksRun: setupTicks,
+    ticksRun,
+    plannedTicks: setupTicks,
     cases: evaluated.cases,
     junitXmlPath,
-    notes: `MC 1.21.11 official headless GameTest (${setupTicks} ticks): ${evaluated.cases.filter((c) => c.matchesExpectation).length}/${plannedSpecs.length} cases matched expectations (exitCode=${exitCode}).`,
+    notes: `MC 1.21.11 official headless GameTest (planned=${setupTicks}t, observed=${ticksRun}t): ${evaluated.cases.filter((c) => c.matchesExpectation).length}/${plannedSpecs.length} cases matched expectations (exitCode=${exitCode}).`,
   };
 }

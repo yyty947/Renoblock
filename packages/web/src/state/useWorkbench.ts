@@ -50,6 +50,37 @@ function writeHashProjectId(id: ProjectId | null): void {
   }
 }
 
+function formatUserFacingError(raw: string): string {
+  if (raw.includes("EXPORT_BLOCKED_AUDIT_FAILED")) {
+    return "当前方案还有未修完的体检红灯问题，已阻止正式导出。请先在审阅栏查看并修复后再导出。";
+  }
+  if (raw.includes("EXPORT_FILE_EXISTS")) {
+    return "目标导出文件已存在，为防覆盖原件已拦截，请换一个新的文件名再导出。";
+  }
+  if (raw.includes("EXPORT_PROTECTED_PATH")) {
+    return "为保护原文件与存档安全，不允许写入原蓝图、工程底座或 .minecraft/saves 目录。";
+  }
+  if (raw.includes("EXPORT_DIAGNOSTIC_PATH_ISOLATED")) {
+    return "未通过体检的诊断草稿只能保存在工程隔离导出目录内，不能写到外部路径。";
+  }
+  if (raw.includes("EXPORT_REPLAY_FAILED") || raw.includes("SCRIPT_INTEGRITY_MISMATCH")) {
+    return "当前迭代脚本重放失败或文件已被外部改动，已阻止导出以免输出旧底稿。";
+  }
+  if (raw.includes("BASE_INTEGRITY_MISMATCH")) {
+    return "工程底稿文件摘要与导入时不一致，请重新导入干净蓝图后再继续。";
+  }
+  if (raw.includes("EXPORT_REVISION_REQUIRED")) {
+    return "缺少当前工程修订号，请刷新工程后再试。";
+  }
+  if (raw.includes("MULTI_REGION_UNSUPPORTED")) {
+    return "检测到多区域蓝图，当前版本不支持自动合并多区导出；请先选择单个区域或拆分后再导入。";
+  }
+  if (raw.includes("Unsupported Minecraft DataVersion")) {
+    return "该蓝图版本暂未通过翻新验证，当前仅支持 Java 1.21.11（DataVersion 4671）蓝图。";
+  }
+  return raw;
+}
+
 export function useWorkbench() {
   const [bootLoading, setBootLoading] = useState(true);
   const [daemonPort, setDaemonPort] = useState(19417);
@@ -607,7 +638,8 @@ export function useWorkbench() {
           pushToast("warning", "检测到外部 AI 刚更新了工程", "已为你同步最新状态，请再操作一次。");
           if (activeProjectIdRef.current) await loadProjectDetail(activeProjectIdRef.current, false);
         } else {
-          pushToast("error", `${label}失败`, err instanceof Error ? err.message : String(err));
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          pushToast("error", `${label}失败`, formatUserFacingError(rawMsg));
         }
         return null;
       } finally {
