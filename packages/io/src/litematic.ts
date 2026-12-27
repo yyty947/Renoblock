@@ -16,7 +16,12 @@ import {
   type Vec3,
 } from "@renoblock/contracts";
 import { DEFAULT_MAX_DECOMPRESSED_BYTES, gunzipConcatSafe, gzipCompress } from "./gzip.js";
-import { classifyItem, loadMc12111Snapshot, type McVersionSnapshot } from "./snapshot.js";
+import {
+  assertSupportedRenovationVersion,
+  classifyItem,
+  loadMc12111Snapshot,
+  type McVersionSnapshot,
+} from "./snapshot.js";
 
 const DEFAULT_MAX_VOXELS = 2_500_000;
 const MASK_64 = (1n << 64n) - 1n;
@@ -38,12 +43,14 @@ export interface LitematicHeaderSummary {
   readonly subVersion: number;
   readonly dataVersion: number;
   readonly regions: readonly LitematicRegionHeader[];
+  readonly overlapCount: number;
   readonly totalVolume: number;
   readonly metadata: Readonly<Record<string, unknown>>;
 }
 
 export interface ReadLitematicOptions {
   readonly regionName?: string;
+  readonly requireSupportedDataVersion?: boolean;
   readonly maxDecompressedBytes?: number;
   readonly maxVoxels?: number;
   readonly snapshot?: McVersionSnapshot;
@@ -242,15 +249,29 @@ function normalizeEntityFromFirstCorner(
 
   let anchor: EntityPosAnchor;
   const rawBlockPos = parseIntArrayPos(clonedEnt.block_pos);
+  const hasLegacyTile =
+    clonedEnt.TileX !== undefined && clonedEnt.TileY !== undefined && clonedEnt.TileZ !== undefined;
   if (rawBlockPos) {
     const shifted = { x: rawBlockPos.x + dx, y: rawBlockPos.y + dy, z: rawBlockPos.z + dz };
     clonedEnt.block_pos = new Int32Array([shifted.x, shifted.y, shifted.z]);
+    const legacyTileSynced =
+      hasLegacyTile &&
+      toNum(clonedEnt.TileX) === rawBlockPos.x &&
+      toNum(clonedEnt.TileY) === rawBlockPos.y &&
+      toNum(clonedEnt.TileZ) === rawBlockPos.z;
+    // Keep originally matching legacy TileX/Y/Z in lockstep with block_pos; preserve pre-existing mismatches untouched.
+    if (legacyTileSynced) {
+      clonedEnt.TileX = new NBT.Int32(shifted.x);
+      clonedEnt.TileY = new NBT.Int32(shifted.y);
+      clonedEnt.TileZ = new NBT.Int32(shifted.z);
+    }
     anchor = {
       kind: "block_pos",
       pos: shifted,
+      ...(hasLegacyTile ? { legacyTileSynced } : {}),
       ...(Object.keys(extraBlockPositions).length > 0 ? { extraBlockPositions } : {}),
     };
-  } else if (clonedEnt.TileX !== undefined && clonedEnt.TileY !== undefined && clonedEnt.TileZ !== undefined) {
+  } else if (hasLegacyTile) {
     const shifted = {
       x: toNum(clonedEnt.TileX) + dx,
       y: toNum(clonedEnt.TileY) + dy,
@@ -306,6 +327,30 @@ async function parseLitematicRoot(bytes: Uint8Array, maxDecompressedBytes: numbe
   return parsed.data as Record<string, unknown>;
 }
 
+function countRegionOverlaps(regions: readonly LitematicRegionHeader[]): number {
+  let overlaps = 0;
+  for (let i = 0; i < regions.length; i++) {
+    const a = regions[i]!;
+    const aMaxX = a.minCorner.x + a.absSize.x - 1;
+    const aMaxY = a.minCorner.y + a.absSize.y - 1;
+    const aMaxZ = a.minCorner.z + a.absSize.z - 1;
+    for (let j = i + 1; j < regions.length; j++) {
+      const b = regions[j]!;
+      const bMaxX = b.minCorner.x + b.absSize.x - 1;
+      const bMaxY = b.minCorner.y + b.absSize.y - 1;
+      const bMaxZ = b.minCorner.z + b.absSize.z - 1;
+      if (
+        a.minCorner.x <= bMaxX && b.minCorner.x <= aMaxX &&
+        a.minCorner.y <= bMaxY && b.minCorner.y <= aMaxY &&
+        a.minCorner.z <= bMaxZ && b.minCorner.z <= aMaxZ
+      ) {
+        overlaps++;
+      }
+    }
+  }
+  return overlaps;
+}
+
 export async function peekLitematicHeader(
   bytes: Uint8Array,
   maxDecompressedBytes: number = DEFAULT_MAX_DECOMPRESSED_BYTES,
@@ -338,6 +383,7 @@ export async function peekLitematicHeader(
     subVersion: toNum(root.SubVersion),
     dataVersion: toNum(root.MinecraftDataVersion),
     regions,
+    overlapCount: countRegionOverlaps(regions),
     totalVolume,
     metadata: (root.Metadata ?? {}) as Record<string, unknown>,
   };
@@ -355,9 +401,42 @@ export async function readLitematic(
   const litematicVersion = toNum(root.Version);
   const litematicSubVersion = toNum(root.SubVersion);
   const dataVersion = toNum(root.MinecraftDataVersion);
+  if (options.requireSupportedDataVersion) {
+    assertSupportedRenovationVersion(dataVersion, "litematic import");
+  }
   const regionsObj = (root.Regions ?? {}) as Record<string, Record<string, unknown>>;
   const regionNames = Object.keys(regionsObj);
   if (regionNames.length === 0) throw new Error("Litematic file contains no regions");
+
+  if (regionNames.length > 1 && !options.regionName) {
+    const headers: LitematicRegionHeader[] = regionNames.map((name) => {
+      const regEntry = regionsObj[name]!;
+      const position = readVec3Int(regEntry.Position as Record<string, unknown>);
+      const signedSize = readVec3Int(regEntry.Size as Record<string, unknown>);
+      const absSize = computeAbsSize(signedSize);
+      return {
+        name,
+        position,
+        signedSize,
+        absSize,
+        minCorner: computeMinCorner(position, signedSize),
+        volume: absSize.x * absSize.y * absSize.z,
+        paletteSize: Array.isArray(regEntry.BlockStatePalette) ? regEntry.BlockStatePalette.length : 0,
+        blockEntityCount: Array.isArray(regEntry.TileEntities) ? regEntry.TileEntities.length : 0,
+        entityCount: Array.isArray(regEntry.Entities) ? regEntry.Entities.length : 0,
+      };
+    });
+    const overlapCount = countRegionOverlaps(headers);
+    const summary = headers
+      .map(
+        (h) =>
+          `${h.name}(${h.absSize.x}x${h.absSize.y}x${h.absSize.z}@${h.minCorner.x},${h.minCorner.y},${h.minCorner.z}, be=${h.blockEntityCount}, ent=${h.entityCount})`,
+      )
+      .join(", ");
+    throw new Error(
+      `MULTI_REGION_UNSUPPORTED: Litematic contains ${regionNames.length} regions (overlaps=${overlapCount}): [${summary}]. Full multi-region export is not yet supported in v0.1a; pass an explicit regionName to work on a single-region subset.`,
+    );
+  }
 
   const regionName = options.regionName ?? regionNames[0]!;
   const reg = regionsObj[regionName];
@@ -426,6 +505,8 @@ export async function readLitematic(
     litematicVersion,
     litematicSubVersion,
     regionName,
+    sourceRegionCount: regionNames.length,
+    sourceRegionNames: regionNames,
     originalPosition,
     originalSignedSize,
     negativeShift: { x: 0, y: 0, z: 0 },
@@ -452,15 +533,32 @@ function shiftIntPosInNbt(nbt: Record<string, unknown>, dx: number, dy: number, 
   if (nbt.z !== undefined) nbt.z = new NBT.Int32(toNum(nbt.z) + dz);
 }
 
-function shiftEntityInNbt(nbt: Record<string, unknown>, dx: number, dy: number, dz: number): void {
+function shiftEntityInNbt(
+  nbt: Record<string, unknown>,
+  dx: number,
+  dy: number,
+  dz: number,
+  legacyTileSynced?: boolean,
+): void {
   if (Array.isArray(nbt.Pos) && nbt.Pos.length >= 3) {
     nbt.Pos = [toNum(nbt.Pos[0]) + dx, toNum(nbt.Pos[1]) + dy, toNum(nbt.Pos[2]) + dz];
   }
+  const rawBlockPos = parseIntArrayPos(nbt.block_pos);
+  const hasLegacyTile = nbt.TileX !== undefined && nbt.TileY !== undefined && nbt.TileZ !== undefined;
+  const shouldShiftLegacyTile =
+    hasLegacyTile &&
+    (legacyTileSynced !== undefined
+      ? legacyTileSynced
+      : !rawBlockPos ||
+        (toNum(nbt.TileX) === rawBlockPos.x &&
+          toNum(nbt.TileY) === rawBlockPos.y &&
+          toNum(nbt.TileZ) === rawBlockPos.z));
+
   for (const key of ["block_pos", "sleeping_pos", "home_pos", "bound_pos"] as const) {
     const p = parseIntArrayPos(nbt[key]);
     if (p) nbt[key] = new Int32Array([p.x + dx, p.y + dy, p.z + dz]);
   }
-  if (nbt.TileX !== undefined && nbt.TileY !== undefined && nbt.TileZ !== undefined) {
+  if (shouldShiftLegacyTile) {
     nbt.TileX = new NBT.Int32(toNum(nbt.TileX) + dx);
     nbt.TileY = new NBT.Int32(toNum(nbt.TileY) + dy);
     nbt.TileZ = new NBT.Int32(toNum(nbt.TileZ) + dz);
@@ -520,7 +618,7 @@ export function expandVolumeBounds(
 
   const entities = ir.sidecar.entities.map((ent) => {
     const raw = deepCloneNbt(ent.rawNbt) as Record<string, unknown>;
-    shiftEntityInNbt(raw, negX, negY, negZ);
+    shiftEntityInNbt(raw, negX, negY, negZ, ent.meta.anchor.legacyTileSynced);
     const pos = { x: ent.meta.pos.x + negX, y: ent.meta.pos.y + negY, z: ent.meta.pos.z + negZ };
     const anchorPos = { x: ent.meta.anchor.pos.x + negX, y: ent.meta.anchor.pos.y + negY, z: ent.meta.anchor.pos.z + negZ };
     const extraBlockPositions = ent.meta.anchor.extraBlockPositions
@@ -649,7 +747,7 @@ export function trimAirBounds(
   });
   const entities = ir.sidecar.entities.map((ent) => {
     const raw = deepCloneNbt(ent.rawNbt) as Record<string, unknown>;
-    shiftEntityInNbt(raw, dx, dy, dz);
+    shiftEntityInNbt(raw, dx, dy, dz, ent.meta.anchor.legacyTileSynced);
     const pos = { x: ent.meta.pos.x + dx, y: ent.meta.pos.y + dy, z: ent.meta.pos.z + dz };
     const anchorPos = { x: ent.meta.anchor.pos.x + dx, y: ent.meta.anchor.pos.y + dy, z: ent.meta.anchor.pos.z + dz };
     const extraBlockPositions = ent.meta.anchor.extraBlockPositions
@@ -840,7 +938,13 @@ export async function writeLitematic(
     Entities: ir.sidecar.entities.map((e) => {
       const cloned = deepCloneNbt(e.rawNbt) as Record<string, unknown>;
       if (exportEntityShift.x !== 0 || exportEntityShift.y !== 0 || exportEntityShift.z !== 0) {
-        shiftEntityInNbt(cloned, exportEntityShift.x, exportEntityShift.y, exportEntityShift.z);
+        shiftEntityInNbt(
+          cloned,
+          exportEntityShift.x,
+          exportEntityShift.y,
+          exportEntityShift.z,
+          e.meta.anchor.legacyTileSynced,
+        );
       }
       return cloned;
     }),

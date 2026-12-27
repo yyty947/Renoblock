@@ -14,6 +14,7 @@
   "scripts": {
     "build": "tsc -b",
     "build:web": "tsc -b && npm --workspace @renoblock/web run build",
+    "pack:single": "npm run build:web && node scripts/pack-single-pkg.mjs",
     "dev:web": "npm --workspace @renoblock/web run dev",
     "typecheck": "tsc -b --noEmit && npm --workspace @renoblock/web run typecheck",
     "test": "npm run build && node --test packages/contracts/dist/tests/*.test.js packages/io/dist/tests/*.test.js packages/core/dist/tests/*.test.js packages/render/dist/tests/*.test.js packages/daemon/dist/tests/*.test.js packages/runner/dist/tests/*.test.js",

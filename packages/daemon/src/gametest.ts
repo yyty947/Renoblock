@@ -6,6 +6,7 @@ import path from "node:path";
 import { gzipSync } from "fflate";
 import { Int8, Int32, write as writeNbt } from "nbtify";
 import { voxelIndex, VoxelPresence, type CanonicalVoxelIR } from "@renoblock/contracts";
+import { assertSupportedRenovationVersion } from "@renoblock/io";
 import { isRedstoneComponent } from "@renoblock/core";
 
 const MOJANG_MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
@@ -166,12 +167,17 @@ export interface GameTestBuildSpec {
   readonly ir: CanonicalVoxelIR;
   /** Optional explicit expectation: true = expect PASS (healthy build), false = expect FAIL (deliberate broken bad-case!). */
   readonly expectPass?: boolean;
+  /** Optional regex/substring expected in failureMessage when expectPass is false (prevents harness errors from matching!). */
+  readonly expectedFailureMatch?: string;
   /** Optional extra coords of reskinned walls to assert exact blockId intact after 200 ticks. */
   readonly assertBlocks?: readonly { readonly x: number; readonly y: number; readonly z: number; readonly blockId: string }[];
 }
 
+export type JunitCaseStatus = "passed" | "failed" | "error" | "skipped" | "missing" | "unexpected" | "duplicate";
+
 export interface GameTestCaseResult {
   readonly testId: string;
+  readonly status: JunitCaseStatus;
   readonly passed: boolean;
   readonly expectedPass: boolean;
   readonly matchesExpectation: boolean;
@@ -261,6 +267,7 @@ export async function buildGameTestStructureAndFunction(
 }> {
   const testId = sanitizeId(spec.testId);
   const { ir } = spec;
+  assertSupportedRenovationVersion(ir.dataVersion, `gametest(${testId})`);
   const { x: sx, y: sy, z: sz } = ir.size;
   if (sx > 48 || sy + 2 > 48 || sz + 3 > 48) {
     throw new Error(`Structure ${testId} (${sx}x${sy}x${sz}) exceeds MC 48x48x48 structure template limit`);
@@ -318,8 +325,9 @@ export async function buildGameTestStructureAndFunction(
     blocks.push({ pos: [new Int32(x), new Int32(0), new Int32(harnessZ)], state: new Int32(stoneState) });
   }
 
-  // Build voxels at y + 1
-  const redstoneSample: Array<{ x: number; y: number; z: number; blockId: string }> = [];
+  // Build voxels at y + 1 (assert ALL redstone components without silent 180 truncation!)
+  const redstoneSample: Array<{ x: number; y: number; z: number; blockId: string; stateSelector: string }> = [];
+  const criticalStatePropKeys = new Set(["facing", "delay", "mode", "type", "axis"]);
   for (let y = 0; y < sy; y++) {
     for (let z = 0; z < sz; z++) {
       for (let x = 0; x < sx; x++) {
@@ -333,8 +341,16 @@ export async function buildGameTestStructureAndFunction(
           state: new Int32(pIdx),
           ...(rawBe ? { nbt: rawBe } : {}),
         });
-        if (isRedstoneComponent(st.blockId) && redstoneSample.length < 180) {
-          redstoneSample.push({ x, y, z, blockId: st.blockId });
+        if (isRedstoneComponent(st.blockId)) {
+          const keptPairs = Object.entries(st.properties)
+            .filter(([k]) => criticalStatePropKeys.has(k))
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([k, v]) => `${k}=${v}`);
+          const stateSelector =
+            keptPairs.length > 0 && !st.blockId.endsWith("_wire") && !st.blockId.endsWith("_rail")
+              ? `${st.blockId}[${keptPairs.join(",")}]`
+              : st.blockId;
+          redstoneSample.push({ x, y, z, blockId: st.blockId, stateSelector });
         }
       }
     }
@@ -431,19 +447,61 @@ export async function buildGameTestStructureAndFunction(
   );
   totalChecks++;
 
-  // 2. Assert every BlockEntity still present (and non-empty containers still contain Items[0]!)
+  // 2. Assert every BlockEntity still present (using exact NBT schema: Items[] vs Book vs RecordItem vs item,
+  //    and exempting live hoppers / hopper-drained containers / lit furnaces from static slot-count freeze!)
   for (const be of ir.sidecar.blockEntities) {
     const { x, y, z } = be.pos;
     const idx = voxelIndex(x, y, z, ir.size);
-    const blkId = ir.presence[idx] === VoxelPresence.BLOCK ? ir.palette[ir.paletteIndices[idx]!]!.blockId : null;
+    const blkSpec = ir.presence[idx] === VoxelPresence.BLOCK ? ir.palette[ir.paletteIndices[idx]!]! : null;
+    const blkId = blkSpec?.blockId ?? null;
     if (!blkId) continue;
     lines.push(`execute unless block ${rel(x, y, z)} ${blkId} run say [RB-FAIL:${testId}] missing_be_${x}_${y}_${z}_${blkId}`);
     lines.push(`execute unless block ${rel(x, y, z)} ${blkId} run scoreboard players add #err rb_err 1`);
     totalChecks++;
     if (be.meta.isNonEmpty) {
-      lines.push(`execute unless data block ${rel(x, y, z)} Items[0] run say [RB-FAIL:${testId}] empty_container_${x}_${y}_${z}`);
-      lines.push(`execute unless data block ${rel(x, y, z)} Items[0] run scoreboard players add #err rb_err 1`);
-      totalChecks++;
+      const rawBe = be.rawNbt as Record<string, unknown> | undefined;
+      const rawItems = rawBe?.Items;
+      const hasBelowActiveHopper = (() => {
+        if (y <= 0) return false;
+        const bIdx = voxelIndex(x, y - 1, z, ir.size);
+        if (ir.presence[bIdx] !== VoxelPresence.BLOCK) return false;
+        const bSpec = ir.palette[ir.paletteIndices[bIdx]!]!;
+        return bSpec.blockId === "minecraft:hopper" && bSpec.properties.enabled !== "false";
+      })();
+      const isDynamicInventory =
+        blkId === "minecraft:hopper" ||
+        hasBelowActiveHopper ||
+        ((blkId === "minecraft:furnace" || blkId === "minecraft:blast_furnace" || blkId === "minecraft:smoker") &&
+          blkSpec?.properties.lit === "true");
+
+      if (Array.isArray(rawItems) && rawItems.length > 0) {
+        if (!isDynamicInventory) {
+          lines.push(`execute unless data block ${rel(x, y, z)} Items[0] run say [RB-FAIL:${testId}] empty_container_${x}_${y}_${z}`);
+          lines.push(`execute unless data block ${rel(x, y, z)} Items[0] run scoreboard players add #err rb_err 1`);
+          totalChecks++;
+          if (rawItems.length > 1) {
+            lines.push(
+              `execute unless data block ${rel(x, y, z)} Items[${rawItems.length - 1}] run say [RB-FAIL:${testId}] container_slot_loss_${x}_${y}_${z}_expected_${rawItems.length}`,
+            );
+            lines.push(
+              `execute unless data block ${rel(x, y, z)} Items[${rawItems.length - 1}] run scoreboard players add #err rb_err 1`,
+            );
+            totalChecks++;
+          }
+        }
+      } else if (rawBe?.Book && typeof rawBe.Book === "object") {
+        lines.push(`execute unless data block ${rel(x, y, z)} Book run say [RB-FAIL:${testId}] missing_lectern_book_${x}_${y}_${z}`);
+        lines.push(`execute unless data block ${rel(x, y, z)} Book run scoreboard players add #err rb_err 1`);
+        totalChecks++;
+      } else if (rawBe?.RecordItem && typeof rawBe.RecordItem === "object") {
+        lines.push(`execute unless data block ${rel(x, y, z)} RecordItem run say [RB-FAIL:${testId}] missing_jukebox_record_${x}_${y}_${z}`);
+        lines.push(`execute unless data block ${rel(x, y, z)} RecordItem run scoreboard players add #err rb_err 1`);
+        totalChecks++;
+      } else if (rawBe?.item && typeof rawBe.item === "object") {
+        lines.push(`execute unless data block ${rel(x, y, z)} item run say [RB-FAIL:${testId}] missing_single_item_${x}_${y}_${z}`);
+        lines.push(`execute unless data block ${rel(x, y, z)} item run scoreboard players add #err rb_err 1`);
+        totalChecks++;
+      }
     }
   }
 
@@ -457,11 +515,11 @@ export async function buildGameTestStructureAndFunction(
     totalChecks++;
   }
 
-  // 4. Assert redstone components & explicitly asserted blocks survived 200 live ticks!
+  // 4. Assert ALL redstone components (including key orientation/delay/mode properties) & explicitly asserted blocks survived 200 live ticks!
   for (const r of redstoneSample) {
     if (r.blockId === "minecraft:moving_piston" || r.blockId === "minecraft:piston_head") continue;
-    lines.push(`execute unless block ${rel(r.x, r.y, r.z)} ${r.blockId} run say [RB-FAIL:${testId}] redstone_lost_${r.x}_${r.y}_${r.z}_${r.blockId}`);
-    lines.push(`execute unless block ${rel(r.x, r.y, r.z)} ${r.blockId} run scoreboard players add #err rb_err 1`);
+    lines.push(`execute unless block ${rel(r.x, r.y, r.z)} ${r.stateSelector} run say [RB-FAIL:${testId}] redstone_lost_${r.x}_${r.y}_${r.z}_${r.blockId}`);
+    lines.push(`execute unless block ${rel(r.x, r.y, r.z)} ${r.stateSelector} run scoreboard players add #err rb_err 1`);
     totalChecks++;
   }
   for (const a of spec.assertBlocks ?? []) {
@@ -484,8 +542,16 @@ export async function buildGameTestStructureAndFunction(
   };
 }
 
-export function parseJunitXml(xmlText: string): Array<{ name: string; passed: boolean; durationSec: number; failureMessage?: string }> {
-  const results: Array<{ name: string; passed: boolean; durationSec: number; failureMessage?: string }> = [];
+export function parseJunitXml(
+  xmlText: string,
+): Array<{ name: string; status: "passed" | "failed" | "error" | "skipped"; passed: boolean; durationSec: number; failureMessage?: string }> {
+  const results: Array<{
+    name: string;
+    status: "passed" | "failed" | "error" | "skipped";
+    passed: boolean;
+    durationSec: number;
+    failureMessage?: string;
+  }> = [];
   const re = /<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(xmlText)) !== null) {
@@ -494,14 +560,118 @@ export function parseJunitXml(xmlText: string): Array<{ name: string; passed: bo
     const nameM = /name="([^"]+)"/.exec(attrs);
     const timeM = /time="([^"]+)"/.exec(attrs);
     const failM = /<failure\b([^>]*?)(?:\/>|>([\s\S]*?)<\/failure>)/.exec(body);
+    const errM = /<error\b([^>]*?)(?:\/>|>([\s\S]*?)<\/error>)/.exec(body);
+    const skipM = /<skipped\b([^>]*?)(?:\/>|>([\s\S]*?)<\/skipped>)/.exec(body);
     const name = nameM ? nameM[1]! : "unknown";
     const durationSec = timeM ? Number(timeM[1]) || 0 : 0;
-    const passed = !failM;
-    const failAttrMsg = failM ? /message="([^"]*)"/.exec(failM[1] ?? "")?.[1] : undefined;
-    const failureMessage = failM ? (failAttrMsg || failM[2] || "GameTest failure").trim() : undefined;
-    results.push({ name, passed, durationSec, ...(failureMessage ? { failureMessage } : {}) });
+
+    let status: "passed" | "failed" | "error" | "skipped" = "passed";
+    let failureMessage: string | undefined;
+    if (errM) {
+      status = "error";
+      const attrMsg = /message="([^"]*)"/.exec(errM[1] ?? "")?.[1];
+      failureMessage = (attrMsg || errM[2] || "GameTest error").trim();
+    } else if (failM) {
+      status = "failed";
+      const attrMsg = /message="([^"]*)"/.exec(failM[1] ?? "")?.[1];
+      failureMessage = (attrMsg || failM[2] || "GameTest failure").trim();
+    } else if (skipM) {
+      status = "skipped";
+      const attrMsg = /message="([^"]*)"/.exec(skipM[1] ?? "")?.[1];
+      failureMessage = (attrMsg || skipM[2] || "GameTest skipped").trim();
+    }
+
+    results.push({
+      name,
+      status,
+      passed: status === "passed",
+      durationSec,
+      ...(failureMessage ? { failureMessage } : {}),
+    });
   }
   return results;
+}
+
+export function evaluateJunitCasesAgainstPlan(
+  parsedCases: readonly ReturnType<typeof parseJunitXml>[number][],
+  plannedSpecs: ReadonlyArray<{ readonly testId: string; readonly expectPass: boolean; readonly expectedFailureMatch?: string }>,
+): { readonly passed: boolean; readonly cases: readonly GameTestCaseResult[] } {
+  const planById = new Map(plannedSpecs.map((p) => [p.testId, p]));
+  const seenIds = new Set<string>();
+  const cases: GameTestCaseResult[] = [];
+  let hasIntegrityIssue = false;
+
+  for (const c of parsedCases) {
+    const cleanId = c.name.replace(/^renoblock:/, "").split("/")[0]!;
+    const plan = planById.get(cleanId);
+    if (!plan) {
+      hasIntegrityIssue = true;
+      cases.push({
+        testId: cleanId,
+        status: "unexpected",
+        passed: false,
+        expectedPass: false,
+        matchesExpectation: false,
+        durationSec: c.durationSec,
+        failureMessage: `Unexpected testcase "${cleanId}" not in planned suite`,
+      });
+      continue;
+    }
+    if (seenIds.has(cleanId)) {
+      hasIntegrityIssue = true;
+      cases.push({
+        testId: cleanId,
+        status: "duplicate",
+        passed: false,
+        expectedPass: plan.expectPass,
+        matchesExpectation: false,
+        durationSec: c.durationSec,
+        failureMessage: `Duplicate testcase "${cleanId}" in junit.xml`,
+      });
+      continue;
+    }
+    seenIds.add(cleanId);
+
+    // Errors and skipped tests NEVER satisfy either expectPass=true OR expectPass=false!
+    let matchesExpectation = false;
+    if (c.status === "passed") {
+      matchesExpectation = plan.expectPass === true;
+    } else if (c.status === "failed") {
+      if (plan.expectPass === false) {
+        matchesExpectation = plan.expectedFailureMatch
+          ? (c.failureMessage ?? "").includes(plan.expectedFailureMatch)
+          : Boolean(c.failureMessage && c.failureMessage.length > 0);
+      }
+    }
+
+    cases.push({
+      testId: cleanId,
+      status: c.status,
+      passed: c.passed,
+      expectedPass: plan.expectPass,
+      matchesExpectation,
+      durationSec: c.durationSec,
+      ...(c.failureMessage ? { failureMessage: c.failureMessage } : {}),
+    });
+  }
+
+  for (const plan of plannedSpecs) {
+    if (!seenIds.has(plan.testId)) {
+      hasIntegrityIssue = true;
+      cases.push({
+        testId: plan.testId,
+        status: "missing",
+        passed: false,
+        expectedPass: plan.expectPass,
+        matchesExpectation: false,
+        durationSec: 0,
+        failureMessage: `Planned testcase "${plan.testId}" missing from junit.xml`,
+      });
+    }
+  }
+
+  const allMatched = !hasIntegrityIssue && cases.length === plannedSpecs.length && cases.every((c) => c.matchesExpectation);
+  return { passed: allMatched, cases };
 }
 
 /**
@@ -574,10 +744,19 @@ export async function runHeadlessGameTests(opts: {
     ),
   );
 
-  const expectMap = new Map<string, boolean>();
+  const plannedSpecs: Array<{ testId: string; expectPass: boolean; expectedFailureMatch?: string }> = [];
+  const plannedIds = new Set<string>();
   for (const b of opts.builds) {
     const built = await buildGameTestStructureAndFunction(b, setupTicks);
-    expectMap.set(built.testId, b.expectPass ?? true);
+    if (plannedIds.has(built.testId)) {
+      throw new Error(`Duplicate sanitized GameTest ID "${built.testId}" in suite`);
+    }
+    plannedIds.add(built.testId);
+    plannedSpecs.push({
+      testId: built.testId,
+      expectPass: b.expectPass ?? true,
+      ...(b.expectedFailureMatch ? { expectedFailureMatch: b.expectedFailureMatch } : {}),
+    });
     fs.writeFileSync(path.join(structDir, `${built.testId}.nbt`), built.structureNbtGzip);
     fs.writeFileSync(path.join(funcDir, `setup_${built.testId}.mcfunction`), built.setupMcfunction);
     fs.writeFileSync(path.join(funcDir, `tick200_${built.testId}.mcfunction`), built.tick200Mcfunction);
@@ -661,26 +840,16 @@ export async function runHeadlessGameTests(opts: {
   }
 
   const parsedCases = parseJunitXml(fs.readFileSync(junitXmlPath, "utf8"));
-  const cases: GameTestCaseResult[] = parsedCases.map((c) => {
-    const cleanId = c.name.replace(/^renoblock:/, "").split("/")[0]!;
-    const expectedPass = expectMap.get(cleanId) ?? true;
-    return {
-      testId: cleanId,
-      passed: c.passed,
-      expectedPass,
-      matchesExpectation: c.passed === expectedPass,
-      durationSec: c.durationSec,
-      ...(c.failureMessage ? { failureMessage: c.failureMessage } : {}),
-    };
-  });
-
-  const allMatched = cases.length >= opts.builds.length && cases.every((c) => c.matchesExpectation);
+  const evaluated = evaluateJunitCasesAgainstPlan(parsedCases, plannedSpecs);
+  const expectAllPass = plannedSpecs.every((p) => p.expectPass);
+  const exitCodeOk = !expectAllPass || exitCode === 0;
+  const passed = evaluated.passed && exitCodeOk;
   return {
-    passed: allMatched,
+    passed,
     engine: "gametest",
     ticksRun: setupTicks,
-    cases,
+    cases: evaluated.cases,
     junitXmlPath,
-    notes: `MC 1.21.11 official headless GameTest (${setupTicks} ticks): ${cases.filter((c) => c.matchesExpectation).length}/${opts.builds.length} cases matched expectations (exitCode=${exitCode}).`,
+    notes: `MC 1.21.11 official headless GameTest (${setupTicks} ticks): ${evaluated.cases.filter((c) => c.matchesExpectation).length}/${plannedSpecs.length} cases matched expectations (exitCode=${exitCode}).`,
   };
 }

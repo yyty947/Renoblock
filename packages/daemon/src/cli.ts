@@ -68,7 +68,7 @@ Usage:
   renoblock status [--home <dir>] [--json]
   renoblock setup --host <agy|claude-code|codex|opencode|pi|dsh|all> [--print|--apply] [--port 19417] [--config-root <dir>]
   renoblock call <toolName> [--json '<json>' | --file <path>] [--client cli] [--images inline|path] [--layout separate|grid] [--port 19417]
-  renoblock gametest --schematic <file.litematic> [--test-id <id>] [--accept-mojang-eula] [--mirror auto|mojang|bmclapi] [--workdir <dir>]
+  renoblock gametest --schematic <file.litematic> [--region <name>] [--test-id <id>] [--accept-mojang-eula] [--mirror auto|mojang|bmclapi] [--workdir <dir>]
 `);
 }
 
@@ -293,10 +293,13 @@ async function cmdCall(
 async function cmdGametest(flags: Readonly<Record<string, string | boolean>>): Promise<void> {
   const schematicPath = typeof flags.schematic === "string" ? flags.schematic : "";
   if (!schematicPath) {
-    throw new Error("Usage: renoblock gametest --schematic <file.litematic> [--accept-mojang-eula] [--mirror auto|mojang|bmclapi]");
+    throw new Error("Usage: renoblock gametest --schematic <file.litematic> [--region <name>] [--accept-mojang-eula] [--mirror auto|mojang|bmclapi]");
   }
   const abs = path.resolve(schematicPath);
-  const ir = await readLitematic(new Uint8Array(fs.readFileSync(abs)));
+  const ir = await readLitematic(new Uint8Array(fs.readFileSync(abs)), {
+    regionName: typeof flags.region === "string" ? flags.region : undefined,
+    requireSupportedDataVersion: true,
+  });
   const testId =
     typeof flags["test-id"] === "string"
       ? flags["test-id"]

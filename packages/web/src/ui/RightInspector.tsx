@@ -1572,6 +1572,11 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                   <Caption1 className="rb-mono" style={{ overflowWrap: "anywhere", color: "inherit" }}>
                     {wb.lastExport.outputPath}
                   </Caption1>
+                  {wb.lastExport.sourceRegionCount > 1 && (
+                    <Caption1 style={{ color: "inherit", opacity: 0.9 }}>
+                      单区子集提示：仅导出区域「{wb.lastExport.regionName}」（原蓝图共 {wb.lastExport.sourceRegionCount} 个区域，原文件未改动）。
+                    </Caption1>
+                  )}
                 </div>
               )}
             </div>
@@ -1586,6 +1591,9 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                     <span className="rb-lock-pill green">回收省 {bom.recycleSavingsCount} 格</span>
                   )}
                 </div>
+                {recycleFirst && bom.conditionalSavingsNote && (
+                  <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>{bom.conditionalSavingsNote}</Caption1>
+                )}
                 <div className="rb-row">
                   <Button size="small" appearance="outline" icon={<CopyRegular />} onClick={() => void copyBom("md")}>
                     {t("export.copyBomMd")}

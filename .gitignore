@@ -11,6 +11,8 @@ runs/
 # Node / Build / Cache
 node_modules/
 dist/
+dist-pkg/
+*.tgz
 *.tsbuildinfo
 .cache/
 .turbo/

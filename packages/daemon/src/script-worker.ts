@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import v8 from "node:v8";
 import { makeBlockState, type BaseAnalysisSnapshot, type Bounds3, type BoundsPad, type CanonicalVoxelIR, type IntentPatchGroup } from "@renoblock/contracts";
-import { loadMc12111Snapshot } from "@renoblock/io";
+import { assertSupportedRenovationVersion, loadMc12111Snapshot } from "@renoblock/io";
 import { RenoblockScriptContext, type AutoLightDiagnostics, type LockComputationResult } from "@renoblock/core";
 
 export interface WorkerCachePayload {
@@ -56,6 +56,7 @@ async function main(): Promise<void> {
   const t0 = performance.now();
   try {
     const payload = v8.deserialize(fs.readFileSync(cachePath)) as WorkerCachePayload;
+    assertSupportedRenovationVersion(payload.baseIr.dataVersion, "script-worker");
     const mcSnapshot = loadMc12111Snapshot();
     const ctx = new RenoblockScriptContext(payload.baseIr, payload.baseSnapshot, seed, mcSnapshot, payload.lockResult);
 

@@ -945,15 +945,20 @@ export function useWorkbench() {
   const exportDelivery = useCallback(
     async (recycleFirst: boolean, outputPath?: string) => {
       if (!activeProjectId) return null;
+      const expectedRevision = detail?.project.record.revision;
       const res = await runMutation("导出原位投影与净材料单", () =>
-        renoblockApi.exportDelivery(activeProjectId, { recycleFirst, ...(outputPath ? { outputPath } : {}) }),
+        renoblockApi.exportDelivery(activeProjectId, {
+          recycleFirst,
+          ...(outputPath ? { outputPath } : {}),
+          ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        }),
       );
       if (!res) return null;
       setLastExport(res);
       pushToast("success", "导出成功", `已写出到 ${res.outputPath}`);
       return res;
     },
-    [activeProjectId, pushToast, runMutation],
+    [activeProjectId, detail?.project.record.revision, pushToast, runMutation],
   );
 
   const copyChangePrompt = useCallback(async () => {

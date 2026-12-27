@@ -740,11 +740,18 @@ export class RenoblockDaemonServer {
       }
 
       if (sub === "export" && method === "POST") {
-        const body = (await readJsonBody(req)) as { outputPath?: string; recycleFirst?: boolean };
+        const body = (await readJsonBody(req)) as {
+          outputPath?: string;
+          recycleFirst?: boolean;
+          expectedRevision?: number;
+          allowDiagnosticDraft?: boolean;
+        };
         const result = await this.store.exportDelivery({
           projectId,
           outputPath: body.outputPath,
           recycleFirst: body.recycleFirst,
+          expectedRevision: body.expectedRevision,
+          allowDiagnosticDraft: body.allowDiagnosticDraft,
         });
         sendJson(res, 200, result);
         return;

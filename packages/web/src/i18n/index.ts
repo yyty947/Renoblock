@@ -25,7 +25,7 @@ const ZH_CN = {
   "empty.importPath": "从路径导入",
   "empty.connectAi": "连接外部 AI 助手（支持 Claude / Codex / Antigravity 等）",
   "empty.dropActive": "松开鼠标即可导入蓝图",
-  "empty.sizeHint": "支持 1.14–26.x Java 版 .litematic（单档 ≤ 16 MB，原文件保持只读）",
+  "empty.sizeHint": "当前已验证 Java 1.21.11（DataVersion 4671）单区 .litematic（单档 ≤ 16 MB，原文件保持只读）",
 
   "mode.browse": "浏览",
   "mode.box": "3D 框选",

@@ -308,9 +308,17 @@ export function trialRevertGroup(
   lockResult?: LockComputationResult,
   mcSnapshot: McVersionSnapshot = loadMc12111Snapshot(),
   precomputedFullMat?: MaterializeResult,
+  options?: {
+    readonly currentlyEnabledGroupIds?: ReadonlySet<string>;
+    readonly bannedBlockIds?: readonly string[];
+  },
 ): TrialRevertResult {
-  const fullMat = precomputedFullMat ?? materialize(baseSnapshot, baseIr, groups, undefined, lockResult, mcSnapshot);
-  const keepIds = new Set(groups.map((g) => g.groupId).filter((id) => id !== groupIdToRemove));
+  const beforeIds = options?.currentlyEnabledGroupIds
+    ? new Set(groups.map((g) => g.groupId).filter((id) => options.currentlyEnabledGroupIds!.has(id)))
+    : new Set(groups.map((g) => g.groupId));
+  const fullMat =
+    precomputedFullMat ?? materialize(baseSnapshot, baseIr, groups, beforeIds, lockResult, mcSnapshot);
+  const keepIds = new Set([...beforeIds].filter((id) => id !== groupIdToRemove));
   const revertedMat = materialize(baseSnapshot, baseIr, groups, keepIds, lockResult, mcSnapshot);
 
   // Compare in original base-anchored coordinates strictly across edited + 2-hop updateShape candidates
@@ -342,7 +350,7 @@ export function trialRevertGroup(
   };
 
   const removedGroup = groups.find((g) => g.groupId === groupIdToRemove);
-  if (removedGroup) {
+  if (removedGroup && beforeIds.has(groupIdToRemove)) {
     for (const op of removedGroup.ops) addWith2Hop(op.pos.x, op.pos.y, op.pos.z);
   }
   for (const fi of fullMat.editedIndices) {
@@ -363,11 +371,14 @@ export function trialRevertGroup(
 
   const audit = auditSurvival(baseIr, revertedMat.ir, baseSnapshot, revertedMat.editedIndices, mcSnapshot, {
     baseOffset: revertedMat.baseOffset,
+    ...(options?.bannedBlockIds ? { bannedBlockIds: options.bannedBlockIds } : {}),
   });
   return {
     removedGroupId: groupIdToRemove,
     impactedRemainingVoxels: impacted,
     newRegressions: audit.offline_checks.new_regressions,
+    activeGroupIdsBefore: [...beforeIds],
+    activeGroupIdsAfter: [...keepIds],
   };
 }
 

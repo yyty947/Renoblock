@@ -5,6 +5,7 @@ import {
   voxelIndex,
   VoxelPresence,
   type BaseAnalysisSnapshot,
+  type BlockStateSpec,
   type CanonicalVoxelIR,
   type CardinalDir,
   type CheckFinding,
@@ -213,6 +214,9 @@ export function computeSpawnableDarkSpots(
 function isPassableAirOrDoor(ir: CanonicalVoxelIR, idx: number, snapshot: McVersionSnapshot): boolean {
   if (ir.presence[idx] !== VoxelPresence.BLOCK) return true;
   const spec = ir.palette[ir.paletteIndices[idx]!]!;
+  if (spec.blockId === "minecraft:iron_door") {
+    return spec.properties.open === "true";
+  }
   if (spec.blockId.endsWith("_door") || spec.blockId.endsWith("_fence_gate") || spec.blockId.endsWith("_carpet") || spec.blockId.includes("torch") || spec.blockId.endsWith("_sign")) {
     return true;
   }
@@ -220,13 +224,52 @@ function isPassableAirOrDoor(ir: CanonicalVoxelIR, idx: number, snapshot: McVers
   return phys.isAir || (!phys.occludes && !phys.isFaceSturdyUp && !phys.isFluid);
 }
 
-/** Computes set of core functional block keys reachable by a 2-tall player walking from doors/perimeter air. */
+/** Computes set of core functional block keys reachable by a 2-tall player walking from exterior perimeter entries (interior doors are traversal edges only, never teleport seeds!). */
 function computeReachableFunctionalKeys(ir: CanonicalVoxelIR, snapshot: McVersionSnapshot): Set<string> {
   const { size, presence, palette, paletteIndices } = ir;
   const vol = size.x * size.y * size.z;
   const visited = new Uint8Array(vol);
   const queue = new Int32Array(vol);
   let qh = 0, qt = 0;
+
+  const isExteriorOpenAir = (idx: number): boolean => {
+    if (presence[idx] !== VoxelPresence.BLOCK) return true;
+    const spec = palette[paletteIndices[idx]!]!;
+    if (spec.blockId.endsWith("_door") || spec.blockId.endsWith("_fence_gate")) return false;
+    const phys = getBlockPhysics(snapshot, spec);
+    return phys.isAir || (!phys.occludes && !phys.isFaceSturdyUp && !phys.isFluid);
+  };
+
+  // Flood-fill open exterior air from the 4 horizontal perimeter faces so recessed exterior doors can be recognized
+  // without ever treating an interior door inside a sealed enclosure as an exterior entry!
+  const exteriorAir = new Uint8Array(vol);
+  const airQueue = new Int32Array(vol);
+  let aqh = 0, aqt = 0;
+  for (let y = 0; y < size.y; y++) {
+    for (let z = 0; z < size.z; z++) {
+      for (let x = 0; x < size.x; x++) {
+        if (x !== 0 && z !== 0 && x !== size.x - 1 && z !== size.z - 1) continue;
+        const i = voxelIndex(x, y, z, size);
+        if (!exteriorAir[i] && isExteriorOpenAir(i)) {
+          exteriorAir[i] = 1;
+          airQueue[aqt++] = i;
+        }
+      }
+    }
+  }
+  while (aqh < aqt) {
+    const cur = airQueue[aqh++]!;
+    const { x, y, z } = coordsFromIndex(cur, size);
+    for (const [dx, dy, dz] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const) {
+      const nx = x + dx, ny = y + dy, nz = z + dz;
+      if (nx < 0 || ny < 0 || nz < 0 || nx >= size.x || ny >= size.y || nz >= size.z) continue;
+      const ni = voxelIndex(nx, ny, nz, size);
+      if (!exteriorAir[ni] && isExteriorOpenAir(ni)) {
+        exteriorAir[ni] = 1;
+        airQueue[aqt++] = ni;
+      }
+    }
+  }
 
   const isStandable = (x: number, y: number, z: number): boolean => {
     if (x < 0 || y < 1 || z < 0 || x >= size.x || y + 1 >= size.y || z >= size.z) return false;
@@ -239,14 +282,31 @@ function computeReachableFunctionalKeys(ir: CanonicalVoxelIR, snapshot: McVersio
     return !fp.isAir && !fp.isFluid;
   };
 
-  // Seed from exterior perimeter standable cells & doors
+  // Seed strictly from:
+  // 1) standable cells on the outer perimeter OR inside 2-tall exterior open air (handles expandBounds eaves & open archways without entering sealed enclosures),
+  // 2) verified exterior doors/fence gates directly touching 2-tall exterior open air (never interior doors inside a sealed box!).
   for (let y = 1; y < size.y - 1; y++) {
     for (let z = 0; z < size.z; z++) {
       for (let x = 0; x < size.x; x++) {
         const i = voxelIndex(x, y, z, size);
+        const headIdx = voxelIndex(x, y + 1, z, size);
         const onEdge = x === 0 || z === 0 || x === size.x - 1 || z === size.z - 1;
-        const isDoorCell = presence[i] === VoxelPresence.BLOCK && palette[paletteIndices[i]!]!.blockId.endsWith("_door");
-        if ((onEdge || isDoorCell) && isStandable(x, y, z) && !visited[i]) {
+        const inExteriorOpenAir = exteriorAir[i] === 1 && exteriorAir[headIdx] === 1;
+        let isExteriorPortalCell = false;
+        if (!onEdge && !inExteriorOpenAir && presence[i] === VoxelPresence.BLOCK) {
+          const bid = palette[paletteIndices[i]!]!.blockId;
+          if (bid.endsWith("_door") || bid.endsWith("_fence_gate")) {
+            for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+              const nx = x + dx, nz = z + dz;
+              if (nx < 0 || nz < 0 || nx >= size.x || nz >= size.z) continue;
+              if (exteriorAir[voxelIndex(nx, y, nz, size)] && exteriorAir[voxelIndex(nx, y + 1, nz, size)]) {
+                isExteriorPortalCell = true;
+                break;
+              }
+            }
+          }
+        }
+        if ((onEdge || inExteriorOpenAir || isExteriorPortalCell) && isStandable(x, y, z) && !visited[i]) {
           visited[i] = 1;
           queue[qt++] = i;
         }
@@ -324,6 +384,8 @@ export interface AuditSurvivalOptions {
   readonly baseOffset?: Vec3;
   /** Optional precomputed `computeBlockLight3D(editedIr)` to avoid redundant 3D BFS work. */
   readonly precomputedBlockLight?: Uint8Array;
+  /** Optional user-banned blocklist checked identically across active audit and trialRevertGroup. */
+  readonly bannedBlockIds?: readonly string[];
 }
 
 /**
@@ -1061,6 +1123,48 @@ export function auditSurvival(
     }
   }
 
+  // --- CHECK 10: User-banned blocklist enforcement (shared across active audit & trialRevertGroup!) ---
+  const bannedList = opts.bannedBlockIds ?? [];
+  if (bannedList.length > 0) {
+    const bannedSet = new Set(
+      bannedList.map((id) => {
+        const clean = id.trim().toLowerCase();
+        return clean.includes(":") ? clean : `minecraft:${clean}`;
+      }),
+    );
+    let bannedCount = 0;
+    for (let ey = 0; ey < size.y && bannedCount < 24; ey++) {
+      for (let ez = 0; ez < size.z && bannedCount < 24; ez++) {
+        for (let ex = 0; ex < size.x && bannedCount < 24; ex++) {
+          const ei = voxelIndex(ex, ey, ez, size);
+          if (presence[ei] !== VoxelPresence.BLOCK) continue;
+          const newId = palette[paletteIndices[ei]!]!.blockId;
+          if (!bannedSet.has(newId)) continue;
+          const bx = ex - ox, by = ey - oy, bz = ez - oz;
+          let wasSameInBase = false;
+          if (bx >= 0 && by >= 0 && bz >= 0 && bx < baseIr.size.x && by < baseIr.size.y && bz < baseIr.size.z) {
+            const bi = voxelIndex(bx, by, bz, baseIr.size);
+            if (baseIr.presence[bi] === VoxelPresence.BLOCK && baseIr.palette[baseIr.paletteIndices[bi]!]!.blockId === newId) {
+              wasSameInBase = true;
+            }
+          }
+          if (wasSameInBase) continue;
+          // Pass editedIr coords to pushFinding (normalizeToBaseFinding subtracts baseOffset exactly once!)
+          const editedPos = { x: ex, y: ey, z: ez };
+          pushFinding({
+            ruleId: "USER_BANNED_BLOCK",
+            severity: "ERROR",
+            pos: editedPos,
+            causeSignature: `banned:${newId}`,
+            fingerprint: makeFingerprint("USER_BANNED_BLOCK", { x: bx, y: by, z: bz }, `banned:${newId}`),
+            message: `Placed user-banned block ${newId} at (${bx},${by},${bz})`,
+          });
+          bannedCount++;
+        }
+      }
+    }
+  }
+
   return {
     buildProfile: profile,
     offline_checks: {
@@ -1073,28 +1177,135 @@ export function auditSurvival(
   };
 }
 
-// One-way valid MC crafting recycle families (strictly prevents illegal reverse crafting like leaves/planks -> logs!)
-function getSourceRecycleFamilies(demolishedId: string): string[] {
+// Blocks that do NOT drop themselves without Silk Touch (excluded from unconditional direct salvage)
+function requiresSilkTouchToRecover(blockId: string): boolean {
+  const id = blockId.replace(/^minecraft:/, "");
+  return (
+    id === "glass" ||
+    id === "tinted_glass" ||
+    id === "glass_pane" ||
+    id.endsWith("_glass") ||
+    id.endsWith("_glass_pane") ||
+    id === "ice" ||
+    id === "packed_ice" ||
+    id === "blue_ice" ||
+    id === "glowstone" ||
+    id === "sea_lantern" ||
+    id === "bookshelf" ||
+    id === "chiseled_bookshelf" ||
+    id === "ender_chest" ||
+    id === "grass_block" ||
+    id === "mycelium" ||
+    id === "podzol" ||
+    id === "crimson_nylium" ||
+    id === "warped_nylium" ||
+    id === "clay" ||
+    id === "snow_block" ||
+    id === "campfire" ||
+    id === "soul_campfire" ||
+    id === "gilded_blackstone" ||
+    id === "amethyst_cluster" ||
+    id.endsWith("_bud") ||
+    id.endsWith("_ore") ||
+    id.endsWith("_leaves") ||
+    id.startsWith("sculk")
+  );
+}
+
+const WOOD_TYPES = ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak"] as const;
+
+interface CraftingRecycleInput {
+  readonly pool: string;
+  readonly unitsPerBlock: number;
+}
+
+interface CraftingRecycleOutput {
+  readonly pool: string;
+  readonly inputPerBatch: number;
+  readonly outputPerBatch: number;
+}
+
+// Exact non-Silk-Touch demolished drop -> survival crafting unit pool
+function getSourceCraftingInputs(demolishedId: string): CraftingRecycleInput[] {
   const id = demolishedId.replace(/^minecraft:/, "");
-  if (id === "cobblestone" || id === "stone") return ["stone_crafted"];
-  if (id === "cobbled_deepslate") return ["deepslate_crafted"];
-  for (const wood of ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak"] as const) {
-    if (id === `${wood}_log` || id === `${wood}_wood`) return [`wood_from_log_${wood}`];
-    if (id === `${wood}_planks`) return [`wood_from_planks_${wood}`];
+  if (id === "cobblestone" || id === "stone") return [{ pool: "stone_crafted", unitsPerBlock: 1 }];
+  if (id === "cobbled_deepslate" || id === "deepslate") return [{ pool: "deepslate_crafted", unitsPerBlock: 1 }];
+  for (const wood of WOOD_TYPES) {
+    if (id === `${wood}_log` || id === `${wood}_wood`) {
+      return [
+        { pool: `wood_log_${wood}`, unitsPerBlock: 1 },
+        { pool: `wood_planks_${wood}`, unitsPerBlock: 4 },
+      ];
+    }
+    if (id === `stripped_${wood}_log` || id === `stripped_${wood}_wood`) {
+      return [{ pool: `wood_planks_${wood}`, unitsPerBlock: 4 }];
+    }
+    // Planks NEVER reverse-craft into logs or stripped logs!
+    if (id === `${wood}_planks`) {
+      return [{ pool: `wood_planks_${wood}`, unitsPerBlock: 1 }];
+    }
   }
   return [];
 }
 
-function getTargetRecycleFamilies(placedId: string): string[] {
+const CRAFTABLE_DEEPSLATE_SLABS = new Set([
+  "cobbled_deepslate_slab",
+  "polished_deepslate_slab",
+  "deepslate_brick_slab",
+  "deepslate_tile_slab",
+]);
+const CRAFTABLE_DEEPSLATE_BLOCKS = new Set([
+  "cobbled_deepslate",
+  "cobbled_deepslate_stairs",
+  "cobbled_deepslate_wall",
+  "polished_deepslate",
+  "polished_deepslate_stairs",
+  "polished_deepslate_wall",
+  "deepslate_bricks",
+  "cracked_deepslate_bricks",
+  "deepslate_brick_stairs",
+  "deepslate_brick_wall",
+  "deepslate_tiles",
+  "cracked_deepslate_tiles",
+  "deepslate_tile_stairs",
+  "deepslate_tile_wall",
+  "chiseled_deepslate",
+  "deepslate",
+]);
+
+// Exact forward MC crafting / stonecutter recipes with true batch yields (never under-reports netPlace or matches *_ore!)
+function getTargetCraftingOutput(placedId: string): CraftingRecycleOutput | null {
   const id = placedId.replace(/^minecraft:/, "");
-  if (id === "stone" || id.startsWith("stone_brick") || id.startsWith("smooth_stone") || id.startsWith("cobblestone_")) return ["stone_crafted"];
-  if (id.startsWith("deepslate_")) return ["deepslate_crafted"];
-  for (const wood of ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak"] as const) {
-    if (id === `stripped_${wood}_log` || id === `${wood}_planks` || id === `${wood}_stairs` || id === `${wood}_slab` || id === `${wood}_fence`) {
-      return [`wood_from_planks_${wood}`, `wood_from_log_${wood}`];
+  if (id === "cobblestone_slab" || id === "stone_brick_slab" || id === "stone_slab" || id === "smooth_stone_slab") {
+    return { pool: "stone_crafted", inputPerBatch: 1, outputPerBatch: 2 };
+  }
+  if (id === "stone" || id.startsWith("stone_brick") || id === "smooth_stone" || id.startsWith("cobblestone_")) {
+    return { pool: "stone_crafted", inputPerBatch: 1, outputPerBatch: 1 };
+  }
+  if (CRAFTABLE_DEEPSLATE_SLABS.has(id)) {
+    return { pool: "deepslate_crafted", inputPerBatch: 1, outputPerBatch: 2 };
+  }
+  if (CRAFTABLE_DEEPSLATE_BLOCKS.has(id)) {
+    return { pool: "deepslate_crafted", inputPerBatch: 1, outputPerBatch: 1 };
+  }
+  for (const wood of WOOD_TYPES) {
+    if (id === `stripped_${wood}_log` || id === `stripped_${wood}_wood`) {
+      return { pool: `wood_log_${wood}`, inputPerBatch: 1, outputPerBatch: 1 };
+    }
+    if (id === `${wood}_planks`) {
+      return { pool: `wood_planks_${wood}`, inputPerBatch: 1, outputPerBatch: 1 };
+    }
+    if (id === `${wood}_stairs`) {
+      return { pool: `wood_planks_${wood}`, inputPerBatch: 6, outputPerBatch: 4 };
+    }
+    if (id === `${wood}_slab`) {
+      return { pool: `wood_planks_${wood}`, inputPerBatch: 3, outputPerBatch: 6 };
+    }
+    if (id === `${wood}_fence`) {
+      return { pool: `wood_planks_${wood}`, inputPerBatch: 5, outputPerBatch: 3 };
     }
   }
-  return [];
+  return null;
 }
 
 function detectInPlaceTool(fromId: string, toId: string): "axe_strip" | "honeycomb_wax" | "shovel_path" | null {
@@ -1110,7 +1321,8 @@ function detectInPlaceTool(fromId: string, toId: string): "axe_strip" | "honeyco
 
 /**
  * Computes survival DeliveryBom with in-place tool conversions (`axe_strip`/`honeycomb_wax`/`shovel_path`)
- * and `Recycle-First` net material deduction (cuts 40-70% survival farming when upgrading cobblestone/logs!).
+ * and strict yield-accurate `Recycle-First` net material deduction (never allows reverse crafting,
+ * Silk-Touch-required drops without disclosure, or partial-batch under-reporting!).
  */
 export function computeDeliveryBom(
   baseIr: CanonicalVoxelIR,
@@ -1126,6 +1338,14 @@ export function computeDeliveryBom(
   const { size: bSize } = baseIr;
   const ox = baseOffset.x, oy = baseOffset.y, oz = baseOffset.z;
 
+  const itemCountForSpec = (spec: BlockStateSpec): number => {
+    if (spec.blockId.endsWith("_slab") && spec.properties.type === "double") return 2;
+    // All two-tall blocks in MC (doors, tall flowers/grass, pitcher plant) use half="upper" on the top voxel
+    if (spec.properties.half === "upper") return 0;
+    if (spec.blockId.endsWith("_bed") && spec.properties.part === "head") return 0;
+    return 1;
+  };
+
   for (let ey = 0; ey < eSize.y; ey++) {
     for (let ez = 0; ez < eSize.z; ez++) {
       for (let ex = 0; ex < eSize.x; ex++) {
@@ -1140,7 +1360,7 @@ export function computeDeliveryBom(
         if ((oldSpec?.stateStr ?? "AIR") === (newSpec?.stateStr ?? "AIR")) continue;
         const oldId = oldSpec?.blockId ?? null;
         const newId = newSpec?.blockId ?? null;
-        if (oldId === newId) continue;
+        if (oldId === newId && oldSpec && newSpec && itemCountForSpec(oldSpec) === itemCountForSpec(newSpec)) continue;
 
         if (oldId && newId) {
           const tool = detectInPlaceTool(oldId, newId);
@@ -1154,33 +1374,48 @@ export function computeDeliveryBom(
         }
 
         if (oldId && oldSpec) {
-          const hazard: "waterlogged" | "gravity" | undefined =
-            oldSpec.properties.waterlogged === "true"
-              ? "waterlogged"
-              : oldId === "minecraft:sand" || oldId === "minecraft:gravel" || oldId.endsWith("_concrete_powder")
-                ? "gravity"
-                : undefined;
-          const cur = demolishMap.get(oldId) ?? { count: 0 };
-          cur.count++;
-          if (hazard && !cur.hazard) cur.hazard = hazard;
-          demolishMap.set(oldId, cur);
+          const cnt = itemCountForSpec(oldSpec);
+          if (cnt > 0) {
+            const hazard: "waterlogged" | "gravity" | undefined =
+              oldSpec.properties.waterlogged === "true"
+                ? "waterlogged"
+                : oldId === "minecraft:sand" || oldId === "minecraft:gravel" || oldId.endsWith("_concrete_powder")
+                  ? "gravity"
+                  : undefined;
+            const cur = demolishMap.get(oldId) ?? { count: 0 };
+            cur.count += cnt;
+            if (hazard && !cur.hazard) cur.hazard = hazard;
+            demolishMap.set(oldId, cur);
+          }
         }
-        if (newId) {
-          placeMap.set(newId, (placeMap.get(newId) ?? 0) + 1);
+        if (newId && newSpec) {
+          const cnt = itemCountForSpec(newSpec);
+          if (cnt > 0) {
+            placeMap.set(newId, (placeMap.get(newId) ?? 0) + cnt);
+          }
         }
       }
     }
   }
 
-  // Recycle-First: Step 1 exact same-blockId direct reuse, Step 2 one-way forward MC crafting reuse
   let recycleSavingsCount = 0;
+  let silkTouchConditionalCount = 0;
   const directPool = new Map<string, number>();
-  const familyPool = new Map<string, number>();
+  const silkTouchDemolished = new Map<string, number>();
   if (recycleFirst) {
-    for (const [id, info] of demolishMap.entries()) directPool.set(id, info.count);
+    for (const [id, info] of demolishMap.entries()) {
+      if (requiresSilkTouchToRecover(id)) {
+        silkTouchDemolished.set(id, (silkTouchDemolished.get(id) ?? 0) + info.count);
+      } else if (id === "minecraft:stone") {
+        directPool.set("minecraft:cobblestone", (directPool.get("minecraft:cobblestone") ?? 0) + info.count);
+      } else if (id === "minecraft:deepslate") {
+        directPool.set("minecraft:cobbled_deepslate", (directPool.get("minecraft:cobbled_deepslate") ?? 0) + info.count);
+      } else {
+        directPool.set(id, (directPool.get(id) ?? 0) + info.count);
+      }
+    }
   }
 
-  // First pass: direct identical blockId reuse (e.g., relocated bricks/terracotta/glass/stone_bricks)
   const remainingPlace = new Map<string, number>();
   for (const [blockId, rawCount] of [...placeMap.entries()].sort((a, b) => b[1] - a[1])) {
     let needed = rawCount;
@@ -1192,32 +1427,68 @@ export function computeDeliveryBom(
         directPool.set(blockId, directAvail - directUsed);
         recycleSavingsCount += directUsed;
       }
+      const silkAvail = silkTouchDemolished.get(blockId) ?? 0;
+      if (silkAvail > 0 && needed > 0) {
+        silkTouchConditionalCount += Math.min(needed, silkAvail);
+      }
     }
     if (needed > 0) remainingPlace.set(blockId, needed);
   }
 
-  // Build one-way crafting family pools ONLY from leftover unconsumed demolished blocks
+  // Step 2: two-stage exact crafting pools so log-only targets (stripped_log) aren't starved by plank targets,
+  // AND converting 1 log -> 4 planks preserves leftover planks in an integer unit pool (zero remainder evaporation!).
+  const remainingLeftovers = new Map<string, number>();
   if (recycleFirst) {
     for (const [id, leftover] of directPool.entries()) {
-      if (leftover <= 0) continue;
-      for (const fam of getSourceRecycleFamilies(id)) {
-        familyPool.set(fam, (familyPool.get(fam) ?? 0) + leftover);
+      if (leftover > 0) remainingLeftovers.set(id, leftover);
+    }
+  }
+
+  // Stage 2a: log-only targets (stripped_*_log / stripped_*_wood) consume discrete logs 1:1 first
+  const afterLogStage = new Map<string, number>();
+  for (const [blockId, rawNeeded] of remainingPlace.entries()) {
+    let needed = rawNeeded;
+    const recipe = recycleFirst ? getTargetCraftingOutput(blockId) : null;
+    if (recipe && recipe.pool.startsWith("wood_log_")) {
+      for (const [srcId, availBlocks] of remainingLeftovers.entries()) {
+        if (availBlocks <= 0 || needed <= 0) continue;
+        if (!getSourceCraftingInputs(srcId).some((inp) => inp.pool === recipe.pool)) continue;
+        const used = Math.min(needed, availBlocks);
+        remainingLeftovers.set(srcId, availBlocks - used);
+        needed -= used;
+        recycleSavingsCount += used;
+      }
+    }
+    if (needed > 0) afterLogStage.set(blockId, needed);
+  }
+
+  // Stage 2b: materialize unified integer unit pools (logs * 4 + planks * 1 -> wood_planks_<wood>, stone/deepslate * 1)
+  const unitPools = new Map<string, number>();
+  if (recycleFirst) {
+    for (const [srcId, availBlocks] of remainingLeftovers.entries()) {
+      if (availBlocks <= 0) continue;
+      for (const inp of getSourceCraftingInputs(srcId)) {
+        if (inp.pool.startsWith("wood_log_")) continue;
+        unitPools.set(inp.pool, (unitPools.get(inp.pool) ?? 0) + availBlocks * inp.unitsPerBlock);
       }
     }
   }
 
   const netPlace: Array<{ blockId: string; count: number; shulkerBoxes: number }> = [];
-  for (const [blockId, rawNeeded] of remainingPlace.entries()) {
+  for (const [blockId, rawNeeded] of afterLogStage.entries()) {
     let needed = rawNeeded;
     if (recycleFirst) {
-      for (const fam of getTargetRecycleFamilies(blockId)) {
-        const avail = familyPool.get(fam) ?? 0;
-        const used = Math.min(needed, avail);
-        if (used > 0) {
-          needed -= used;
-          familyPool.set(fam, avail - used);
-          recycleSavingsCount += used;
-          if (needed === 0) break;
+      const recipe = getTargetCraftingOutput(blockId);
+      if (recipe && !recipe.pool.startsWith("wood_log_")) {
+        const availUnits = unitPools.get(recipe.pool) ?? 0;
+        const maxBatchesFromAvail = Math.floor(availUnits / recipe.inputPerBatch);
+        const maxCraftable = maxBatchesFromAvail * recipe.outputPerBatch;
+        if (maxCraftable > 0) {
+          const saved = Math.min(needed, maxCraftable);
+          const batchesUsed = Math.ceil(saved / recipe.outputPerBatch);
+          unitPools.set(recipe.pool, availUnits - batchesUsed * recipe.inputPerBatch);
+          needed -= saved;
+          recycleSavingsCount += saved;
         }
       }
     }
@@ -1233,6 +1504,11 @@ export function computeDeliveryBom(
     inPlaceToolConvert: [...toolMap.values()].sort((a, b) => b.count - a.count),
     netPlace,
     recycleSavingsCount,
+    ...(silkTouchConditionalCount > 0
+      ? {
+          conditionalSavingsNote: `另有 ${silkTouchConditionalCount} 个需精准采集（Silk Touch）才能回收的方块（如玻璃/书架/冰）未计入无条件省料。`,
+        }
+      : {}),
   };
 }
 

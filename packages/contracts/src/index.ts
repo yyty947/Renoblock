@@ -93,6 +93,7 @@ export interface DesensitizedBlockEntityMeta {
 export interface EntityPosAnchor {
   readonly kind: "block_pos" | "legacy_tile" | "double_pos";
   readonly pos: Vec3;
+  readonly legacyTileSynced?: boolean;
   readonly extraBlockPositions?: Readonly<Record<string, Vec3>>; // 1.21.5+ sleeping_pos / home_pos / bound_pos
 }
 
@@ -113,6 +114,8 @@ export interface OriginalSchematicFrame {
   readonly sourceDataVersion: number;
   readonly litematicVersion?: number; readonly litematicSubVersion?: number;
   readonly regionName: string;
+  readonly sourceRegionCount?: number;
+  readonly sourceRegionNames?: readonly string[];
   readonly originalPosition: Vec3; readonly originalSignedSize: Vec3;
   readonly negativeShift: Vec3; // Added to Region.Position on outward -X/-Y/-Z expansion for 1:1 alignment
   readonly metadata?: Readonly<Record<string, unknown>>;
@@ -280,7 +283,11 @@ export interface IntentPatchGroup {
 }
 
 export interface TrialRevertResult {
-  readonly removedGroupId: string; readonly impactedRemainingVoxels: number; readonly newRegressions: readonly CheckFinding[];
+  readonly removedGroupId: string;
+  readonly impactedRemainingVoxels: number;
+  readonly newRegressions: readonly CheckFinding[];
+  readonly activeGroupIdsBefore?: readonly string[];
+  readonly activeGroupIdsAfter?: readonly string[];
 }
 
 // 5. RunBundleManifest (00) & VerifyAndDeliveryReport (05)
@@ -305,6 +312,35 @@ export interface DeliveryBom {
   readonly inPlaceToolConvert: readonly { readonly fromBlockId: string; readonly toBlockId: string; readonly tool: "axe_strip" | "honeycomb_wax" | "shovel_path"; readonly count: number }[];
   readonly netPlace: readonly { readonly blockId: string; readonly count: number; readonly shulkerBoxes: number }[];
   readonly recycleSavingsCount: number;
+  readonly conditionalSavingsNote?: string;
+}
+
+export type DeliveryKind = "base_original" | "verified_delivery" | "diagnostic_draft";
+export type DeliveryAuditStatus = "passed" | "failed" | "missing" | "base_unmodified";
+
+export interface ExportDeliveryReceipt {
+  readonly deliveryId: string;
+  readonly projectId: ProjectId;
+  readonly revision: number;
+  readonly dataVersion: number;
+  readonly versionId: string;
+  readonly regionName: string;
+  readonly sourceRegionCount: number;
+  readonly deliveryKind: DeliveryKind;
+  readonly litematicPath: string;
+  readonly outputPath: string;
+  readonly byteLength: number;
+  readonly bomJsonPath: string;
+  readonly bomMarkdownPath: string;
+  readonly exportedSize: Size3;
+  readonly baseOffset: Vec3;
+  readonly activeGroupIds: readonly string[];
+  readonly enabledGroupIds: readonly string[];
+  readonly disabledGroupIds: readonly string[];
+  readonly bom: DeliveryBom;
+  readonly auditPassed: boolean;
+  readonly auditStatus: DeliveryAuditStatus;
+  readonly newRegressionsCount: number;
 }
 
 export interface VerifyAndDeliveryReport {

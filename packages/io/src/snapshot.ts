@@ -57,6 +57,21 @@ const UNKNOWN_MOD_PREDICATE: BlockPhysicsPredicate = {
   survivalClass: "D_CONTEXTUAL",
 };
 
+export const SUPPORTED_RENOVATION_DATA_VERSION = 4671;
+export const SUPPORTED_RENOVATION_VERSION_ID = "1.21.11";
+
+export function isSupportedRenovationDataVersion(dataVersion: number): boolean {
+  return dataVersion === SUPPORTED_RENOVATION_DATA_VERSION;
+}
+
+export function assertSupportedRenovationVersion(dataVersion: number, context = "renovation"): void {
+  if (!isSupportedRenovationDataVersion(dataVersion)) {
+    throw new Error(
+      `Unsupported Minecraft DataVersion ${dataVersion} for ${context}. Verified renovation in v0.1a currently supports only Java ${SUPPORTED_RENOVATION_VERSION_ID} (DataVersion ${SUPPORTED_RENOVATION_DATA_VERSION}).`,
+    );
+  }
+}
+
 let cached12111: McVersionSnapshot | null = null;
 
 function resolveDataDir(versionDirName: string): string {

@@ -3,6 +3,7 @@ import type {
   BuildProfile,
   CheckFinding,
   DeliveryBom,
+  ExportDeliveryReceipt,
   GlobalResourcePackEntry,
   HabitableStory,
   PlanProposal,
@@ -208,12 +209,7 @@ export interface SetupHostsResponse {
   readonly copyPastePrompt: string;
 }
 
-export interface ExportDeliveryResponse {
-  readonly outputPath: string;
-  readonly byteLength: number;
-  readonly enabledGroupIds: readonly string[];
-  readonly bom: DeliveryBom;
-}
+export type ExportDeliveryResponse = ExportDeliveryReceipt;
 
 export interface ExportAnnotationsResponse {
   readonly markdown: string;
@@ -484,7 +480,7 @@ export class RenoblockApiClient {
 
   async exportDelivery(
     projectId: ProjectId,
-    opts: { outputPath?: string; recycleFirst?: boolean },
+    opts: { outputPath?: string; recycleFirst?: boolean; expectedRevision?: number; allowDiagnosticDraft?: boolean },
   ): Promise<ExportDeliveryResponse> {
     return await this.requestJson(`/api/projects/${projectId}/export`, {
       method: "POST",

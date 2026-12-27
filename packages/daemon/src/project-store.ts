@@ -13,7 +13,10 @@ import {
   type CanonicalVoxelIR,
   type CheckFinding,
   type DefectFingerprint,
+  type DeliveryAuditStatus,
   type DeliveryBom,
+  type DeliveryKind,
+  type ExportDeliveryReceipt,
   type GlobalResourcePackEntry,
   type HorizontalDir,
   type IntentPatchGroup,
@@ -30,7 +33,13 @@ import {
   type VerifyAndDeliveryReport,
   type ZoneIntentRule,
 } from "@renoblock/contracts";
-import { loadMc12111Snapshot, readLitematic, writeLitematic, type McVersionSnapshot } from "@renoblock/io";
+import {
+  assertSupportedRenovationVersion,
+  loadMc12111Snapshot,
+  readLitematic,
+  writeLitematic,
+  type McVersionSnapshot,
+} from "@renoblock/io";
 import {
   auditSurvival,
   collectBaseDefectFingerprints,
@@ -142,6 +151,8 @@ export interface PersistedProjectState {
   readonly record: ProjectRecord;
   /** Original schematic directory (for resolving workspace-relative `scriptPath` without colliding with daemon install cwd). */
   readonly sourceDir?: string;
+  /** Explicitly chosen single region when source schematic had multiple regions. */
+  readonly selectedRegionName?: string;
   readonly activeIteration: number | null;
   readonly disabledGroupIds: readonly string[];
   readonly iterations: readonly IterationRecord[];
@@ -168,6 +179,7 @@ interface LoadedProjectCache {
   analysisKey: string;
   sharedSymbols: Map<string, string>;
   activeIterationLoaded: number | null;
+  activeReplayError?: string;
   activeGroups?: readonly IntentPatchGroup[];
   activeFullMat?: MaterializeResult;
   activeMat?: MaterializeResult;
@@ -316,57 +328,12 @@ function applyZoneRulesToLocks(
   };
 }
 
-function normalizeBlockId(id: string): string {
-  const clean = id.trim().toLowerCase();
-  return clean.includes(":") ? clean : `minecraft:${clean}`;
-}
-
-function checkBannedBlocksPlaced(
-  baseIr: CanonicalVoxelIR,
-  editedIr: CanonicalVoxelIR,
-  baseOffset: Vec3,
-  bannedIds: readonly string[],
-): CheckFinding[] {
-  if (bannedIds.length === 0) return [];
-  const bannedSet = new Set(bannedIds.map(normalizeBlockId));
-  const findings: CheckFinding[] = [];
-  const { size, presence, palette, paletteIndices } = editedIr;
-  const ox = baseOffset.x, oy = baseOffset.y, oz = baseOffset.z;
-
-  for (let y = 0; y < size.y; y++) {
-    for (let z = 0; z < size.z; z++) {
-      for (let x = 0; x < size.x; x++) {
-        const ei = voxelIndex(x, y, z, size);
-        if (presence[ei] !== VoxelPresence.BLOCK) continue;
-        const newId = palette[paletteIndices[ei]!]!.blockId;
-        if (!bannedSet.has(newId)) continue;
-
-        const bx = x - ox, by = y - oy, bz = z - oz;
-        let wasSameInBase = false;
-        if (bx >= 0 && by >= 0 && bz >= 0 && bx < baseIr.size.x && by < baseIr.size.y && bz < baseIr.size.z) {
-          const bi = voxelIndex(bx, by, bz, baseIr.size);
-          if (baseIr.presence[bi] === VoxelPresence.BLOCK && baseIr.palette[baseIr.paletteIndices[bi]!]!.blockId === newId) {
-            wasSameInBase = true;
-          }
-        }
-        if (wasSameInBase) continue;
-        if (findings.length < 32) {
-          findings.push({
-            ruleId: "USER_BANNED_BLOCK",
-            severity: "ERROR",
-            pos: { x: bx, y: by, z: bz },
-            causeSignature: newId,
-            fingerprint: `USER_BANNED_BLOCK|${bx},${by},${bz}|${newId}`,
-            message: `Placed user-banned survival block ${newId} at (${bx},${by},${bz})`,
-          });
-        }
-      }
-    }
-  }
-  return findings;
-}
-
-function formatBomMarkdown(record: ProjectRecord, bom: DeliveryBom, activeGroups: readonly string[]): string {
+function formatBomMarkdown(
+  record: ProjectRecord,
+  bom: DeliveryBom,
+  activeGroups: readonly string[],
+  regionMeta?: { readonly regionName: string; readonly sourceRegionCount: number },
+): string {
   const lines: string[] = [
     `# Renoblock Survival Delivery BOM — ${record.displayName} (${record.projectId})`,
     "",
@@ -374,10 +341,16 @@ function formatBomMarkdown(record: ProjectRecord, bom: DeliveryBom, activeGroups
     `- **Revision**: \`r${record.revision}\``,
     `- **Active Groups**: ${activeGroups.length > 0 ? activeGroups.map((g) => `\`${g}\``).join(", ") : "(none)"}`,
     `- **Recycle-First Savings**: **${bom.recycleSavingsCount}** blocks reused in place`,
-    "",
-    "## 1. Net New Materials Needed (`netPlace`)",
-    "",
   ];
+  if (regionMeta && regionMeta.sourceRegionCount > 1) {
+    lines.push(
+      `- **Single-Region Subset Notice**: Exported region \`${regionMeta.regionName}\` only (source schematic had ${regionMeta.sourceRegionCount} regions; original file untouched).`,
+    );
+  }
+  if (bom.conditionalSavingsNote) {
+    lines.push(`- **Conditional Salvage Note**: ${bom.conditionalSavingsNote}`);
+  }
+  lines.push("", "## 1. Net New Materials Needed (`netPlace`)", "");
   if (bom.netPlace.length === 0) {
     lines.push("_No additional blocks required beyond recycled stock._");
   } else {
@@ -1253,7 +1226,11 @@ export class ProjectStore {
     let cache: LoadedProjectCache;
     if (!existing) {
       const baseBytes = new Uint8Array(fs.readFileSync(basePath));
-      const baseIr = await readLitematic(baseBytes);
+      const baseIr = await readLitematic(baseBytes, {
+        regionName: state.selectedRegionName,
+        requireSupportedDataVersion: true,
+      });
+      assertSupportedRenovationVersion(record.dataVersion, `project ${record.projectId}`);
       const baseDefectFingerprints = collectBaseDefectFingerprints(baseIr, this.mcSnapshot);
       const palettePolicy = buildPalettePolicy(record.buildProfile, record.survivalFilter);
       const baseBuilt = createBaseAnalysisSnapshot(baseIr, {
@@ -1330,6 +1307,7 @@ export class ProjectStore {
     const disabledKey = [...state.disabledGroupIds].sort().join(",");
     if (state.activeIteration === null) {
       cache.activeIterationLoaded = null;
+      cache.activeReplayError = undefined;
       cache.activeGroups = undefined;
       cache.activeFullMat = undefined;
       cache.activeMat = undefined;
@@ -1353,6 +1331,7 @@ export class ProjectStore {
             maxExpandBlocks: record.maxExpandBlocks,
           });
           if (workerRes.ok) {
+            cache.activeReplayError = undefined;
             cache.activeGroups = workerRes.groups;
             cache.activeFullMat = materialize(
               cache.baseSnapshot,
@@ -1362,6 +1341,15 @@ export class ProjectStore {
               cache.lockResult,
               this.mcSnapshot,
             );
+          } else {
+            cache.activeReplayError = workerRes.error ?? `Active iteration #${iterRec.iteration} replay failed`;
+            cache.activeGroups = undefined;
+            cache.activeFullMat = undefined;
+            cache.activeMat = undefined;
+            cache.activeAudit = undefined;
+            cache.activeBom = undefined;
+            cache.activeBomFull = undefined;
+            cache.activeDiff = undefined;
           }
         }
         if (cache.activeGroups) {
@@ -1369,6 +1357,12 @@ export class ProjectStore {
           cache.activeIterationLoaded = state.activeIteration;
           cache.disabledKey = disabledKey;
         }
+      } else {
+        cache.activeReplayError = `Active iteration #${state.activeIteration} record missing from project state`;
+        cache.activeGroups = undefined;
+        cache.activeFullMat = undefined;
+        cache.activeMat = undefined;
+        cache.activeAudit = undefined;
       }
     }
 
@@ -1389,40 +1383,17 @@ export class ProjectStore {
     const audit = auditSurvival(cache.baseIr, mat.ir, cache.baseSnapshot, mat.editedIndices, this.mcSnapshot, {
       baseOffset: mat.baseOffset,
       precomputedBlockLight: blockLight,
+      bannedBlockIds: state.record.survivalFilter.bannedBlockIds,
     });
-
-    // Enforce user-banned blocklist in ALL modes (Survival AND Creative, independent of survivalFilter.enabled!)
-    if (state.record.survivalFilter.bannedBlockIds.length > 0) {
-      const bannedFindings = checkBannedBlocksPlaced(
-        cache.baseIr,
-        mat.ir,
-        mat.baseOffset,
-        state.record.survivalFilter.bannedBlockIds,
-      );
-      if (bannedFindings.length > 0) {
-        const mergedReg = [...audit.offline_checks.new_regressions, ...bannedFindings];
-        cache.activeAudit = {
-          ...audit,
-          offline_checks: {
-            ...audit.offline_checks,
-            passed: false,
-            new_regressions: mergedReg,
-          },
-        };
-      } else {
-        cache.activeAudit = audit;
-      }
-    } else {
-      cache.activeAudit = audit;
-    }
-
+    cache.activeAudit = audit;
     cache.activeMat = mat;
     cache.activeBlockLight = blockLight;
     cache.activeSkyLight = skyLight;
     cache.activeDarkSpots = darkSpots;
+    const enabledGroupsOnly = groups.filter((g) => enabledSet.has(g.groupId));
     cache.activeBom = computeDeliveryBom(cache.baseIr, mat.ir, true, mat.baseOffset);
     cache.activeBomFull = computeDeliveryBom(cache.baseIr, mat.ir, false, mat.baseOffset);
-    cache.activeDiff = computeCompactWriteDiff(cache.baseIr, mat.ir, groups, { baseOffset: mat.baseOffset });
+    cache.activeDiff = computeCompactWriteDiff(cache.baseIr, mat.ir, enabledGroupsOnly, { baseOffset: mat.baseOffset });
   }
 
   private async writeAnalysisDumps(projectId: ProjectId, cache: LoadedProjectCache): Promise<AnalysisArtifactPaths> {
@@ -1592,6 +1563,7 @@ export class ProjectStore {
 
   async createProject(opts: {
     readonly schematicPath: string;
+    readonly regionName?: string;
     readonly displayName?: string;
     readonly buildProfile?: BuildProfile;
     readonly customPackPaths?: readonly string[];
@@ -1628,6 +1600,7 @@ export class ProjectStore {
       rawBytes,
       originalFileName: path.basename(absPath),
       sourceDir: path.dirname(absPath),
+      regionName: opts.regionName,
       displayName: opts.displayName,
       buildProfile: opts.buildProfile,
       customPackPaths: opts.customPackPaths,
@@ -1643,6 +1616,7 @@ export class ProjectStore {
     readonly rawBytes: Uint8Array;
     readonly originalFileName: string;
     readonly sourceDir?: string;
+    readonly regionName?: string;
     readonly displayName?: string;
     readonly buildProfile?: BuildProfile;
     readonly customPackPaths?: readonly string[];
@@ -1671,8 +1645,11 @@ export class ProjectStore {
       );
     }
 
-    // Validate Litematic upfront before creating project directory!
-    const parsedIr = await readLitematic(rawBytes);
+    // Validate DataVersion (1.21.11 / 4671) & reject silent multi-region truncation upfront before creating project directory!
+    const parsedIr = await readLitematic(rawBytes, {
+      regionName: opts.regionName,
+      requireSupportedDataVersion: true,
+    });
     const sha256 = crypto.createHash("sha256").update(rawBytes).digest("hex");
 
     const projectId = allocateProjectId(this.homeDir);
@@ -1714,6 +1691,7 @@ export class ProjectStore {
     const state: PersistedProjectState = {
       record,
       ...(opts.sourceDir ? { sourceDir: opts.sourceDir } : {}),
+      ...(opts.regionName ? { selectedRegionName: opts.regionName } : {}),
       activeIteration: null,
       disabledGroupIds: [],
       iterations: [],
@@ -1969,17 +1947,22 @@ export class ProjectStore {
       is2dFallback,
       ...(fallbackNotice ? { fallbackNotice } : {}),
       ...(renderError ? { renderError } : {}),
+      ...(cache.activeReplayError ? { activeReplayError: cache.activeReplayError } : {}),
       ...(activeGroups ? { activeGroups } : {}),
       ...(activeIter
         ? {
             latestAuditSummary: {
               iteration: activeIter.iteration,
-              auditPassed: cache.activeAudit?.offline_checks.passed ?? activeIter.auditPassed,
-              newRegressionsCount:
-                cache.activeAudit?.offline_checks.new_regressions.length ?? activeIter.newRegressionsCount,
+              auditPassed: cache.activeReplayError
+                ? false
+                : (cache.activeAudit?.offline_checks.passed ?? false),
+              newRegressionsCount: cache.activeReplayError
+                ? Math.max(1, activeIter.newRegressionsCount)
+                : (cache.activeAudit?.offline_checks.new_regressions.length ?? activeIter.newRegressionsCount),
               darkSpotsEnclosed: cache.activeDarkSpots?.enclosedCount ?? activeIter.darkSpotsEnclosed,
               groupIds: activeIter.groupIds,
               disabledGroupIds: state.disabledGroupIds,
+              ...(cache.activeReplayError ? { replayError: cache.activeReplayError } : {}),
             },
           }
         : {}),
@@ -2145,27 +2128,26 @@ export class ProjectStore {
     const srcBase = assertPathInside(srcDir, path.join(srcDir, srcState.record.source.relativeBasePath));
     const created = await this.createProject({
       schematicPath: srcBase,
+      regionName: srcState.selectedRegionName,
       displayName: displayName?.trim() || `${srcState.record.displayName} (Copy)`,
       buildProfile: srcState.record.buildProfile,
       customPackPaths: srcState.record.customPackPaths,
       actor,
       renderOverview: false,
     });
-    if (srcState.record.zoneRules.length > 0 || srcState.record.survivalFilter.bannedBlockIds.length > 0) {
-      const updated = await this.configureProject({
-        projectId: created.state.record.projectId,
-        expectedRevision: created.state.record.revision,
-        actor,
-        patch: {
-          zoneRules: srcState.record.zoneRules,
-          survivalFilter: srcState.record.survivalFilter,
-          maxExpandBlocks: srcState.record.maxExpandBlocks,
-          requireWebUiApproval: srcState.record.requireWebUiApproval,
-        },
-      });
-      return updated.state;
-    }
-    return created.state;
+    const updated = await this.configureProject({
+      projectId: created.state.record.projectId,
+      expectedRevision: created.state.record.revision,
+      actor,
+      patch: {
+        zoneRules: srcState.record.zoneRules,
+        survivalFilter: srcState.record.survivalFilter,
+        maxExpandBlocks: srcState.record.maxExpandBlocks ?? null,
+        requireWebUiApproval: srcState.record.requireWebUiApproval,
+        ...(srcState.record.edgePolicy ? { edgePolicy: srcState.record.edgePolicy } : {}),
+      },
+    });
+    return updated.state;
   }
 
   async inspectSpace(opts: {
@@ -2911,16 +2893,20 @@ export class ProjectStore {
       const materializeMs = Math.round((performance.now() - tMat0) * 10) / 10;
 
       const tAudit0 = performance.now();
+      cache.activeReplayError = undefined;
       cache.activeGroups = workerRes.groups;
       cache.activeFullMat = fullMat;
+      // Preserve previously disabled groupIds that still exist in the new iteration instead of silently reviving rejected groups!
+      const newGroupIdSet = new Set(workerRes.groups.map((g) => g.groupId));
+      const preservedDisabled = state.disabledGroupIds.filter((id) => newGroupIdSet.has(id)).sort();
       const nextStateDraft: PersistedProjectState = {
         ...state,
         activeIteration: nextIterNum,
-        disabledGroupIds: [],
+        disabledGroupIds: preservedDisabled,
       };
       this.recomputeActiveDerivedState(nextStateDraft, cache);
       cache.activeIterationLoaded = nextIterNum;
-      cache.disabledKey = "";
+      cache.disabledKey = preservedDisabled.join(",");
       const auditMs = Math.round((performance.now() - tAudit0) * 10) / 10;
 
       const audit = cache.activeAudit!;
@@ -3009,7 +2995,7 @@ export class ProjectStore {
         {},
         {
           activeIteration: nextIterNum,
-          disabledGroupIds: [],
+          disabledGroupIds: preservedDisabled,
           iterations: [...state.iterations, iterRec],
         },
       );
@@ -3211,21 +3197,31 @@ export class ProjectStore {
       if (!cache.activeGroups || cache.activeGroups.length === 0) {
         throw new Error("No active renovation groups to trial-revert");
       }
+      const disabledSet = new Set(state.disabledGroupIds);
+      const enabledSet = new Set(cache.activeGroups.map((g) => g.groupId).filter((id) => !disabledSet.has(id)));
       const t0 = performance.now();
-      const results = cache.activeGroups.map((g) =>
-        trialRevertGroup(
-          cache.baseSnapshot,
-          cache.baseIr,
-          cache.activeGroups!,
-          g.groupId,
-          cache.lockResult,
-          this.mcSnapshot,
-          cache.activeFullMat,
-        ),
-      );
+      const results = cache.activeGroups
+        .filter((g) => enabledSet.has(g.groupId))
+        .map((g) =>
+          trialRevertGroup(
+            cache.baseSnapshot,
+            cache.baseIr,
+            cache.activeGroups!,
+            g.groupId,
+            cache.lockResult,
+            this.mcSnapshot,
+            cache.activeMat,
+            {
+              currentlyEnabledGroupIds: enabledSet,
+              bannedBlockIds: state.record.survivalFilter.bannedBlockIds,
+            },
+          ),
+        );
       const allPassed = results.every((r) => r.newRegressions.length === 0);
       return {
         syncHeader,
+        revision: state.record.revision,
+        evaluatedFromEnabledGroupIds: [...enabledSet],
         allPassed,
         totalMs: Math.round((performance.now() - t0) * 10) / 10,
         results: results.map((r) => ({
@@ -3248,6 +3244,8 @@ export class ProjectStore {
       if (!cache.activeGroups.some((g) => g.groupId === opts.groupId)) {
         throw new Error(`Group not found: ${opts.groupId}`);
       }
+      const disabledSet = new Set(state.disabledGroupIds);
+      const enabledSet = new Set(cache.activeGroups.map((g) => g.groupId).filter((id) => !disabledSet.has(id)));
       const t0 = performance.now();
       const trial: TrialRevertResult = trialRevertGroup(
         cache.baseSnapshot,
@@ -3256,10 +3254,15 @@ export class ProjectStore {
         opts.groupId,
         cache.lockResult,
         this.mcSnapshot,
-        cache.activeFullMat,
+        cache.activeMat,
+        {
+          currentlyEnabledGroupIds: enabledSet,
+          bannedBlockIds: state.record.survivalFilter.bannedBlockIds,
+        },
       );
       return {
         syncHeader,
+        revision: state.record.revision,
         trialMs: Math.round((performance.now() - t0) * 10) / 10,
         ...trial,
       };
@@ -3341,58 +3344,156 @@ export class ProjectStore {
     readonly projectId: ProjectId;
     readonly outputPath?: string;
     readonly recycleFirst?: boolean;
-  }): Promise<{
-    readonly syncHeader: StatelessSyncHeader;
-    readonly litematicPath: string;
-    readonly bomJsonPath: string;
-    readonly bomMarkdownPath: string;
-    readonly exportedSize: Vec3;
-    readonly baseOffset: Vec3;
-    readonly activeGroupIds: readonly string[];
-    readonly bom: DeliveryBom;
-    readonly auditPassed: boolean;
-  }> {
-    const state = this.readPersistedState(opts.projectId);
-    const cache = await this.ensureProjectCache(state);
-    const syncHeader = this.buildSyncHeader(state);
+    readonly expectedRevision?: number;
+    readonly allowDiagnosticDraft?: boolean;
+  }): Promise<ExportDeliveryReceipt & { readonly syncHeader: StatelessSyncHeader }> {
+    return await this.mutex.runExclusive(opts.projectId, async () => {
+      const state = this.readPersistedState(opts.projectId);
+      if (opts.expectedRevision !== undefined) {
+        this.checkExpectedRevision(state, opts.expectedRevision);
+      }
+      assertSupportedRenovationVersion(state.record.dataVersion, "export_delivery");
+      const cache = await this.ensureProjectCache(state);
+      const syncHeader = this.buildSyncHeader(state);
 
-    const ir = cache.activeMat ? cache.activeMat.ir : cache.baseIr;
-    const baseOffset = cache.activeMat ? cache.activeMat.baseOffset : { x: 0, y: 0, z: 0 };
-    const disabled = new Set(state.disabledGroupIds);
-    const activeGroupIds = (cache.activeGroups ?? []).map((g) => g.groupId).filter((id) => !disabled.has(id));
-    const recycleFirst = opts.recycleFirst ?? state.record.survivalFilter.recycleFirst ?? true;
-    const bom = computeDeliveryBom(cache.baseIr, ir, recycleFirst, baseOffset);
+      if (state.activeIteration !== null) {
+        if (cache.activeReplayError) {
+          throw new Error(
+            `EXPORT_REPLAY_FAILED: Active iteration #${state.activeIteration} failed to replay cleanly (${cache.activeReplayError}). Refusing to export stale base schematic as current delivery.`,
+          );
+        }
+        if (!cache.activeMat || !cache.activeAudit) {
+          throw new Error(
+            `EXPORT_AUDIT_MISSING: Active iteration #${state.activeIteration} has no materialized audit report. Refusing to treat missing audit as passed.`,
+          );
+        }
+      }
 
-    const projectDir = getProjectDir(this.homeDir, opts.projectId);
-    const exportsDir = path.join(projectDir, "exports");
-    fs.mkdirSync(exportsDir, { recursive: true });
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-    const stem = `${state.record.projectId}_r${state.record.revision}_${stamp}`;
-    const litematicPath = opts.outputPath ? path.resolve(opts.outputPath) : path.join(exportsDir, `${stem}.litematic`);
-    const bomJsonPath = path.join(exportsDir, `${stem}_bom.json`);
-    const bomMarkdownPath = path.join(exportsDir, `${stem}_bom.md`);
+      const isBaseOriginal = state.activeIteration === null;
+      const newRegressionsCount = isBaseOriginal ? 0 : cache.activeAudit!.offline_checks.new_regressions.length;
+      const auditPassed = isBaseOriginal ? true : cache.activeAudit!.offline_checks.passed;
+      const auditStatus: DeliveryAuditStatus = isBaseOriginal
+        ? "base_unmodified"
+        : auditPassed
+          ? "passed"
+          : "failed";
 
-    const litematicBytes = await writeLitematic(ir, {
-      name: `${state.record.displayName} (Renoblock r${state.record.revision})`,
-      author: "Renoblock",
+      if (!auditPassed && !opts.allowDiagnosticDraft) {
+        const topReasons = cache.activeAudit!.offline_checks.new_regressions
+          .slice(0, 3)
+          .map((r) => `${r.ruleId}@(${r.pos.x},${r.pos.y},${r.pos.z})`)
+          .join("; ");
+        throw new Error(
+          `EXPORT_BLOCKED_AUDIT_FAILED: Current build has ${newRegressionsCount} failing audit regression(s) [${topReasons}]. Fix regressions or pass allowDiagnosticDraft=true to export an unverified diagnostic draft.`,
+        );
+      }
+
+      const deliveryKind: DeliveryKind = isBaseOriginal
+        ? "base_original"
+        : auditPassed
+          ? "verified_delivery"
+          : "diagnostic_draft";
+
+      const ir = cache.activeMat ? cache.activeMat.ir : cache.baseIr;
+      const baseOffset = cache.activeMat ? cache.activeMat.baseOffset : { x: 0, y: 0, z: 0 };
+      const disabled = new Set(state.disabledGroupIds);
+      const activeGroupIds = (cache.activeGroups ?? []).map((g) => g.groupId).filter((id) => !disabled.has(id));
+      const disabledGroupIds = (cache.activeGroups ?? []).map((g) => g.groupId).filter((id) => disabled.has(id));
+      const recycleFirst = opts.recycleFirst ?? state.record.survivalFilter.recycleFirst ?? true;
+      const bom = computeDeliveryBom(cache.baseIr, ir, recycleFirst, baseOffset);
+
+      const projectDir = getProjectDir(this.homeDir, opts.projectId);
+      const exportsDir = path.join(projectDir, "exports");
+      fs.mkdirSync(exportsDir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      const kindSuffix = deliveryKind === "diagnostic_draft" ? "_DRAFT" : "";
+      const deliveryId = `${state.record.projectId}_r${state.record.revision}_${stamp}${kindSuffix}`;
+      const litematicPath = opts.outputPath ? path.resolve(opts.outputPath) : path.join(exportsDir, `${deliveryId}.litematic`);
+
+      // Non-destructive guardrail (AGENTS.md §6): NEVER overwrite project immutable base, original user schematic, or .minecraft/saves!
+      const normForCmp = (p: string) =>
+        process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p);
+      const targetNorm = normForCmp(litematicPath);
+      if (state.record.source.mode === "embedded_schematic") {
+        const immutableBasePath = path.join(projectDir, state.record.source.relativeBasePath);
+        if (targetNorm === normForCmp(immutableBasePath)) {
+          throw new Error("EXPORT_PROTECTED_PATH: Refusing to overwrite immutable project base schematic.");
+        }
+        if (state.sourceDir) {
+          const origSourcePath = path.join(state.sourceDir, state.record.source.originalFileName);
+          if (targetNorm === normForCmp(origSourcePath)) {
+            throw new Error(
+              "EXPORT_PROTECTED_PATH: Refusing to overwrite the read-only original user schematic. Choose a new output path.",
+            );
+          }
+        }
+      }
+      if (/[\\/]\.minecraft[\\/]saves(?:[\\/]|$)/i.test(litematicPath)) {
+        throw new Error("EXPORT_PROTECTED_PATH: Refusing to write directly inside read-only .minecraft/saves.");
+      }
+
+      const bomJsonPath = path.join(exportsDir, `${deliveryId}_bom.json`);
+      const bomMarkdownPath = path.join(exportsDir, `${deliveryId}_bom.md`);
+
+      const litematicBytes = await writeLitematic(ir, {
+        name: `${state.record.displayName} (Renoblock r${state.record.revision}${deliveryKind === "diagnostic_draft" ? " DRAFT" : ""})`,
+        author: "Renoblock",
+      });
+
+      const receipt: ExportDeliveryReceipt & { readonly syncHeader: StatelessSyncHeader } = {
+        syncHeader,
+        deliveryId,
+        projectId: opts.projectId,
+        revision: state.record.revision,
+        dataVersion: ir.dataVersion,
+        versionId: ir.versionId,
+        regionName: ir.originalFrame.regionName,
+        sourceRegionCount: ir.originalFrame.sourceRegionCount ?? 1,
+        deliveryKind,
+        litematicPath,
+        outputPath: litematicPath,
+        byteLength: litematicBytes.byteLength,
+        bomJsonPath,
+        bomMarkdownPath,
+        exportedSize: ir.size,
+        baseOffset,
+        activeGroupIds,
+        enabledGroupIds: activeGroupIds,
+        disabledGroupIds,
+        bom,
+        auditPassed,
+        auditStatus,
+        newRegressionsCount,
+      };
+
+      // Write primary .litematic FIRST so a write failure never leaves orphan BOM files behind.
+      await atomicWriteBytes(litematicPath, litematicBytes);
+      await Promise.all([
+        atomicWriteJson(bomJsonPath, {
+          deliveryId,
+          projectId: opts.projectId,
+          revision: state.record.revision,
+          dataVersion: ir.dataVersion,
+          regionName: ir.originalFrame.regionName,
+          sourceRegionCount: receipt.sourceRegionCount,
+          deliveryKind,
+          auditStatus,
+          auditPassed,
+          activeGroupIds,
+          disabledGroupIds,
+          bom,
+        }),
+        atomicWriteText(
+          bomMarkdownPath,
+          formatBomMarkdown(state.record, bom, activeGroupIds, {
+            regionName: receipt.regionName,
+            sourceRegionCount: receipt.sourceRegionCount,
+          }),
+        ),
+      ]);
+
+      return receipt;
     });
-    await Promise.all([
-      atomicWriteBytes(litematicPath, litematicBytes),
-      atomicWriteJson(bomJsonPath, { projectId: opts.projectId, revision: state.record.revision, activeGroupIds, bom }),
-      atomicWriteText(bomMarkdownPath, formatBomMarkdown(state.record, bom, activeGroupIds)),
-    ]);
-
-    return {
-      syncHeader,
-      litematicPath,
-      bomJsonPath,
-      bomMarkdownPath,
-      exportedSize: ir.size,
-      baseOffset,
-      activeGroupIds,
-      bom,
-      auditPassed: cache.activeAudit?.offline_checks.passed ?? true,
-    };
   }
 
   /** Lightweight mesh / occupancy summary endpoint for Slice 3 WebUI integration. */
@@ -3578,6 +3679,7 @@ export class ProjectStore {
         currentSize: cache.activeMat?.ir.size ?? cache.baseIr.size,
         baseOffset,
         hasActiveIteration: state.activeIteration !== null && cache.activeMat !== undefined,
+        ...(cache.activeReplayError ? { activeReplayError: cache.activeReplayError } : {}),
         stories: skel.stories ?? [],
         clusters: skel.clusters ?? [],
         boundaryContext: skel.boundaryContext,

@@ -215,6 +215,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         action: z.enum(["list", "overview", "create", "configure"]),
         projectId: z.string().optional(),
         schematicPath: z.string().optional(),
+        regionName: z.string().optional(),
         displayName: z.string().optional(),
         buildProfile: z.enum(["survival_base", "creative_landmark"]).optional(),
         customPackPaths: z.array(z.string()).optional(),
@@ -247,6 +248,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
           if (!args.schematicPath) throw new Error('projects(action="create") requires `schematicPath`');
           const created = await store.createProject({
             schematicPath: args.schematicPath,
+            regionName: args.regionName,
             displayName: args.displayName,
             buildProfile: args.buildProfile,
             customPackPaths: args.customPackPaths,
@@ -742,6 +744,8 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         projectId: z.string().min(1),
         outputPath: z.string().optional(),
         recycleFirst: z.boolean().optional(),
+        expectedRevision: z.number().int().min(1).optional(),
+        allowDiagnosticDraft: z.boolean().optional(),
       },
     },
     async (args) => {
@@ -751,6 +755,8 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
           projectId: args.projectId,
           outputPath: args.outputPath,
           recycleFirst: args.recycleFirst,
+          expectedRevision: args.expectedRevision,
+          allowDiagnosticDraft: args.allowDiagnosticDraft,
         });
         return formatToolResponse(res as unknown as Record<string, unknown>, undefined, reqCtx);
       } catch (err) {
