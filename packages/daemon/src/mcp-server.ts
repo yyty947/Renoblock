@@ -44,6 +44,12 @@ const Vec3Schema = z.object({
   z: z.number().int(),
 });
 
+const FloatVec3Schema = z.object({
+  x: z.number().finite(),
+  y: z.number().finite(),
+  z: z.number().finite(),
+});
+
 const Bounds3Schema = z.object({
   min: Vec3Schema,
   max: Vec3Schema,
@@ -109,8 +115,8 @@ const CustomViewRequestSchema = z.object({
   nightMix: z.number().min(0).max(1).optional(),
   showDarkSpots: z.boolean().optional(),
   hideFluids: z.boolean().optional().describe("Hide water/lava while preserving underwater terrain and glass"),
-  eye: Vec3Schema.optional().describe("Free 1st-person/interior camera eye position (base-anchored, paired with lookAt)"),
-  lookAt: Vec3Schema.optional().describe("Free 1st-person/interior camera look-at target (paired with eye)"),
+  eye: FloatVec3Schema.optional().describe("Free 1st-person/interior camera eye position (supports floats, base-anchored, paired with lookAt)"),
+  lookAt: FloatVec3Schema.optional().describe("Free 1st-person/interior camera look-at target (supports floats, paired with eye)"),
   fovDeg: z.number().min(20).max(110).optional().describe("Optional camera vertical FOV in degrees (default 62 for free cam)"),
 });
 
@@ -388,7 +394,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         blockIds: z.array(z.string()).max(24).optional(),
         maxSpan: z.number().int().min(8).max(48).optional(),
         points: z
-          .array(z.union([Vec3Schema, z.tuple([z.number().int(), z.number().int(), z.number().int()])]))
+          .array(z.union([Vec3Schema, z.array(z.number().int()).min(3).max(3)]))
           .max(32)
           .optional()
           .describe("For mode='point': 1..32 base-anchored [x,y,z] or {x,y,z} coordinates"),
@@ -404,7 +410,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
       try {
         store.events.recordClientSeen(reqCtx.client, `inspect_space:${args.mode}`, args.projectId);
         const normPoints = args.points?.map((p) =>
-          Array.isArray(p) ? { x: p[0], y: p[1], z: p[2] } : p,
+          Array.isArray(p) ? { x: p[0]!, y: p[1]!, z: p[2]! } : p,
         );
         const res = await store.inspectSpace({
           projectId: args.projectId,

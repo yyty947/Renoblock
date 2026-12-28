@@ -478,12 +478,6 @@ export function extractHardFactSkeleton(
     const k = posKey(be.pos.x, be.pos.y, be.pos.z);
     beByPos.set(k, (beByPos.get(k) ?? 0) + 1);
   }
-  const entByBlockPos = new Map<string, number>();
-  for (const e of ir.sidecar.entities) {
-    const ap = e.meta.anchor.pos;
-    const k = posKey(ap.x, ap.y, ap.z);
-    entByBlockPos.set(k, (entByBlockPos.get(k) ?? 0) + 1);
-  }
 
   for (let i = 0; i < vol; i++) {
     if (isArchMask[i] !== 1 || clusterOfVoxel[i] !== -1) continue;
@@ -517,8 +511,6 @@ export function extractHardFactSkeleton(
       const pk = posKey(x, y, z);
       const beC = beByPos.get(pk) ?? 0;
       if (beC > 0) containerCount += beC;
-      const entC = entByBlockPos.get(pk) ?? 0;
-      if (entC > 0) entityCount += entC;
 
       for (const [dx, dy, dz] of DIRS6) {
         const nx = x + dx, ny = y + dy, nz = z + dz;
@@ -549,6 +541,49 @@ export function extractHardFactSkeleton(
     }
 
     rawClusters.push({ voxels, bounds: b, blockCounts, doorCount, containerCount, entityCount, hasSignificantFunctional });
+  }
+
+  // Attribute air-anchored entities (paintings, item frames, armor stands, etc.) to their hosting arch cluster
+  const entityBackDelta: Record<string, readonly [number, number, number]> = {
+    north: [0, 0, 1],
+    south: [0, 0, -1],
+    east: [-1, 0, 0],
+    west: [1, 0, 0],
+    up: [0, -1, 0],
+    down: [0, 1, 0],
+  };
+  const clusterAt = (x: number, y: number, z: number): number => {
+    if (x < 0 || y < 0 || z < 0 || x >= size.x || y >= size.y || z >= size.z) return -1;
+    return clusterOfVoxel[voxelIndex(x, y, z, size)] ?? -1;
+  };
+  for (const e of ir.sidecar.entities) {
+    const ap = e.meta.anchor.pos;
+    let cid = clusterAt(ap.x, ap.y, ap.z);
+    if (cid === -1 && e.meta.facing && entityBackDelta[e.meta.facing]) {
+      const [bx, by, bz] = entityBackDelta[e.meta.facing]!;
+      cid = clusterAt(ap.x + bx, ap.y + by, ap.z + bz);
+    }
+    if (cid === -1) {
+      for (const [dx, dy, dz] of DIRS6) {
+        cid = clusterAt(ap.x + dx, ap.y + dy, ap.z + dz);
+        if (cid !== -1) break;
+      }
+    }
+    if (cid === -1) {
+      let bestVol = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < rawClusters.length; i++) {
+        const cb = rawClusters[i]!.bounds;
+        if (
+          ap.x >= cb.minX && ap.x <= cb.maxX &&
+          ap.y >= cb.minY && ap.y <= cb.maxY &&
+          ap.z >= cb.minZ && ap.z <= cb.maxZ
+        ) {
+          const v = (cb.maxX - cb.minX + 1) * (cb.maxY - cb.minY + 1) * (cb.maxZ - cb.minZ + 1);
+          if (v < bestVol) { bestVol = v; cid = i; }
+        }
+      }
+    }
+    if (cid !== -1) rawClusters[cid]!.entityCount++;
   }
 
   // Sort deterministically by size desc then min coordinates; split into major clusters vs unfrozen smallClusters
@@ -1483,7 +1518,7 @@ export function formatCompactAgentSkeleton(skel: TopologySkeletonJSON): string {
     })),
     entityCount: skel.entitySummaries.length,
     topologyEdges: skel.topologyEdges.slice(0, 20).map((e) => `[${e.kind}] ${e.fromId}->${e.toId}: ${e.detail}`),
-    probeHint: "Use probeRegion(bbox), sliceRegion(axis, coord, bbox), findLocks(bbox), or traceNetwork(pos) to inspect exact coordinates & locks.",
+    probeHint: "Use inspect_space (mode: 'probe'|'slice'|'locks'|'trace'|'query'|'point') to inspect exact coordinates, properties & locks.",
   };
   return JSON.stringify(compact, null, 2);
 }

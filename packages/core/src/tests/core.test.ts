@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { readLitematic } from "@renoblock/io";
-import { extractHardFactSkeleton, probeRegion, traceNetwork } from "../index.js";
+import { extractHardFactSkeleton, formatCompactAgentSkeleton, probeRegion, traceNetwork } from "../index.js";
+import { makeBlockState, voxelIndex, VoxelPresence, type CanonicalVoxelIR } from "@renoblock/contracts";
 
 function loadFixture(name: string): Uint8Array {
   const candidates = [
@@ -22,8 +23,12 @@ test("synthetic fixture 01: desensitized containers/entities, innerClearance=0 &
 
   assert.equal(skel.clusters.length, 1);
   assert.equal(skel.clusters[0]!.doorCount, 2);
+  assert.equal(skel.clusters[0]!.entityCount, 3);
   assert.equal(skel.containerSummaries.length, 4);
   assert.equal(skel.entitySummaries.length, 3);
+  const compactObj = JSON.parse(formatCompactAgentSkeleton(skel)) as { probeHint: string; clusters: Array<{ ent: number }> };
+  assert.equal(compactObj.clusters[0]!.ent, 3);
+  assert.ok(compactObj.probeHint.includes("inspect_space"), `stale probeHint: ${compactObj.probeHint}`);
 
   // Desensitization invariant: no raw sign text anywhere in skeleton JSON
   assert.equal(JSON.stringify(skel).includes("UNTRUSTED_SIGN_TEXT"), false);
@@ -58,4 +63,64 @@ test("synthetic fixture 03: natural overhanging tree stripped, small green clust
   // Underground mine corridor detected and safely capped at the unlit natural cave boundary
   assert.ok(skel.undergroundVoids.length >= 1, "Expected underground mine shaft void");
   assert.equal(skel.undergroundVoids.some((uv) => uv.cappedAtNaturalCave), true);
+});
+
+test("traceNetwork bridges floor lever across conductive support block but not non-conductive sea_lantern", () => {
+  const size = { x: 7, y: 5, z: 5 };
+  const vol = size.x * size.y * size.z;
+  const presence = new Uint8Array(vol);
+  const paletteIndices = new Uint16Array(vol);
+  const palette = [makeBlockState("minecraft:air")];
+  const pMap = new Map<string, number>([[palette[0]!.stateStr, 0]]);
+  const put = (x: number, y: number, z: number, id: string, props: Record<string, string> = {}) => {
+    const st = makeBlockState(id, props);
+    let idx = pMap.get(st.stateStr);
+    if (idx === undefined) {
+      idx = palette.length;
+      palette.push(st);
+      pMap.set(st.stateStr, idx);
+    }
+    const vi = voxelIndex(x, y, z, size);
+    presence[vi] = VoxelPresence.BLOCK;
+    paletteIndices[vi] = idx;
+  };
+  // Conductive bridge: floor lever (1,3,2) -> snow_block (1,2,2) -> wire (1,1,2) -> piston (2,1,2)
+  put(1, 3, 2, "minecraft:lever", { face: "floor", facing: "east", powered: "false" });
+  put(1, 2, 2, "minecraft:snow_block");
+  put(1, 1, 2, "minecraft:redstone_wire", { north: "none", south: "none", east: "side", west: "none", power: "0" });
+  put(2, 1, 2, "minecraft:sticky_piston", { facing: "up", extended: "false" });
+  // Non-conductive block: wall lever (5,2,1) -> sea_lantern (5,2,2) -> wire (5,2,3)
+  put(5, 2, 1, "minecraft:lever", { face: "wall", facing: "north", powered: "false" });
+  put(5, 2, 2, "minecraft:sea_lantern");
+  put(5, 2, 3, "minecraft:redstone_wire", { north: "none", south: "side", east: "none", west: "none", power: "0" });
+
+  const ir: CanonicalVoxelIR = {
+    edition: "java",
+    versionId: "1.21.11",
+    dataVersion: 4671,
+    size,
+    presence,
+    paletteIndices,
+    palette,
+    sidecar: { blockEntities: [], entities: [], pendingBlockTicks: [], pendingFluidTicks: [] },
+    originalFrame: {
+      format: "litematic",
+      sourceDataVersion: 4671,
+      litematicVersion: 7,
+      litematicSubVersion: 1,
+      regionName: "test",
+      sourceRegionCount: 1,
+      sourceRegionNames: ["test"],
+      originalPosition: { x: 0, y: 0, z: 0 },
+      originalSignedSize: size,
+      negativeShift: { x: 0, y: 0, z: 0 },
+      metadata: { Name: "test", Author: "test", Description: "", RegionCount: 1, TotalVolume: vol, TotalBlocks: 7 },
+    },
+  };
+
+  const conductive = traceNetwork(ir, { x: 1, y: 3, z: 2 }, "redstone");
+  assert.equal(conductive.nodeCount, 3, `Expected lever+wire+piston=3, got ${conductive.nodeCount}`);
+
+  const blocked = traceNetwork(ir, { x: 5, y: 2, z: 1 }, "redstone");
+  assert.equal(blocked.nodeCount, 1, `Non-conductive sea_lantern must not bridge lever to wire, got ${blocked.nodeCount}`);
 });

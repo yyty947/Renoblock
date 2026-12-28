@@ -49,8 +49,67 @@ function isRedstoneBlock(blockId: string): boolean {
     blockId.includes("redstone") || blockId === "minecraft:repeater" || blockId === "minecraft:comparator" ||
     blockId === "minecraft:observer" || blockId.includes("piston") || blockId === "minecraft:hopper" ||
     blockId === "minecraft:lever" || blockId.endsWith("_button") || blockId.endsWith("_pressure_plate") ||
-    blockId === "minecraft:target" || blockId.includes("copper_bulb") || blockId.includes("sculk_sensor")
+    blockId === "minecraft:target" || blockId.includes("copper_bulb") || blockId.includes("sculk_sensor") ||
+    blockId === "minecraft:note_block" || blockId === "minecraft:dropper" || blockId === "minecraft:dispenser"
   );
+}
+
+const FACING_DELTA: Readonly<Record<string, readonly [number, number, number]>> = {
+  north: [0, 0, -1],
+  south: [0, 0, 1],
+  east: [1, 0, 0],
+  west: [-1, 0, 0],
+  up: [0, 1, 0],
+  down: [0, -1, 0],
+};
+
+function isTraceConductiveSolid(blockId: string): boolean {
+  if (isRedstoneBlock(blockId)) return false;
+  const s = blockId.replace(/^minecraft:/, "");
+  if (
+    s === "air" || s === "cave_air" || s === "void_air" || s === "water" || s === "lava" ||
+    s === "sea_lantern" || s === "glowstone" || s === "glass" || s === "tinted_glass" ||
+    s === "beacon" || s === "cobweb" || s === "iron_bars" || s === "chain" || s === "iron_chain" ||
+    s === "lantern" || s === "soul_lantern" || s === "scaffolding" || s === "chest" ||
+    s === "trapped_chest" || s === "ender_chest" || s === "enchanting_table" || s === "lectern" ||
+    s === "cauldron" || s === "composter" || s === "flower_pot"
+  ) {
+    return false;
+  }
+  if (
+    s.includes("glass") || s.endsWith("_ice") || s === "ice" || s.endsWith("_leaves") ||
+    s.endsWith("_slab") || s.endsWith("_stairs") || s.endsWith("_fence") || s.endsWith("_fence_gate") ||
+    s.endsWith("_wall") || s.endsWith("_pane") || s.endsWith("_carpet") || s.endsWith("_torch") ||
+    s.endsWith("_door") || s.endsWith("_trapdoor") || s.endsWith("_sign") || s.endsWith("_banner") ||
+    s.endsWith("_bed") || s.endsWith("_candle") || s.endsWith("_skull") || s.endsWith("_head") ||
+    s.endsWith("rail") || s.endsWith("_anvil") || s === "anvil"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** Returns offsets to solid blocks directly strongly-coupled to a mounted/directional redstone component. */
+function getRedstoneCoupledSolidOffsets(spec: { readonly blockId: string; readonly properties: Readonly<Record<string, string>> }): readonly (readonly [number, number, number])[] {
+  const id = spec.blockId;
+  if (id === "minecraft:lever" || id.endsWith("_button")) {
+    const face = spec.properties.face;
+    if (face === "floor") return [[0, -1, 0]];
+    if (face === "ceiling") return [[0, 1, 0]];
+    const d = FACING_DELTA[spec.properties.facing ?? ""];
+    return d ? [[-d[0], -d[1], -d[2]]] : [];
+  }
+  if (id.endsWith("_pressure_plate")) return [[0, -1, 0]];
+  if (id === "minecraft:redstone_torch") return [[0, -1, 0], [0, 1, 0]];
+  if (id === "minecraft:redstone_wall_torch") {
+    const d = FACING_DELTA[spec.properties.facing ?? ""];
+    return d ? [[-d[0], -d[1], -d[2]], [0, 1, 0]] : [[0, 1, 0]];
+  }
+  if (id === "minecraft:repeater" || id === "minecraft:comparator") {
+    const d = FACING_DELTA[spec.properties.facing ?? ""];
+    return d ? [[d[0], d[1], d[2]], [-d[0], -d[1], -d[2]]] : [];
+  }
+  return [];
 }
 
 /**
@@ -182,6 +241,15 @@ export function traceNetwork(
     const { x, y, z } = coordsFromIndex(cur, ir.size);
     let deg = 0;
 
+    const curSpec = ir.palette[ir.paletteIndices[cur]!]!;
+    const pushRedstoneNeighbor = (ni: number) => {
+      deg++;
+      if (!visited.has(ni)) {
+        visited.add(ni);
+        queue.push(ni);
+      }
+    };
+
     for (let dy = -1; dy <= 1; dy++) {
       for (let dz = -1; dz <= 1; dz++) {
         for (let dx = -1; dx <= 1; dx++) {
@@ -193,10 +261,51 @@ export function traceNetwork(
           if (ir.presence[ni] !== VoxelPresence.BLOCK) continue;
           const ns = ir.palette[ir.paletteIndices[ni]!]!;
           if (!matchesKind(ns.blockId, resolved)) continue;
-          deg++;
-          if (!visited.has(ni)) {
-            visited.add(ni);
-            queue.push(ni);
+          pushRedstoneNeighbor(ni);
+        }
+      }
+    }
+
+    // For redstone networks, cross 1 conductive solid block when at least one side is a strongly-coupled mount/diode
+    if (resolved === "redstone") {
+      const orth: readonly (readonly [number, number, number])[] = [
+        [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
+      ];
+      // Case A: cur is a lever/button/pressure_plate/torch/repeater/comparator -> bridge through its coupled conductive block(s)
+      for (const [ox, oy, oz] of getRedstoneCoupledSolidOffsets(curSpec)) {
+        const sx = x + ox, sy = y + oy, sz = z + oz;
+        if (sx < 0 || sy < 0 || sz < 0 || sx >= ir.size.x || sy >= ir.size.y || sz >= ir.size.z) continue;
+        const si = voxelIndex(sx, sy, sz, ir.size);
+        if (ir.presence[si] !== VoxelPresence.BLOCK) continue;
+        const sSpec = ir.palette[ir.paletteIndices[si]!]!;
+        if (!isTraceConductiveSolid(sSpec.blockId)) continue;
+        for (const [ax, ay, az] of orth) {
+          const rx = sx + ax, ry = sy + ay, rz = sz + az;
+          if (rx < 0 || ry < 0 || rz < 0 || rx >= ir.size.x || ry >= ir.size.y || rz >= ir.size.z) continue;
+          const ri = voxelIndex(rx, ry, rz, ir.size);
+          if (ri === cur || ir.presence[ri] !== VoxelPresence.BLOCK) continue;
+          const rSpec = ir.palette[ir.paletteIndices[ri]!]!;
+          if (matchesKind(rSpec.blockId, "redstone")) pushRedstoneNeighbor(ri);
+        }
+      }
+      // Case B: cur is any redstone block adjacent to a conductive solid block S that hosts a coupled lever/torch/repeater/comparator
+      for (const [ox, oy, oz] of orth) {
+        const sx = x + ox, sy = y + oy, sz = z + oz;
+        if (sx < 0 || sy < 0 || sz < 0 || sx >= ir.size.x || sy >= ir.size.y || sz >= ir.size.z) continue;
+        const si = voxelIndex(sx, sy, sz, ir.size);
+        if (ir.presence[si] !== VoxelPresence.BLOCK) continue;
+        const sSpec = ir.palette[ir.paletteIndices[si]!]!;
+        if (!isTraceConductiveSolid(sSpec.blockId)) continue;
+        for (const [ax, ay, az] of orth) {
+          const rx = sx + ax, ry = sy + ay, rz = sz + az;
+          if (rx < 0 || ry < 0 || rz < 0 || rx >= ir.size.x || ry >= ir.size.y || rz >= ir.size.z) continue;
+          const ri = voxelIndex(rx, ry, rz, ir.size);
+          if (ri === cur || ir.presence[ri] !== VoxelPresence.BLOCK) continue;
+          const rSpec = ir.palette[ir.paletteIndices[ri]!]!;
+          if (!matchesKind(rSpec.blockId, "redstone")) continue;
+          const backOffsets = getRedstoneCoupledSolidOffsets(rSpec);
+          if (backOffsets.some(([bx, by, bz]) => rx + bx === sx && ry + by === sy && rz + bz === sz)) {
+            pushRedstoneNeighbor(ri);
           }
         }
       }

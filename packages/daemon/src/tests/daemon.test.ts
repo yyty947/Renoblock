@@ -118,6 +118,24 @@ test("Step 5a Slice 2: 9 stateless HTTP MCP tools, scriptPath workflow, zero-red
       "script_history",
     ]);
 
+    // Guard against Draft-7 tuple schemas (`items: [...]` or `prefixItems`) silently dropped by Antigravity & Codex hosts
+    const assertHostCompatibleSchema = (node: unknown, pathStr: string): void => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        node.forEach((v, idx) => assertHostCompatibleSchema(v, `${pathStr}[${idx}]`));
+        return;
+      }
+      const rec = node as Record<string, unknown>;
+      assert.equal(Array.isArray(rec.items), false, `Tuple array-valued items forbidden at ${pathStr}.items`);
+      assert.equal("prefixItems" in rec, false, `prefixItems forbidden at ${pathStr}.prefixItems`);
+      for (const [k, v] of Object.entries(rec)) {
+        assertHostCompatibleSchema(v, `${pathStr}.${k}`);
+      }
+    };
+    for (const tool of listed.tools) {
+      assertHostCompatibleSchema(tool.inputSchema, tool.name);
+    }
+
     // 2. Verify SKILL.md conciseness & get_guide topics
     const skillPath = path.join(resolveSkillsRootDir(), "SKILL.md");
     const skillText = fs.readFileSync(skillPath, "utf8");
@@ -199,6 +217,14 @@ test("Step 5a Slice 2: 9 stateless HTTP MCP tools, scriptPath workflow, zero-red
     });
     assert.equal(elevRes.isError, false);
     assert.ok(typeof (elevRes.json.elevation as { blocksAscii?: string }).blocksAscii === "string");
+
+    // Floating-point free-camera coordinates in render_view (narrow hallways)
+    const floatCamRes = await callMcpTool(agyUrl, "render_view", {
+      projectId,
+      layout: "grid",
+      views: [{ eye: { x: 2.5, y: 2.62, z: 2.5 }, lookAt: { x: 5.5, y: 2.25, z: 5.5 }, fovDeg: 65 }],
+    });
+    assert.equal(floatCamRes.isError, false, `render_view should accept float eye/lookAt: ${floatCamRes.rawText}`);
 
     // 5. Propose plan (non-blocking chat_or_ui default)
     let rev = (created.json.syncHeader as { currentRevision: number }).currentRevision;
