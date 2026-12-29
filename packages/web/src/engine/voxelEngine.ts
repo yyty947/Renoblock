@@ -991,29 +991,28 @@ export class VoxelViewportEngine {
       this.dirty = true;
     }
 
-    // Free-Fly continuous WASD / Space / Shift movement
+    // Free-Fly continuous WASD (strictly horizontal XZ like Minecraft, independent of pitch) / Space / Shift (vertical Y)
     if (this.cameraMode === "fly" && this.heldFlyKeys.size > 0) {
-      const cp = Math.cos(this.flyPitch);
-      const fwdX = -Math.sin(this.flyYaw) * cp;
-      const fwdY = -Math.sin(this.flyPitch);
-      const fwdZ = -Math.cos(this.flyYaw) * cp;
+      const fwdX = -Math.sin(this.flyYaw);
+      const fwdZ = -Math.cos(this.flyYaw);
       const rightX = Math.cos(this.flyYaw);
       const rightZ = -Math.sin(this.flyYaw);
-      let mx = 0, my = 0, mz = 0;
-      if (this.heldFlyKeys.has("KeyW")) { mx += fwdX; my += fwdY; mz += fwdZ; }
-      if (this.heldFlyKeys.has("KeyS")) { mx -= fwdX; my -= fwdY; mz -= fwdZ; }
-      if (this.heldFlyKeys.has("KeyD")) { mx += rightX; mz += rightZ; }
-      if (this.heldFlyKeys.has("KeyA")) { mx -= rightX; mz -= rightZ; }
+      let hmx = 0, hmz = 0, my = 0;
+      if (this.heldFlyKeys.has("KeyW")) { hmx += fwdX; hmz += fwdZ; }
+      if (this.heldFlyKeys.has("KeyS")) { hmx -= fwdX; hmz -= fwdZ; }
+      if (this.heldFlyKeys.has("KeyD")) { hmx += rightX; hmz += rightZ; }
+      if (this.heldFlyKeys.has("KeyA")) { hmx -= rightX; hmz -= rightZ; }
       if (this.heldFlyKeys.has("Space")) { my += 1; }
       if (this.heldFlyKeys.has("ShiftLeft") || this.heldFlyKeys.has("ShiftRight")) { my -= 1; }
-      const len = Math.hypot(mx, my, mz);
-      if (len > 1e-4) {
+      const hLen = Math.hypot(hmx, hmz);
+      if (hLen > 1e-4 || my !== 0) {
         const sprintMult = this.flySprinting && this.heldFlyKeys.has("KeyW") ? 1.85 : 1.0;
-        const step = this.flySpeed * sprintMult * dt;
+        const hStep = this.flySpeed * sprintMult * dt;
+        const vStep = this.flySpeed * dt;
         this.flyPos = {
-          x: this.flyPos.x + (mx / len) * step,
-          y: this.flyPos.y + (my / len) * step,
-          z: this.flyPos.z + (mz / len) * step,
+          x: this.flyPos.x + (hLen > 1e-4 ? (hmx / hLen) * hStep : 0),
+          y: this.flyPos.y + my * vStep,
+          z: this.flyPos.z + (hLen > 1e-4 ? (hmz / hLen) * hStep : 0),
         };
         this.dirty = true;
       }
