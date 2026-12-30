@@ -18,6 +18,7 @@ import {
   oklabDeltaE,
   renderCustomViewBatch,
   renderCustomViews,
+  resolveClipBoundsIntersection,
   rgbToOklab,
   type PackAssetLayer,
   type PackedMeshBuffers,
@@ -632,7 +633,116 @@ test("Wave 1 renderCustomViews & renderCustomViewBatch: bounded local target ren
   }
 });
 
-test("Wave 1 cutaway modes: capCutFaces emits bright solid cross-section faces while keeping air rooms open, and spectatorCut passes cleanly", () => {
+test("P1-10 water & lava cutaway capping: 3x3x3 liquid clipped to center (1,1,1) emits 6 solid cut-section faces while preserving real surface height", () => {
+  const stack = createSyntheticStack();
+  const water = makeBlockState("minecraft:water", { level: "0" });
+  const lava = makeBlockState("minecraft:lava", { level: "0" });
+  const centerBox: Bounds3 = { min: { x: 1, y: 1, z: 1 }, max: { x: 1, y: 1, z: 1 } };
+
+  // 1. Submerged 3x3x3 water cube clipped to (1,1,1): capCutFaces=false -> 0 faces; capCutFaces=true -> 6 full-height cut faces
+  const fullWaterBlocks: Array<{ x: number; y: number; z: number; spec: BlockStateSpec }> = [];
+  for (let y = 0; y < 3; y++) {
+    for (let z = 0; z < 3; z++) {
+      for (let x = 0; x < 3; x++) {
+        fullWaterBlocks.push({ x, y, z, spec: water });
+      }
+    }
+  }
+  const waterIr = makeIR({ x: 3, y: 3, z: 3 }, fullWaterBlocks);
+  const waterUncapped = buildSceneMeshes(waterIr, stack, { mode: "textured", meshBounds: centerBox, capCutFaces: false });
+  const waterCapped = buildSceneMeshes(waterIr, stack, { mode: "textured", meshBounds: centerBox, capCutFaces: true });
+  assert.equal(waterUncapped.transparent.quadCount, 0, "Uncapped interior water voxel surrounded by water should emit 0 quads");
+  assert.equal(waterCapped.transparent.quadCount, 6, "Capped 1x1x1 water cutaway MUST emit all 6 translucent cut-section faces");
+
+  // Submerged water at y=1 has water at y=2 above it, so real surface height sampling must stay 1.0 (top y === 2.0)
+  let maxYSubmerged = 0;
+  for (let vi = 0; vi < waterCapped.transparent.positions.length / 3; vi++) {
+    const py = waterCapped.transparent.positions[vi * 3 + 1]!;
+    if (py > maxYSubmerged) maxYSubmerged = py;
+  }
+  assert.ok(Math.abs(maxYSubmerged - 2.0) < 1e-4, `Expected submerged cut water top y=2.0, got ${maxYSubmerged}`);
+
+  // 2. Open-surface water pool (y=0..1 water, y=2 air) clipped to (1,1,1) preserves real 8/9 surface height (~1.889) while capping all 6 faces
+  const poolBlocks = fullWaterBlocks.filter((b) => b.y <= 1);
+  const poolIr = makeIR({ x: 3, y: 3, z: 3 }, poolBlocks);
+  const poolCapped = buildSceneMeshes(poolIr, stack, { mode: "textured", meshBounds: centerBox, capCutFaces: true });
+  assert.equal(poolCapped.transparent.quadCount, 6, "Open-surface 1x1x1 water cutaway should emit 6 faces");
+  let maxYOpen = 0;
+  for (let vi = 0; vi < poolCapped.transparent.positions.length / 3; vi++) {
+    const py = poolCapped.transparent.positions[vi * 3 + 1]!;
+    if (py > maxYOpen) maxYOpen = py;
+  }
+  assert.ok(Math.abs(maxYOpen - (1 + 8 / 9)) < 1e-3, `Expected open-surface water top y=1+8/9, got ${maxYOpen}`);
+
+  // 3. Submerged 3x3x3 lava clipped to (1,1,1) with capCutFaces=true emits 6 opaque cut faces
+  const lavaBlocks = fullWaterBlocks.map((b) => ({ ...b, spec: lava }));
+  const lavaIr = makeIR({ x: 3, y: 3, z: 3 }, lavaBlocks);
+  const lavaUncapped = buildSceneMeshes(lavaIr, stack, { mode: "textured", meshBounds: centerBox, capCutFaces: false });
+  const lavaCapped = buildSceneMeshes(lavaIr, stack, { mode: "textured", meshBounds: centerBox, capCutFaces: true });
+  assert.equal(lavaUncapped.opaque.quadCount, 0);
+  assert.equal(lavaCapped.opaque.quadCount, 6, "Capped 1x1x1 lava cutaway MUST emit 6 opaque cut-section faces");
+});
+
+test("P1-10 entity footprint & dark-spot overlay clipping: wide paintings overlap by full footprint and dark spots clip to bounds", () => {
+  const stack = createSyntheticStack({
+    "assets/minecraft/textures/painting/pointer.png": makeSolidPng(220, 60, 60),
+    "assets/minecraft/textures/painting/kebab.png": makeSolidPng(60, 220, 60),
+  });
+  const baseIr = makeIR({ x: 10, y: 8, z: 10 }, [{ x: 4, y: 1, z: 2, spec: makeBlockState("minecraft:stone") }]);
+  const irWithEnts: CanonicalVoxelIR = {
+    ...baseIr,
+    sidecar: {
+      ...baseIr.sidecar,
+      entities: [
+        // Wide 4x4 painting centered at x=1.5 (halfW=2 -> spans x=[-0.5..3.5]): anchor is 1.5 blocks outside minX=3, yet overlaps [3..6]!
+        {
+          meta: {
+            id: "minecraft:painting",
+            pos: { x: 1.5, y: 3, z: 2.5 },
+            anchor: { kind: "block_pos", pos: { x: 1, y: 3, z: 2 } },
+            facing: "south",
+          },
+          rawNbt: { variant: "minecraft:pointer" },
+        },
+        // Small 1x1 painting centered at x=1.5 (halfW=0.5 -> spans x=[1.0..2.0]): completely outside [3..6]!
+        {
+          meta: {
+            id: "minecraft:painting",
+            pos: { x: 1.5, y: 3, z: 3.5 },
+            anchor: { kind: "block_pos", pos: { x: 1, y: 3, z: 3 } },
+            facing: "south",
+          },
+          rawNbt: { variant: "minecraft:kebab" },
+        },
+      ],
+    },
+  };
+  const clipBox: Bounds3 = { min: { x: 3, y: 1, z: 1 }, max: { x: 6, y: 5, z: 5 } };
+  const darkSpots = {
+    threshold: 1,
+    count: 2,
+    enclosedCount: 2,
+    nightOnlyCount: 0,
+    coords: new Int32Array([4, 1, 2, 8, 1, 8]),
+    skyExposed: new Uint8Array([0, 0]),
+  };
+
+  const clipped = buildSceneMeshes(irWithEnts, stack, {
+    mode: "textured",
+    meshBounds: clipBox,
+    darkSpots,
+    showEntityOverlays: true,
+    detachOverlays: true,
+  });
+  // Stone block (6 quads) + 1 overlapping 4x4 painting (6 quads) = 12 opaque quads (1x1 outside painting excluded!)
+  assert.equal(clipped.opaque.quadCount, 12, "Wide 4x4 painting overlapping clipBox must be included while outside 1x1 painting is excluded");
+  assert.equal(clipped.entitiesOverlay.quadCount, 6, "Entities overlay must include only the overlapping wide painting");
+  assert.equal(clipped.darkSpotsOverlay?.spotCount, 1, "Dark-spot overlay must clip to clipBounds and exclude (8,1,8)");
+  assert.equal(clipped.darkSpotsOverlay?.quads.quadCount, 1);
+  assert.equal(clipped.darkSpotsOverlay?.lines.vertexCount, 4);
+});
+
+test("Wave 1 & P1-10 cutaway modes: capCutFaces, cutY ∩ target intersection, and real spectatorCut rendering", async () => {
   const stack = createSyntheticStack();
   const stone = makeBlockState("minecraft:stone");
   const blocks: Array<{ x: number; y: number; z: number; spec: BlockStateSpec }> = [];
@@ -646,7 +756,53 @@ test("Wave 1 cutaway modes: capCutFaces emits bright solid cross-section faces w
     }
   }
   const ir = makeIR({ x: 8, y: 6, z: 8 }, blocks);
-  // Cut plane slices right through the solid stone at x=2, z=2 and cuts open the room at x=4..5
+
+  // 1. Unified cutY ∩ target intersection (never lets wider cutY expand target height; throws cleanly when disjoint)
+  const tallSize = { x: 20, y: 40, z: 20 };
+  const narrowed = resolveClipBoundsIntersection(tallSize, {
+    target: { min: { x: 2, y: 10, z: 2 }, max: { x: 8, y: 12, z: 8 } },
+    cutY: { min: 0, max: 30 },
+  });
+  assert.deepEqual(narrowed, { min: { x: 2, y: 10, z: 2 }, max: { x: 8, y: 12, z: 8 } });
+
+  const trimmed = resolveClipBoundsIntersection(tallSize, {
+    target: { min: { x: 2, y: 4, z: 2 }, max: { x: 8, y: 12, z: 8 } },
+    cutY: { min: 6, max: 10 },
+  });
+  assert.deepEqual(trimmed, { min: { x: 2, y: 6, z: 2 }, max: { x: 8, y: 10, z: 8 } });
+
+  assert.throws(
+    () =>
+      resolveClipBoundsIntersection(tallSize, {
+        target: { min: { x: 2, y: 10, z: 2 }, max: { x: 8, y: 12, z: 8 } },
+        cutY: { min: 20, max: 25 },
+      }),
+    /Empty clip bounds intersection/,
+  );
+
+  // Both renderCustomViews and renderCustomViewBatch reject empty cutY ∩ target cleanly
+  await assert.rejects(
+    () =>
+      renderCustomViews(
+        ir,
+        stack,
+        [{ target: { min: { x: 1, y: 1, z: 1 }, max: { x: 5, y: 2, z: 5 } }, cutY: { min: 4, max: 5 }, angle: "SE" }],
+        { buildName: "empty_intersection", forceCpuFallback: true },
+      ),
+    /Empty clip bounds intersection/,
+  );
+  await assert.rejects(
+    () =>
+      renderCustomViewBatch(
+        ir,
+        stack,
+        [{ target: { min: { x: 1, y: 1, z: 1 }, max: { x: 5, y: 2, z: 5 } }, cutY: { min: 4, max: 5 }, angle: "SE" }],
+        { buildName: "empty_intersection_batch", layout: "separate", forceCpuFallback: true },
+      ),
+    /Empty clip bounds intersection/,
+  );
+
+  // 2. Cut plane slices right through the solid stone at x=2, z=2 and cuts open the room at x=4..5
   const cutBox: Bounds3 = { min: { x: 2, y: 1, z: 2 }, max: { x: 5, y: 4, z: 5 } };
   const uncapped = buildSceneMeshes(ir, stack, { mode: "textured", meshBounds: cutBox, capCutFaces: false });
   const capped = buildSceneMeshes(ir, stack, { mode: "textured", meshBounds: cutBox, capCutFaces: true });
@@ -671,4 +827,38 @@ test("Wave 1 cutaway modes: capCutFaces emits bright solid cross-section faces w
   }
   assert.ok(cutFaceCount >= 16, `Expected >=16 solid cut faces on x=2 plane, got ${cutFaceCount}`);
   assert.equal(brightCutFaceVerts, cutFaceCount * 4, "All cut cross-section face vertices should have exposed skyLight=255");
+
+  // 3. Real spectatorCut=true (capCutFaces=false + backface cull) vs solid cutaway=false & mixed-view batch path
+  if (detectLocalBrowserPathOrNull()) {
+    const solidShot = await renderCustomViews(
+      ir,
+      stack,
+      [{ target: cutBox, cutY: { min: 0, max: 5 }, angle: "NW", pitch: 25, mode: "textured", spectatorCut: false }],
+      { buildName: "cut_solid", format: "jpeg", panelWidth: 320, panelHeight: 240 },
+    );
+    const specShot = await renderCustomViews(
+      ir,
+      stack,
+      [{ target: cutBox, cutY: { min: 0, max: 5 }, angle: "NW", pitch: 25, mode: "textured", spectatorCut: true }],
+      { buildName: "cut_spectator", format: "jpeg", panelWidth: 320, panelHeight: 240, spectatorCut: true },
+    );
+    assert.equal(solidShot[0], 0xff);
+    assert.equal(solidShot[1], 0xd8);
+    assert.equal(specShot[0], 0xff);
+    assert.equal(specShot[1], 0xd8);
+    assert.notDeepEqual(solidShot, specShot, "spectatorCut=true must render differently from solid capCutFaces=true cutaway");
+
+    // Mixed-mode views (clay + spectatorCut vs textured + solid cap) share unified clipBounds intersection
+    const mixedGrid = await renderCustomViews(
+      ir,
+      stack,
+      [
+        { target: cutBox, cutY: { min: 1, max: 4 }, angle: "NW", pitch: 25, mode: "textured", spectatorCut: true },
+        { target: cutBox, cutY: { min: 1, max: 4 }, angle: "SE", pitch: 25, mode: "clay", spectatorCut: false },
+      ],
+      { buildName: "cut_mixed", panelWidth: 320, panelHeight: 240 },
+    );
+    assert.equal(mixedGrid[0], 0x89);
+    assert.equal(mixedGrid[1], 0x50);
+  }
 });

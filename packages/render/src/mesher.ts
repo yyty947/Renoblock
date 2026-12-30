@@ -1474,6 +1474,47 @@ export function buildLocksOverlayMesh(
   return acc.toBuffers();
 }
 
+function overlapsWorldBox(
+  ax0: number, ay0: number, az0: number,
+  ax1: number, ay1: number, az1: number,
+  bx0: number, by0: number, bz0: number,
+  bx1: number, by1: number, bz1: number,
+): boolean {
+  return ax1 > bx0 && ax0 < bx1 && ay1 > by0 && ay0 < by1 && az1 > bz0 && az0 < bz1;
+}
+
+function resolveEntityWorldFootprint(
+  ent: CanonicalVoxelIR["sidecar"]["entities"][number],
+): readonly [number, number, number, number, number, number] {
+  const id = ent.meta.id;
+  const p = ent.meta.pos;
+  const facing = ent.meta.facing ?? "south";
+  if (id === "minecraft:painting") {
+    const variant = stripNs(String((ent.rawNbt as Record<string, unknown>).variant ?? "kebab"));
+    const [pw, ph] = PAINTING_DIMS[variant] ?? [1, 1];
+    const halfW = pw / 2;
+    const halfH = ph / 2;
+    const thick = 0.0625;
+    if (facing === "north" || facing === "south") {
+      return [p.x - halfW, p.y - halfH, p.z - thick, p.x + halfW, p.y + halfH, p.z + thick];
+    }
+    return [p.x - thick, p.y - halfH, p.z - halfW, p.x + thick, p.y + halfH, p.z + halfW];
+  }
+  if (id === "minecraft:item_frame" || id === "minecraft:glow_item_frame") {
+    if (facing === "north" || facing === "south") {
+      return [p.x - 0.375, p.y - 0.375, p.z - 0.05, p.x + 0.375, p.y + 0.375, p.z + 0.05];
+    }
+    if (facing === "east" || facing === "west") {
+      return [p.x - 0.05, p.y - 0.375, p.z - 0.375, p.x + 0.05, p.y + 0.375, p.z + 0.375];
+    }
+    return [p.x - 0.375, p.y - 0.05, p.z - 0.375, p.x + 0.375, p.y + 0.05, p.z + 0.375];
+  }
+  if (id === "minecraft:armor_stand") {
+    return [p.x - 0.25, p.y, p.z - 0.25, p.x + 0.25, p.y + 1.975, p.z + 0.25];
+  }
+  return [p.x - 0.45, p.y, p.z - 0.45, p.x + 0.45, p.y + 1.4, p.z + 0.45];
+}
+
 /**
  * Standalone detached MiniHUD-style 3D spawnable dark-spot overlay builder (zero atlas re-pack; 0ms GPU toggle):
  * - Red (`skyExposed === 0`): enclosed room/basement/cave (always spawnable)
@@ -1482,8 +1523,22 @@ export function buildLocksOverlayMesh(
 export function buildDarkSpotsOverlayMesh(
   darkSpots: SpawnableDarkSpotSet,
   whiteUv: UV = [0, 0, 1, 1],
+  opts?: {
+    readonly cutYMin?: number;
+    readonly cutYMax?: number;
+    readonly clipBounds?: Bounds3;
+  },
 ): DarkSpotsOverlayBuffers {
   const n = darkSpots.count;
+  const clip = opts?.clipBounds;
+  const hasClip = Boolean(clip || opts?.cutYMin !== undefined || opts?.cutYMax !== undefined);
+  const minXClip = clip ? Math.floor(clip.min.x) : -Infinity;
+  const maxXClip = clip ? Math.floor(clip.max.x) : Infinity;
+  const minYClip = Math.max(opts?.cutYMin ?? -Infinity, clip ? Math.floor(clip.min.y) : -Infinity);
+  const maxYClip = Math.min(opts?.cutYMax ?? Infinity, clip ? Math.floor(clip.max.y) : Infinity);
+  const minZClip = clip ? Math.floor(clip.min.z) : -Infinity;
+  const maxZClip = clip ? Math.floor(clip.max.z) : Infinity;
+
   const quadAcc = new MeshAccumulator(Math.max(16, n));
   const linePositions = new Float32Array(n * 4 * 3); // 2 diagonal segments = 4 vertices per dark spot
   const lineColors = new Float32Array(n * 4 * 4);
@@ -1493,10 +1548,17 @@ export function buildDarkSpotsOverlayMesh(
   ];
   const upN: Vec3 = { x: 0, y: 1, z: 0 };
 
+  let kept = 0;
   for (let i = 0; i < n; i++) {
     const fx = darkSpots.coords[i * 3]!;
     const fy = darkSpots.coords[i * 3 + 1]!;
     const fz = darkSpots.coords[i * 3 + 2]!;
+    if (
+      hasClip &&
+      (fx < minXClip || fx > maxXClip || fy < minYClip || fy > maxYClip || fz < minZClip || fz > maxZClip)
+    ) {
+      continue;
+    }
     const isNightOnly = darkSpots.skyExposed[i] === 1;
     const fill: readonly [number, number, number, number] = isNightOnly
       ? [1.0, 0.58, 0.12, 0.26]
@@ -1518,7 +1580,7 @@ export function buildDarkSpotsOverlayMesh(
     );
 
     const yL = fy + 1.025;
-    const pBase = i * 12;
+    const pBase = kept * 12;
     // Diagonal 1: (x0, z0) -> (x1, z1)
     linePositions[pBase] = x0; linePositions[pBase + 1] = yL; linePositions[pBase + 2] = z0;
     linePositions[pBase + 3] = x1; linePositions[pBase + 4] = yL; linePositions[pBase + 5] = z1;
@@ -1526,19 +1588,24 @@ export function buildDarkSpotsOverlayMesh(
     linePositions[pBase + 6] = x1; linePositions[pBase + 7] = yL; linePositions[pBase + 8] = z0;
     linePositions[pBase + 9] = x0; linePositions[pBase + 10] = yL; linePositions[pBase + 11] = z1;
 
-    const cBase = i * 16;
+    const cBase = kept * 16;
     for (let k = 0; k < 4; k++) {
       lineColors[cBase + k * 4] = lineCol[0];
       lineColors[cBase + k * 4 + 1] = lineCol[1];
       lineColors[cBase + k * 4 + 2] = lineCol[2];
       lineColors[cBase + k * 4 + 3] = lineCol[3];
     }
+    kept++;
   }
 
   return {
     quads: quadAcc.toBuffers(),
-    lines: { positions: linePositions, colors: lineColors, vertexCount: n * 4 },
-    spotCount: n,
+    lines: {
+      positions: linePositions.subarray(0, kept * 12),
+      colors: lineColors.subarray(0, kept * 16),
+      vertexCount: kept * 4,
+    },
+    spotCount: kept,
   };
 }
 
@@ -1593,7 +1660,10 @@ export function buildEntitiesOverlayMesh(
   for (const ent of ir.sidecar.entities) {
     const id = ent.meta.id;
     const p = ent.meta.pos;
-    if (p.y < minYClip - 1 || p.y > maxYClip + 1 || p.x < minXClip - 1 || p.x > maxXClip + 1 || p.z < minZClip - 1 || p.z > maxZClip + 1) continue;
+    const [fx0, fy0, fz0, fx1, fy1, fz1] = resolveEntityWorldFootprint(ent);
+    if (!overlapsWorldBox(fx0, fy0, fz0, fx1, fy1, fz1, minXClip, minYClip, minZClip, maxXClip + 1, maxYClip + 1, maxZClip + 1)) {
+      continue;
+    }
     if (id === "minecraft:painting") {
       acc.pushBox(p.x - 0.15, p.y - 0.15, p.z - 0.15, p.x + 0.15, p.y + 0.15, p.z + 0.15, whiteUv, [1.0, 0.85, 0.15, 0.5]);
     } else if (id === "minecraft:armor_stand") {
@@ -1958,10 +2028,13 @@ export function buildSceneMeshes(
     }
   }
 
-  const isOpaqueAt = (x: number, y: number, z: number): boolean => {
-    if (isOutsideCutBox(x, y, z)) return false;
+  const isRawOpaqueAt = (x: number, y: number, z: number): boolean => {
     if (x < padMinX || y < padMinY || z < padMinZ || x > padMaxX || y > padMaxY || z > padMaxZ) return false;
     return opaqueGrid[(y - padMinY) * pLayer + (z - padMinZ) * psx + (x - padMinX)] === 1;
+  };
+  const isOpaqueAt = (x: number, y: number, z: number): boolean => {
+    if (isOutsideCutBox(x, y, z)) return false;
+    return isRawOpaqueAt(x, y, z);
   };
   const sameSelfCull = (x: number, y: number, z: number, blockId: string): boolean => {
     if (isOutsideCutBox(x, y, z)) return false;
@@ -2380,6 +2453,12 @@ export function buildSceneMeshes(
     }
     return nb === blockId;
   };
+  // Cutaway face culling for fluids (P1-10): when capCutFaces is active, NEVER suppress a cut-plane liquid face
+  // just because the clipped out-of-bounds neighbor is also liquid, while preserving real height sampling via sameFluidAt!
+  const sameFluidCullAt = (x: number, y: number, z: number, blockId: string): boolean => {
+    if (isOutsideCutBox(x, y, z)) return false;
+    return sameFluidAt(x, y, z, blockId);
+  };
   const fluidOwnHeight = (x: number, y: number, z: number, blockId: string): number => {
     if (x < padMinX || y < padMinY || z < padMinZ || x > padMaxX || y > padMaxY || z > padMaxZ) return -1;
     const ni = y * layer + z * sx + x;
@@ -2416,7 +2495,7 @@ export function buildSceneMeshes(
             sum += fh;
             weight += 1;
           }
-        } else if (!isOpaqueAt(qx, y, qz)) {
+        } else if (!isRawOpaqueAt(qx, y, qz)) {
           weight += 1;
         }
       }
@@ -2640,12 +2719,12 @@ export function buildSceneMeshes(
           const hSW = hasAboveSame ? 1.0 : fluidCornerHeight(x, y, z + 1, blockId, ownH);
           const maxCornerH = Math.max(hNW, hNE, hSE, hSW);
 
-          const drawTop = !hasAboveSame && (maxCornerH < 0.999 || !isOpaqueAt(x, y + 1, z));
-          const drawBot = !sameFluidAt(x, y - 1, z, blockId) && !isOpaqueAt(x, y - 1, z);
-          const drawS = !sameFluidAt(x, y, z + 1, blockId) && !isOpaqueAt(x, y, z + 1);
-          const drawN = !sameFluidAt(x, y, z - 1, blockId) && !isOpaqueAt(x, y, z - 1);
-          const drawE = !sameFluidAt(x + 1, y, z, blockId) && !isOpaqueAt(x + 1, y, z);
-          const drawW = !sameFluidAt(x - 1, y, z, blockId) && !isOpaqueAt(x - 1, y, z);
+          const drawTop = !sameFluidCullAt(x, y + 1, z, blockId) && (maxCornerH < 0.999 || !isOpaqueAt(x, y + 1, z));
+          const drawBot = !sameFluidCullAt(x, y - 1, z, blockId) && !isOpaqueAt(x, y - 1, z);
+          const drawS = !sameFluidCullAt(x, y, z + 1, blockId) && !isOpaqueAt(x, y, z + 1);
+          const drawN = !sameFluidCullAt(x, y, z - 1, blockId) && !isOpaqueAt(x, y, z - 1);
+          const drawE = !sameFluidCullAt(x + 1, y, z, blockId) && !isOpaqueAt(x + 1, y, z);
+          const drawW = !sameFluidCullAt(x - 1, y, z, blockId) && !isOpaqueAt(x - 1, y, z);
 
           if (drawTop || drawBot || drawS || drawN || drawE || drawW) {
             const acc = blockId === "minecraft:lava" ? oAcc : tWaterAcc;
@@ -2653,6 +2732,8 @@ export function buildSceneMeshes(
               blockId === "minecraft:lava" ? [0.96, 0.44, 0.12, 1.0] : [0.22, 0.48, 0.86, 0.52];
             const lp: readonly [number, number] =
               blockId === "minecraft:lava" ? [255, 255] : sampleCellLight(x, y, z);
+            const faceLp = (nx: number, ny: number, nz: number): readonly [number, number] =>
+              blockId === "minecraft:lava" ? [255, 255] : isOutsideCutBox(nx, ny, nz) ? [lp[0], 255] : lp;
             const [u0, v0, u1, v1] = whiteUv;
             const uvQ: readonly [readonly [number, number], readonly [number, number], readonly [number, number], readonly [number, number]] = [
               [u0, v1], [u1, v1], [u1, v0], [u0, v0],
@@ -2677,41 +2758,41 @@ export function buildSceneMeshes(
               const topN: Vec3 = { x: nx / nLen, y: ny / nLen, z: nz / nLen };
               const topC = shadeCol(0.92 + 0.08 * topN.y);
               const flipDiag = Math.abs(hNW - hSE) < Math.abs(hNE - hSW);
-              acc.pushQuad([p0, p1, p2, p3], topN, uvQ, [topC, topC, topC, topC], flipDiag, lp);
+              acc.pushQuad([p0, p1, p2, p3], topN, uvQ, [topC, topC, topC, topC], flipDiag, faceLp(x, y + 1, z));
             }
             if (drawBot) {
               const botC = shadeCol(0.58);
               acc.pushQuad(
                 [{ x, y, z }, { x: x + 1, y, z }, { x: x + 1, y, z: z + 1 }, { x, y, z: z + 1 }],
-                { x: 0, y: -1, z: 0 }, uvQ, [botC, botC, botC, botC], false, lp,
+                { x: 0, y: -1, z: 0 }, uvQ, [botC, botC, botC, botC], false, faceLp(x, y - 1, z),
               );
             }
             if (drawS) {
               const c = shadeCol(0.86);
               acc.pushQuad(
                 [{ x, y, z: z + 1 }, { x: x + 1, y, z: z + 1 }, { x: x + 1, y: y + hSE, z: z + 1 }, { x, y: y + hSW, z: z + 1 }],
-                { x: 0, y: 0, z: 1 }, uvQ, [c, c, c, c], false, lp,
+                { x: 0, y: 0, z: 1 }, uvQ, [c, c, c, c], false, faceLp(x, y, z + 1),
               );
             }
             if (drawN) {
               const c = shadeCol(0.86);
               acc.pushQuad(
                 [{ x: x + 1, y, z }, { x, y, z }, { x, y: y + hNW, z }, { x: x + 1, y: y + hNE, z }],
-                { x: 0, y: 0, z: -1 }, uvQ, [c, c, c, c], false, lp,
+                { x: 0, y: 0, z: -1 }, uvQ, [c, c, c, c], false, faceLp(x, y, z - 1),
               );
             }
             if (drawE) {
               const c = shadeCol(0.76);
               acc.pushQuad(
                 [{ x: x + 1, y, z: z + 1 }, { x: x + 1, y, z }, { x: x + 1, y: y + hNE, z }, { x: x + 1, y: y + hSE, z: z + 1 }],
-                { x: 1, y: 0, z: 0 }, uvQ, [c, c, c, c], false, lp,
+                { x: 1, y: 0, z: 0 }, uvQ, [c, c, c, c], false, faceLp(x + 1, y, z),
               );
             }
             if (drawW) {
               const c = shadeCol(0.76);
               acc.pushQuad(
                 [{ x, y, z }, { x, y, z: z + 1 }, { x, y: y + hSW, z: z + 1 }, { x, y: y + hNW, z }],
-                { x: -1, y: 0, z: 0 }, uvQ, [c, c, c, c], false, lp,
+                { x: -1, y: 0, z: 0 }, uvQ, [c, c, c, c], false, faceLp(x - 1, y, z),
               );
             }
           }
@@ -2720,13 +2801,17 @@ export function buildSceneMeshes(
     }
   }
 
-  // Opaque visual proxies for Paintings & Item Frames (part of static opaque scene)
+  // Opaque visual proxies for Paintings & Item Frames (part of static opaque scene; filtered by full world footprint!)
   const showEnts = options.showEntityOverlays ?? true;
   if (showEnts) {
     for (const ent of ir.sidecar.entities) {
       const id = ent.meta.id;
+      if (id !== "minecraft:painting" && id !== "minecraft:item_frame" && id !== "minecraft:glow_item_frame") continue;
       const p = ent.meta.pos;
-      if (p.y < minYClip - 1 || p.y > maxY + 1 || p.x < minXClip - 1 || p.x > maxXClip + 1 || p.z < minZClip - 1 || p.z > maxZClip + 1) continue;
+      const [fx0, fy0, fz0, fx1, fy1, fz1] = resolveEntityWorldFootprint(ent);
+      if (!overlapsWorldBox(fx0, fy0, fz0, fx1, fy1, fz1, minXClip, minYClip, minZClip, maxXClip + 1, maxY + 1, maxZClip + 1)) {
+        continue;
+      }
       const ex = Math.max(0, Math.min(sx - 1, Math.floor(p.x)));
       const ey = Math.max(0, Math.min(sy - 1, Math.floor(p.y)));
       const ez = Math.max(0, Math.min(sz - 1, Math.floor(p.z)));
@@ -2734,30 +2819,14 @@ export function buildSceneMeshes(
 
       if (id === "minecraft:painting") {
         const variant = stripNs(String((ent.rawNbt as Record<string, unknown>).variant ?? "kebab"));
-        const [pw, ph] = PAINTING_DIMS[variant] ?? [1, 1];
-        const facing = ent.meta.facing ?? "south";
         const uv = options.mode === "semantic_clay"
           ? atlas.getUvByKey("__clay_functional__")
           : atlas.getUvByKey(`minecraft:painting/${variant}`);
-        const halfW = pw / 2;
-        const halfH = ph / 2;
-        const thick = 0.0625;
-        if (facing === "north" || facing === "south") {
-          opaqueAcc.pushBox(p.x - halfW, p.y - halfH, p.z - thick, p.x + halfW, p.y + halfH, p.z + thick, uv, [1, 1, 1, 1], lp);
-        } else {
-          opaqueAcc.pushBox(p.x - thick, p.y - halfH, p.z - halfW, p.x + thick, p.y + halfH, p.z + halfW, uv, [1, 1, 1, 1], lp);
-        }
-      } else if (id === "minecraft:item_frame" || id === "minecraft:glow_item_frame") {
+        opaqueAcc.pushBox(fx0, fy0, fz0, fx1, fy1, fz1, uv, [1, 1, 1, 1], lp);
+      } else {
         const uv = atlas.getUvByKey("minecraft:block/birch_planks");
-        const facing = ent.meta.facing ?? "south";
         const frameLp: readonly [number, number] = id === "minecraft:glow_item_frame" ? [255, 255] : lp;
-        if (facing === "north" || facing === "south") {
-          opaqueAcc.pushBox(p.x - 0.375, p.y - 0.375, p.z - 0.05, p.x + 0.375, p.y + 0.375, p.z + 0.05, uv, [0.95, 0.82, 0.55, 1], frameLp);
-        } else if (facing === "east" || facing === "west") {
-          opaqueAcc.pushBox(p.x - 0.05, p.y - 0.375, p.z - 0.375, p.x + 0.05, p.y + 0.375, p.z + 0.375, uv, [0.95, 0.82, 0.55, 1], frameLp);
-        } else {
-          opaqueAcc.pushBox(p.x - 0.375, p.y - 0.05, p.z - 0.375, p.x + 0.375, p.y + 0.05, p.z + 0.375, uv, [0.95, 0.82, 0.55, 1], frameLp);
-        }
+        opaqueAcc.pushBox(fx0, fy0, fz0, fx1, fy1, fz1, uv, [0.95, 0.82, 0.55, 1], frameLp);
       }
     }
   }
@@ -2777,7 +2846,11 @@ export function buildSceneMeshes(
     : emptyPackedMesh();
 
   const darkSpotsOverlay = options.darkSpots
-    ? buildDarkSpotsOverlayMesh(options.darkSpots, whiteUv)
+    ? buildDarkSpotsOverlayMesh(options.darkSpots, whiteUv, {
+        cutYMin: minYClip,
+        cutYMax: maxY,
+        clipBounds: effectiveClipBounds,
+      })
     : undefined;
 
   const overlay = options.detachOverlays

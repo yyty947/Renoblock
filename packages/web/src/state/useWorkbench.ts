@@ -3,6 +3,8 @@ import type {
   Bounds3,
   BuildProfile,
   GlobalResourcePackEntry,
+  GlobalWorkbenchSettings,
+  GroupToggleState,
   ProjectEdgePolicy,
   ProjectId,
   SurvivalProgressPreset,
@@ -14,6 +16,7 @@ import {
   RevisionConflictError,
   type ActiveClientInfo,
   type AiBusyInfo,
+  type ApprovalBindingStatus,
   type ExportDeliveryResponse,
   type PickVoxelInfo,
   type ProjectDetailResponse,
@@ -51,6 +54,12 @@ function writeHashProjectId(id: ProjectId | null): void {
 }
 
 function formatUserFacingError(raw: string): string {
+  if (raw.includes("APPROVAL_BINDING_INVALID")) {
+    return "当前成品或启用分组已变更，导出前请先重新点击批准当前成品。";
+  }
+  if (raw.includes("APPROVAL_BLOCKED_AUDIT_FAILED")) {
+    return "当前成品还有未通过的体检或承诺问题，暂时无法批准交付。";
+  }
   if (raw.includes("EXPORT_BLOCKED_AUDIT_FAILED")) {
     return "当前方案还有未修完的体检红灯问题，已阻止正式导出。请先在审阅栏查看并修复后再导出。";
   }
@@ -89,6 +98,9 @@ export function useWorkbench() {
   const [vanillaAssets, setVanillaAssets] = useState<VanillaAssetsStatus | null>(null);
   const [activeClients, setActiveClients] = useState<readonly ActiveClientInfo[]>([]);
   const [globalPacks, setGlobalPacks] = useState<readonly GlobalResourcePackEntry[]>([]);
+  const [globalSettings, setGlobalSettings] = useState<GlobalWorkbenchSettings>({
+    allowAiBlueprintTextRead: false,
+  });
   const [aiBusyByProject, setAiBusyByProject] = useState<Readonly<Record<string, AiBusyInfo>>>({});
   const [projects, setProjects] = useState<readonly ProjectListItem[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<ProjectId | null>(() => readHashProjectId());
@@ -299,6 +311,7 @@ export function useWorkbench() {
         if (reqId !== detailReqSeqRef.current) return;
         setDetail(res);
         if (res.globalPacks) setGlobalPacks(res.globalPacks);
+        if (res.globalSettings) setGlobalSettings(res.globalSettings);
         if (res.aiBusy) {
           setAiBusyByProject((prev) => ({ ...prev, [pid]: res.aiBusy! }));
         }
@@ -363,6 +376,7 @@ export function useWorkbench() {
         setVanillaAssets(boot.vanillaAssets);
         setActiveClients(boot.activeClients);
         if (boot.globalPacks) setGlobalPacks(boot.globalPacks);
+        if (boot.globalSettings) setGlobalSettings(boot.globalSettings);
         if (boot.aiBusyByProject) setAiBusyByProject(boot.aiBusyByProject);
         setProjects(boot.projects);
 
@@ -771,17 +785,16 @@ export function useWorkbench() {
       const pid = activeProjectIdRef.current;
       const curDetail = detailRef.current;
       if (!pid || !curDetail) return;
-      const rejectedSet = new Set(
-        (curDetail.project as { readonly rejectedGroupIds?: readonly string[] }).rejectedGroupIds ?? [],
-      );
-      if (enabled && rejectedSet.has(groupId)) {
-        pushToast("info", "该分组已被永久拒绝", "常规预览开关不会恢复永久拒绝的分组");
+      const rejectedSet = new Set(curDetail.project.rejectedGroupIds ?? []);
+      if (rejectedSet.has(groupId)) {
+        pushToast("info", "该分组已被永久否决", "常规预览开关不会恢复永久否决的分组，请点击该分组上的「恢复」按钮");
         return;
       }
       const res = await runMutation("切换预览分组", () =>
         renoblockApi.toggleGroup(pid, {
           groupId,
           enabled,
+          decision: enabled ? "enabled" : "temporarily_hidden",
           expectedRevision: curDetail.project.record.revision,
         }),
       );
@@ -793,17 +806,58 @@ export function useWorkbench() {
     [loadProjectDetail, pushToast, runMutation],
   );
 
+  const decideGroup = useCallback(
+    async (groupId: string, decision: GroupToggleState, reason?: string) => {
+      const pid = activeProjectIdRef.current;
+      const curDetail = detailRef.current;
+      if (!pid || !curDetail) return null;
+      const rejectedSet = new Set(curDetail.project.rejectedGroupIds ?? []);
+      const isRestoringRejected = decision === "enabled" && rejectedSet.has(groupId);
+      const label =
+        decision === "permanently_rejected"
+          ? "永久否决分组"
+          : isRestoringRejected
+            ? "恢复永久否决分组"
+            : decision === "deferred"
+              ? "延后处理分组"
+              : decision === "temporarily_hidden"
+                ? "临时隐藏分组"
+                : "启用分组";
+      const res = await runMutation(label, () =>
+        renoblockApi.toggleGroup(pid, {
+          groupId,
+          decision,
+          enabled: decision === "enabled",
+          ...(decision === "permanently_rejected" ? { permanentReject: true } : {}),
+          ...(isRestoringRejected ? { restoreRejected: true } : {}),
+          ...(reason ? { reason } : {}),
+          expectedRevision: curDetail.project.record.revision,
+        }),
+      );
+      if (!res) return null;
+      setPreviewIter(null);
+      await loadProjectDetail(pid, false);
+      setSceneRevisionTick((n) => n + 1);
+      if (decision === "permanently_rejected") {
+        pushToast("info", "已永久否决该分组", "导出将不包含此分组，「全部启用」也不会自动恢复");
+      } else if (isRestoringRejected) {
+        pushToast("success", "已恢复该分组", "已重新纳入 3D 预览与最终导出");
+      }
+      return res;
+    },
+    [loadProjectDetail, pushToast, runMutation],
+  );
+
   const enableAllGroups = useCallback(async () => {
     const pid = activeProjectIdRef.current;
     const curDetail = detailRef.current;
     if (!pid || !curDetail) return;
-    const rejectedSet = new Set(
-      (curDetail.project as { readonly rejectedGroupIds?: readonly string[] }).rejectedGroupIds ?? [],
-    );
+    const rejectedSet = new Set(curDetail.project.rejectedGroupIds ?? []);
+    const deferredSet = new Set(curDetail.project.deferredGroupIds ?? []);
     // Regular preview "enable all" ONLY clears temporary preview hides; it NEVER clears permanently rejected groups.
     const previewIds = curDetail.detail.activeGroups
       .map((g) => g.groupId)
-      .filter((id) => !rejectedSet.has(id));
+      .filter((id) => !rejectedSet.has(id) && !deferredSet.has(id));
     const res = await runMutation("恢复预览分组", () =>
       renoblockApi.toggleGroup(pid, {
         enabledGroupIds: previewIds,
@@ -817,10 +871,56 @@ export function useWorkbench() {
     pushToast(
       "success",
       rejectedSet.size > 0
-        ? `已恢复临时隐藏分组（保留 ${rejectedSet.size} 个永久拒绝分组）`
-        : "已恢复启用全部分组",
+        ? `已恢复全部临时隐藏分组（保留 ${rejectedSet.size} 组永久否决）`
+        : "已全部启用预览分组",
     );
   }, [loadProjectDetail, pushToast, runMutation]);
+
+  const approveDelivery = useCallback(
+    async (note?: string) => {
+      const pid = activeProjectIdRef.current;
+      const curDetail = detailRef.current;
+      if (!pid || !curDetail) return null;
+      const res = await runMutation("批准当前成品", () =>
+        renoblockApi.approveDelivery(pid, {
+          expectedRevision: curDetail.project.record.revision,
+          ...(note ? { note } : {}),
+        }),
+      );
+      if (!res) return null;
+      await Promise.all([refreshProjectsList(), loadProjectDetail(pid, false)]);
+      pushToast("success", "已批准当前成品", "当前成品与启用分组已绑定确认，可直接导出");
+      return res;
+    },
+    [loadProjectDetail, pushToast, refreshProjectsList, runMutation],
+  );
+
+  const fetchGlobalSettings = useCallback(async (): Promise<GlobalWorkbenchSettings | null> => {
+    try {
+      const res = await renoblockApi.fetchGlobalSettings();
+      setGlobalSettings(res);
+      return res;
+    } catch (err) {
+      pushToast("error", "读取全局设置失败", err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  }, [pushToast]);
+
+  const updateGlobalSettings = useCallback(
+    async (patch: { readonly allowAiBlueprintTextRead: boolean }): Promise<GlobalWorkbenchSettings | null> => {
+      const res = await runMutation("更新全局设置", () => renoblockApi.updateGlobalSettings(patch));
+      if (!res) return null;
+      setGlobalSettings(res);
+      pushToast(
+        "success",
+        res.allowAiBlueprintTextRead
+          ? "已开启：允许 AI 按需读取蓝图内文字"
+          : "已关闭：禁止 AI 读取蓝图内文字",
+      );
+      return res;
+    },
+    [pushToast, runMutation],
+  );
 
   const rollbackToIteration = useCallback(
     async (iteration: number) => {
@@ -1069,6 +1169,15 @@ export function useWorkbench() {
   const pendingSyncChangesCount = detail?.aiSyncStatus?.pendingWebUiChangesCount ?? 0;
   const globalPacksChangedSinceAi = detail?.aiSyncStatus?.globalPacksChangedSinceAi ?? false;
   const pendingSyncSummaries = detail?.aiSyncStatus?.pendingSummaries ?? [];
+  const rejectedGroupIds: readonly string[] = detail?.project.rejectedGroupIds ?? [];
+  const deferredGroupIds: readonly string[] = detail?.project.deferredGroupIds ?? [];
+  const temporarilyHiddenGroupIds: readonly string[] =
+    detail?.project.temporarilyHiddenGroupIds !== undefined
+      ? detail.project.temporarilyHiddenGroupIds
+      : (detail?.project.disabledGroupIds ?? []).filter(
+          (id) => !rejectedGroupIds.includes(id) && !deferredGroupIds.includes(id),
+        );
+  const approvalBindingStatus: ApprovalBindingStatus | null = detail?.approvalBindingStatus ?? null;
 
   return {
     bootLoading,
@@ -1078,11 +1187,18 @@ export function useWorkbench() {
     vanillaAssets,
     activeClients,
     globalPacks,
+    globalSettings,
+    fetchGlobalSettings,
+    updateGlobalSettings,
     activeAiBusy,
     clearActiveAiBusy,
     pendingSyncChangesCount,
     globalPacksChangedSinceAi,
     pendingSyncSummaries,
+    rejectedGroupIds,
+    temporarilyHiddenGroupIds,
+    deferredGroupIds,
+    approvalBindingStatus,
     projects,
     activeProjectId,
     detail,
@@ -1188,7 +1304,9 @@ export function useWorkbench() {
     patchActiveProject,
     toggleBlockBan,
     toggleGroupEnabled,
+    decideGroup,
     enableAllGroups,
+    approveDelivery,
     rollbackToIteration,
     decideActivePlan,
     cloneActiveProject,

@@ -5,8 +5,11 @@ import type {
   DeliveryBom,
   ExportDeliveryReceipt,
   GlobalResourcePackEntry,
+  GlobalWorkbenchSettings,
+  GroupToggleState,
   HabitableStory,
   PlanProposal,
+  PlayerApprovalBinding,
   ProjectEdgePolicy,
   ProjectId,
   ProjectRecord,
@@ -68,11 +71,20 @@ export interface RevisionLogEntry {
   readonly changedFields: readonly string[];
 }
 
+export interface ApprovalBindingStatus {
+  readonly valid: boolean;
+  readonly reason?: string;
+}
+
 export interface PersistedProjectState {
   readonly record: ProjectRecord;
   readonly sourceDir?: string;
   readonly activeIteration: number | null;
   readonly disabledGroupIds: readonly string[];
+  readonly temporarilyHiddenGroupIds?: readonly string[];
+  readonly deferredGroupIds?: readonly string[];
+  readonly rejectedGroupIds?: readonly string[];
+  readonly approvalBinding?: PlayerApprovalBinding | null;
   readonly iterations: readonly IterationRecord[];
   readonly plans: readonly PlanProposal[];
   readonly activePlanId?: string;
@@ -100,6 +112,7 @@ export interface ProjectDetailData {
     readonly order: number;
     readonly opCount: number;
     readonly enabled: boolean;
+    readonly state?: GroupToggleState;
     readonly bounds?: Bounds3 | null;
   }[];
   readonly activeAudit: {
@@ -165,8 +178,11 @@ export interface AiSyncStatus {
 export interface ProjectDetailResponse {
   readonly project: PersistedProjectState;
   readonly activePlan?: PlanProposal;
+  readonly approvalBinding?: PlayerApprovalBinding | null;
+  readonly approvalBindingStatus?: ApprovalBindingStatus;
   readonly vanillaAssetsMissing: boolean;
   readonly globalPacks?: readonly GlobalResourcePackEntry[];
+  readonly globalSettings?: GlobalWorkbenchSettings;
   readonly aiBusy?: AiBusyInfo;
   readonly aiSyncStatus?: AiSyncStatus;
   readonly detail: ProjectDetailData;
@@ -179,8 +195,28 @@ export interface BootstrapResponse {
   readonly vanillaAssets: VanillaAssetsStatus;
   readonly activeClients: readonly ActiveClientInfo[];
   readonly globalPacks?: readonly GlobalResourcePackEntry[];
+  readonly globalSettings?: GlobalWorkbenchSettings;
   readonly aiBusyByProject?: Readonly<Record<string, AiBusyInfo>>;
   readonly projects: readonly ProjectListItem[];
+}
+
+export interface ToggleGroupsResponse {
+  readonly syncHeader?: Record<string, unknown>;
+  readonly enabledGroupIds?: readonly string[];
+  readonly disabledGroupIds?: readonly string[];
+  readonly temporarilyHiddenGroupIds?: readonly string[];
+  readonly deferredGroupIds?: readonly string[];
+  readonly rejectedGroupIds?: readonly string[];
+  readonly approvalBindingStatus?: ApprovalBindingStatus;
+  readonly auditPassed?: boolean;
+  readonly newRegressionsCount?: number;
+  readonly recycleSavingsCount?: number;
+}
+
+export interface ApproveDeliveryResponse {
+  readonly approvalBinding: PlayerApprovalBinding;
+  readonly approvalBindingStatus: ApprovalBindingStatus;
+  readonly syncHeader?: Record<string, unknown>;
 }
 
 export interface PickVoxelInfo {
@@ -362,12 +398,46 @@ export class RenoblockApiClient {
 
   async toggleGroup(
     projectId: ProjectId,
-    opts: { groupId?: string; enabled?: boolean; enabledGroupIds?: readonly string[]; expectedRevision: number },
-  ): Promise<Record<string, unknown>> {
-    return await this.requestJson(`/api/projects/${projectId}/groups/toggle`, {
+    opts: {
+      groupId?: string;
+      enabled?: boolean;
+      enabledGroupIds?: readonly string[];
+      decision?: GroupToggleState;
+      permanentReject?: boolean;
+      restoreRejected?: boolean;
+      reason?: string;
+      expectedRevision: number;
+    },
+  ): Promise<ToggleGroupsResponse> {
+    return await this.requestJson<ToggleGroupsResponse>(`/api/projects/${projectId}/groups/toggle`, {
       method: "POST",
       headers: this.mutHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(opts),
+    });
+  }
+
+  async approveDelivery(
+    projectId: ProjectId,
+    opts: { expectedRevision?: number; note?: string; feedback?: string } = {},
+  ): Promise<ApproveDeliveryResponse> {
+    return await this.requestJson<ApproveDeliveryResponse>(`/api/projects/${projectId}/approve`, {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(opts),
+    });
+  }
+
+  async fetchGlobalSettings(): Promise<GlobalWorkbenchSettings> {
+    return await this.requestJson<GlobalWorkbenchSettings>("/api/settings/global");
+  }
+
+  async updateGlobalSettings(
+    patch: { readonly allowAiBlueprintTextRead: boolean },
+  ): Promise<GlobalWorkbenchSettings> {
+    return await this.requestJson<GlobalWorkbenchSettings>("/api/settings/global", {
+      method: "PUT",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(patch),
     });
   }
 

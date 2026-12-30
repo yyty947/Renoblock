@@ -65,6 +65,11 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
       .catch((err) => wb.pushToast("error", "获取接入配置失败", err instanceof Error ? err.message : String(err)));
   }, [wb.setupModalOpen, setupData, wb]);
 
+  useEffect(() => {
+    if (!wb.themeModalOpen) return;
+    void wb.fetchGlobalSettings();
+  }, [wb.themeModalOpen, wb.fetchGlobalSettings]);
+
   const activeHostPlan = setupData?.hosts.find((h) => h.host === selectedHost) ?? setupData?.hosts[0];
 
   const copyText = async (txt: string, label: string) => {
@@ -354,6 +359,23 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                   aria-label="硬件抗锯齿"
                   checked={themeConfig.antialias}
                   onChange={(_, d) => onUpdateThemeConfig({ ...themeConfig, antialias: d.checked })}
+                />
+              </div>
+
+              <Divider />
+              <div className="rb-row-between">
+                <div>
+                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                    允许 AI 读取蓝图内文字（告示牌 / 书本 / 命令方块说明）
+                  </div>
+                  <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+                    默认关闭以防陌生蓝图隐藏指令干扰；翻新自己建的老存档时可按需开启，方便 AI 读懂房间名与机关备注。
+                  </Caption1>
+                </div>
+                <Switch
+                  aria-label="允许 AI 读取蓝图内文字（告示牌 / 书本 / 命令方块说明）"
+                  checked={wb.globalSettings.allowAiBlueprintTextRead}
+                  onChange={(_, d) => void wb.updateGlobalSettings({ allowAiBlueprintTextRead: d.checked })}
                 />
               </div>
             </DialogContent>

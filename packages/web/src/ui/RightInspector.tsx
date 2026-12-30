@@ -192,6 +192,16 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
     : (detail.detail.activeBomFull ?? detail.detail.activeBom ?? null);
   const activeGroups = detail.detail.activeGroups;
   const enabledGroupsCount = activeGroups.filter((g) => g.enabled).length;
+  const activeGroupIdSet = new Set(activeGroups.map((g) => g.groupId));
+  const tempHiddenCount = wb.temporarilyHiddenGroupIds.filter((id) => activeGroupIdSet.has(id)).length;
+  const rejectedCount = wb.rejectedGroupIds.filter((id) => activeGroupIdSet.has(id)).length;
+  const deferredCount = wb.deferredGroupIds.filter((id) => activeGroupIdSet.has(id)).length;
+  const excludedSummaryParts: string[] = [];
+  if (tempHiddenCount > 0) excludedSummaryParts.push(`${tempHiddenCount} 组临时隐藏`);
+  if (rejectedCount > 0) excludedSummaryParts.push(`${rejectedCount} 组永久否决`);
+  if (deferredCount > 0) excludedSummaryParts.push(`${deferredCount} 组延后处理`);
+  const needsDeliveryReapproval =
+    Boolean(record.requireWebUiApproval) && wb.approvalBindingStatus?.valid === false;
   const isHistoricalPreview =
     wb.previewIter !== null && wb.previewIter > 0 && wb.previewIter !== detail.project.activeIteration;
 
@@ -650,6 +660,34 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                       </Button>
                     </div>
                   </>
+                )}
+                {needsDeliveryReapproval && (
+                  <div
+                    role="status"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      padding: "6px 8px",
+                      borderRadius: "var(--borderRadiusMedium)",
+                      background: "var(--rb-lock-yellow-bg)",
+                      color: "var(--rb-lock-yellow-fg)",
+                      border: "1px solid var(--colorPaletteMarigoldBorderActive)",
+                      fontSize: 12,
+                    }}
+                  >
+                    <span>当前成品或启用分组已变更，导出前请重新点击批准</span>
+                    <Button
+                      size="small"
+                      appearance="primary"
+                      disabled={isAiBusy}
+                      style={{ flexShrink: 0 }}
+                      onClick={() => void wb.approveDelivery()}
+                    >
+                      批准成品
+                    </Button>
+                  </div>
                 )}
               </div>
             )}
@@ -1512,9 +1550,9 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                 <span className="rb-timing-tag export">仅导出生效</span>
               </div>
               <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
-                导出范围：
+                生效版本：
                 {detail.project.activeIteration !== null
-                  ? `当前生效版本 #${detail.project.activeIteration}（已启用 ${enabledGroupsCount}/${activeGroups.length} 组）`
+                  ? `#${detail.project.activeIteration}`
                   : "原版基准（尚未应用翻新版本）"}
               </Caption1>
               <Checkbox
@@ -1533,6 +1571,50 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                 onChange={(_, d) => setExportPathInput(d.value)}
                 placeholder="可选自定义输出路径（留空导出到工程 exports 目录）"
               />
+              <Caption1
+                role="status"
+                style={{
+                  color:
+                    excludedSummaryParts.length > 0
+                      ? "var(--colorPaletteMarigoldForeground2)"
+                      : "var(--colorNeutralForeground2)",
+                  fontWeight: excludedSummaryParts.length > 0 ? 600 : 400,
+                }}
+              >
+                {detail.project.activeIteration !== null
+                  ? excludedSummaryParts.length > 0
+                    ? `当前将导出 ${enabledGroupsCount}/${activeGroups.length} 组（${excludedSummaryParts.join("、")}不包含在内）`
+                    : `当前将导出 ${enabledGroupsCount}/${activeGroups.length} 组（全部改造分组均包含在内）`
+                  : "当前将导出原版基准（尚未应用翻新分组）"}
+              </Caption1>
+              {needsDeliveryReapproval && (
+                <div
+                  role="status"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    padding: "6px 8px",
+                    borderRadius: "var(--borderRadiusMedium)",
+                    background: "var(--rb-lock-yellow-bg)",
+                    color: "var(--rb-lock-yellow-fg)",
+                    border: "1px solid var(--colorPaletteMarigoldBorderActive)",
+                    fontSize: 12,
+                  }}
+                >
+                  <span>当前成品或启用分组已变更，导出前请重新点击批准</span>
+                  <Button
+                    size="small"
+                    appearance="primary"
+                    disabled={isAiBusy}
+                    style={{ flexShrink: 0 }}
+                    onClick={() => void wb.approveDelivery()}
+                  >
+                    批准成品
+                  </Button>
+                </div>
+              )}
               <Button
                 appearance="primary"
                 icon={<ArrowDownloadRegular />}

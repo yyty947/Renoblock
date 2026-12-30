@@ -1014,23 +1014,120 @@ export function buildPackOklabLookup(stack: ResolvedResourceStack): PackOklabLoo
   return { lookup, overriddenRatio };
 }
 
-function resolveRequestClipBounds(ir: CanonicalVoxelIR, req: CustomViewRequest): Bounds3 | undefined {
+/**
+ * Resolves the exact inclusive voxel intersection of `target` (Bounds3) and `cutY` clamped to `0..irSize-1` (P1-10).
+ * Never allows a wider `cutY` to silently expand `target` height, and throws cleanly if the intersection is empty.
+ */
+export function resolveClipBoundsIntersection(
+  irSize: { readonly x: number; readonly y: number; readonly z: number },
+  req: Pick<CustomViewRequest, "target" | "cutY">,
+): Bounds3 | undefined {
   const hasTarget = Boolean(req.target && req.target !== "full");
-  const cutMin = req.cutY?.min;
-  const cutMax = req.cutY?.max;
-  if (!hasTarget && cutMin === undefined && cutMax === undefined) return undefined;
+  const cutMinRaw = req.cutY?.min;
+  const cutMaxRaw = req.cutY?.max;
+  if (!hasTarget && cutMinRaw === undefined && cutMaxRaw === undefined) return undefined;
+
   const t = hasTarget ? (req.target as Bounds3) : null;
+  const minX = Math.max(0, t ? Math.floor(t.min.x) : 0);
+  const maxX = Math.min(irSize.x - 1, t ? Math.floor(t.max.x) : irSize.x - 1);
+  const minZ = Math.max(0, t ? Math.floor(t.min.z) : 0);
+  const maxZ = Math.min(irSize.z - 1, t ? Math.floor(t.max.z) : irSize.z - 1);
+
+  const tMinY = t ? Math.floor(t.min.y) : 0;
+  const tMaxY = t ? Math.floor(t.max.y) : irSize.y - 1;
+  const cMinY = cutMinRaw !== undefined ? Math.floor(cutMinRaw) : 0;
+  const cMaxY = cutMaxRaw !== undefined ? Math.floor(cutMaxRaw) : irSize.y - 1;
+
+  const minY = Math.max(0, tMinY, cMinY);
+  const maxY = Math.min(irSize.y - 1, tMaxY, cMaxY);
+
+  if (minX > maxX || minY > maxY || minZ > maxZ) {
+    throw new Error(
+      `Empty clip bounds intersection (cutY ∩ target): resolved X=[${minX}..${maxX}], Y=[${minY}..${maxY}], Z=[${minZ}..${maxZ}]`,
+    );
+  }
+
   return {
-    min: {
-      x: t ? Math.max(0, Math.floor(t.min.x)) : 0,
-      y: Math.max(0, Math.floor(cutMin ?? (t ? t.min.y : 0))),
-      z: t ? Math.max(0, Math.floor(t.min.z)) : 0,
+    min: { x: minX, y: minY, z: minZ },
+    max: { x: maxX, y: maxY, z: maxZ },
+  };
+}
+
+function resolveRequestClipBounds(ir: CanonicalVoxelIR, req: CustomViewRequest): Bounds3 | undefined {
+  return resolveClipBoundsIntersection(ir.size, req);
+}
+
+function buildCustomViewPanelSpec(
+  ir: CanonicalVoxelIR,
+  req: CustomViewRequest,
+  index: number,
+  getFullBounds: () => Bounds3,
+  options: RenderCustomViewsOptions,
+  hasDarkOverlay: boolean,
+): FastCardPanelSpec {
+  const mode = req.mode ?? "textured";
+  const clipBounds = resolveRequestClipBounds(ir, req);
+  const hasExplicitTarget = Boolean(req.target && req.target !== "full");
+  let frameBounds: Bounds3;
+  if (hasExplicitTarget && clipBounds) {
+    frameBounds = {
+      min: { x: clipBounds.min.x, y: clipBounds.min.y, z: clipBounds.min.z },
+      max: { x: clipBounds.max.x + 1, y: clipBounds.max.y + 1, z: clipBounds.max.z + 1 },
+    };
+  } else {
+    const fullBounds = getFullBounds();
+    if (clipBounds) {
+      const yMin = Math.max(fullBounds.min.y, clipBounds.min.y);
+      const yMax = Math.min(fullBounds.max.y, clipBounds.max.y + 1);
+      frameBounds = {
+        min: { x: fullBounds.min.x, y: yMin < yMax ? yMin : clipBounds.min.y, z: fullBounds.min.z },
+        max: { x: fullBounds.max.x, y: yMin < yMax ? yMax : clipBounds.max.y + 1, z: fullBounds.max.z },
+      };
+    } else {
+      frameBounds = fullBounds;
+    }
+  }
+  const hasCutY = req.cutY?.min !== undefined || req.cutY?.max !== undefined;
+  const yTag =
+    hasCutY && clipBounds ? ` Y=${clipBounds.min.y}..${clipBounds.max.y}` : "";
+  const angle = req.angle ? normalizeViewAngle(String(req.angle)) : "SE";
+  const pitch = normalizeViewPitch(req.pitch);
+  const az = ANGLE_AZIMUTH[angle];
+  const elev =
+    typeof pitch === "number"
+      ? pitch
+      : angle === "top"
+        ? 80
+        : pitch === "eye"
+          ? 7
+          : pitch === "high"
+            ? 50
+            : 28;
+  const label =
+    req.label ??
+    (req.eye && req.lookAt
+      ? `${index + 1}. FreeCam [${mode}]${yTag}`
+      : `${index + 1}. ${angle} ${typeof pitch === "number" ? `${pitch}deg` : pitch} [${mode}]${yTag}`);
+  const nm = req.nightMix ?? options.nightMix ?? 0;
+  const isSpec = Boolean(req.spectatorCut ?? options.spectatorCut);
+  return {
+    label,
+    bounds: frameBounds,
+    camera: {
+      label,
+      azimuthDeg: az,
+      elevationDeg: elev,
+      ...(pitch === "eye" ? { eyeLevelMeters: 1.62 } : {}),
+      ...(req.eye && req.lookAt ? { eye: req.eye, lookAt: req.lookAt } : {}),
+      ...(req.fovDeg !== undefined ? { fovDeg: req.fovDeg } : {}),
     },
-    max: {
-      x: t ? Math.min(ir.size.x - 1, Math.floor(t.max.x)) : ir.size.x - 1,
-      y: Math.min(ir.size.y - 1, Math.floor(cutMax ?? (t ? t.max.y : ir.size.y - 1))),
-      z: t ? Math.min(ir.size.z - 1, Math.floor(t.max.z)) : ir.size.z - 1,
-    },
+    ...(clipBounds ? { clipBounds } : {}),
+    bgColor: nm > 0.5 ? DEFAULT_NIGHT_BG : mode === "clay" ? [0.09, 0.11, 0.16] : DEFAULT_DAY_BG,
+    nightMix: nm,
+    showLocks: mode === "locks",
+    showEntities: true,
+    showDarkSpots: Boolean((req.showDarkSpots ?? options.showDarkSpots) && hasDarkOverlay),
+    ...(isSpec ? { spectatorCull: true } : {}),
   };
 }
 
@@ -1104,6 +1201,8 @@ export async function renderCustomViewBatch(
   }
   const capped = requests.slice(0, 4);
   if (capped.length === 0) throw new Error("renderCustomViewBatch requires 1..4 view requests");
+  // Validate cutY ∩ target intersections upfront before launching browser or fallback
+  for (const req of capped) resolveRequestClipBounds(ir, req);
 
   let cachedSkel: TopologySkeletonJSON | undefined = options.skeleton;
   const getSkel = (): TopologySkeletonJSON => {
@@ -1146,56 +1245,8 @@ export async function renderCustomViewBatch(
     const pw = options.panelWidth ?? 1280;
     const ph = options.panelHeight ?? 960;
 
-    const toFastPanel = (req: CustomViewRequest, i: number, hasDarkOverlay: boolean): FastCardPanelSpec => {
-      const mode = req.mode ?? "textured";
-      const targetBounds: Bounds3 =
-        req.target && req.target !== "full"
-          ? {
-              min: { x: Math.max(0, req.target.min.x), y: Math.max(0, req.target.min.y), z: Math.max(0, req.target.min.z) },
-              max: { x: Math.min(ir.size.x, req.target.max.x + 1), y: Math.min(ir.size.y, req.target.max.y + 1), z: Math.min(ir.size.z, req.target.max.z + 1) },
-            }
-          : getFullBounds();
-      const cutMin = req.cutY?.min;
-      const cutMax = req.cutY?.max;
-      const clipBounds = resolveRequestClipBounds(ir, req);
-      const frameBounds: Bounds3 = {
-        min: { x: targetBounds.min.x, y: cutMin !== undefined ? Math.max(targetBounds.min.y, cutMin) : targetBounds.min.y, z: targetBounds.min.z },
-        max: { x: targetBounds.max.x, y: cutMax !== undefined ? Math.min(targetBounds.max.y, cutMax + 1) : targetBounds.max.y, z: targetBounds.max.z },
-      };
-      const angle = req.angle ? normalizeViewAngle(String(req.angle)) : "SE";
-      const pitch = normalizeViewPitch(req.pitch);
-      const az = ANGLE_AZIMUTH[angle];
-      const elev =
-        typeof pitch === "number" ? pitch
-          : angle === "top" ? 80
-            : pitch === "eye" ? 7
-              : pitch === "high" ? 50 : 28;
-      const label =
-        req.label ??
-        (req.eye && req.lookAt
-          ? `${i + 1}. FreeCam [${mode}]${cutMin !== undefined || cutMax !== undefined ? ` Y=${cutMin ?? 0}..${cutMax ?? ir.size.y - 1}` : ""}`
-          : `${i + 1}. ${angle} ${typeof pitch === "number" ? `${pitch}deg` : pitch} [${mode}]${cutMin !== undefined || cutMax !== undefined ? ` Y=${cutMin ?? 0}..${cutMax ?? ir.size.y - 1}` : ""}`);
-      const nm = req.nightMix ?? options.nightMix ?? 0;
-      return {
-        label,
-        bounds: frameBounds,
-        camera: {
-          label,
-          azimuthDeg: az,
-          elevationDeg: elev,
-          ...(pitch === "eye" ? { eyeLevelMeters: 1.62 } : {}),
-          ...(req.eye && req.lookAt ? { eye: req.eye, lookAt: req.lookAt } : {}),
-          ...(req.fovDeg !== undefined ? { fovDeg: req.fovDeg } : {}),
-        },
-        ...(clipBounds ? { clipBounds } : {}),
-        bgColor: nm > 0.5 ? DEFAULT_NIGHT_BG : mode === "clay" ? [0.09, 0.11, 0.16] : DEFAULT_DAY_BG,
-        nightMix: nm,
-        showLocks: mode === "locks",
-        showEntities: true,
-        showDarkSpots: Boolean((req.showDarkSpots ?? options.showDarkSpots) && hasDarkOverlay),
-        ...(isSpecOf(req) ? { spectatorCull: true } : {}),
-      };
-    };
+    const toFastPanel = (req: CustomViewRequest, i: number, hasDarkOverlay: boolean): FastCardPanelSpec =>
+      buildCustomViewPanelSpec(ir, req, i, getFullBounds, options, hasDarkOverlay);
 
     const sub = `${options.buildName} (${ir.size.x}×${ir.size.y}×${ir.size.z})`;
     if (uniqueBaseModes.size === 1) {
@@ -1309,6 +1360,8 @@ export async function renderCustomViews(
 ): Promise<Uint8Array> {
   const capped = requests.slice(0, 4);
   if (capped.length === 0) throw new Error("renderCustomViews requires 1..4 view requests");
+  // Validate cutY ∩ target intersections upfront before launching browser or fallback
+  for (const req of capped) resolveRequestClipBounds(ir, req);
 
   let cachedSkel: TopologySkeletonJSON | undefined = options.skeleton;
   const getSkel = (): TopologySkeletonJSON => {
@@ -1370,56 +1423,9 @@ export async function renderCustomViews(
 
       const pw = options.panelWidth ?? (capped.length === 1 ? 1280 : wantsFastJpeg ? 800 : 960);
       const ph = options.panelHeight ?? (capped.length === 1 ? 960 : wantsFastJpeg ? 600 : 720);
-      const fastPanels: FastCardPanelSpec[] = capped.map((req, i) => {
-        const mode = req.mode ?? "textured";
-        const targetBounds: Bounds3 =
-          req.target && req.target !== "full"
-            ? {
-                min: { x: Math.max(0, req.target.min.x), y: Math.max(0, req.target.min.y), z: Math.max(0, req.target.min.z) },
-                max: { x: Math.min(ir.size.x, req.target.max.x + 1), y: Math.min(ir.size.y, req.target.max.y + 1), z: Math.min(ir.size.z, req.target.max.z + 1) },
-              }
-            : getFullBounds();
-        const cutMin = req.cutY?.min;
-        const cutMax = req.cutY?.max;
-        const clipBounds = resolveRequestClipBounds(ir, req);
-        const frameBounds: Bounds3 = {
-          min: { x: targetBounds.min.x, y: cutMin !== undefined ? Math.max(targetBounds.min.y, cutMin) : targetBounds.min.y, z: targetBounds.min.z },
-          max: { x: targetBounds.max.x, y: cutMax !== undefined ? Math.min(targetBounds.max.y, cutMax + 1) : targetBounds.max.y, z: targetBounds.max.z },
-        };
-        const angle = req.angle ? normalizeViewAngle(String(req.angle)) : "SE";
-        const pitch = normalizeViewPitch(req.pitch);
-        const az = ANGLE_AZIMUTH[angle];
-        const elev =
-          typeof pitch === "number" ? pitch
-            : angle === "top" ? 80
-              : pitch === "eye" ? 7
-                : pitch === "high" ? 50 : 28;
-        const label =
-          req.label ??
-          (req.eye && req.lookAt
-            ? `${i + 1}. FreeCam [${mode}]${cutMin !== undefined || cutMax !== undefined ? ` Y=${cutMin ?? 0}..${cutMax ?? ir.size.y - 1}` : ""}`
-            : `${i + 1}. ${angle} ${typeof pitch === "number" ? `${pitch}deg` : pitch} [${mode}]${cutMin !== undefined || cutMax !== undefined ? ` Y=${cutMin ?? 0}..${cutMax ?? ir.size.y - 1}` : ""}`);
-        const nm = req.nightMix ?? options.nightMix ?? 0;
-        return {
-          label,
-          bounds: frameBounds,
-          camera: {
-            label,
-            azimuthDeg: az,
-            elevationDeg: elev,
-            ...(pitch === "eye" ? { eyeLevelMeters: 1.62 } : {}),
-            ...(req.eye && req.lookAt ? { eye: req.eye, lookAt: req.lookAt } : {}),
-            ...(req.fovDeg !== undefined ? { fovDeg: req.fovDeg } : {}),
-          },
-          ...(clipBounds ? { clipBounds } : {}),
-          bgColor: nm > 0.5 ? DEFAULT_NIGHT_BG : mode === "clay" ? [0.09, 0.11, 0.16] : DEFAULT_DAY_BG,
-          nightMix: nm,
-          showLocks: mode === "locks",
-          showEntities: true,
-          showDarkSpots: Boolean((req.showDarkSpots ?? options.showDarkSpots) && scene.darkSpotsOverlay),
-          ...(isSpecOf(req) ? { spectatorCull: true } : {}),
-        };
-      });
+      const fastPanels: FastCardPanelSpec[] = capped.map((req, i) =>
+        buildCustomViewPanelSpec(ir, req, i, getFullBounds, options, Boolean(scene.darkSpotsOverlay)),
+      );
 
       const out = await renderer.renderFastCardJpeg(
         fastPanels,
@@ -1445,18 +1451,8 @@ export async function renderCustomViews(
     for (let i = 0; i < capped.length; i++) {
       const req = capped[i]!;
       const mode = req.mode ?? "textured";
-      const targetBounds: Bounds3 =
-        req.target && req.target !== "full"
-          ? {
-              min: { x: Math.max(0, req.target.min.x), y: Math.max(0, req.target.min.y), z: Math.max(0, req.target.min.z) },
-              max: { x: Math.min(ir.size.x, req.target.max.x + 1), y: Math.min(ir.size.y, req.target.max.y + 1), z: Math.min(ir.size.z, req.target.max.z + 1) },
-            }
-          : getFullBounds();
-
       const reqMeshBounds = resolveRequestClipBounds(ir, req);
       const reqSpec = isSpecOf(req);
-      const cutMin = req.cutY?.min;
-      const cutMax = req.cutY?.max;
       const scene = buildSceneMeshes(ir, stack, {
         mode: mode === "clay" ? "semantic_clay" : "textured",
         stripNatural: mode === "manmade",
@@ -1471,46 +1467,20 @@ export async function renderCustomViews(
       });
       await renderer.loadScene(scene);
 
-      const frameBounds: Bounds3 = {
-        min: { x: targetBounds.min.x, y: cutMin !== undefined ? Math.max(targetBounds.min.y, cutMin) : targetBounds.min.y, z: targetBounds.min.z },
-        max: { x: targetBounds.max.x, y: cutMax !== undefined ? Math.min(targetBounds.max.y, cutMax + 1) : targetBounds.max.y, z: targetBounds.max.z },
-      };
-      const angle = req.angle ? normalizeViewAngle(String(req.angle)) : "SE";
-      const pitch = normalizeViewPitch(req.pitch);
-      const az = ANGLE_AZIMUTH[angle];
-      const elev =
-        typeof pitch === "number"
-          ? pitch
-          : angle === "top"
-            ? 80
-            : pitch === "eye"
-              ? 7
-                : pitch === "high"
-                  ? 50
-                  : 28;
-      const label =
-        req.label ??
-        `${i + 1}. ${angle} ${typeof pitch === "number" ? `${pitch}deg` : pitch} [${mode}]${cutMin !== undefined || cutMax !== undefined ? ` Y=${cutMin ?? 0}..${cutMax ?? ir.size.y - 1}` : ""}`;
-      const nm = req.nightMix ?? options.nightMix ?? 0;
+      const panel = buildCustomViewPanelSpec(ir, req, i, getFullBounds, options, Boolean(scene.darkSpotsOverlay));
       const view = await renderer.renderCamera(
-        frameBounds,
-        {
-          label,
-          azimuthDeg: az,
-          elevationDeg: elev,
-          ...(pitch === "eye" ? { eyeLevelMeters: 1.62 } : {}),
-          ...(req.eye && req.lookAt ? { eye: req.eye, lookAt: req.lookAt } : {}),
-          ...(req.fovDeg !== undefined ? { fovDeg: req.fovDeg } : {}),
-        },
+        panel.bounds,
+        panel.camera,
         pw,
         ph,
-        nm > 0.5 ? DEFAULT_NIGHT_BG : mode === "clay" ? [0.09, 0.11, 0.16] : [0.11, 0.14, 0.20],
+        panel.bgColor ?? [0.11, 0.14, 0.20],
         {
-          nightMix: nm,
-          showLocks: mode === "locks",
-          showEntities: true,
-          showDarkSpots: Boolean(req.showDarkSpots ?? options.showDarkSpots),
-          ...(reqSpec ? { spectatorCull: true } : {}),
+          nightMix: panel.nightMix,
+          showLocks: panel.showLocks,
+          showEntities: panel.showEntities,
+          showDarkSpots: panel.showDarkSpots,
+          ...(panel.clipBounds ? { clipBounds: panel.clipBounds } : {}),
+          ...(panel.spectatorCull ? { spectatorCull: true } : {}),
         },
       );
       rendered.push(view);
