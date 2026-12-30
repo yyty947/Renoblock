@@ -361,13 +361,13 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     },
   );
 
-  // 2. inspect_space (slice | elevation | locks | probe | trace | pack_blocks | query | point | dark_spots | heightmap)
+  // 2. inspect_space (slice | elevation | locks | probe | trace | pack_blocks | query | point | dark_spots | heightmap | export_workspace)
   server.registerTool(
     "inspect_space",
     {
-      title: "Inspect Build Geometry, Blocks, Points, Dark Spots, Heightmap & Locks",
+      title: "Inspect Build Geometry, Blocks, Points, Dark Spots, Heightmap, Locks & Desensitized Export",
       description:
-        "Deterministic spatial probes: ruled 2D slice (batch coords[]), orthogonal N/S/E/W facade elevation sheets, compact locks summary, aggregated region probe, network trace, pack texture compare, untruncated block histogram + coord lookup (query), batch 1..32 voxel properties/lock lookup (point), filtered spawnable dark-spot coords (dark_spots), or natural terrain 2D heightmap (heightmap).",
+        "Deterministic spatial probes: ruled 2D slice (batch coords[]), orthogonal N/S/E/W facade elevation sheets, compact locks summary, aggregated region probe, network trace, pack texture compare, untruncated block histogram + coord lookup (query), batch 1..32 voxel properties/lock lookup (point), filtered spawnable dark-spot coords (dark_spots), natural terrain 2D heightmap (heightmap), or strictly desensitized local workspace bundle export (export_workspace).",
       inputSchema: {
         projectId: z.string().min(1),
         mode: z.enum([
@@ -381,6 +381,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
           "point",
           "dark_spots",
           "heightmap",
+          "export_workspace",
         ]),
         target: z.enum(["current", "base"]).optional(),
         axis: z.enum(["x", "y", "z"]).optional(),
@@ -595,19 +596,28 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     },
   );
 
-  // 5. script_apply (scriptPath preferred! lint -> <200ms worker -> materialize -> audit -> BOM -> fast SSAA render)
+  // 5. script_apply (scriptPath | scriptSource | patchPath | candidateLitematicPath -> verify -> audit -> BOM -> render)
   server.registerTool(
     "script_apply",
     {
-      title: "Apply Renovation Script & Verify",
+      title: "Apply Renovation Script, GroupedPatchArtifact, or Read-Only Candidate .litematic & Verify",
       description:
-        "Lint, execute (isolated worker, 18s hard timeout), materialize, run survival/redstone/lighting audits, compute compact write diff + Recycle-First BOM, and render verification images. Prefer editing `./renoblock_<projectId>.mjs` with native file tools and passing `scriptPath`.",
+        "Apply and verify a renovation via JS script (`scriptPath` preferred or `scriptSource`), a verified JSON `GroupedPatchArtifact` (`patchPath`), or a read-only full `.litematic` candidate diff (`candidateLitematicPath`). Enforces locks, whitelist, indirect connection-family settlement, survival/redstone/lighting audits, and Zero Silent Alteration PASS.",
       inputSchema: {
         projectId: z.string().min(1),
         expectedRevision: z.number().int().min(1),
         opId: z.string().optional(),
         scriptPath: z.string().optional(),
         scriptSource: z.string().optional(),
+        patchPath: z.string().optional().describe("Path to a JSON GroupedPatchArtifact (schemaVersion=1)"),
+        candidateLitematicPath: z
+          .string()
+          .optional()
+          .describe("Path to a read-only full .litematic candidate to diff and verify against project base"),
+        boundaryTruncated: z
+          .boolean()
+          .optional()
+          .describe("Flag when schematic vertical bounds are cropped (pauses vertical wall cascades touching y=0 or y=size.y-1)"),
         summary: z.string().optional(),
         seed: z.number().int().optional(),
         layout: z.enum(["separate", "grid"]).optional(),
@@ -626,6 +636,9 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
             actor,
             scriptPath: args.scriptPath,
             scriptSource: args.scriptSource,
+            patchPath: args.patchPath,
+            candidateLitematicPath: args.candidateLitematicPath,
+            boundaryTruncated: args.boundaryTruncated,
             summary: args.summary,
             seed: args.seed,
             layout: args.layout ?? "grid",
@@ -642,6 +655,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
             ...(res.iteration ? { iteration: res.iteration } : {}),
             lint: res.lint,
             ...(res.workerError ? { workerError: res.workerError } : {}),
+            ...(res.impact ? { impact: res.impact } : {}),
             ...(res.diff ? { diff: res.diff } : {}),
             ...(res.auditSummary ? { auditSummary: res.auditSummary } : {}),
             ...(res.bomSummary ? { bomSummary: res.bomSummary } : {}),

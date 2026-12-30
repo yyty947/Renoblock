@@ -2,16 +2,21 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  coordsFromIndex,
   isValidProjectId,
+  makeBlockState,
+  MC_1_21_11_VERSION_CONTEXT,
   PermissionCode,
   resolveZoneIntentRule,
   voxelIndex,
   VoxelPresence,
   type BaseAnalysisSnapshot,
+  type BlockStateSpec,
   type Bounds3,
   type BuildProfile,
   type CanonicalVoxelIR,
   type CheckFinding,
+  type CompactPatchOp,
   type DefectFingerprint,
   type DeliveryAuditStatus,
   type DeliveryBom,
@@ -19,19 +24,24 @@ import {
   type ExportDeliveryReceipt,
   type GlobalResourcePackEntry,
   type GroupDecisionRecord,
+  type GroupedPatchArtifact,
   type GroupToggleState,
   type HorizontalDir,
   type IntentPatchGroup,
   type LandmarkProtectionLevel,
   type PalettePolicy,
+  type PatchMaterializationImpact,
+  type PatchProducerKind,
   type PlanProposal,
   type ProjectEdgePolicy,
   type ProjectId,
   type ProjectRecord,
+  type SiteIdentityDigest,
   type SurvivalPaletteFilter,
   type SurvivalTier,
   type Vec3,
   type VerifyAndDeliveryReport,
+  type VersionContext,
   type ZoneIntentRule,
 } from "@renoblock/contracts";
 import {
@@ -48,25 +58,33 @@ import {
   computeCompactWriteDiff,
   computeDeliveryBom,
   computeNaturalHeightmap,
+  computeSiteIdentityDigest,
   computeSkyColumnLight,
   computeSpawnableDarkSpots,
+  convertScriptResultToGroupedPatch,
   createBaseAnalysisSnapshot,
+  extractHardFactSkeleton,
   facadeElevationSheet,
   findLocks,
   formatCompactAgentSkeleton,
+  groupedPatchToIntentGroups,
   inspectPoints,
   lintRenovationScript,
   materialize,
+  materializeGroupedPatch,
   probeRegion,
   queryBlocks,
   queryDarkSpots,
   renderAllFacadeElevations,
+  SiteIdentityMismatchError,
   sliceRegion,
   traceNetwork,
   trialRevertGroup,
+  trialRevertGroupedPatch,
   type AutoLightDiagnostics,
   type CompactWriteDiff,
   type LockComputationResult,
+  type MaterializeGroupedPatchResult,
   type MaterializeResult,
   type NetworkKind,
   type ScriptLintResult,
@@ -76,6 +94,7 @@ import {
 import {
   BrowserUnavailableError,
   buildLocksOverlayMesh,
+  buildPackOklabLookup,
   buildRemovedDiffOverlayMesh,
   buildSceneMeshes,
   computeChangedVoxelMask,
@@ -127,6 +146,9 @@ export interface IterationRecord {
   readonly seed: number;
   readonly scriptRelPath: string;
   readonly scriptSha256?: string;
+  readonly patchRelPath?: string;
+  readonly patchSha256?: string;
+  readonly producer?: PatchProducerKind;
   readonly auditRelPath: string;
   readonly renderRelPaths: readonly string[];
   readonly groupIds: readonly string[];
@@ -140,6 +162,15 @@ export interface IterationRecord {
   readonly darkSpotsEnclosed: number;
   readonly darkSpotsTotal: number;
   readonly recycleSavingsCount: number;
+  readonly impactSummary?: {
+    readonly requestedOpCount: number;
+    readonly appliedDirectCount: number;
+    readonly explicitNetChangedCount: number;
+    readonly indirectNetChangedCount: number;
+    readonly derivedIndirectCount: number;
+    readonly pausedRiskBranchesCount: number;
+    readonly allRequestedPromisesMet: boolean;
+  };
   readonly timingMs: {
     readonly lintMs: number;
     readonly scriptMs: number;
@@ -191,6 +222,8 @@ interface LoadedProjectCache {
   sharedSymbols: Map<string, string>;
   activeIterationLoaded: number | null;
   activeReplayError?: string;
+  activePatchArtifact?: GroupedPatchArtifact;
+  activeImpact?: PatchMaterializationImpact;
   activeGroups?: readonly IntentPatchGroup[];
   activeFullMat?: MaterializeResult;
   activeMat?: MaterializeResult;
@@ -318,12 +351,13 @@ function applyZoneRulesToLocks(
     }
   }
 
-  let red = 0, yellow = 0, orangeReskin = 0, customState = 0, green = 0;
+  let red = 0, yellow = 0, orangeReskin = 0, customState = 0, readonlyCount = 0, green = 0;
   for (let i = 0; i < mask.length; i++) {
     const p = mask[i]!;
     if (p === PermissionCode.RED) red++;
     else if (p === PermissionCode.YELLOW) yellow++;
     else if (p === PermissionCode.ORANGE_RESKIN) orangeReskin++;
+    else if (p === PermissionCode.READONLY) readonlyCount++;
     else if (p === PermissionCode.CUSTOM_STATE) customState++;
     else green++;
   }
@@ -333,9 +367,369 @@ function applyZoneRulesToLocks(
       ...baseLockResult,
       permissionMask: mask,
       lockReasons: reasons,
-      stats: { red, yellow, orangeReskin, customState, green },
+      stats: { red, yellow, orangeReskin, customState, readonly: readonlyCount, green },
     },
     warnings,
+  };
+}
+
+/** Deterministic flat RLE encoder `[value, runLength, ...]` for compact workspace exports. */
+function encodeRleFlat(arr: ArrayLike<number>): number[] {
+  const len = arr.length;
+  if (len === 0) return [];
+  const out: number[] = [];
+  let curVal = arr[0]!;
+  let run = 1;
+  for (let i = 1; i < len; i++) {
+    const v = arr[i]!;
+    if (v === curVal) {
+      run++;
+    } else {
+      out.push(curVal, run);
+      curVal = v;
+      run = 1;
+    }
+  }
+  out.push(curVal, run);
+  return out;
+}
+
+/**
+ * Enforces Zero Silent Alteration PASS on audit reports: whenever `impact.allRequestedPromisesMet === false`,
+ * appends explicit ERROR findings and forces `offline_checks.passed = false`.
+ */
+function mergeImpactIntoAuditReport(
+  audit: VerifyAndDeliveryReport,
+  impact: PatchMaterializationImpact,
+): VerifyAndDeliveryReport {
+  if (impact.allRequestedPromisesMet) return audit;
+  const extra: CheckFinding[] = [];
+  const zeroPos: Vec3 = { x: 0, y: 0, z: 0 };
+  if (impact.blockedByLockCount > 0) {
+    extra.push({
+      ruleId: "PATCH_BLOCKED_BY_LOCK",
+      severity: "ERROR",
+      pos: zeroPos,
+      causeSignature: `blocked_lock:${impact.blockedByLockCount}`,
+      fingerprint: `PATCH_BLOCKED_BY_LOCK|0,0,0|${impact.blockedByLockCount}`,
+      message: `${impact.blockedByLockCount} requested patch op(s) were blocked by topological/user locks (Zero Silent Alteration PASS).`,
+    });
+  }
+  if (impact.blockedByPolicyCount > 0) {
+    extra.push({
+      ruleId: "PATCH_BLOCKED_BY_POLICY",
+      severity: "ERROR",
+      pos: zeroPos,
+      causeSignature: `blocked_policy:${impact.blockedByPolicyCount}`,
+      fingerprint: `PATCH_BLOCKED_BY_POLICY|0,0,0|${impact.blockedByPolicyCount}`,
+      message: `${impact.blockedByPolicyCount} requested patch op(s) were blocked by writePolicy/expectedOld/survival filter.`,
+    });
+  }
+  if (impact.invalidBlockStateCount > 0) {
+    extra.push({
+      ruleId: "PATCH_INVALID_BLOCK_STATE",
+      severity: "ERROR",
+      pos: zeroPos,
+      causeSignature: `invalid_state:${impact.invalidBlockStateCount}`,
+      fingerprint: `PATCH_INVALID_BLOCK_STATE|0,0,0|${impact.invalidBlockStateCount}`,
+      message: `${impact.invalidBlockStateCount} requested patch op(s) contained fabricated or invalid block states.`,
+    });
+  }
+  for (const br of impact.pausedRiskBranches.slice(0, 20)) {
+    const pk = `${br.affectedPos.x},${br.affectedPos.y},${br.affectedPos.z}`;
+    extra.push({
+      ruleId: "INDIRECT_RISK_PAUSED",
+      severity: "ERROR",
+      pos: br.affectedPos,
+      causeSignature: `${br.kind}:${pk}`,
+      fingerprint: `INDIRECT_RISK_PAUSED|${pk}|${br.kind}`,
+      message: br.reason,
+    });
+  }
+  for (const r of impact.unverifiedReasons) {
+    if (r.startsWith("MISSING_GROUP_DEPENDENCY:")) {
+      extra.push({
+        ruleId: "PATCH_MISSING_DEPENDENCY",
+        severity: "ERROR",
+        pos: zeroPos,
+        causeSignature: r,
+        fingerprint: `PATCH_MISSING_DEPENDENCY|0,0,0|${r}`,
+        message: `Enabled group is missing a required dependency (${r}).`,
+      });
+    }
+  }
+  return {
+    ...audit,
+    offline_checks: {
+      ...audit.offline_checks,
+      passed: false,
+      new_regressions: [...audit.offline_checks.new_regressions, ...extra],
+    },
+  };
+}
+
+function buildDiffPatchFromCandidateIr(params: {
+  readonly projectId: ProjectId;
+  readonly expectedRevision: number;
+  readonly baseIr: CanonicalVoxelIR;
+  readonly baseSiteIdentity: SiteIdentityDigest;
+  readonly candidateIr: CanonicalVoxelIR;
+  readonly candidateLabel: string;
+  readonly groupId?: string;
+}): GroupedPatchArtifact {
+  const { baseIr, candidateIr } = params;
+  if (candidateIr.dataVersion !== baseIr.dataVersion) {
+    throw new Error(
+      `VERSION_MISMATCH: Candidate DataVersion (${candidateIr.dataVersion}) does not match base DataVersion (${baseIr.dataVersion}). Same-version renovation only.`,
+    );
+  }
+
+  const candShift: Vec3 = {
+    x: candidateIr.originalFrame.originalPosition.x - baseIr.originalFrame.originalPosition.x,
+    y: candidateIr.originalFrame.originalPosition.y - baseIr.originalFrame.originalPosition.y,
+    z: candidateIr.originalFrame.originalPosition.z - baseIr.originalFrame.originalPosition.z,
+  };
+
+  const minX = Math.min(0, candShift.x);
+  const minY = Math.min(0, candShift.y);
+  const minZ = Math.min(0, candShift.z);
+  const maxX = Math.max(baseIr.size.x - 1, candShift.x + candidateIr.size.x - 1);
+  const maxY = Math.max(baseIr.size.y - 1, candShift.y + candidateIr.size.y - 1);
+  const maxZ = Math.max(baseIr.size.z - 1, candShift.z + candidateIr.size.z - 1);
+
+  const unionVol = (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
+  if (unionVol > 4_000_000) {
+    throw new RangeError(
+      `Candidate alignment union volume ${unionVol.toLocaleString()} exceeds 4,000,000-voxel safety cap (check schematic origin alignment).`,
+    );
+  }
+
+  const palette: BlockStateSpec[] = [];
+  const paletteMap = new Map<string, number>();
+  const intern = (spec: BlockStateSpec): number => {
+    const canon = makeBlockState(spec.blockId, spec.properties ?? {});
+    const existing = paletteMap.get(canon.stateStr);
+    if (existing !== undefined) return existing;
+    const idx = palette.length;
+    palette.push(canon);
+    paletteMap.set(canon.stateStr, idx);
+    return idx;
+  };
+
+  const baseSpecAt = (bx: number, by: number, bz: number): BlockStateSpec | null => {
+    if (bx < 0 || by < 0 || bz < 0 || bx >= baseIr.size.x || by >= baseIr.size.y || bz >= baseIr.size.z) return null;
+    const i = voxelIndex(bx, by, bz, baseIr.size);
+    return baseIr.presence[i] === VoxelPresence.BLOCK ? baseIr.palette[baseIr.paletteIndices[i]!]! : null;
+  };
+
+  const candSpecAt = (bx: number, by: number, bz: number): BlockStateSpec | null => {
+    const cx = bx - candShift.x;
+    const cy = by - candShift.y;
+    const cz = bz - candShift.z;
+    if (cx < 0 || cy < 0 || cz < 0 || cx >= candidateIr.size.x || cy >= candidateIr.size.y || cz >= candidateIr.size.z) {
+      return null;
+    }
+    const i = voxelIndex(cx, cy, cz, candidateIr.size);
+    return candidateIr.presence[i] === VoxelPresence.BLOCK ? candidateIr.palette[candidateIr.paletteIndices[i]!]! : null;
+  };
+
+  const ops: CompactPatchOp[] = [];
+  for (let y = minY; y <= maxY; y++) {
+    for (let z = minZ; z <= maxZ; z++) {
+      for (let x = minX; x <= maxX; x++) {
+        const bSpec = baseSpecAt(x, y, z);
+        const cSpec = candSpecAt(x, y, z);
+        const bStr = bSpec?.stateStr ?? "AIR";
+        const cStr = cSpec?.stateStr ?? "AIR";
+        if (bStr === cStr) continue;
+        ops.push({
+          pos: { x, y, z },
+          expectedOldPresence: bSpec ? VoxelPresence.BLOCK : VoxelPresence.AIR,
+          ...(bSpec ? { expectedOldStateIdx: intern(bSpec) } : {}),
+          newPresence: cSpec ? VoxelPresence.BLOCK : VoxelPresence.AIR,
+          ...(cSpec ? { newStateIdx: intern(cSpec) } : {}),
+          writePolicy: "green_replace",
+        });
+      }
+    }
+  }
+
+  const groupId = params.groupId ?? "candidate/full_litematic_diff";
+  const groupEntry = {
+    groupId,
+    order: 0,
+    description: `Read-only full .litematic candidate diff (${params.candidateLabel})`,
+    ops,
+  };
+  const h = crypto.createHash("sha256");
+  h.update(
+    JSON.stringify({
+      projectId: params.projectId,
+      expectedRevision: params.expectedRevision,
+      baseDigest: params.baseSiteIdentity.compositeDigest,
+      palette: palette.map((p) => p.stateStr),
+      groupEntry,
+    }),
+  );
+
+  return {
+    schemaVersion: 1,
+    artifactId: `cand_${h.digest("hex").slice(0, 12)}`,
+    projectId: params.projectId,
+    expectedRevision: params.expectedRevision,
+    producer: "external_full_litematic",
+    baseSiteIdentity: params.baseSiteIdentity,
+    coordinateFrame: {
+      origin: {
+        x: baseIr.originalFrame.originalPosition.x,
+        y: baseIr.originalFrame.originalPosition.y,
+        z: baseIr.originalFrame.originalPosition.z,
+      },
+      signedSize: {
+        x: baseIr.originalFrame.originalSignedSize.x,
+        y: baseIr.originalFrame.originalSignedSize.y,
+        z: baseIr.originalFrame.originalSignedSize.z,
+      },
+      negativeShift: {
+        x: baseIr.originalFrame.negativeShift.x,
+        y: baseIr.originalFrame.negativeShift.y,
+        z: baseIr.originalFrame.negativeShift.z,
+      },
+    },
+    palette,
+    groups: [groupEntry],
+  };
+}
+
+export interface CompareSchematicsReadOnlyOptions {
+  readonly baseRegionName?: string;
+  readonly candidateRegionName?: string;
+  readonly buildProfile?: BuildProfile;
+  readonly survivalFilter?: SurvivalPaletteFilter;
+  readonly zoneRules?: readonly ZoneIntentRule[];
+  readonly boundaryTruncated?: boolean;
+  readonly maxWallColumnHeight?: number;
+  readonly groupId?: string;
+}
+
+export interface CompareSchematicsReadOnlyResult {
+  readonly passed: boolean;
+  readonly baseSiteIdentity: SiteIdentityDigest;
+  readonly candidateSiteIdentity: SiteIdentityDigest;
+  readonly patchArtifact: GroupedPatchArtifact;
+  readonly impact: PatchMaterializationImpact;
+  readonly audit: VerifyAndDeliveryReport;
+  readonly bom: DeliveryBom;
+  readonly diff: CompactWriteDiff;
+  readonly materialization: MaterializeGroupedPatchResult;
+}
+
+/**
+ * Zero-AI pure deterministic dual-schematic verifier: reads `basePath` and `candidatePath` strictly read-only,
+ * diffs them into a single-group `GroupedPatchArtifact`, and executes the full lock/whitelist/indirect-impact/audit
+ * pipeline with Zero Silent Alteration PASS.
+ */
+export async function compareSchematicsReadOnly(
+  basePath: string,
+  candidatePath: string,
+  opts: CompareSchematicsReadOnlyOptions = {},
+): Promise<CompareSchematicsReadOnlyResult> {
+  const absBase = path.resolve(basePath);
+  const absCand = path.resolve(candidatePath);
+  if (!fs.existsSync(absBase)) throw new Error(`Base schematic not found: ${absBase}`);
+  if (!fs.existsSync(absCand)) throw new Error(`Candidate schematic not found: ${absCand}`);
+
+  const baseBytes = new Uint8Array(fs.readFileSync(absBase));
+  const candBytes = new Uint8Array(fs.readFileSync(absCand));
+  const baseSha = crypto.createHash("sha256").update(baseBytes).digest("hex");
+  const candSha = crypto.createHash("sha256").update(candBytes).digest("hex");
+
+  const mcSnapshot = loadMc12111Snapshot();
+  const baseIr = await readLitematic(baseBytes, {
+    regionName: opts.baseRegionName,
+    requireSupportedDataVersion: true,
+  });
+  const candidateIr = await readLitematic(candBytes, {
+    regionName: opts.candidateRegionName,
+    requireSupportedDataVersion: true,
+  });
+
+  const baseSiteIdentity = computeSiteIdentityDigest(baseIr, baseSha);
+  const candidateSiteIdentity = computeSiteIdentityDigest(candidateIr, candSha);
+
+  const buildProfile: BuildProfile = opts.buildProfile ?? "survival_base";
+  const survivalFilter: SurvivalPaletteFilter = opts.survivalFilter ?? {
+    ...DEFAULT_SURVIVAL_FILTER,
+    enabled: buildProfile === "survival_base",
+  };
+  const baseDefectFingerprints = collectBaseDefectFingerprints(baseIr, mcSnapshot);
+  const palettePolicy = buildPalettePolicy(buildProfile, survivalFilter);
+  const baseBuilt = createBaseAnalysisSnapshot(baseIr, {
+    buildProfile,
+    palettePolicy,
+    baseDefectFingerprints,
+    snapshot: mcSnapshot,
+  });
+  const appliedLocks = applyZoneRulesToLocks(
+    baseIr,
+    baseBuilt.lockResult,
+    opts.zoneRules ?? [],
+    baseBuilt.snapshot.skeleton.clusters,
+  );
+  const baseSnapshot: BaseAnalysisSnapshot = {
+    ...baseBuilt.snapshot,
+    permissionMask: appliedLocks.lockResult.permissionMask,
+  };
+
+  const patchArtifact = buildDiffPatchFromCandidateIr({
+    projectId: `proj_${baseSha.slice(0, 8)}`,
+    expectedRevision: 1,
+    baseIr,
+    baseSiteIdentity,
+    candidateIr,
+    candidateLabel: path.basename(absCand),
+    groupId: opts.groupId,
+  });
+
+  const materialization = materializeGroupedPatch(baseIr, patchArtifact, appliedLocks.lockResult, {
+    baseSiteIdentity,
+    survivalFilter,
+    snapshot: mcSnapshot,
+    boundaryTruncated: opts.boundaryTruncated ?? false,
+    maxWallColumnHeight: opts.maxWallColumnHeight ?? 128,
+  });
+
+  const rawAudit = auditSurvival(
+    baseIr,
+    materialization.ir,
+    baseSnapshot,
+    materialization.editedIndices,
+    mcSnapshot,
+    {
+      baseOffset: materialization.baseOffset,
+      bannedBlockIds: survivalFilter.bannedBlockIds,
+    },
+  );
+  const audit = mergeImpactIntoAuditReport(rawAudit, materialization.impact);
+  const bom = computeDeliveryBom(baseIr, materialization.ir, survivalFilter.recycleFirst ?? true, materialization.baseOffset);
+  const diff = computeCompactWriteDiff(
+    baseIr,
+    materialization.ir,
+    groupedPatchToIntentGroups(patchArtifact),
+    { baseOffset: materialization.baseOffset },
+  );
+
+  const passed = materialization.impact.allRequestedPromisesMet && audit.offline_checks.passed;
+  return {
+    passed,
+    baseSiteIdentity,
+    candidateSiteIdentity,
+    patchArtifact,
+    impact: materialization.impact,
+    audit,
+    bom,
+    diff,
+    materialization,
   };
 }
 
@@ -1375,6 +1769,81 @@ export class ProjectStore {
     };
   }
 
+  private buildBaseSnapshotWithPacks(
+    baseIr: CanonicalVoxelIR,
+    state: PersistedProjectState,
+    baseDefectFingerprints: ReadonlySet<DefectFingerprint>,
+  ): { readonly snapshot: BaseAnalysisSnapshot; readonly lockResult: LockComputationResult } {
+    const { record } = state;
+    const effectivePacks = this.resolveEffectivePackPaths(state);
+    const palettePolicy = buildPalettePolicy(record.buildProfile, record.survivalFilter);
+    const baseBuilt = createBaseAnalysisSnapshot(baseIr, {
+      buildProfile: record.buildProfile,
+      palettePolicy,
+      baseDefectFingerprints,
+      snapshot: this.mcSnapshot,
+      customPackPaths: effectivePacks,
+    });
+
+    let effectiveSkeleton = baseBuilt.snapshot.skeleton;
+    if (effectivePacks.length > 0) {
+      const { stack } = this.getResourceStack(effectivePacks, record.versionId);
+      if (stack.customPacks.length > 0) {
+        const packOklab = buildPackOklabLookup(stack);
+        effectiveSkeleton = extractHardFactSkeleton(baseIr, this.mcSnapshot, {
+          includeRecycleStock:
+            record.buildProfile === "survival_base" && (palettePolicy.recycleFirst ?? true),
+          packOklabLookup: (blockId) => packOklab.lookup(blockId) ?? null,
+          packOverriddenRatio: packOklab.overriddenRatio,
+        });
+      }
+    }
+
+    const appliedLocks = applyZoneRulesToLocks(
+      baseIr,
+      baseBuilt.lockResult,
+      record.zoneRules,
+      effectiveSkeleton.clusters,
+    );
+    return {
+      snapshot: {
+        ...baseBuilt.snapshot,
+        skeleton: effectiveSkeleton,
+        permissionMask: appliedLocks.lockResult.permissionMask,
+      },
+      lockResult: appliedLocks.lockResult,
+    };
+  }
+
+  private getBaseSiteIdentity(state: PersistedProjectState, cache: LoadedProjectCache): SiteIdentityDigest {
+    const sourceSha = state.record.source.mode === "embedded_schematic" ? state.record.source.sha256 : "";
+    return computeSiteIdentityDigest(cache.baseIr, sourceSha);
+  }
+
+  private resolveInputFilePath(state: PersistedProjectState, rawPath: string, label: string): string {
+    const candidates: string[] = [];
+    if (path.isAbsolute(rawPath)) {
+      candidates.push(path.resolve(rawPath));
+    } else {
+      if (state.sourceDir) {
+        candidates.push(path.resolve(state.sourceDir, rawPath));
+        const parentDir = path.dirname(state.sourceDir);
+        if (parentDir && parentDir !== state.sourceDir) {
+          candidates.push(path.resolve(parentDir, rawPath));
+        }
+      }
+      candidates.push(path.resolve(getProjectDir(this.homeDir, state.record.projectId), "workspace", rawPath));
+      candidates.push(path.resolve(rawPath));
+    }
+    const resolvedPath = candidates.find((p) => fs.existsSync(p));
+    if (!resolvedPath) {
+      throw new Error(
+        `${label} not found: "${rawPath}". Searched: ${candidates.join(" | ")}. Tip: pass the absolute path.`,
+      );
+    }
+    return resolvedPath;
+  }
+
   private async ensureProjectCache(state: PersistedProjectState): Promise<LoadedProjectCache> {
     const { record } = state;
     const projectDir = getProjectDir(this.homeDir, record.projectId);
@@ -1409,34 +1878,17 @@ export class ProjectStore {
       });
       assertSupportedRenovationVersion(record.dataVersion, `project ${record.projectId}`);
       const baseDefectFingerprints = collectBaseDefectFingerprints(baseIr, this.mcSnapshot);
-      const palettePolicy = buildPalettePolicy(record.buildProfile, record.survivalFilter);
-      const baseBuilt = createBaseAnalysisSnapshot(baseIr, {
-        buildProfile: record.buildProfile,
-        palettePolicy,
-        baseDefectFingerprints,
-        snapshot: this.mcSnapshot,
-        customPackPaths: effectivePacks,
-      });
-      const appliedLocks = applyZoneRulesToLocks(
-        baseIr,
-        baseBuilt.lockResult,
-        record.zoneRules,
-        baseBuilt.snapshot.skeleton.clusters,
-      );
-      const effectiveSnapshot: BaseAnalysisSnapshot = {
-        ...baseBuilt.snapshot,
-        permissionMask: appliedLocks.lockResult.permissionMask,
-      };
+      const built = this.buildBaseSnapshotWithPacks(baseIr, state, baseDefectFingerprints);
       const workerCachePath = path.join(projectDir, "analysis", ".worker_cache.v8");
       await writeWorkerCache(workerCachePath, {
         baseIr,
-        baseSnapshot: effectiveSnapshot,
-        lockResult: appliedLocks.lockResult,
+        baseSnapshot: built.snapshot,
+        lockResult: built.lockResult,
       });
       cache = {
         baseIr,
-        baseSnapshot: effectiveSnapshot,
-        lockResult: appliedLocks.lockResult,
+        baseSnapshot: built.snapshot,
+        lockResult: built.lockResult,
         baseDefectFingerprints,
         workerCachePath,
         analysisKey,
@@ -1449,25 +1901,9 @@ export class ProjectStore {
     } else {
       cache = existing;
       if (cache.analysisKey !== analysisKey) {
-        const palettePolicy = buildPalettePolicy(record.buildProfile, record.survivalFilter);
-        const baseBuilt = createBaseAnalysisSnapshot(cache.baseIr, {
-          buildProfile: record.buildProfile,
-          palettePolicy,
-          baseDefectFingerprints: cache.baseDefectFingerprints,
-          snapshot: this.mcSnapshot,
-          customPackPaths: effectivePacks,
-        });
-        const appliedLocks = applyZoneRulesToLocks(
-          cache.baseIr,
-          baseBuilt.lockResult,
-          record.zoneRules,
-          baseBuilt.snapshot.skeleton.clusters,
-        );
-        cache.lockResult = appliedLocks.lockResult;
-        cache.baseSnapshot = {
-          ...baseBuilt.snapshot,
-          permissionMask: appliedLocks.lockResult.permissionMask,
-        };
+        const built = this.buildBaseSnapshotWithPacks(cache.baseIr, state, cache.baseDefectFingerprints);
+        cache.lockResult = built.lockResult;
+        cache.baseSnapshot = built.snapshot;
         cache.analysisKey = analysisKey;
         await writeWorkerCache(cache.workerCachePath, {
           baseIr: cache.baseIr,
@@ -1480,11 +1916,13 @@ export class ProjectStore {
       }
     }
 
-    // Rehydrate active iteration cleanly from saved script.mjs on daemon restart (zero redundant result.litematic!)
+    // Rehydrate active iteration cleanly: prefer persisted verified GroupedPatchArtifact (ZERO script re-execution!)
     const disabledKey = [...state.disabledGroupIds].sort().join(",");
     if (state.activeIteration === null) {
       cache.activeIterationLoaded = null;
       cache.activeReplayError = undefined;
+      cache.activePatchArtifact = undefined;
+      cache.activeImpact = undefined;
       cache.activeGroups = undefined;
       cache.activeFullMat = undefined;
       cache.activeMat = undefined;
@@ -1500,18 +1938,10 @@ export class ProjectStore {
       const iterRec = state.iterations.find((it) => it.iteration === state.activeIteration);
       if (iterRec) {
         if (cache.activeIterationLoaded !== state.activeIteration || !cache.activeGroups) {
-          const scriptFullPath = assertPathInside(projectDir, path.join(projectDir, iterRec.scriptRelPath));
-          let scriptTamperedError: string | undefined;
-          if (!fs.existsSync(scriptFullPath)) {
-            scriptTamperedError = `SCRIPT_INTEGRITY_MISMATCH: Saved script for iteration #${iterRec.iteration} is missing on disk.`;
-          } else if (iterRec.scriptSha256) {
-            const actualScriptSha = crypto.createHash("sha256").update(fs.readFileSync(scriptFullPath)).digest("hex");
-            if (actualScriptSha !== iterRec.scriptSha256) {
-              scriptTamperedError = `SCRIPT_INTEGRITY_MISMATCH: Saved script for iteration #${iterRec.iteration} was modified on disk (${actualScriptSha.slice(0, 12)} != ${iterRec.scriptSha256.slice(0, 12)}).`;
-            }
-          }
-          if (scriptTamperedError) {
-            cache.activeReplayError = scriptTamperedError;
+          const clearActive = (errMsg: string) => {
+            cache.activeReplayError = errMsg;
+            cache.activePatchArtifact = undefined;
+            cache.activeImpact = undefined;
             cache.activeGroups = undefined;
             cache.activeFullMat = undefined;
             cache.activeMat = undefined;
@@ -1519,7 +1949,64 @@ export class ProjectStore {
             cache.activeBom = undefined;
             cache.activeBomFull = undefined;
             cache.activeDiff = undefined;
+          };
+
+          // Always verify saved script integrity digest when a script file was recorded (static hash only, no execution!)
+          let integrityErr: string | undefined;
+          if (iterRec.scriptRelPath) {
+            const scriptFullPath = assertPathInside(projectDir, path.join(projectDir, iterRec.scriptRelPath));
+            if (!fs.existsSync(scriptFullPath)) {
+              integrityErr = `SCRIPT_INTEGRITY_MISMATCH: Saved script for iteration #${iterRec.iteration} is missing on disk.`;
+            } else if (iterRec.scriptSha256) {
+              const actualScriptSha = crypto.createHash("sha256").update(fs.readFileSync(scriptFullPath)).digest("hex");
+              if (actualScriptSha !== iterRec.scriptSha256) {
+                integrityErr = `SCRIPT_INTEGRITY_MISMATCH: Saved script for iteration #${iterRec.iteration} was modified on disk (${actualScriptSha.slice(0, 12)} != ${iterRec.scriptSha256.slice(0, 12)}).`;
+              }
+            }
+          }
+
+          if (integrityErr) {
+            clearActive(integrityErr);
+          } else if (iterRec.patchRelPath) {
+            // Replay directly from persisted verified GroupedPatchArtifact without spawning script-worker!
+            const patchFullPath = assertPathInside(projectDir, path.join(projectDir, iterRec.patchRelPath));
+            if (!fs.existsSync(patchFullPath)) {
+              clearActive(`PATCH_INTEGRITY_MISMATCH: Saved patch artifact for iteration #${iterRec.iteration} is missing on disk.`);
+            } else {
+              const rawPatchBytes = fs.readFileSync(patchFullPath);
+              if (iterRec.patchSha256) {
+                const actualPatchSha = crypto.createHash("sha256").update(rawPatchBytes).digest("hex");
+                if (actualPatchSha !== iterRec.patchSha256) {
+                  clearActive(
+                    `PATCH_INTEGRITY_MISMATCH: Saved patch artifact for iteration #${iterRec.iteration} was modified on disk (${actualPatchSha.slice(0, 12)} != ${iterRec.patchSha256.slice(0, 12)}).`,
+                  );
+                }
+              }
+              if (!cache.activeReplayError) {
+                try {
+                  const patchArtifact = JSON.parse(rawPatchBytes.toString("utf8")) as GroupedPatchArtifact;
+                  const baseSiteIdentity = this.getBaseSiteIdentity(state, cache);
+                  const fullMat = materializeGroupedPatch(cache.baseIr, patchArtifact, cache.lockResult, {
+                    baseSiteIdentity,
+                    ...(patchArtifact.producer !== "script_apply" ? { survivalFilter: record.survivalFilter } : {}),
+                    snapshot: this.mcSnapshot,
+                    maxExpandBlocks: record.maxExpandBlocks,
+                  });
+                  cache.activeReplayError = undefined;
+                  cache.activePatchArtifact = patchArtifact;
+                  cache.activeImpact = fullMat.impact;
+                  cache.activeGroups = groupedPatchToIntentGroups(patchArtifact);
+                  cache.activeFullMat = fullMat;
+                } catch (err) {
+                  clearActive(
+                    `Active iteration #${iterRec.iteration} patch replay failed: ${err instanceof Error ? err.message : String(err)}`,
+                  );
+                }
+              }
+            }
           } else {
+            // Legacy iteration fallback without patchRelPath
+            const scriptFullPath = assertPathInside(projectDir, path.join(projectDir, iterRec.scriptRelPath));
             const workerRes = await runScriptInWorker({
               cachePath: cache.workerCachePath,
               scriptPath: scriptFullPath,
@@ -1528,6 +2015,8 @@ export class ProjectStore {
             });
             if (workerRes.ok) {
               cache.activeReplayError = undefined;
+              cache.activePatchArtifact = undefined;
+              cache.activeImpact = undefined;
               cache.activeGroups = workerRes.groups;
               cache.activeFullMat = materialize(
                 cache.baseSnapshot,
@@ -1538,14 +2027,7 @@ export class ProjectStore {
                 this.mcSnapshot,
               );
             } else {
-              cache.activeReplayError = workerRes.error ?? `Active iteration #${iterRec.iteration} replay failed`;
-              cache.activeGroups = undefined;
-              cache.activeFullMat = undefined;
-              cache.activeMat = undefined;
-              cache.activeAudit = undefined;
-              cache.activeBom = undefined;
-              cache.activeBomFull = undefined;
-              cache.activeDiff = undefined;
+              clearActive(workerRes.error ?? `Active iteration #${iterRec.iteration} replay failed`);
             }
           }
         }
@@ -1556,6 +2038,8 @@ export class ProjectStore {
         }
       } else {
         cache.activeReplayError = `Active iteration #${state.activeIteration} record missing from project state`;
+        cache.activePatchArtifact = undefined;
+        cache.activeImpact = undefined;
         cache.activeGroups = undefined;
         cache.activeFullMat = undefined;
         cache.activeMat = undefined;
@@ -1571,19 +2055,43 @@ export class ProjectStore {
     const disabledSet = new Set(state.disabledGroupIds);
     const hasActiveDisabled = groups.some((g) => disabledSet.has(g.groupId));
     const enabledSet = new Set(groups.map((g) => g.groupId).filter((id) => !disabledSet.has(id)));
-    const mat =
-      !hasActiveDisabled && cache.activeFullMat
-        ? cache.activeFullMat
-        : materialize(cache.baseSnapshot, cache.baseIr, groups, enabledSet, cache.lockResult, this.mcSnapshot);
+
+    let mat: MaterializeResult;
+    let activeImpact: PatchMaterializationImpact | undefined = cache.activeImpact;
+    if (cache.activePatchArtifact) {
+      if (!hasActiveDisabled && cache.activeFullMat) {
+        mat = cache.activeFullMat;
+      } else {
+        const patchMat = materializeGroupedPatch(cache.baseIr, cache.activePatchArtifact, cache.lockResult, {
+          baseSiteIdentity: this.getBaseSiteIdentity(state, cache),
+          enabledGroupIds: enabledSet,
+          ...(cache.activePatchArtifact.producer !== "script_apply"
+            ? { survivalFilter: state.record.survivalFilter }
+            : {}),
+          snapshot: this.mcSnapshot,
+          maxExpandBlocks: state.record.maxExpandBlocks,
+        });
+        mat = patchMat;
+        activeImpact = patchMat.impact;
+      }
+    } else {
+      mat =
+        !hasActiveDisabled && cache.activeFullMat
+          ? cache.activeFullMat
+          : materialize(cache.baseSnapshot, cache.baseIr, groups, enabledSet, cache.lockResult, this.mcSnapshot);
+    }
+
     const blockLight = computeBlockLight3D(mat.ir, this.mcSnapshot);
     const skyLight = computeSkyColumnLight(mat.ir, this.mcSnapshot);
     const darkSpots = computeSpawnableDarkSpots(mat.ir, blockLight, skyLight, this.mcSnapshot);
-    const audit = auditSurvival(cache.baseIr, mat.ir, cache.baseSnapshot, mat.editedIndices, this.mcSnapshot, {
+    const rawAudit = auditSurvival(cache.baseIr, mat.ir, cache.baseSnapshot, mat.editedIndices, this.mcSnapshot, {
       baseOffset: mat.baseOffset,
       precomputedBlockLight: blockLight,
       bannedBlockIds: state.record.survivalFilter.bannedBlockIds,
     });
+    const audit = activeImpact ? mergeImpactIntoAuditReport(rawAudit, activeImpact) : rawAudit;
     cache.activeAudit = audit;
+    cache.activeImpact = activeImpact;
     cache.activeMat = mat;
     cache.activeBlockLight = blockLight;
     cache.activeSkyLight = skyLight;
@@ -2129,8 +2637,11 @@ export class ProjectStore {
     let activeGroups: Array<{ groupId: string; startLine?: number; endLine?: number }> | undefined;
     if (activeIter) {
       const projectDir = getProjectDir(this.homeDir, opts.projectId);
-      const scriptAbs = assertPathInside(projectDir, path.join(projectDir, activeIter.scriptRelPath));
-      const parsed = fs.existsSync(scriptAbs) ? parseScriptGroupLineRanges(fs.readFileSync(scriptAbs, "utf8")) : [];
+      const scriptAbs = activeIter.scriptRelPath
+        ? assertPathInside(projectDir, path.join(projectDir, activeIter.scriptRelPath))
+        : null;
+      const parsed =
+        scriptAbs && fs.existsSync(scriptAbs) ? parseScriptGroupLineRanges(fs.readFileSync(scriptAbs, "utf8")) : [];
       const rangeByGroup = new Map(parsed.map((p) => [p.groupId, p]));
       activeGroups = activeIter.groupIds.map((gid) => {
         const r = rangeByGroup.get(gid);
@@ -2352,6 +2863,286 @@ export class ProjectStore {
     return updated.state;
   }
 
+  /**
+   * Exports a compact, strictly desensitized local workspace bundle under `<projectDir>/workspace_export/`
+   * for Python/NumPy/external patch builders (ZERO raw sign text, written book text, item CustomName, or pack prose!).
+   */
+  async exportDesensitizedWorkspace(
+    projectId: ProjectId,
+    opts?: { readonly target?: "base" | "current" },
+  ): Promise<{
+    readonly workspaceExportPath: string;
+    readonly workspaceBinaryPath: string;
+    readonly siteIdentity: SiteIdentityDigest;
+    readonly size: Vec3;
+    readonly paletteLength: number;
+    readonly target: "base" | "current";
+    readonly revision: number;
+    readonly desensitizedCounts: {
+      readonly blockEntities: number;
+      readonly nonEmptyContainers: number;
+      readonly signsWithText: number;
+      readonly entities: number;
+    };
+  }> {
+    const state = this.readPersistedState(projectId);
+    const cache = await this.ensureProjectCache(state);
+    const useCurrent = opts?.target === "current" && cache.activeMat !== undefined;
+    const ir = useCurrent ? cache.activeMat!.ir : cache.baseIr;
+    const baseOffset = useCurrent ? cache.activeMat!.baseOffset : { x: 0, y: 0, z: 0 };
+    const sourceSha = state.record.source.mode === "embedded_schematic" ? state.record.source.sha256 : "";
+    const siteIdentity = computeSiteIdentityDigest(ir, sourceSha);
+
+    const vol = ir.size.x * ir.size.y * ir.size.z;
+    const alignedPermMask = new Uint8Array(vol);
+    if (!useCurrent && ir.size.x === cache.baseIr.size.x && ir.size.y === cache.baseIr.size.y && ir.size.z === cache.baseIr.size.z) {
+      alignedPermMask.set(cache.lockResult.permissionMask);
+    } else {
+      for (let y = 0; y < cache.baseIr.size.y; y++) {
+        for (let z = 0; z < cache.baseIr.size.z; z++) {
+          for (let x = 0; x < cache.baseIr.size.x; x++) {
+            const dx = x + baseOffset.x;
+            const dy = y + baseOffset.y;
+            const dz = z + baseOffset.z;
+            if (dx >= 0 && dy >= 0 && dz >= 0 && dx < ir.size.x && dy < ir.size.y && dz < ir.size.z) {
+              alignedPermMask[voxelIndex(dx, dy, dz, ir.size)] =
+                cache.lockResult.permissionMask[voxelIndex(x, y, z, cache.baseIr.size)]!;
+            }
+          }
+        }
+      }
+    }
+
+    const locks = findLocks(cache.baseIr, cache.lockResult);
+    const lockReasonsSummary = {
+      counts: locks.counts,
+      byReason: Object.fromEntries(
+        Object.entries(locks.byReason).map(([k, v]) => [
+          k,
+          {
+            level: v.level,
+            count: v.count,
+            bbox: v.bbox,
+          },
+        ]),
+      ),
+    };
+
+    // Strict allowlist desensitization: NEVER emit rawNbt, sign text, book text, item CustomName, or schematic metadata prose!
+    const blockEntitiesSummary = ir.sidecar.blockEntities
+      .map((be) => ({
+        pos: { x: be.meta.pos.x, y: be.meta.pos.y, z: be.meta.pos.z },
+        id: String(be.meta.id),
+        isNonEmpty: Boolean(be.meta.isNonEmpty),
+        ...(typeof be.meta.filledSlots === "number" ? { filledSlots: be.meta.filledSlots } : {}),
+        hasSignText: Boolean(be.meta.hasSignText),
+        ...(be.meta.itemCategoryBuckets ? { itemCategoryBuckets: { ...be.meta.itemCategoryBuckets } } : {}),
+      }))
+      .sort((a, b) => a.pos.y - b.pos.y || a.pos.z - b.pos.z || a.pos.x - b.pos.x || a.id.localeCompare(b.id));
+
+    const entitiesSummary = ir.sidecar.entities
+      .map((ent) => ({
+        id: String(ent.meta.id),
+        pos: { x: ent.meta.pos.x, y: ent.meta.pos.y, z: ent.meta.pos.z },
+        ...(ent.meta.facing ? { facing: ent.meta.facing } : {}),
+      }))
+      .sort((a, b) => a.pos.y - b.pos.y || a.pos.z - b.pos.z || a.pos.x - b.pos.x || a.id.localeCompare(b.id));
+
+    const versionContext: VersionContext = {
+      ...MC_1_21_11_VERSION_CONTEXT,
+      edition: state.record.edition,
+      versionId: state.record.versionId,
+      dataVersion: state.record.dataVersion,
+    };
+
+    const projectDir = getProjectDir(this.homeDir, projectId);
+    const exportDir = assertPathInside(projectDir, path.join(projectDir, "workspace_export"));
+    fs.mkdirSync(exportDir, { recursive: true });
+    const workspaceExportPath = assertPathInside(exportDir, path.join(exportDir, "workspace.json"));
+    const workspaceBinaryPath = assertPathInside(exportDir, path.join(exportDir, "voxels.bin"));
+
+    // Pack aligned little-endian binary payload for instant NumPy `np.fromfile` loading
+    const presenceOffset = 0;
+    const presenceBytesLen = ir.presence.byteLength;
+    const paletteOffset = (presenceBytesLen + 1) & ~1; // 2-byte aligned for uint16le
+    const paletteBytesLen = ir.paletteIndices.length * 2;
+    const permOffset = paletteOffset + paletteBytesLen;
+    const permBytesLen = alignedPermMask.byteLength;
+    const binBuf = new Uint8Array(permOffset + permBytesLen);
+    binBuf.set(ir.presence, presenceOffset);
+    const dv = new DataView(binBuf.buffer, binBuf.byteOffset + paletteOffset, paletteBytesLen);
+    for (let i = 0; i < ir.paletteIndices.length; i++) {
+      dv.setUint16(i * 2, ir.paletteIndices[i]!, true);
+    }
+    binBuf.set(alignedPermMask, permOffset);
+
+    const workspaceDoc = {
+      schemaVersion: 1 as const,
+      projectId,
+      revision: state.record.revision,
+      target: useCurrent ? ("current" as const) : ("base" as const),
+      versionContext,
+      siteIdentity,
+      size: { x: ir.size.x, y: ir.size.y, z: ir.size.z },
+      origin: {
+        x: ir.originalFrame.originalPosition.x,
+        y: ir.originalFrame.originalPosition.y,
+        z: ir.originalFrame.originalPosition.z,
+      },
+      negativeShift: {
+        x: ir.originalFrame.negativeShift.x,
+        y: ir.originalFrame.negativeShift.y,
+        z: ir.originalFrame.negativeShift.z,
+      },
+      baseOffset,
+      indexOrder: "yzx" as const,
+      palette: ir.palette.map((p) => ({
+        blockId: p.blockId,
+        properties: p.properties,
+        stateStr: p.stateStr,
+      })),
+      voxelPresence: {
+        encoding: "rle_flat_u8" as const,
+        length: ir.presence.length,
+        rle: encodeRleFlat(ir.presence),
+      },
+      paletteIndices: {
+        encoding: "rle_flat_u16" as const,
+        length: ir.paletteIndices.length,
+        rle: encodeRleFlat(ir.paletteIndices),
+      },
+      permissionMask: {
+        encoding: "rle_flat_u8" as const,
+        length: alignedPermMask.length,
+        legend: {
+          "0": "GREEN",
+          "1": "READONLY",
+          "2": "CUSTOM_STATE",
+          "3": "ORANGE_RESKIN",
+          "4": "YELLOW",
+          "5": "RED",
+        },
+        rle: encodeRleFlat(alignedPermMask),
+      },
+      binaryPayload: {
+        file: "voxels.bin",
+        presence: { offset: presenceOffset, byteLength: presenceBytesLen, dtype: "uint8" as const },
+        paletteIndices: { offset: paletteOffset, byteLength: paletteBytesLen, dtype: "uint16le" as const },
+        permissionMask: { offset: permOffset, byteLength: permBytesLen, dtype: "uint8" as const },
+      },
+      lockReasonsSummary,
+      blockEntitiesSummary,
+      entitiesSummary,
+    };
+
+    await Promise.all([
+      atomicWriteBytes(workspaceBinaryPath, binBuf),
+      atomicWriteJson(workspaceExportPath, workspaceDoc),
+    ]);
+
+    return {
+      workspaceExportPath,
+      workspaceBinaryPath,
+      siteIdentity,
+      size: ir.size,
+      paletteLength: ir.palette.length,
+      target: useCurrent ? "current" : "base",
+      revision: state.record.revision,
+      desensitizedCounts: {
+        blockEntities: blockEntitiesSummary.length,
+        nonEmptyContainers: blockEntitiesSummary.filter((b) => b.isNonEmpty).length,
+        signsWithText: blockEntitiesSummary.filter((b) => b.hasSignText).length,
+        entities: entitiesSummary.length,
+      },
+    };
+  }
+
+  /**
+   * Read-only zero-AI inspection of an external full `.litematic` candidate against an existing project's
+   * base, locks, zone rules, and survival filter (never mutates project state or candidate file!).
+   */
+  async inspectCandidateLitematic(
+    projectId: ProjectId,
+    candidateLitematicPath: string,
+    opts?: {
+      readonly candidateRegionName?: string;
+      readonly boundaryTruncated?: boolean;
+      readonly maxWallColumnHeight?: number;
+      readonly groupId?: string;
+    },
+  ): Promise<CompareSchematicsReadOnlyResult & { readonly syncHeader: StatelessSyncHeader }> {
+    const state = this.readPersistedState(projectId);
+    const cache = await this.ensureProjectCache(state);
+    const syncHeader = this.buildSyncHeader(state);
+    const resolvedCand = this.resolveInputFilePath(state, candidateLitematicPath, "candidateLitematicPath");
+    const candBytes = new Uint8Array(fs.readFileSync(resolvedCand));
+    const candSha = crypto.createHash("sha256").update(candBytes).digest("hex");
+    const candidateIr = await readLitematic(candBytes, {
+      regionName: opts?.candidateRegionName,
+      requireSupportedDataVersion: true,
+    });
+    const baseSiteIdentity = this.getBaseSiteIdentity(state, cache);
+    const candidateSiteIdentity = computeSiteIdentityDigest(candidateIr, candSha);
+
+    const patchArtifact = buildDiffPatchFromCandidateIr({
+      projectId,
+      expectedRevision: state.record.revision,
+      baseIr: cache.baseIr,
+      baseSiteIdentity,
+      candidateIr,
+      candidateLabel: path.basename(resolvedCand),
+      groupId: opts?.groupId,
+    });
+
+    const materialization = materializeGroupedPatch(cache.baseIr, patchArtifact, cache.lockResult, {
+      baseSiteIdentity,
+      survivalFilter: state.record.survivalFilter,
+      snapshot: this.mcSnapshot,
+      boundaryTruncated: opts?.boundaryTruncated ?? false,
+      maxWallColumnHeight: opts?.maxWallColumnHeight ?? 128,
+      maxExpandBlocks: state.record.maxExpandBlocks,
+    });
+
+    const rawAudit = auditSurvival(
+      cache.baseIr,
+      materialization.ir,
+      cache.baseSnapshot,
+      materialization.editedIndices,
+      this.mcSnapshot,
+      {
+        baseOffset: materialization.baseOffset,
+        bannedBlockIds: state.record.survivalFilter.bannedBlockIds,
+      },
+    );
+    const audit = mergeImpactIntoAuditReport(rawAudit, materialization.impact);
+    const bom = computeDeliveryBom(
+      cache.baseIr,
+      materialization.ir,
+      state.record.survivalFilter.recycleFirst ?? true,
+      materialization.baseOffset,
+    );
+    const diff = computeCompactWriteDiff(
+      cache.baseIr,
+      materialization.ir,
+      groupedPatchToIntentGroups(patchArtifact),
+      { baseOffset: materialization.baseOffset },
+    );
+
+    const passed = materialization.impact.allRequestedPromisesMet && audit.offline_checks.passed;
+    return {
+      passed,
+      syncHeader,
+      baseSiteIdentity,
+      candidateSiteIdentity,
+      patchArtifact,
+      impact: materialization.impact,
+      audit,
+      bom,
+      diff,
+      materialization,
+    };
+  }
+
   async inspectSpace(opts: {
     readonly projectId: ProjectId;
     readonly mode:
@@ -2364,7 +3155,8 @@ export class ProjectStore {
       | "query"
       | "point"
       | "dark_spots"
-      | "heightmap";
+      | "heightmap"
+      | "export_workspace";
     readonly target?: "current" | "base";
     readonly axis?: "x" | "y" | "z";
     readonly coord?: number;
@@ -2391,6 +3183,21 @@ export class ProjectStore {
     readonly data: Record<string, unknown>;
     readonly images?: readonly SavedImageArtifact[];
   }> {
+    if (opts.mode === "export_workspace") {
+      const state = this.readPersistedState(opts.projectId);
+      const syncHeader = this.buildSyncHeader(state);
+      const exported = await this.exportDesensitizedWorkspace(opts.projectId, {
+        target: opts.target ?? "base",
+      });
+      return {
+        syncHeader,
+        data: {
+          mode: "export_workspace",
+          ...exported,
+        },
+      };
+    }
+
     const state = this.readPersistedState(opts.projectId);
     const cache = await this.ensureProjectCache(state);
     const syncHeader = this.buildSyncHeader(state);
@@ -2922,6 +3729,9 @@ export class ProjectStore {
     readonly actor: string;
     readonly scriptPath?: string;
     readonly scriptSource?: string;
+    readonly patchPath?: string;
+    readonly candidateLitematicPath?: string;
+    readonly boundaryTruncated?: boolean;
     readonly summary?: string;
     readonly seed?: number;
     readonly layout?: "grid" | "separate";
@@ -2934,6 +3744,7 @@ export class ProjectStore {
     readonly iteration?: IterationRecord;
     readonly lint: ScriptLintResult;
     readonly workerError?: string;
+    readonly impact?: PatchMaterializationImpact;
     readonly diff?: CompactWriteDiff;
     readonly auditSummary?: {
       readonly passed: boolean;
@@ -2981,13 +3792,22 @@ export class ProjectStore {
       const state = this.readPersistedState(opts.projectId);
       this.checkExpectedRevision(state, opts.expectedRevision);
 
+      const emptyPassLint: ScriptLintResult = {
+        ok: true,
+        errors: [],
+        warnings: [],
+        lineCount: 0,
+        nonEmptyLineCount: 0,
+        durationMs: 0,
+      };
+
       if (state.record.requireWebUiApproval) {
         const activePlan = this.getActivePlan(state);
         if (!activePlan || activePlan.status !== "approved") {
           const syncHeader = this.buildSyncHeader(state, activePlan);
           return {
             ok: false,
-            lint: { ok: true, errors: [], warnings: [], lineCount: 0, nonEmptyLineCount: 0, durationMs: 0 },
+            lint: emptyPassLint,
             workerError:
               "Project has `requireWebUiApproval: true`. Propose a plan via `propose_plan` and wait for the user to approve it in WebUI before calling `script_apply`.",
             images: [],
@@ -2996,42 +3816,394 @@ export class ProjectStore {
         }
       }
 
-      let source: string;
-      if (opts.scriptPath) {
-        const candidates: string[] = [];
-        if (path.isAbsolute(opts.scriptPath)) {
-          candidates.push(path.resolve(opts.scriptPath));
-        } else {
-          if (state.sourceDir) {
-            candidates.push(path.resolve(state.sourceDir, opts.scriptPath));
-            const parentDir = path.dirname(state.sourceDir);
-            if (parentDir && parentDir !== state.sourceDir) {
-              candidates.push(path.resolve(parentDir, opts.scriptPath));
-            }
-          }
-          candidates.push(
-            path.resolve(getProjectDir(this.homeDir, opts.projectId), "workspace", opts.scriptPath),
-          );
-          candidates.push(path.resolve(opts.scriptPath));
-        }
-        const resolvedPath = candidates.find((p) => fs.existsSync(p));
-        if (!resolvedPath) {
-          throw new Error(
-            `scriptPath not found: "${opts.scriptPath}". Searched: ${candidates.join(" | ")}. Tip: pass the absolute path (e.g. recommendedScriptPath from projects.overview).`,
-          );
-        }
-        source = fs.readFileSync(resolvedPath, "utf8");
-      } else if (opts.scriptSource !== undefined) {
-        source = opts.scriptSource;
-      } else {
-        throw new Error("script_apply requires either `scriptPath` (preferred) or `scriptSource`");
+      const hasScript = Boolean(opts.scriptPath) || opts.scriptSource !== undefined;
+      const hasPatch = Boolean(opts.patchPath);
+      const hasCand = Boolean(opts.candidateLitematicPath);
+      const modeCount = (hasScript ? 1 : 0) + (hasPatch ? 1 : 0) + (hasCand ? 1 : 0);
+      if (modeCount === 0) {
+        throw new Error(
+          "script_apply requires one of `scriptPath` (preferred), `scriptSource`, `patchPath`, or `candidateLitematicPath`",
+        );
+      }
+      if (modeCount > 1) {
+        throw new Error(
+          "script_apply accepts only one input mode at a time (`scriptPath`/`scriptSource`, `patchPath`, or `candidateLitematicPath`)",
+        );
       }
 
       const projectDir = getProjectDir(this.homeDir, opts.projectId);
+      const cache = await this.ensureProjectCache(state);
+      const baseSiteIdentity = this.getBaseSiteIdentity(state, cache);
+
+      // --- Unified Patch / Read-Only Full .litematic Candidate Ingest Path (Zero Silent Alteration PASS!) ---
+      if (hasPatch || hasCand) {
+        let patchArtifact: GroupedPatchArtifact;
+        try {
+          if (hasPatch) {
+            const resolvedPatch = this.resolveInputFilePath(state, opts.patchPath!, "patchPath");
+            const rawText = fs.readFileSync(resolvedPatch, "utf8");
+            const parsed = JSON.parse(rawText) as Partial<GroupedPatchArtifact>;
+            if (
+              !parsed ||
+              parsed.schemaVersion !== 1 ||
+              !Array.isArray(parsed.palette) ||
+              !Array.isArray(parsed.groups) ||
+              !parsed.baseSiteIdentity
+            ) {
+              throw new Error(
+                "Invalid GroupedPatchArtifact JSON: requires schemaVersion=1, baseSiteIdentity, palette[], and groups[].",
+              );
+            }
+            patchArtifact = parsed as GroupedPatchArtifact;
+          } else {
+            const resolvedCand = this.resolveInputFilePath(
+              state,
+              opts.candidateLitematicPath!,
+              "candidateLitematicPath",
+            );
+            const candBytes = new Uint8Array(fs.readFileSync(resolvedCand));
+            const candidateIr = await readLitematic(candBytes, { requireSupportedDataVersion: true });
+            patchArtifact = buildDiffPatchFromCandidateIr({
+              projectId: opts.projectId,
+              expectedRevision: opts.expectedRevision,
+              baseIr: cache.baseIr,
+              baseSiteIdentity,
+              candidateIr,
+              candidateLabel: path.basename(resolvedCand),
+            });
+          }
+        } catch (err) {
+          const syncHeader = this.buildSyncHeader(state);
+          return {
+            ok: false,
+            lint: emptyPassLint,
+            workerError: err instanceof Error ? err.message : String(err),
+            images: [],
+            syncHeader,
+          };
+        }
+
+        const tMat0 = performance.now();
+        let fullMat: MaterializeGroupedPatchResult;
+        try {
+          fullMat = materializeGroupedPatch(cache.baseIr, patchArtifact, cache.lockResult, {
+            baseSiteIdentity,
+            survivalFilter: state.record.survivalFilter,
+            snapshot: this.mcSnapshot,
+            boundaryTruncated: opts.boundaryTruncated ?? false,
+            maxExpandBlocks: state.record.maxExpandBlocks,
+          });
+        } catch (err) {
+          const syncHeader = this.buildSyncHeader(state);
+          return {
+            ok: false,
+            lint: emptyPassLint,
+            workerError: err instanceof SiteIdentityMismatchError || err instanceof Error ? err.message : String(err),
+            images: [],
+            syncHeader,
+          };
+        }
+        const materializeMs = Math.round((performance.now() - tMat0) * 10) / 10;
+
+        const tAudit0 = performance.now();
+        const blockLight = computeBlockLight3D(fullMat.ir, this.mcSnapshot);
+        const skyLight = computeSkyColumnLight(fullMat.ir, this.mcSnapshot);
+        const darkSpots = computeSpawnableDarkSpots(fullMat.ir, blockLight, skyLight, this.mcSnapshot);
+        const rawAudit = auditSurvival(
+          cache.baseIr,
+          fullMat.ir,
+          cache.baseSnapshot,
+          fullMat.editedIndices,
+          this.mcSnapshot,
+          {
+            baseOffset: fullMat.baseOffset,
+            precomputedBlockLight: blockLight,
+            bannedBlockIds: state.record.survivalFilter.bannedBlockIds,
+          },
+        );
+        const effectiveAudit = mergeImpactIntoAuditReport(rawAudit, fullMat.impact);
+        const intentGroups = groupedPatchToIntentGroups(patchArtifact);
+        const bom = computeDeliveryBom(cache.baseIr, fullMat.ir, true, fullMat.baseOffset);
+        const diff = computeCompactWriteDiff(cache.baseIr, fullMat.ir, intentGroups, {
+          baseOffset: fullMat.baseOffset,
+        });
+        const auditMs = Math.round((performance.now() - tAudit0) * 10) / 10;
+
+        const ab = cache.baseSnapshot.skeleton.activeBuiltBounds;
+        const cb = diff.changedBounds;
+        const builtCheckBox: Bounds3 = {
+          min: {
+            x: Math.min(ab.min.x, cb ? cb.min.x : ab.min.x) - 2,
+            y: Math.min(ab.min.y, cb ? cb.min.y : ab.min.y) - 2,
+            z: Math.min(ab.min.z, cb ? cb.min.z : ab.min.z) - 2,
+          },
+          max: {
+            x: Math.max(ab.max.x, cb ? cb.max.x : ab.max.x) + 2,
+            y: Math.max(ab.max.y, cb ? cb.max.y : ab.max.y) + 2,
+            z: Math.max(ab.max.z, cb ? cb.max.z : ab.max.z) + 2,
+          },
+        };
+        const builtDs = queryDarkSpots(darkSpots, {
+          bbox: builtCheckBox,
+          baseOffset: fullMat.baseOffset,
+          limit: 1,
+        });
+
+        const cleanPass = fullMat.impact.allRequestedPromisesMet && effectiveAudit.offline_checks.passed;
+        if (!cleanPass) {
+          const rejectAuditPath = path.join(projectDir, "analysis", "last_rejected_patch_audit.json");
+          await atomicWriteJson(rejectAuditPath, {
+            producer: patchArtifact.producer,
+            artifactId: patchArtifact.artifactId,
+            impact: fullMat.impact,
+            diff,
+            bom,
+            report: effectiveAudit,
+          });
+          const syncHeader = this.buildSyncHeader(state);
+          const reasons =
+            fullMat.impact.unverifiedReasons.length > 0
+              ? fullMat.impact.unverifiedReasons.join("; ")
+              : `Audit failed with ${effectiveAudit.offline_checks.new_regressions.length} new regression(s)`;
+          const failResp = {
+            ok: false,
+            lint: emptyPassLint,
+            workerError: `PATCH_VERIFICATION_FAILED: ${reasons}`,
+            impact: fullMat.impact,
+            diff,
+            auditSummary: {
+              passed: false,
+              newRegressions: effectiveAudit.offline_checks.new_regressions.slice(0, 20),
+              inheritedWarningsCount: effectiveAudit.offline_checks.inherited_warnings.length,
+              advisories: effectiveAudit.offline_checks.advisories.slice(0, 12),
+              darkSpotsEnclosed: darkSpots.enclosedCount,
+              darkSpotsNightOnly: darkSpots.nightOnlyCount,
+              darkSpotsTotal: darkSpots.count,
+              builtAreaDarkSpots: {
+                enclosed: builtDs.enclosedMatched,
+                nightOnly: builtDs.nightOnlyMatched,
+                total: builtDs.totalMatched,
+              },
+              inheritedUndergroundDarkSpots: Math.max(0, darkSpots.enclosedCount - builtDs.enclosedMatched),
+              auditFullJsonPath: rejectAuditPath,
+            },
+            bomSummary: {
+              recycleSavingsCount: bom.recycleSavingsCount,
+              netPlaceTop: bom.netPlace.slice(0, 12),
+              toolConvertCount: bom.inPlaceToolConvert.reduce((s, e) => s + e.count, 0),
+              demolishCount: bom.demolish.reduce((s, e) => s + e.count, 0),
+            },
+            images: [],
+            syncHeader,
+          };
+          if (opts.opId) ring.set(opts.opId, failResp);
+          return failResp;
+        }
+
+        // Clean verified patch / candidate commit!
+        const nextIterNum =
+          state.iterations.length > 0 ? Math.max(...state.iterations.map((i) => i.iteration)) + 1 : 1;
+        const iterDirRel = `iterations/iter_${String(nextIterNum).padStart(4, "0")}`;
+        const iterDirAbs = path.join(projectDir, iterDirRel);
+        fs.mkdirSync(iterDirAbs, { recursive: true });
+        const patchRelPath = `${iterDirRel}/patch.json`;
+        const patchFullPath = path.join(projectDir, patchRelPath);
+        await atomicWriteJson(patchFullPath, patchArtifact);
+        const patchSha256 = crypto.createHash("sha256").update(fs.readFileSync(patchFullPath)).digest("hex");
+
+        cache.activeReplayError = undefined;
+        cache.activePatchArtifact = patchArtifact;
+        cache.activeImpact = fullMat.impact;
+        cache.activeGroups = intentGroups;
+        cache.activeFullMat = fullMat;
+        const tempHiddenSet = getTemporarilyHiddenGroupSet(state);
+        const rejectedSet = getRejectedGroupSet(state);
+        const preservedDisabled = computeEffectiveDisabledGroupIds(tempHiddenSet, rejectedSet);
+        const nextTempHidden = [...tempHiddenSet].sort();
+        const nextRejected = [...rejectedSet].sort();
+        const nextStateDraft: PersistedProjectState = {
+          ...state,
+          activeIteration: nextIterNum,
+          disabledGroupIds: preservedDisabled,
+          temporarilyHiddenGroupIds: nextTempHidden,
+          rejectedGroupIds: nextRejected,
+        };
+        this.recomputeActiveDerivedState(nextStateDraft, cache);
+        cache.activeIterationLoaded = nextIterNum;
+        cache.disabledKey = preservedDisabled.join(",");
+
+        const finalAudit = cache.activeAudit!;
+        const finalDarkSpots = cache.activeDarkSpots!;
+        const finalBom = cache.activeBom!;
+        const finalDiff = cache.activeDiff!;
+        const finalImpact = cache.activeImpact ?? fullMat.impact;
+
+        const auditRelPath = `${iterDirRel}/audit_full.json`;
+        const auditFullPath = path.join(projectDir, auditRelPath);
+        await atomicWriteJson(auditFullPath, {
+          iteration: nextIterNum,
+          producer: patchArtifact.producer,
+          artifactId: patchArtifact.artifactId,
+          impact: finalImpact,
+          diff: finalDiff,
+          darkSpots: {
+            total: finalDarkSpots.count,
+            enclosedCount: finalDarkSpots.enclosedCount,
+            nightOnlyCount: finalDarkSpots.nightOnlyCount,
+          },
+          bom: finalBom,
+          report: finalAudit,
+        });
+
+        let images: SavedImageArtifact[] = [];
+        let vanillaAssetsMissing = !this.getVanillaAssetsStatus(state.record.versionId).cached;
+        let is2dFallback = false;
+        let fallbackNotice: string | undefined;
+        let renderError: string | undefined;
+        let renderMs = 0;
+
+        if (!opts.skipRender) {
+          const tRender0 = performance.now();
+          const rendered = await this.renderOverviewSafe(nextStateDraft, cache, {
+            layout: opts.layout ?? "grid",
+            target: "current",
+            nightPanel4: opts.nightPanel4 ?? false,
+            forceCpuFallback: opts.forceCpuFallback,
+            subDirRel: `${iterDirRel}/render`,
+            prefix: `iter${nextIterNum}`,
+          });
+          renderMs = Math.round((performance.now() - tRender0) * 10) / 10;
+          images = rendered.images;
+          vanillaAssetsMissing = rendered.vanillaAssetsMissing;
+          is2dFallback = rendered.is2dFallback;
+          fallbackNotice = rendered.fallbackNotice;
+          renderError = rendered.renderError;
+        }
+        const totalMs = Math.round((performance.now() - tTotal0) * 10) / 10;
+
+        const iterRec: IterationRecord = {
+          iteration: nextIterNum,
+          createdAtIso: new Date().toISOString(),
+          client: opts.actor,
+          summary:
+            opts.summary?.trim() ||
+            `Patch iter #${nextIterNum} (${patchArtifact.producer}, ${finalDiff.totalChangedVoxels} changed voxels)`,
+          seed: opts.seed ?? 42,
+          scriptRelPath: "",
+          patchRelPath,
+          patchSha256,
+          producer: patchArtifact.producer,
+          auditRelPath,
+          renderRelPaths: images.map((im) => im.relPath),
+          groupIds: intentGroups.map((g) => g.groupId),
+          totalChangedVoxels: finalDiff.totalChangedVoxels,
+          changedBounds: finalDiff.changedBounds,
+          blockedOpsCount: fullMat.blockedOpsCount,
+          auditPassed: finalAudit.offline_checks.passed,
+          newRegressionsCount: finalAudit.offline_checks.new_regressions.length,
+          inheritedWarningsCount: finalAudit.offline_checks.inherited_warnings.length,
+          advisoriesCount: finalAudit.offline_checks.advisories.length,
+          darkSpotsEnclosed: finalDarkSpots.enclosedCount,
+          darkSpotsTotal: finalDarkSpots.count,
+          recycleSavingsCount: finalBom.recycleSavingsCount,
+          impactSummary: {
+            requestedOpCount: finalImpact.requestedOpCount,
+            appliedDirectCount: finalImpact.appliedDirectCount,
+            explicitNetChangedCount: finalImpact.explicitNetChangedCount,
+            indirectNetChangedCount: finalImpact.indirectNetChangedCount,
+            derivedIndirectCount: finalImpact.derivedIndirectCount,
+            pausedRiskBranchesCount: finalImpact.pausedRiskBranches.length,
+            allRequestedPromisesMet: finalImpact.allRequestedPromisesMet,
+          },
+          timingMs: {
+            lintMs: 0,
+            scriptMs: 0,
+            materializeMs,
+            auditMs,
+            renderMs,
+            totalMs,
+          },
+        };
+
+        const nextState = this.appendRevision(
+          state,
+          opts.actor,
+          `Applied patch iter #${nextIterNum}: ${iterRec.summary} (${finalDiff.totalChangedVoxels} voxels, audit=${iterRec.auditPassed ? "PASS" : `FAIL(${iterRec.newRegressionsCount})`})`,
+          ["activeIteration", "iterations"],
+          {},
+          {
+            activeIteration: nextIterNum,
+            disabledGroupIds: preservedDisabled,
+            temporarilyHiddenGroupIds: nextTempHidden,
+            rejectedGroupIds: nextRejected,
+            iterations: [...state.iterations, iterRec],
+          },
+        );
+        await this.writePersistedState(nextState);
+        const syncHeader = this.buildSyncHeader(nextState);
+        this.events.emit(
+          "iteration.applied",
+          { projectId: opts.projectId, revision: nextState.record.revision, iteration: iterRec },
+          opts.projectId,
+        );
+
+        const finalBuiltDs = queryDarkSpots(finalDarkSpots, {
+          bbox: builtCheckBox,
+          baseOffset: cache.activeMat!.baseOffset,
+          limit: 1,
+        });
+        const response = {
+          ok: finalAudit.offline_checks.passed && finalImpact.allRequestedPromisesMet,
+          iteration: iterRec,
+          lint: emptyPassLint,
+          impact: finalImpact,
+          diff: finalDiff,
+          auditSummary: {
+            passed: finalAudit.offline_checks.passed,
+            newRegressions: finalAudit.offline_checks.new_regressions.slice(0, 20),
+            inheritedWarningsCount: finalAudit.offline_checks.inherited_warnings.length,
+            advisories: finalAudit.offline_checks.advisories.slice(0, 12),
+            darkSpotsEnclosed: finalDarkSpots.enclosedCount,
+            darkSpotsNightOnly: finalDarkSpots.nightOnlyCount,
+            darkSpotsTotal: finalDarkSpots.count,
+            builtAreaDarkSpots: {
+              enclosed: finalBuiltDs.enclosedMatched,
+              nightOnly: finalBuiltDs.nightOnlyMatched,
+              total: finalBuiltDs.totalMatched,
+            },
+            inheritedUndergroundDarkSpots: Math.max(0, finalDarkSpots.enclosedCount - finalBuiltDs.enclosedMatched),
+            auditFullJsonPath: auditFullPath,
+          },
+          bomSummary: {
+            recycleSavingsCount: finalBom.recycleSavingsCount,
+            netPlaceTop: finalBom.netPlace.slice(0, 12),
+            toolConvertCount: finalBom.inPlaceToolConvert.reduce((s, e) => s + e.count, 0),
+            demolishCount: finalBom.demolish.reduce((s, e) => s + e.count, 0),
+          },
+          images,
+          vanillaAssetsMissing,
+          is2dFallback,
+          ...(fallbackNotice ? { fallbackNotice } : {}),
+          ...(renderError ? { renderError } : {}),
+          syncHeader,
+        };
+        if (opts.opId) ring.set(opts.opId, response);
+        return response;
+      }
+
+      // --- Standard Script Execution Path (100% backwards-compatible + persists verified GroupedPatchArtifact!) ---
+      let source: string;
+      if (opts.scriptPath) {
+        const resolvedPath = this.resolveInputFilePath(state, opts.scriptPath, "scriptPath");
+        source = fs.readFileSync(resolvedPath, "utf8");
+      } else {
+        source = opts.scriptSource!;
+      }
+
       let previousSource: string | undefined;
       if (state.activeIteration !== null) {
         const prevRec = state.iterations.find((it) => it.iteration === state.activeIteration);
-        if (prevRec) {
+        if (prevRec && prevRec.scriptRelPath) {
           const prevPath = assertPathInside(projectDir, path.join(projectDir, prevRec.scriptRelPath));
           if (fs.existsSync(prevPath)) previousSource = fs.readFileSync(prevPath, "utf8");
         }
@@ -3051,7 +4223,6 @@ export class ProjectStore {
         };
       }
 
-      const cache = await this.ensureProjectCache(state);
       const nextIterNum =
         state.iterations.length > 0 ? Math.max(...state.iterations.map((i) => i.iteration)) + 1 : 1;
       const iterDirRel = `iterations/iter_${String(nextIterNum).padStart(4, "0")}`;
@@ -3086,19 +4257,35 @@ export class ProjectStore {
         };
       }
 
+      // Convert script output to deterministic GroupedPatchArtifact and persist alongside script.mjs
+      const patchArtifact = convertScriptResultToGroupedPatch({
+        projectId: opts.projectId,
+        expectedRevision: opts.expectedRevision,
+        baseIr: cache.baseIr,
+        baseSiteIdentity,
+        groups: workerRes.groups,
+        producer: "script_apply",
+        opId: opts.opId,
+      });
+      const patchRelPath = `${iterDirRel}/patch.json`;
+      const patchFullPath = path.join(projectDir, patchRelPath);
+      await atomicWriteJson(patchFullPath, patchArtifact);
+      const patchSha256 = crypto.createHash("sha256").update(fs.readFileSync(patchFullPath)).digest("hex");
+
       const tMat0 = performance.now();
-      const fullMat = materialize(
-        cache.baseSnapshot,
-        cache.baseIr,
-        workerRes.groups,
-        undefined,
-        cache.lockResult,
-        this.mcSnapshot,
-      );
+      const fullMat = materializeGroupedPatch(cache.baseIr, patchArtifact, cache.lockResult, {
+        baseSiteIdentity,
+        snapshot: this.mcSnapshot,
+        boundaryTruncated: opts.boundaryTruncated ?? false,
+        maxExpandBlocks: state.record.maxExpandBlocks,
+        preSkippedCount: workerRes.blockedOpsCount,
+      });
       const materializeMs = Math.round((performance.now() - tMat0) * 10) / 10;
 
       const tAudit0 = performance.now();
       cache.activeReplayError = undefined;
+      cache.activePatchArtifact = patchArtifact;
+      cache.activeImpact = fullMat.impact;
       cache.activeGroups = workerRes.groups;
       cache.activeFullMat = fullMat;
       // Preserve BOTH temporarilyHiddenGroupIds and permanently rejectedGroupIds separately; disabledGroupIds = union.
@@ -3123,6 +4310,7 @@ export class ProjectStore {
       const darkSpots = cache.activeDarkSpots!;
       const bom = cache.activeBom!;
       const diff = cache.activeDiff!;
+      const activeImpact = cache.activeImpact ?? fullMat.impact;
 
       const auditRelPath = `${iterDirRel}/audit_full.json`;
       const auditFullPath = path.join(projectDir, auditRelPath);
@@ -3130,6 +4318,7 @@ export class ProjectStore {
         iteration: nextIterNum,
         seed,
         lint,
+        impact: activeImpact,
         diff,
         darkSpots: {
           total: darkSpots.count,
@@ -3175,6 +4364,9 @@ export class ProjectStore {
         seed,
         scriptRelPath: savedScriptRel,
         scriptSha256,
+        patchRelPath,
+        patchSha256,
+        producer: "script_apply",
         auditRelPath,
         renderRelPaths: images.map((im) => im.relPath),
         groupIds: workerRes.groups.map((g) => g.groupId),
@@ -3188,6 +4380,15 @@ export class ProjectStore {
         darkSpotsEnclosed: darkSpots.enclosedCount,
         darkSpotsTotal: darkSpots.count,
         recycleSavingsCount: bom.recycleSavingsCount,
+        impactSummary: {
+          requestedOpCount: activeImpact.requestedOpCount,
+          appliedDirectCount: activeImpact.appliedDirectCount,
+          explicitNetChangedCount: activeImpact.explicitNetChangedCount,
+          indirectNetChangedCount: activeImpact.indirectNetChangedCount,
+          derivedIndirectCount: activeImpact.derivedIndirectCount,
+          pausedRiskBranchesCount: activeImpact.pausedRiskBranches.length,
+          allRequestedPromisesMet: activeImpact.allRequestedPromisesMet,
+        },
         timingMs: {
           lintMs,
           scriptMs: workerRes.scriptMs,
@@ -3246,9 +4447,10 @@ export class ProjectStore {
       });
 
       const response = {
-        ok: true,
+        ok: activeImpact.pausedRiskBranches.length === 0,
         iteration: iterRec,
         lint,
+        impact: activeImpact,
         diff,
         auditSummary: {
           passed: audit.offline_checks.passed,
@@ -3319,15 +4521,21 @@ export class ProjectStore {
       const iter = state.iterations.find((i) => i.iteration === targetNum);
       if (!iter) throw new Error(`Iteration #${targetNum} not found`);
       const projectDir = getProjectDir(this.homeDir, opts.projectId);
-      const scriptAbs = assertPathInside(projectDir, path.join(projectDir, iter.scriptRelPath));
+      const scriptAbs = iter.scriptRelPath
+        ? assertPathInside(projectDir, path.join(projectDir, iter.scriptRelPath))
+        : "";
+      const patchAbs = iter.patchRelPath
+        ? assertPathInside(projectDir, path.join(projectDir, iter.patchRelPath))
+        : undefined;
       const auditAbs = assertPathInside(projectDir, path.join(projectDir, iter.auditRelPath));
       const syncHeader = this.buildSyncHeader(state);
       return {
         syncHeader,
         iteration: iter,
         scriptPath: scriptAbs,
+        ...(patchAbs ? { patchPath: patchAbs } : {}),
         auditFullJsonPath: auditAbs,
-        scriptSource: fs.existsSync(scriptAbs) ? fs.readFileSync(scriptAbs, "utf8") : "",
+        scriptSource: scriptAbs && fs.existsSync(scriptAbs) ? fs.readFileSync(scriptAbs, "utf8") : "",
       };
     }
 
@@ -3440,25 +4648,46 @@ export class ProjectStore {
       }
       const disabledSet = new Set(state.disabledGroupIds);
       const enabledSet = new Set(cache.activeGroups.map((g) => g.groupId).filter((id) => !disabledSet.has(id)));
+      const baseSiteIdentity = this.getBaseSiteIdentity(state, cache);
       const t0 = performance.now();
       const results: TrialRevertDetailedResult[] = cache.activeGroups
         .filter((g) => enabledSet.has(g.groupId))
         .map((g) =>
-          trialRevertGroup(
-            cache.baseSnapshot,
-            cache.baseIr,
-            cache.activeGroups!,
-            g.groupId,
-            cache.lockResult,
-            this.mcSnapshot,
-            cache.activeMat,
-            {
-              currentlyEnabledGroupIds: enabledSet,
-              bannedBlockIds: state.record.survivalFilter.bannedBlockIds,
-            },
-          ),
+          cache.activePatchArtifact
+            ? trialRevertGroupedPatch(
+                cache.baseSnapshot,
+                cache.baseIr,
+                cache.activePatchArtifact,
+                g.groupId,
+                cache.lockResult,
+                this.mcSnapshot,
+                cache.activeMat,
+                {
+                  baseSiteIdentity,
+                  currentlyEnabledGroupIds: enabledSet,
+                  bannedBlockIds: state.record.survivalFilter.bannedBlockIds,
+                },
+              )
+            : trialRevertGroup(
+                cache.baseSnapshot,
+                cache.baseIr,
+                cache.activeGroups!,
+                g.groupId,
+                cache.lockResult,
+                this.mcSnapshot,
+                cache.activeMat,
+                {
+                  currentlyEnabledGroupIds: enabledSet,
+                  bannedBlockIds: state.record.survivalFilter.bannedBlockIds,
+                },
+              ),
         );
-      const allPassed = results.every((r) => r.newRegressions.length === 0 && r.remainingPromisesMet !== false);
+      const allPassed = results.every(
+        (r) =>
+          r.newRegressions.length === 0 &&
+          r.remainingPromisesMet !== false &&
+          r.affectedDependentGroupIds.length === 0,
+      );
       return {
         syncHeader,
         revision: state.record.revision,
@@ -3471,6 +4700,7 @@ export class ProjectStore {
           remainingPromisesMet: r.remainingPromisesMet,
           unmetRemainingOpsCount: r.unmetRemainingOpsCount,
           ...(r.unmetRemainingGroupIds.length > 0 ? { unmetRemainingGroupIds: r.unmetRemainingGroupIds } : {}),
+          ...(r.affectedDependentGroupIds.length > 0 ? { affectedDependentGroupIds: r.affectedDependentGroupIds } : {}),
           newRegressionsCount: r.newRegressions.length,
           ...(r.newRegressions.length > 0 ? { newRegressions: r.newRegressions.slice(0, 6) } : {}),
         })),
@@ -3490,20 +4720,36 @@ export class ProjectStore {
       }
       const disabledSet = new Set(state.disabledGroupIds);
       const enabledSet = new Set(cache.activeGroups.map((g) => g.groupId).filter((id) => !disabledSet.has(id)));
+      const baseSiteIdentity = this.getBaseSiteIdentity(state, cache);
       const t0 = performance.now();
-      const trial: TrialRevertDetailedResult = trialRevertGroup(
-        cache.baseSnapshot,
-        cache.baseIr,
-        cache.activeGroups,
-        opts.groupId,
-        cache.lockResult,
-        this.mcSnapshot,
-        cache.activeMat,
-        {
-          currentlyEnabledGroupIds: enabledSet,
-          bannedBlockIds: state.record.survivalFilter.bannedBlockIds,
-        },
-      );
+      const trial: TrialRevertDetailedResult = cache.activePatchArtifact
+        ? trialRevertGroupedPatch(
+            cache.baseSnapshot,
+            cache.baseIr,
+            cache.activePatchArtifact,
+            opts.groupId,
+            cache.lockResult,
+            this.mcSnapshot,
+            cache.activeMat,
+            {
+              baseSiteIdentity,
+              currentlyEnabledGroupIds: enabledSet,
+              bannedBlockIds: state.record.survivalFilter.bannedBlockIds,
+            },
+          )
+        : trialRevertGroup(
+            cache.baseSnapshot,
+            cache.baseIr,
+            cache.activeGroups,
+            opts.groupId,
+            cache.lockResult,
+            this.mcSnapshot,
+            cache.activeMat,
+            {
+              currentlyEnabledGroupIds: enabledSet,
+              bannedBlockIds: state.record.survivalFilter.bannedBlockIds,
+            },
+          );
       return {
         syncHeader,
         revision: state.record.revision,
@@ -3932,34 +5178,67 @@ export class ProjectStore {
       throw new Error(`Iteration #${iteration} not found`);
     }
     const projectDir = getProjectDir(this.homeDir, state.record.projectId);
-    const scriptFullPath = assertPathInside(projectDir, path.join(projectDir, iterRec.scriptRelPath));
-    if (iterRec.scriptSha256) {
+    let mat: MaterializeResult;
+    let groups: readonly IntentPatchGroup[];
+
+    // Check script integrity digest if a script file was recorded (static hash check, ZERO execution!)
+    if (iterRec.scriptRelPath && iterRec.scriptSha256) {
+      const scriptFullPath = assertPathInside(projectDir, path.join(projectDir, iterRec.scriptRelPath));
       const actualSha = crypto.createHash("sha256").update(fs.readFileSync(scriptFullPath)).digest("hex");
       if (actualSha !== iterRec.scriptSha256) {
         throw new Error(`SCRIPT_INTEGRITY_MISMATCH: Historical iteration #${iteration} script was modified on disk.`);
       }
     }
-    const workerRes = await runScriptInWorker({
-      cachePath: cache.workerCachePath,
-      scriptPath: scriptFullPath,
-      seed: iterRec.seed,
-      maxExpandBlocks: state.record.maxExpandBlocks,
-    });
-    if (!workerRes.ok) {
-      throw new Error(`Failed to materialize preview for iteration #${iteration}: ${workerRes.error ?? "worker failed"}`);
+
+    if (iterRec.patchRelPath) {
+      // Materialize historical preview directly from persisted verified GroupedPatchArtifact without re-running worker!
+      const patchFullPath = assertPathInside(projectDir, path.join(projectDir, iterRec.patchRelPath));
+      if (!fs.existsSync(patchFullPath)) {
+        throw new Error(`PATCH_INTEGRITY_MISMATCH: Historical iteration #${iteration} patch artifact is missing on disk.`);
+      }
+      const rawPatchBytes = fs.readFileSync(patchFullPath);
+      if (iterRec.patchSha256) {
+        const actualPatchSha = crypto.createHash("sha256").update(rawPatchBytes).digest("hex");
+        if (actualPatchSha !== iterRec.patchSha256) {
+          throw new Error(`PATCH_INTEGRITY_MISMATCH: Historical iteration #${iteration} patch artifact was modified on disk.`);
+        }
+      }
+      const patchArtifact = JSON.parse(rawPatchBytes.toString("utf8")) as GroupedPatchArtifact;
+      const baseSiteIdentity = this.getBaseSiteIdentity(state, cache);
+      mat = materializeGroupedPatch(cache.baseIr, patchArtifact, cache.lockResult, {
+        baseSiteIdentity,
+        ...(rejectedSet.size > 0 ? { disabledGroupIds: rejectedSet } : {}),
+        ...(patchArtifact.producer !== "script_apply" ? { survivalFilter: state.record.survivalFilter } : {}),
+        snapshot: this.mcSnapshot,
+        maxExpandBlocks: state.record.maxExpandBlocks,
+      });
+      groups = groupedPatchToIntentGroups(patchArtifact);
+    } else {
+      const scriptFullPath = assertPathInside(projectDir, path.join(projectDir, iterRec.scriptRelPath));
+      const workerRes = await runScriptInWorker({
+        cachePath: cache.workerCachePath,
+        scriptPath: scriptFullPath,
+        seed: iterRec.seed,
+        maxExpandBlocks: state.record.maxExpandBlocks,
+      });
+      if (!workerRes.ok) {
+        throw new Error(`Failed to materialize preview for iteration #${iteration}: ${workerRes.error ?? "worker failed"}`);
+      }
+      const enabledSet =
+        rejectedSet.size > 0
+          ? new Set(workerRes.groups.map((g) => g.groupId).filter((id) => !rejectedSet.has(id)))
+          : undefined;
+      mat = materialize(
+        cache.baseSnapshot,
+        cache.baseIr,
+        workerRes.groups,
+        enabledSet,
+        cache.lockResult,
+        this.mcSnapshot,
+      );
+      groups = workerRes.groups;
     }
-    const enabledSet =
-      rejectedSet.size > 0
-        ? new Set(workerRes.groups.map((g) => g.groupId).filter((id) => !rejectedSet.has(id)))
-        : undefined;
-    const mat = materialize(
-      cache.baseSnapshot,
-      cache.baseIr,
-      workerRes.groups,
-      enabledSet,
-      cache.lockResult,
-      this.mcSnapshot,
-    );
+
     const blockLight = computeBlockLight3D(mat.ir, this.mcSnapshot);
     const skyLight = computeSkyColumnLight(mat.ir, this.mcSnapshot);
     const darkSpots = computeSpawnableDarkSpots(mat.ir, blockLight, skyLight, this.mcSnapshot);
@@ -3968,7 +5247,7 @@ export class ProjectStore {
       blockLight,
       skyLight,
       darkSpots,
-      groups: workerRes.groups,
+      groups,
       analysisKey: cache.analysisKey,
       rejectedKey,
     };

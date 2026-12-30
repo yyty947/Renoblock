@@ -2,6 +2,7 @@ export * from "./skeleton.js";
 export * from "./probes.js";
 export * from "./locks.js";
 export * from "./update-shape.js";
+export * from "./indirect-impact.js";
 export * from "./audit.js";
 export * from "./palette-families.js";
 export * from "./script-ctx.js";

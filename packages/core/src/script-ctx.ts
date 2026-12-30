@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import {
   coordsFromIndex,
   makeBlockState,
@@ -11,9 +12,20 @@ import {
   type Bounds3,
   type BoundsPad,
   type CanonicalVoxelIR,
+  type CompactPatchOp,
+  type DimensionId,
+  type GroupedPatchArtifact,
+  type GroupedPatchEntry,
   type HorizontalDir,
+  type IndirectRiskBranch,
   type IntentPatchGroup,
+  type PalettePolicy,
+  type PatchMaterializationImpact,
+  type PatchProducerKind,
   type PermissionCodeValue,
+  type ProjectId,
+  type SiteIdentityDigest,
+  type SurvivalPaletteFilter,
   type TransformD4,
   type TrialRevertResult,
   type Vec3,
@@ -33,7 +45,12 @@ import {
 } from "@renoblock/io";
 import { auditSurvival, computeBlockLight3D } from "./audit.js";
 import {
+  collectWallSignalColumnIndices,
+  settleIndirectConnections,
+} from "./indirect-impact.js";
+import {
   canReskinLockedVoxel,
+  computeSiteIdentityDigest,
   computeTopologicalPermissionMask,
   type LockComputationResult,
 } from "./locks.js";
@@ -151,6 +168,703 @@ export interface TrialRevertDetailedResult extends TrialRevertResult {
   readonly remainingPromisesMet: boolean;
   readonly unmetRemainingOpsCount: number;
   readonly unmetRemainingGroupIds: readonly string[];
+  readonly affectedDependentGroupIds: readonly string[];
+}
+
+export class SiteIdentityMismatchError extends Error {
+  readonly code = "SITE_IDENTITY_MISMATCH";
+  readonly expectedDigest: string;
+  readonly actualDigest: string;
+
+  constructor(expectedDigest: string, actualDigest: string) {
+    super(
+      `SITE_IDENTITY_MISMATCH: Patch baseSiteIdentity (${actualDigest.slice(0, 12)}) does not match current base (${expectedDigest.slice(0, 12)}).`,
+    );
+    this.name = "SiteIdentityMismatchError";
+    this.expectedDigest = expectedDigest;
+    this.actualDigest = actualDigest;
+  }
+}
+
+export interface ConvertScriptResultToGroupedPatchParams {
+  readonly projectId: ProjectId;
+  readonly expectedRevision: number;
+  readonly baseIr: CanonicalVoxelIR;
+  readonly baseSiteIdentity: SiteIdentityDigest;
+  readonly groups: readonly IntentPatchGroup[];
+  readonly producer?: PatchProducerKind;
+  readonly artifactId?: string;
+  readonly opId?: string;
+  readonly descriptionsByGroupId?: ReadonlyMap<string, string>;
+  readonly dependsOnByGroupId?: ReadonlyMap<string, readonly string[]>;
+}
+
+/**
+ * Deterministically converts `IntentPatchGroup[]` (from `script_apply` or script context) into a
+ * self-contained, palette-indexed `GroupedPatchArtifact` (schemaVersion 1, ZERO Math.random()).
+ */
+export function convertScriptResultToGroupedPatch(
+  params: ConvertScriptResultToGroupedPatchParams,
+): GroupedPatchArtifact {
+  const palette: BlockStateSpec[] = [];
+  const paletteMap = new Map<string, number>();
+
+  const intern = (spec: BlockStateSpec): number => {
+    const canon = makeBlockState(normId(spec.blockId), spec.properties ?? {});
+    const existing = paletteMap.get(canon.stateStr);
+    if (existing !== undefined) return existing;
+    const idx = palette.length;
+    palette.push(canon);
+    paletteMap.set(canon.stateStr, idx);
+    return idx;
+  };
+
+  const sortedGroups = [...params.groups].sort(
+    (a, b) => a.order - b.order || a.groupId.localeCompare(b.groupId),
+  );
+
+  const entries: GroupedPatchEntry[] = sortedGroups.map((g, idx) => {
+    const ops: CompactPatchOp[] = g.ops.map((op) => {
+      const out: {
+        pos: Vec3;
+        expectedOldPresence?: typeof op.presence;
+        expectedOldStateIdx?: number;
+        newPresence: typeof op.presence;
+        newStateIdx?: number;
+        writePolicy?: WritePolicy;
+      } = {
+        pos: { x: op.pos.x, y: op.pos.y, z: op.pos.z },
+        newPresence: op.presence,
+        ...(op.writePolicy ? { writePolicy: op.writePolicy } : {}),
+      };
+      if (op.presence === VoxelPresence.BLOCK && op.state) {
+        out.newStateIdx = intern(op.state);
+      }
+      if (op.expectedBlockId) {
+        out.expectedOldPresence = VoxelPresence.BLOCK;
+        out.expectedOldStateIdx = intern(makeBlockState(normId(op.expectedBlockId)));
+      } else if (op.writePolicy === "replace_matching") {
+        out.expectedOldPresence = VoxelPresence.BLOCK;
+      }
+      return out;
+    });
+
+    const deps = params.dependsOnByGroupId?.get(g.groupId);
+    return {
+      groupId: g.groupId,
+      order: Number.isFinite(g.order) ? g.order : idx,
+      description: params.descriptionsByGroupId?.get(g.groupId) ?? g.groupId,
+      ...(deps && deps.length > 0 ? { dependsOnGroupIds: [...deps] } : {}),
+      ops,
+    };
+  });
+
+  const producer: PatchProducerKind = params.producer ?? "script_apply";
+  const coordinateFrame = {
+    origin: {
+      x: params.baseIr.originalFrame.originalPosition.x,
+      y: params.baseIr.originalFrame.originalPosition.y,
+      z: params.baseIr.originalFrame.originalPosition.z,
+    },
+    signedSize: {
+      x: params.baseIr.originalFrame.originalSignedSize.x,
+      y: params.baseIr.originalFrame.originalSignedSize.y,
+      z: params.baseIr.originalFrame.originalSignedSize.z,
+    },
+    negativeShift: {
+      x: params.baseIr.originalFrame.negativeShift.x,
+      y: params.baseIr.originalFrame.negativeShift.y,
+      z: params.baseIr.originalFrame.negativeShift.z,
+    },
+  };
+
+  let artifactId = params.artifactId;
+  if (!artifactId) {
+    const h = crypto.createHash("sha256");
+    h.update(
+      JSON.stringify({
+        projectId: params.projectId,
+        expectedRevision: params.expectedRevision,
+        producer,
+        baseDigest: params.baseSiteIdentity.compositeDigest,
+        palette: palette.map((p) => p.stateStr),
+        groups: entries,
+      }),
+    );
+    artifactId = `patch_${h.digest("hex").slice(0, 12)}`;
+  }
+
+  return {
+    schemaVersion: 1,
+    artifactId,
+    projectId: params.projectId,
+    expectedRevision: params.expectedRevision,
+    ...(params.opId ? { opId: params.opId } : {}),
+    producer,
+    baseSiteIdentity: params.baseSiteIdentity,
+    coordinateFrame,
+    palette,
+    groups: entries,
+  };
+}
+
+/** Converts a `GroupedPatchArtifact` back to `IntentPatchGroup[]` for diff/group/UI interop. */
+export function groupedPatchToIntentGroups(patch: GroupedPatchArtifact): readonly IntentPatchGroup[] {
+  return [...patch.groups]
+    .sort((a, b) => a.order - b.order || a.groupId.localeCompare(b.groupId))
+    .map((g) => ({
+      groupId: g.groupId,
+      order: g.order,
+      ops: g.ops.map((op): VoxelEditOp => {
+        const state =
+          op.newPresence === VoxelPresence.BLOCK && op.newStateIdx !== undefined
+            ? patch.palette[op.newStateIdx]
+            : undefined;
+        const expectedBlockId =
+          op.expectedOldStateIdx !== undefined
+            ? patch.palette[op.expectedOldStateIdx]?.blockId
+            : undefined;
+        return {
+          pos: { x: op.pos.x, y: op.pos.y, z: op.pos.z },
+          presence: op.newPresence,
+          ...(state ? { state } : {}),
+          ...(op.writePolicy ? { writePolicy: op.writePolicy } : {}),
+          ...(expectedBlockId ? { expectedBlockId } : {}),
+        };
+      }),
+    }));
+}
+
+export interface MaterializeGroupedPatchOptions {
+  readonly baseSiteIdentity?: SiteIdentityDigest;
+  readonly sourceFileSha256?: string;
+  readonly dimensionId?: DimensionId;
+  readonly disabledGroupIds?: ReadonlySet<string>;
+  readonly enabledGroupIds?: ReadonlySet<string>;
+  readonly survivalFilter?: SurvivalPaletteFilter;
+  readonly palettePolicy?: PalettePolicy;
+  readonly snapshot?: McVersionSnapshot;
+  readonly boundaryTruncated?: boolean;
+  readonly maxWallColumnHeight?: number;
+  readonly maxExpandBlocks?: number;
+  readonly preSkippedCount?: number;
+}
+
+export interface MaterializeGroupedPatchResult extends MaterializeResult {
+  readonly impact: PatchMaterializationImpact;
+  readonly derivedIndices: ReadonlySet<number>;
+  readonly explicitIndices: ReadonlySet<number>;
+  readonly activeGroupIds: readonly string[];
+  readonly missingDependencies: readonly { readonly groupId: string; readonly missingDepIds: readonly string[] }[];
+}
+
+/**
+ * Unified `GroupedPatchArtifact` materializer (D-29 Wave 2):
+ * - Verifies `baseSiteIdentity.compositeDigest` strictly against base (throws `SiteIdentityMismatchError` on mismatch).
+ * - Validates every palette block state via `isValidBlockState`, enforces 4-tier `permissionMask`, `writePolicy`,
+ *   `expectedOldPresence`/`expectedOldStateIdx`, `survivalFilter`/`palettePolicy`, and `disabledGroupIds`.
+ * - Runs previewable `settleIndirectConnections` (4 connection families + full vertical wall cascade + risk-branch pausing).
+ * - Guarantees ZERO silent alteration PASS: any blocked/invalid op, paused risk branch, or missing dependency sets
+ *   `impact.allRequestedPromisesMet = false` with explicit `unverifiedReasons`.
+ */
+export function materializeGroupedPatch(
+  baseIr: CanonicalVoxelIR,
+  patchArtifact: GroupedPatchArtifact,
+  lockResult?: LockComputationResult,
+  options: MaterializeGroupedPatchOptions = {},
+): MaterializeGroupedPatchResult {
+  if (!patchArtifact || patchArtifact.schemaVersion !== 1) {
+    throw new Error(`Unsupported GroupedPatchArtifact schemaVersion: ${String((patchArtifact as { schemaVersion?: unknown })?.schemaVersion)}`);
+  }
+
+  const mcSnapshot = options.snapshot ?? loadMc12111Snapshot();
+  const baseLock = lockResult ?? computeTopologicalPermissionMask(baseIr, mcSnapshot);
+
+  // 1. Strict baseSiteIdentity compositeDigest verification
+  const expectedBaseSite =
+    options.baseSiteIdentity ??
+    computeSiteIdentityDigest(
+      baseIr,
+      options.sourceFileSha256 ?? patchArtifact.baseSiteIdentity?.sourceFileSha256 ?? "",
+      options.dimensionId ?? patchArtifact.baseSiteIdentity?.dimensionId,
+    );
+  const actualDigest = patchArtifact.baseSiteIdentity?.compositeDigest ?? "";
+  if (!actualDigest || actualDigest !== expectedBaseSite.compositeDigest) {
+    throw new SiteIdentityMismatchError(expectedBaseSite.compositeDigest, actualDigest);
+  }
+
+  // 2. Resolve enabled groups & validate declared dependsOnGroupIds
+  const activeGroups = [...patchArtifact.groups]
+    .filter((g) => {
+      if (options.disabledGroupIds?.has(g.groupId)) return false;
+      if (options.enabledGroupIds && !options.enabledGroupIds.has(g.groupId)) return false;
+      return true;
+    })
+    .sort((a, b) => a.order - b.order || a.groupId.localeCompare(b.groupId));
+
+  const activeGroupIds = activeGroups.map((g) => g.groupId);
+  const activeGroupSet = new Set(activeGroupIds);
+  const missingDependencies: Array<{ groupId: string; missingDepIds: string[] }> = [];
+  for (const g of activeGroups) {
+    if (!g.dependsOnGroupIds || g.dependsOnGroupIds.length === 0) continue;
+    const missing = g.dependsOnGroupIds.filter((depId) => !activeGroupSet.has(depId));
+    if (missing.length > 0) {
+      missingDependencies.push({ groupId: g.groupId, missingDepIds: [...new Set(missing)].sort() });
+    }
+  }
+
+  // 3. Compute outward padding (honoring maxExpandBlocks cap cleanly)
+  const capExpand = (val: number): number =>
+    options.maxExpandBlocks !== undefined ? Math.min(val, Math.max(0, Math.trunc(options.maxExpandBlocks))) : val;
+  let padNegX = 0, padPosX = 0, padNegY = 0, padPosY = 0, padNegZ = 0, padPosZ = 0;
+  for (const g of activeGroups) {
+    for (const op of g.ops) {
+      if (op.newPresence === VoxelPresence.SKIP || op.newPresence === VoxelPresence.UNSET) continue;
+      if (op.pos.x < 0) padNegX = Math.max(padNegX, -op.pos.x);
+      if (op.pos.x >= baseIr.size.x) padPosX = Math.max(padPosX, op.pos.x - baseIr.size.x + 1);
+      if (op.pos.y < 0) padNegY = Math.max(padNegY, -op.pos.y);
+      if (op.pos.y >= baseIr.size.y) padPosY = Math.max(padPosY, op.pos.y - baseIr.size.y + 1);
+      if (op.pos.z < 0) padNegZ = Math.max(padNegZ, -op.pos.z);
+      if (op.pos.z >= baseIr.size.z) padPosZ = Math.max(padPosZ, op.pos.z - baseIr.size.z + 1);
+    }
+  }
+  padNegX = capExpand(padNegX);
+  padPosX = capExpand(padPosX);
+  padNegY = capExpand(padNegY);
+  padPosY = capExpand(padPosY);
+  padNegZ = capExpand(padNegZ);
+  padPosZ = capExpand(padPosZ);
+
+  const expandedBase =
+    padNegX > 0 || padPosX > 0 || padNegY > 0 || padPosY > 0 || padNegZ > 0 || padPosZ > 0
+      ? expandVolumeBounds(baseIr, {
+          negX: padNegX,
+          posX: padPosX,
+          negY: padNegY,
+          posY: padPosY,
+          negZ: padNegZ,
+          posZ: padPosZ,
+        })
+      : baseIr;
+  const { size } = expandedBase;
+  const vol = size.x * size.y * size.z;
+
+  // Map locks, lockReasons, observerWatchedIndices, and wallSignalColumnIndices into expanded space
+  const baseWallSignalIndices = collectWallSignalColumnIndices(baseLock, baseIr);
+  const expMask = new Uint8Array(vol);
+  const expReasons = new Map<number, string>();
+  const expObsWatched = new Set<number>();
+  const expWallSignal = new Set<number>();
+
+  if (expandedBase === baseIr) {
+    expMask.set(baseLock.permissionMask);
+    for (const [k, v] of baseLock.lockReasons.entries()) expReasons.set(k, v);
+    for (const oi of baseLock.observerWatchedIndices) expObsWatched.add(oi);
+    for (const wi of baseWallSignalIndices) expWallSignal.add(wi);
+  } else {
+    for (let y = 0; y < baseIr.size.y; y++) {
+      for (let z = 0; z < baseIr.size.z; z++) {
+        for (let x = 0; x < baseIr.size.x; x++) {
+          const bi = voxelIndex(x, y, z, baseIr.size);
+          const ei = voxelIndex(x + padNegX, y + padNegY, z + padNegZ, size);
+          expMask[ei] = baseLock.permissionMask[bi]!;
+          const r = baseLock.lockReasons.get(bi);
+          if (r !== undefined) expReasons.set(ei, r);
+          if (baseLock.observerWatchedIndices.has(bi)) expObsWatched.add(ei);
+          if (baseWallSignalIndices.has(bi)) expWallSignal.add(ei);
+        }
+      }
+    }
+  }
+
+  // 4. Survival & banned block enforcement
+  const bannedSet = new Set<string>();
+  if (options.survivalFilter?.bannedBlockIds) {
+    for (const b of options.survivalFilter.bannedBlockIds) bannedSet.add(normId(b.trim().toLowerCase()));
+  }
+  if (options.palettePolicy?.excludedBlockIds) {
+    for (const b of options.palettePolicy.excludedBlockIds) bannedSet.add(normId(b.trim().toLowerCase()));
+  }
+  const excludeCreativeOnly = Boolean(
+    options.survivalFilter?.enabled || options.palettePolicy?.excludeSurvivalUnobtainable,
+  );
+
+  const presence = new Uint8Array(expandedBase.presence);
+  const palette = [...expandedBase.palette];
+  const paletteIndices = new Uint16Array(expandedBase.paletteIndices);
+  const paletteMap = new Map<string, number>();
+  palette.forEach((p, idx) => paletteMap.set(p.stateStr, idx));
+
+  const intern = (spec: BlockStateSpec): number => {
+    const existing = paletteMap.get(spec.stateStr);
+    if (existing !== undefined) return existing;
+    const idx = palette.length;
+    palette.push(spec);
+    paletteMap.set(spec.stateStr, idx);
+    return idx;
+  };
+  const airIdx = intern(makeBlockState("minecraft:air"));
+
+  let requestedOpCount = 0;
+  let appliedDirectCount = 0;
+  let preSkippedCount = options.preSkippedCount ?? 0;
+  let blockedByLockCount = 0;
+  let blockedByPolicyCount = 0;
+  let invalidBlockStateCount = 0;
+  let noOpSameValueCount = 0;
+
+  const explicitIndices = new Set<number>();
+  const groupIdsByIndex = new Map<number, string[]>();
+  const requestedDirectStateByIndex = new Map<number, string>();
+  const groupStatsMutable = new Map<
+    string,
+    {
+      groupId: string;
+      totalOps: number;
+      appliedOps: number;
+      blockedOps: number;
+      blockedByLock: number;
+      blockedByPolicy: number;
+      invalidBlockStates: number;
+    }
+  >();
+
+  for (const g of activeGroups) {
+    let gs = groupStatsMutable.get(g.groupId);
+    if (!gs) {
+      gs = {
+        groupId: g.groupId,
+        totalOps: 0,
+        appliedOps: 0,
+        blockedOps: 0,
+        blockedByLock: 0,
+        blockedByPolicy: 0,
+        invalidBlockStates: 0,
+      };
+      groupStatsMutable.set(g.groupId, gs);
+    }
+
+    for (const op of g.ops) {
+      requestedOpCount++;
+      gs.totalOps++;
+
+      if (op.newPresence === VoxelPresence.SKIP || op.newPresence === VoxelPresence.UNSET) {
+        preSkippedCount++;
+        continue;
+      }
+
+      const ex = op.pos.x + padNegX;
+      const ey = op.pos.y + padNegY;
+      const ez = op.pos.z + padNegZ;
+      if (ex < 0 || ey < 0 || ez < 0 || ex >= size.x || ey >= size.y || ez >= size.z) {
+        blockedByPolicyCount++;
+        gs.blockedByPolicy++;
+        gs.blockedOps++;
+        continue;
+      }
+
+      let nextSpec: BlockStateSpec | null = null;
+      if (op.newPresence === VoxelPresence.BLOCK) {
+        const rawSpec =
+          op.newStateIdx !== undefined && Number.isInteger(op.newStateIdx)
+            ? patchArtifact.palette[op.newStateIdx]
+            : undefined;
+        if (!rawSpec || typeof rawSpec.blockId !== "string" || rawSpec.blockId.trim().length === 0) {
+          invalidBlockStateCount++;
+          gs.invalidBlockStates++;
+          gs.blockedOps++;
+          continue;
+        }
+        const candSpec = makeBlockState(normId(rawSpec.blockId), rawSpec.properties ?? {});
+        if (!isValidBlockState(mcSnapshot, candSpec)) {
+          invalidBlockStateCount++;
+          gs.invalidBlockStates++;
+          gs.blockedOps++;
+          continue;
+        }
+        if (bannedSet.has(candSpec.blockId)) {
+          blockedByPolicyCount++;
+          gs.blockedByPolicy++;
+          gs.blockedOps++;
+          continue;
+        }
+        if (excludeCreativeOnly && getBlockPhysics(mcSnapshot, candSpec).survivalClass === "C_CREATIVE_ONLY") {
+          blockedByPolicyCount++;
+          gs.blockedByPolicy++;
+          gs.blockedOps++;
+          continue;
+        }
+        nextSpec = candSpec;
+      } else if (op.newPresence !== VoxelPresence.AIR) {
+        invalidBlockStateCount++;
+        gs.invalidBlockStates++;
+        gs.blockedOps++;
+        continue;
+      }
+
+      const idx = voxelIndex(ex, ey, ez, size);
+      const perm = expMask[idx]! as PermissionCodeValue;
+      const curPresence = presence[idx]!;
+      const curSpec = curPresence === VoxelPresence.BLOCK ? palette[paletteIndices[idx]!]! : null;
+
+      // 4-tier lock firewall check BEFORE writes
+      if (!canReskinLockedVoxel(perm, expReasons.get(idx), curSpec, nextSpec, mcSnapshot)) {
+        blockedByLockCount++;
+        gs.blockedByLock++;
+        gs.blockedOps++;
+        continue;
+      }
+
+      // Policy & optimistic expectedOld checks
+      const policy: WritePolicy = op.writePolicy ?? "green_replace";
+      if (policy === "air_only" && curSpec !== null) {
+        blockedByPolicyCount++;
+        gs.blockedByPolicy++;
+        gs.blockedOps++;
+        continue;
+      }
+      if (op.expectedOldPresence !== undefined && curPresence !== op.expectedOldPresence) {
+        blockedByPolicyCount++;
+        gs.blockedByPolicy++;
+        gs.blockedOps++;
+        continue;
+      }
+      if (op.expectedOldStateIdx !== undefined) {
+        const expOldRaw = patchArtifact.palette[op.expectedOldStateIdx];
+        if (!expOldRaw || !curSpec) {
+          blockedByPolicyCount++;
+          gs.blockedByPolicy++;
+          gs.blockedOps++;
+          continue;
+        }
+        const expOldNorm = makeBlockState(normId(expOldRaw.blockId), expOldRaw.properties ?? {});
+        const hasExplicitProps = Object.keys(expOldNorm.properties).length > 0;
+        const matched = hasExplicitProps
+          ? curSpec.stateStr === expOldNorm.stateStr
+          : curSpec.blockId === expOldNorm.blockId;
+        if (!matched) {
+          blockedByPolicyCount++;
+          gs.blockedByPolicy++;
+          gs.blockedOps++;
+          continue;
+        }
+      } else if (policy === "replace_matching" && curSpec === null) {
+        blockedByPolicyCount++;
+        gs.blockedByPolicy++;
+        gs.blockedOps++;
+        continue;
+      }
+
+      // Same-value no-op check
+      if (
+        (op.newPresence === VoxelPresence.AIR && curSpec === null) ||
+        (op.newPresence === VoxelPresence.BLOCK && curSpec !== null && nextSpec !== null && curSpec.stateStr === nextSpec.stateStr)
+      ) {
+        noOpSameValueCount++;
+        gs.appliedOps++;
+        continue;
+      }
+
+      // Apply direct voxel edit
+      if (op.newPresence === VoxelPresence.AIR) {
+        presence[idx] = VoxelPresence.AIR;
+        paletteIndices[idx] = airIdx;
+        requestedDirectStateByIndex.set(idx, "AIR");
+      } else if (nextSpec) {
+        presence[idx] = VoxelPresence.BLOCK;
+        paletteIndices[idx] = intern(nextSpec);
+        requestedDirectStateByIndex.set(idx, nextSpec.stateStr);
+      }
+
+      explicitIndices.add(idx);
+      let gidList = groupIdsByIndex.get(idx);
+      if (!gidList) {
+        gidList = [];
+        groupIdsByIndex.set(idx, gidList);
+      }
+      if (!gidList.includes(g.groupId)) gidList.push(g.groupId);
+      appliedDirectCount++;
+      gs.appliedOps++;
+    }
+  }
+
+  const groupStats: Record<string, GroupMaterializeStats> = {};
+  for (const [gid, gs] of groupStatsMutable.entries()) {
+    groupStats[gid] = { ...gs };
+  }
+
+  // 5. Run previewable indirect connection-family settlement
+  const directIr: CanonicalVoxelIR = { ...expandedBase, palette, presence, paletteIndices };
+  const settled = settleIndirectConnections({
+    baseIr: expandedBase,
+    directIr,
+    explicitChangedIndices: explicitIndices,
+    permissionMask: expMask,
+    lockReasons: expReasons,
+    observerWatchedIndices: expObsWatched,
+    wallSignalColumnIndices: expWallSignal,
+    boundaryTruncated: options.boundaryTruncated ?? false,
+    maxWallColumnHeight: options.maxWallColumnHeight ?? 128,
+    groupIdsByIndex,
+    snapshot: mcSnapshot,
+  });
+
+  const combinedEdited = new Set<number>(explicitIndices);
+  for (const di of settled.derivedIndices) combinedEdited.add(di);
+
+  let outIr = normalizeTransientStates(settled.ir, combinedEdited);
+
+  let modifiedCandidateStateCount = 0;
+  for (const [idx, reqStr] of requestedDirectStateByIndex.entries()) {
+    const finalStr =
+      outIr.presence[idx] === VoxelPresence.BLOCK
+        ? outIr.palette[outIr.paletteIndices[idx]!]!.stateStr
+        : "AIR";
+    if (finalStr !== reqStr) modifiedCandidateStateCount++;
+  }
+
+  // Shift pausedRiskBranches back into base-anchored coordinates
+  const baseAnchoredRiskBranches: IndirectRiskBranch[] = settled.pausedRiskBranches.map((b) => ({
+    ...b,
+    triggerPos: {
+      x: b.triggerPos.x - padNegX,
+      y: b.triggerPos.y - padNegY,
+      z: b.triggerPos.z - padNegZ,
+    },
+    affectedPos: {
+      x: b.affectedPos.x - padNegX,
+      y: b.affectedPos.y - padNegY,
+      z: b.affectedPos.z - padNegZ,
+    },
+  }));
+
+  let finalOffset: Vec3 = { x: padNegX, y: padNegY, z: padNegZ };
+  let finalEdited = combinedEdited;
+  let finalExplicit = explicitIndices;
+  let finalDerived = settled.derivedIndices;
+
+  // 6. Auto tight-trim unused all-air outer slices when expanded
+  if (expandedBase !== baseIr) {
+    const preserveBounds = {
+      min: { x: padNegX, y: padNegY, z: padNegZ },
+      max: { x: padNegX + baseIr.size.x - 1, y: padNegY + baseIr.size.y - 1, z: padNegZ + baseIr.size.z - 1 },
+    };
+    const { ir: trimmedIr, trimmedNeg } = trimAirBounds(outIr, preserveBounds);
+    if (trimmedIr !== outIr) {
+      const remapSet = (src: ReadonlySet<number>): Set<number> => {
+        const dst = new Set<number>();
+        for (const ei of src) {
+          const p = coordsFromIndex(ei, outIr.size);
+          const nx = p.x - trimmedNeg.x;
+          const ny = p.y - trimmedNeg.y;
+          const nz = p.z - trimmedNeg.z;
+          if (
+            nx >= 0 &&
+            ny >= 0 &&
+            nz >= 0 &&
+            nx < trimmedIr.size.x &&
+            ny < trimmedIr.size.y &&
+            nz < trimmedIr.size.z
+          ) {
+            dst.add(voxelIndex(nx, ny, nz, trimmedIr.size));
+          }
+        }
+        return dst;
+      };
+      finalEdited = remapSet(combinedEdited);
+      finalExplicit = remapSet(explicitIndices);
+      finalDerived = remapSet(settled.derivedIndices);
+      outIr = trimmedIr;
+      finalOffset = {
+        x: padNegX - trimmedNeg.x,
+        y: padNegY - trimmedNeg.y,
+        z: padNegZ - trimmedNeg.z,
+      };
+    }
+  }
+
+  // 7. Zero Silent Alteration PASS accounting
+  const blockedOpsCount = blockedByLockCount + blockedByPolicyCount + invalidBlockStateCount;
+  const unverifiedReasons: string[] = [];
+  if (blockedByLockCount > 0) unverifiedReasons.push(`BLOCKED_BY_LOCK:${blockedByLockCount}`);
+  if (blockedByPolicyCount > 0) unverifiedReasons.push(`BLOCKED_BY_POLICY:${blockedByPolicyCount}`);
+  if (invalidBlockStateCount > 0) unverifiedReasons.push(`INVALID_BLOCK_STATE:${invalidBlockStateCount}`);
+  if (baseAnchoredRiskBranches.length > 0) {
+    const kinds = [...new Set(baseAnchoredRiskBranches.map((b) => b.kind))].sort().join(",");
+    unverifiedReasons.push(`PAUSED_RISK_BRANCHES:${baseAnchoredRiskBranches.length}(${kinds})`);
+  }
+  for (const md of missingDependencies) {
+    unverifiedReasons.push(`MISSING_GROUP_DEPENDENCY:${md.groupId}->${md.missingDepIds.join(",")}`);
+  }
+
+  const allRequestedPromisesMet =
+    blockedOpsCount === 0 &&
+    baseAnchoredRiskBranches.length === 0 &&
+    missingDependencies.length === 0;
+
+  const resultSiteDigest = computeSiteIdentityDigest(
+    outIr,
+    expectedBaseSite.sourceFileSha256,
+    expectedBaseSite.dimensionId,
+  ).compositeDigest;
+
+  const impact: PatchMaterializationImpact = {
+    requestedOpCount,
+    appliedDirectCount,
+    preSkippedCount,
+    blockedByLockCount,
+    blockedByPolicyCount,
+    invalidBlockStateCount,
+    noOpSameValueCount,
+    modifiedCandidateStateCount,
+    derivedIndirectCount: settled.derivedIndirectCount,
+    explicitNetChangedCount: settled.explicitNetChangedCount,
+    indirectNetChangedCount: settled.indirectNetChangedCount,
+    pausedRiskBranches: baseAnchoredRiskBranches,
+    allRequestedPromisesMet,
+    resultSiteDigest,
+    unverifiedReasons,
+  };
+
+  return {
+    ir: outIr,
+    editedIndices: finalEdited,
+    explicitIndices: finalExplicit,
+    derivedIndices: finalDerived,
+    blockedOpsCount,
+    invalidBlockStateCount,
+    blockedByLockCount,
+    blockedByPolicyCount,
+    groupStats,
+    baseOffset: finalOffset,
+    activeGroupIds,
+    missingDependencies,
+    impact,
+  };
+}
+
+function collectTransitiveDependentGroups(
+  groupIdToRemove: string,
+  remainingGroupIds: ReadonlySet<string>,
+  dependsOnByGroupId?: ReadonlyMap<string, readonly string[]>,
+): string[] {
+  if (!dependsOnByGroupId || dependsOnByGroupId.size === 0) return [];
+  const removed = new Set<string>([groupIdToRemove]);
+  const affected = new Set<string>();
+  let progress = true;
+  while (progress) {
+    progress = false;
+    for (const gid of remainingGroupIds) {
+      if (affected.has(gid)) continue;
+      const deps = dependsOnByGroupId.get(gid);
+      if (deps && deps.some((d) => removed.has(d))) {
+        affected.add(gid);
+        removed.add(gid);
+        progress = true;
+      }
+    }
+  }
+  return [...affected].sort();
 }
 
 export interface ScriptExecutionSummary {
@@ -412,6 +1126,7 @@ export function trialRevertGroup(
   options?: {
     readonly currentlyEnabledGroupIds?: ReadonlySet<string>;
     readonly bannedBlockIds?: readonly string[];
+    readonly dependsOnByGroupId?: ReadonlyMap<string, readonly string[]>;
   },
 ): TrialRevertDetailedResult {
   const beforeIds = options?.currentlyEnabledGroupIds
@@ -486,8 +1201,15 @@ export function trialRevertGroup(
       unmetRemainingGroupIds.push(gid);
     }
   }
-  unmetRemainingGroupIds.sort();
-  const remainingPromisesMet = unmetRemainingOpsCount === 0;
+  const affectedDependentGroupIds = collectTransitiveDependentGroups(
+    groupIdToRemove,
+    keepIds,
+    options?.dependsOnByGroupId,
+  );
+  const unmetGroupSet = new Set<string>(unmetRemainingGroupIds);
+  for (const depGid of affectedDependentGroupIds) unmetGroupSet.add(depGid);
+  const finalUnmetGroupIds = [...unmetGroupSet].sort();
+  const remainingPromisesMet = unmetRemainingOpsCount === 0 && affectedDependentGroupIds.length === 0;
 
   const audit = auditSurvival(baseIr, revertedMat.ir, baseSnapshot, revertedMat.editedIndices, mcSnapshot, {
     baseOffset: revertedMat.baseOffset,
@@ -501,7 +1223,156 @@ export function trialRevertGroup(
     activeGroupIdsAfter: [...keepIds],
     remainingPromisesMet,
     unmetRemainingOpsCount,
+    unmetRemainingGroupIds: finalUnmetGroupIds,
+    affectedDependentGroupIds,
+  };
+}
+
+/**
+ * Dependency-aware trial-revert operating directly on a verified `GroupedPatchArtifact`
+ * (zero script re-execution; tracks declared `dependsOnGroupIds` + indirect settlement + op-level promises).
+ */
+export function trialRevertGroupedPatch(
+  baseSnapshot: BaseAnalysisSnapshot,
+  baseIr: CanonicalVoxelIR,
+  patchArtifact: GroupedPatchArtifact,
+  groupIdToRemove: string,
+  lockResult?: LockComputationResult,
+  mcSnapshot: McVersionSnapshot = loadMc12111Snapshot(),
+  precomputedBeforeMat?: MaterializeResult,
+  options?: {
+    readonly baseSiteIdentity?: SiteIdentityDigest;
+    readonly sourceFileSha256?: string;
+    readonly currentlyEnabledGroupIds?: ReadonlySet<string>;
+    readonly bannedBlockIds?: readonly string[];
+    readonly boundaryTruncated?: boolean;
+  },
+): TrialRevertDetailedResult {
+  const beforeIds = options?.currentlyEnabledGroupIds
+    ? new Set(
+        patchArtifact.groups
+          .map((g) => g.groupId)
+          .filter((id) => options.currentlyEnabledGroupIds!.has(id)),
+      )
+    : new Set(patchArtifact.groups.map((g) => g.groupId));
+  const keepIds = new Set([...beforeIds].filter((id) => id !== groupIdToRemove));
+
+  const commonPatchOpts: MaterializeGroupedPatchOptions = {
+    ...(options?.baseSiteIdentity ? { baseSiteIdentity: options.baseSiteIdentity } : {}),
+    ...(options?.sourceFileSha256 ? { sourceFileSha256: options.sourceFileSha256 } : {}),
+    ...(options?.boundaryTruncated !== undefined ? { boundaryTruncated: options.boundaryTruncated } : {}),
+    snapshot: mcSnapshot,
+  };
+  const beforeMat =
+    precomputedBeforeMat ??
+    materializeGroupedPatch(baseIr, patchArtifact, lockResult, {
+      ...commonPatchOpts,
+      enabledGroupIds: beforeIds,
+    });
+  const revertedMat = materializeGroupedPatch(baseIr, patchArtifact, lockResult, {
+    ...commonPatchOpts,
+    enabledGroupIds: keepIds,
+  });
+
+  const fOff = beforeMat.baseOffset;
+  const rOff = revertedMat.baseOffset;
+  const stateAt = (ir: CanonicalVoxelIR, off: Vec3, x: number, y: number, z: number): string => {
+    const ix = x + off.x;
+    const iy = y + off.y;
+    const iz = z + off.z;
+    if (ix < 0 || iy < 0 || iz < 0 || ix >= ir.size.x || iy >= ir.size.y || iz >= ir.size.z) return "AIR";
+    const i = voxelIndex(ix, iy, iz, ir.size);
+    return ir.presence[i] === VoxelPresence.BLOCK ? ir.palette[ir.paletteIndices[i]!]!.stateStr : "AIR";
+  };
+
+  const candidates = new Map<string, Vec3>();
+  const addCoord = (x: number, y: number, z: number) => {
+    const k = posKey(x, y, z);
+    if (!candidates.has(k)) candidates.set(k, { x, y, z });
+  };
+  const addWith2Hop = (x: number, y: number, z: number) => {
+    for (let dy = -2; dy <= 2; dy++) {
+      for (let dz = -2; dz <= 2; dz++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          if (Math.abs(dx) + Math.abs(dy) + Math.abs(dz) <= 2) {
+            addCoord(x + dx, y + dy, z + dz);
+          }
+        }
+      }
+    }
+  };
+
+  const removedGroup = patchArtifact.groups.find((g) => g.groupId === groupIdToRemove);
+  if (removedGroup && beforeIds.has(groupIdToRemove)) {
+    for (const op of removedGroup.ops) addWith2Hop(op.pos.x, op.pos.y, op.pos.z);
+  }
+  for (const fi of beforeMat.editedIndices) {
+    const p = coordsFromIndex(fi, beforeMat.ir.size);
+    addCoord(p.x - fOff.x, p.y - fOff.y, p.z - fOff.z);
+  }
+  for (const ri of revertedMat.editedIndices) {
+    const p = coordsFromIndex(ri, revertedMat.ir.size);
+    addCoord(p.x - rOff.x, p.y - rOff.y, p.z - rOff.z);
+  }
+
+  let impacted = 0;
+  for (const p of candidates.values()) {
+    if (stateAt(beforeMat.ir, fOff, p.x, p.y, p.z) !== stateAt(revertedMat.ir, rOff, p.x, p.y, p.z)) {
+      impacted++;
+    }
+  }
+
+  let unmetRemainingOpsCount = 0;
+  const unmetGroupSet = new Set<string>();
+  for (const gid of keepIds) {
+    const beforeStat = beforeMat.groupStats?.[gid];
+    const afterStat = revertedMat.groupStats?.[gid];
+    if (!afterStat) continue;
+    const beforeBlocked = beforeStat?.blockedOps ?? 0;
+    const afterBlocked = afterStat.blockedOps;
+    const beforeApplied = beforeStat?.appliedOps ?? afterStat.totalOps;
+    const afterApplied = afterStat.appliedOps;
+    const deltaUnmet = Math.max(0, afterBlocked - beforeBlocked, beforeApplied - afterApplied);
+    if (deltaUnmet > 0) {
+      unmetRemainingOpsCount += deltaUnmet;
+      unmetGroupSet.add(gid);
+    }
+  }
+
+  const dependsOnByGroupId = new Map<string, readonly string[]>();
+  for (const g of patchArtifact.groups) {
+    if (g.dependsOnGroupIds && g.dependsOnGroupIds.length > 0) {
+      dependsOnByGroupId.set(g.groupId, g.dependsOnGroupIds);
+    }
+  }
+  const affectedDependentGroupIds = collectTransitiveDependentGroups(
+    groupIdToRemove,
+    keepIds,
+    dependsOnByGroupId,
+  );
+  for (const depGid of affectedDependentGroupIds) unmetGroupSet.add(depGid);
+  const unmetRemainingGroupIds = [...unmetGroupSet].sort();
+
+  const remainingPromisesMet =
+    unmetRemainingOpsCount === 0 &&
+    affectedDependentGroupIds.length === 0 &&
+    revertedMat.impact.pausedRiskBranches.length === 0;
+
+  const audit = auditSurvival(baseIr, revertedMat.ir, baseSnapshot, revertedMat.editedIndices, mcSnapshot, {
+    baseOffset: revertedMat.baseOffset,
+    ...(options?.bannedBlockIds ? { bannedBlockIds: options.bannedBlockIds } : {}),
+  });
+
+  return {
+    removedGroupId: groupIdToRemove,
+    impactedRemainingVoxels: impacted,
+    newRegressions: audit.offline_checks.new_regressions,
+    activeGroupIdsBefore: [...beforeIds],
+    activeGroupIdsAfter: [...keepIds],
+    remainingPromisesMet,
+    unmetRemainingOpsCount,
     unmetRemainingGroupIds,
+    affectedDependentGroupIds,
   };
 }
 
