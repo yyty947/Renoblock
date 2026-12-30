@@ -19,10 +19,12 @@ import {
   type CanonicalVoxelIR,
   type CheckFinding,
   type CompactPatchOp,
+  type CoverageRegionSpec,
   type DefectFingerprint,
   type DeliveryAuditStatus,
   type DeliveryBom,
   type DeliveryKind,
+  type DimensionId,
   type ExportDeliveryReceipt,
   type GlobalResourcePackEntry,
   type GlobalWorkbenchSettings,
@@ -43,8 +45,10 @@ import {
   type ProjectRecord,
   type RejectedOpDetail,
   type SiteIdentityDigest,
+  type Size3,
   type SurvivalPaletteFilter,
   type SurvivalTier,
+  type TransformD4,
   type Vec3,
   type VerifyAndDeliveryReport,
   type VersionContext,
@@ -52,11 +56,21 @@ import {
 } from "@renoblock/contracts";
 import {
   assertSupportedRenovationVersion,
+  DEFAULT_MAX_VOXELS,
+  extractWorldWindowToIr,
   isValidBlockState,
   loadMc12111Snapshot,
   readLitematic,
+  resolveDimensionSubdirs,
+  scanWorldRegionsProgressive,
+  traceOutOfBoxBoundaryDeps,
   writeLitematic,
+  type BoundaryDependency,
+  type ExtractWorldWindowResult,
   type McVersionSnapshot,
+  type RegionCoord,
+  type ScanWorldRegionsResult,
+  type TraceOutOfBoxBoundaryDepsResult,
 } from "@renoblock/io";
 import {
   auditSurvival,
@@ -71,6 +85,7 @@ import {
   computeTopologicalPermissionMask,
   convertScriptResultToGroupedPatch,
   createBaseAnalysisSnapshot,
+  extractExemplarTransferTriple,
   extractHardFactSkeleton,
   facadeElevationSheet,
   findLocks,
@@ -80,9 +95,11 @@ import {
   lintRenovationScript,
   materialize,
   materializeGroupedPatch,
+  planExemplarTransfer,
   probeRegion,
   queryBlocks,
   queryDarkSpots,
+  reconcileConstructionLedger,
   renderAllFacadeElevations,
   SiteIdentityMismatchError,
   sliceRegion,
@@ -91,6 +108,8 @@ import {
   trialRevertGroupedPatch,
   type AutoLightDiagnostics,
   type CompactWriteDiff,
+  type ConstructionLedgerReport,
+  type ExemplarTransferPlan,
   type LockComputationResult,
   type MaterializeGroupedPatchResult,
   type MaterializeResult,
@@ -99,6 +118,11 @@ import {
   type SpawnableDarkSpotSet,
   type TrialRevertDetailedResult,
 } from "@renoblock/core";
+import {
+  runHeadlessGameTests,
+  type HeadlessGameTestSummary,
+  type RedstoneActionContract,
+} from "./gametest.js";
 import {
   BrowserUnavailableError,
   buildLocksOverlayMesh,
@@ -367,8 +391,9 @@ function applyZoneRulesToLocks(
     if (!ruleBounds) continue;
     const isHardLock = rule.intensity === "locked" || resolved.effectiveLandmarkProtection === "strict";
     if (!isHardLock) continue;
-    const reasonTag =
-      rule.intensity === "locked"
+    const reasonTag = rule.id.startsWith("out_of_box_boundary_dep")
+      ? rule.id
+      : rule.intensity === "locked"
         ? `user_zone_locked:${rule.id}`
         : `user_landmark_strict:${rule.id}`;
 
@@ -383,10 +408,11 @@ function applyZoneRulesToLocks(
       for (let z = minZ; z <= maxZ; z++) {
         for (let x = minX; x <= maxX; x++) {
           const idx = voxelIndex(x, y, z, size);
-          if (mask[idx]! < PermissionCode.RED) {
+          const prevPerm = mask[idx]!;
+          if (prevPerm < PermissionCode.RED) {
             mask[idx] = PermissionCode.RED;
           }
-          if (!reasons.has(idx)) {
+          if (prevPerm < PermissionCode.RED || !reasons.has(idx)) {
             reasons.set(idx, reasonTag);
           }
         }
@@ -2646,6 +2672,469 @@ function parseScriptGroupLineRanges(
   return [...merged.values()];
 }
 
+export interface WorldWindowBudgetLimits {
+  readonly maxVoxels: number;
+  readonly maxSurfaceArea: number;
+  readonly maxSpannedChunks: number;
+  readonly maxSpannedRegionFiles: number;
+  readonly maxExistingRegionBytes: number;
+}
+
+export interface WorldWindowBudgetReport {
+  readonly worldDir: string;
+  readonly dimensionId: DimensionId;
+  readonly bounds: Bounds3;
+  readonly size: Size3;
+  readonly volume: number;
+  readonly surfaceArea: number;
+  readonly spannedChunks: number;
+  readonly spannedRegionFiles: number;
+  readonly existingRegionFiles: number;
+  readonly existingRegionBytes: number;
+  readonly limits: WorldWindowBudgetLimits;
+}
+
+export const DEFAULT_WORLD_WINDOW_BUDGET: WorldWindowBudgetLimits = {
+  maxVoxels: DEFAULT_MAX_VOXELS,
+  maxSurfaceArea: 250_000,
+  maxSpannedChunks: 400,
+  maxSpannedRegionFiles: 9,
+  maxExistingRegionBytes: 256 * 1024 * 1024,
+};
+
+/**
+ * P1-03 pre-allocation budget guard: checks volume, boundary surface area, spanned chunk count,
+ * and spanned `.mca` region file count/bytes BEFORE allocating voxel buffers or reading chunk NBT!
+ */
+export function checkWorldWindowBudget(
+  worldDir: string,
+  bounds: Bounds3,
+  dimensionId?: DimensionId | string,
+  overrides?: Partial<WorldWindowBudgetLimits>,
+): WorldWindowBudgetReport {
+  const resolvedWorldDir = path.resolve(worldDir);
+  if (!fs.existsSync(resolvedWorldDir) || !fs.statSync(resolvedWorldDir).isDirectory()) {
+    throw new Error(`World directory does not exist: ${resolvedWorldDir}`);
+  }
+  const { min, max } = bounds;
+  for (const [label, v] of [
+    ["min.x", min.x],
+    ["min.y", min.y],
+    ["min.z", min.z],
+    ["max.x", max.x],
+    ["max.y", max.y],
+    ["max.z", max.z],
+  ] as const) {
+    if (!Number.isSafeInteger(v)) {
+      throw new RangeError(`WORLD_WINDOW_INVALID_BOUNDS: ${label}=${String(v)} must be a safe integer`);
+    }
+  }
+  if (min.x > max.x || min.y > max.y || min.z > max.z) {
+    throw new RangeError(
+      `WORLD_WINDOW_INVALID_BOUNDS: min (${min.x},${min.y},${min.z}) must be <= max (${max.x},${max.y},${max.z})`,
+    );
+  }
+
+  const limits: WorldWindowBudgetLimits = {
+    maxVoxels: overrides?.maxVoxels ?? DEFAULT_WORLD_WINDOW_BUDGET.maxVoxels,
+    maxSurfaceArea: overrides?.maxSurfaceArea ?? DEFAULT_WORLD_WINDOW_BUDGET.maxSurfaceArea,
+    maxSpannedChunks: overrides?.maxSpannedChunks ?? DEFAULT_WORLD_WINDOW_BUDGET.maxSpannedChunks,
+    maxSpannedRegionFiles: overrides?.maxSpannedRegionFiles ?? DEFAULT_WORLD_WINDOW_BUDGET.maxSpannedRegionFiles,
+    maxExistingRegionBytes: overrides?.maxExistingRegionBytes ?? DEFAULT_WORLD_WINDOW_BUDGET.maxExistingRegionBytes,
+  };
+
+  const size: Size3 = {
+    x: max.x - min.x + 1,
+    y: max.y - min.y + 1,
+    z: max.z - min.z + 1,
+  };
+  const volume = size.x * size.y * size.z;
+  const surfaceArea = 2 * (size.x * size.y + size.y * size.z + size.x * size.z);
+
+  const cx0 = Math.floor(min.x / 16);
+  const cx1 = Math.floor(max.x / 16);
+  const cz0 = Math.floor(min.z / 16);
+  const cz1 = Math.floor(max.z / 16);
+  const spannedChunks = (cx1 - cx0 + 1) * (cz1 - cz0 + 1);
+
+  const rx0 = Math.floor(cx0 / 32);
+  const rx1 = Math.floor(cx1 / 32);
+  const rz0 = Math.floor(cz0 / 32);
+  const rz1 = Math.floor(cz1 / 32);
+  const spannedRegionFiles = (rx1 - rx0 + 1) * (rz1 - rz0 + 1);
+
+  const subdirs = resolveDimensionSubdirs(resolvedWorldDir, dimensionId);
+  let existingRegionFiles = 0;
+  let existingRegionBytes = 0;
+  if (spannedRegionFiles <= Math.max(limits.maxSpannedRegionFiles, 16) && fs.existsSync(subdirs.regionDir)) {
+    for (let rz = rz0; rz <= rz1; rz++) {
+      for (let rx = rx0; rx <= rx1; rx++) {
+        const regPath = path.join(subdirs.regionDir, `r.${rx}.${rz}.mca`);
+        if (fs.existsSync(regPath)) {
+          const st = fs.statSync(regPath);
+          if (st.isFile()) {
+            existingRegionFiles++;
+            existingRegionBytes += st.size;
+          }
+        }
+        const entPath = path.join(subdirs.entitiesDir, `r.${rx}.${rz}.mca`);
+        if (fs.existsSync(entPath)) {
+          const st = fs.statSync(entPath);
+          if (st.isFile()) {
+            existingRegionBytes += st.size;
+          }
+        }
+      }
+    }
+  }
+
+  const violations: string[] = [];
+  if (volume > limits.maxVoxels) {
+    violations.push(`volume=${volume} > maxVoxels=${limits.maxVoxels}`);
+  }
+  if (surfaceArea > limits.maxSurfaceArea) {
+    violations.push(`surfaceArea=${surfaceArea} > maxSurfaceArea=${limits.maxSurfaceArea}`);
+  }
+  if (spannedChunks > limits.maxSpannedChunks) {
+    violations.push(`spannedChunks=${spannedChunks} > maxSpannedChunks=${limits.maxSpannedChunks}`);
+  }
+  if (spannedRegionFiles > limits.maxSpannedRegionFiles) {
+    violations.push(`spannedRegionFiles=${spannedRegionFiles} > maxSpannedRegionFiles=${limits.maxSpannedRegionFiles}`);
+  }
+  if (existingRegionBytes > limits.maxExistingRegionBytes) {
+    violations.push(
+      `existingRegionBytes=${existingRegionBytes} > maxExistingRegionBytes=${limits.maxExistingRegionBytes}`,
+    );
+  }
+
+  if (violations.length > 0) {
+    throw new RangeError(
+      `WORLD_WINDOW_BUDGET_EXCEEDED: Window ${size.x}x${size.y}x${size.z} exceeds pre-allocation budget (${violations.join("; ")}). Narrow bounds to reduce volume, boundary surface area, or spanned region files.`,
+    );
+  }
+
+  return {
+    worldDir: resolvedWorldDir,
+    dimensionId: subdirs.dimensionId,
+    bounds: { min: { ...min }, max: { ...max } },
+    size,
+    volume,
+    surfaceArea,
+    spannedChunks,
+    spannedRegionFiles,
+    existingRegionFiles,
+    existingRegionBytes,
+    limits,
+  };
+}
+
+export interface WorldWindowUnsetCoverageAnalysis {
+  readonly hasUnsetOrIncomplete: boolean;
+  readonly unsetVoxelCount: number;
+  readonly skipVoxelCount: number;
+  readonly incompleteChunkCount: number;
+  readonly missingChunkSlotCount: number;
+  readonly corruptChunkCount: number;
+  readonly firstUnsetWorldPos: Vec3 | null;
+  readonly suggestedShrinkableBounds: Bounds3 | null;
+}
+
+/**
+ * P0-01 coverage analyzer: counts exact `UNSET` / `SKIP` voxels and computes the largest clean
+ * complete-chunk sub-rectangle inside `bounds` so players/hosts get concrete shrinkable bounds!
+ */
+export function analyzeWorldWindowUnsetCoverage(
+  extracted: ExtractWorldWindowResult,
+  bounds: Bounds3,
+): WorldWindowUnsetCoverageAnalysis {
+  const { ir } = extracted;
+  const { size, presence } = ir;
+  let unsetVoxelCount = 0;
+  let skipVoxelCount = 0;
+  let firstUnsetIdx = -1;
+  for (let i = 0; i < presence.length; i++) {
+    const p = presence[i]!;
+    if (p === VoxelPresence.UNSET) {
+      if (firstUnsetIdx < 0) firstUnsetIdx = i;
+      unsetVoxelCount++;
+    } else if (p === VoxelPresence.SKIP) {
+      if (firstUnsetIdx < 0) firstUnsetIdx = i;
+      skipVoxelCount++;
+    }
+  }
+
+  const firstUnsetWorldPos: Vec3 | null =
+    firstUnsetIdx >= 0
+      ? (() => {
+          const lp = coordsFromIndex(firstUnsetIdx, size);
+          return { x: bounds.min.x + lp.x, y: bounds.min.y + lp.y, z: bounds.min.z + lp.z };
+        })()
+      : null;
+
+  const nonKnownCoverage = extracted.coverage.filter(
+    (c) => c.dataState !== "known_block" && c.dataState !== "known_air",
+  );
+  const hasUnsetOrIncomplete =
+    unsetVoxelCount > 0 ||
+    skipVoxelCount > 0 ||
+    extracted.incompleteChunkCount > 0 ||
+    extracted.missingChunkSlotCount > 0 ||
+    extracted.corruptChunkCount > 0 ||
+    nonKnownCoverage.length > 0;
+
+  if (!hasUnsetOrIncomplete) {
+    return {
+      hasUnsetOrIncomplete: false,
+      unsetVoxelCount: 0,
+      skipVoxelCount: 0,
+      incompleteChunkCount: 0,
+      missingChunkSlotCount: 0,
+      corruptChunkCount: 0,
+      firstUnsetWorldPos: null,
+      suggestedShrinkableBounds: { min: { ...bounds.min }, max: { ...bounds.max } },
+    };
+  }
+
+  const cx0 = Math.floor(bounds.min.x / 16);
+  const cx1 = Math.floor(bounds.max.x / 16);
+  const cz0 = Math.floor(bounds.min.z / 16);
+  const cz1 = Math.floor(bounds.max.z / 16);
+  const wChunks = cx1 - cx0 + 1;
+  const hChunks = cz1 - cz0 + 1;
+
+  const chunkClean: boolean[][] = Array.from({ length: hChunks }, () => new Array<boolean>(wChunks).fill(false));
+  for (let rz = 0; rz < hChunks; rz++) {
+    const cz = cz0 + rz;
+    const wMinZ = Math.max(bounds.min.z, cz * 16);
+    const wMaxZ = Math.min(bounds.max.z, cz * 16 + 15);
+    const lz0 = wMinZ - bounds.min.z;
+    const lz1 = wMaxZ - bounds.min.z;
+    for (let rx = 0; rx < wChunks; rx++) {
+      const cx = cx0 + rx;
+      const wMinX = Math.max(bounds.min.x, cx * 16);
+      const wMaxX = Math.min(bounds.max.x, cx * 16 + 15);
+      const lx0 = wMinX - bounds.min.x;
+      const lx1 = wMaxX - bounds.min.x;
+
+      let overlapsBadCoverage = false;
+      for (const cov of nonKnownCoverage) {
+        if (
+          cov.bounds.max.x >= wMinX &&
+          cov.bounds.min.x <= wMaxX &&
+          cov.bounds.max.z >= wMinZ &&
+          cov.bounds.min.z <= wMaxZ &&
+          cov.bounds.max.y >= bounds.min.y &&
+          cov.bounds.min.y <= bounds.max.y
+        ) {
+          overlapsBadCoverage = true;
+          break;
+        }
+      }
+      if (overlapsBadCoverage) continue;
+
+      let hasBadVoxel = false;
+      outer: for (let y = 0; y < size.y; y++) {
+        for (let z = lz0; z <= lz1; z++) {
+          for (let x = lx0; x <= lx1; x++) {
+            const p = presence[voxelIndex(x, y, z, size)]!;
+            if (p === VoxelPresence.UNSET || p === VoxelPresence.SKIP) {
+              hasBadVoxel = true;
+              break outer;
+            }
+          }
+        }
+      }
+      chunkClean[rz]![rx] = !hasBadVoxel;
+    }
+  }
+
+  // Exact largest clean XZ chunk sub-rectangle inside bounds (deterministic)
+  let bestArea = 0;
+  let suggestedShrinkableBounds: Bounds3 | null = null;
+  for (let top = 0; top < hChunks; top++) {
+    const colOk = new Array<boolean>(wChunks).fill(true);
+    for (let bot = top; bot < hChunks; bot++) {
+      for (let rx = 0; rx < wChunks; rx++) {
+        colOk[rx] = colOk[rx]! && chunkClean[bot]![rx]!;
+      }
+      let runStart = -1;
+      for (let rx = 0; rx <= wChunks; rx++) {
+        if (rx < wChunks && colOk[rx]) {
+          if (runStart < 0) runStart = rx;
+        } else if (runStart >= 0) {
+          const runEnd = rx - 1;
+          const minX = Math.max(bounds.min.x, (cx0 + runStart) * 16);
+          const maxX = Math.min(bounds.max.x, (cx0 + runEnd) * 16 + 15);
+          const minZ = Math.max(bounds.min.z, (cz0 + top) * 16);
+          const maxZ = Math.min(bounds.max.z, (cz0 + bot) * 16 + 15);
+          const area = (maxX - minX + 1) * (maxZ - minZ + 1);
+          if (area > bestArea) {
+            bestArea = area;
+            suggestedShrinkableBounds = {
+              min: { x: minX, y: bounds.min.y, z: minZ },
+              max: { x: maxX, y: bounds.max.y, z: maxZ },
+            };
+          }
+          runStart = -1;
+        }
+      }
+    }
+  }
+
+  return {
+    hasUnsetOrIncomplete,
+    unsetVoxelCount,
+    skipVoxelCount,
+    incompleteChunkCount: extracted.incompleteChunkCount,
+    missingChunkSlotCount: extracted.missingChunkSlotCount,
+    corruptChunkCount: extracted.corruptChunkCount,
+    firstUnsetWorldPos,
+    suggestedShrinkableBounds,
+  };
+}
+
+/**
+ * P1-02: Converts confirmed out-of-box `vertical_wall_signal_column` (with observer/redstone receiver)
+ * and `redstone_circuit` boundary dependencies into hard `locked` `ZoneIntentRule`s covering the
+ * in-box column/entry + immediate neighbors so even a short 4-block cropped wall stub is RED-locked
+ * BEFORE any renovation script runs!
+ */
+export function buildOutOfBoxBoundaryLockRules(
+  ir: CanonicalVoxelIR,
+  traceResult: TraceOutOfBoxBoundaryDepsResult,
+): readonly ZoneIntentRule[] {
+  const { size, presence, palette, paletteIndices } = ir;
+  const rules: ZoneIntentRule[] = [];
+  const seenRuleIds = new Set<string>();
+
+  const isWallAt = (x: number, y: number, z: number): boolean => {
+    if (x < 0 || y < 0 || z < 0 || x >= size.x || y >= size.y || z >= size.z) return false;
+    const i = voxelIndex(x, y, z, size);
+    return presence[i] === VoxelPresence.BLOCK && palette[paletteIndices[i]!]!.blockId.endsWith("_wall");
+  };
+
+  for (const dep of traceResult.dependencies) {
+    const lx = dep.entryPosLocal.x;
+    const ly = dep.entryPosLocal.y;
+    const lz = dep.entryPosLocal.z;
+    if (lx < 0 || ly < 0 || lz < 0 || lx >= size.x || ly >= size.y || lz >= size.z) continue;
+
+    if (dep.kind === "vertical_wall_signal_column" && dep.hasObserverOrRedstoneReceiver === true) {
+      let yBot = ly;
+      let yTop = ly;
+      while (yBot - 1 >= 0 && isWallAt(lx, yBot - 1, lz)) yBot--;
+      while (yTop + 1 < size.y && isWallAt(lx, yTop + 1, lz)) yTop++;
+
+      const id = `out_of_box_boundary_dep:vertical_wall_signal_column:${dep.face}:${lx}_${ly}_${lz}`;
+      if (seenRuleIds.has(id)) continue;
+      seenRuleIds.add(id);
+
+      rules.push({
+        id,
+        label: `Out-of-box wall signal column (${dep.face}, ${dep.terminalBlockId})`,
+        bounds: {
+          min: {
+            x: Math.max(0, lx - 1),
+            y: Math.max(0, yBot - 1),
+            z: Math.max(0, lz - 1),
+          },
+          max: {
+            x: Math.min(size.x - 1, lx + 1),
+            y: Math.min(size.y - 1, yTop + 1),
+            z: Math.min(size.z - 1, lz + 1),
+          },
+        },
+        intensity: "locked",
+        landmarkProtection: "strict",
+        allowMove: false,
+        allowTerrainEdit: false,
+        note: `out_of_box_boundary_dep:vertical_wall_signal_column: ${dep.note}`,
+      });
+    } else if (dep.kind === "redstone_circuit") {
+      const id = `out_of_box_boundary_dep:redstone_circuit:${dep.face}:${lx}_${ly}_${lz}`;
+      if (seenRuleIds.has(id)) continue;
+      seenRuleIds.add(id);
+
+      rules.push({
+        id,
+        label: `Out-of-box redstone circuit (${dep.face}, ${dep.entryBlockId})`,
+        bounds: {
+          min: {
+            x: Math.max(0, lx - 1),
+            y: Math.max(0, ly - 1),
+            z: Math.max(0, lz - 1),
+          },
+          max: {
+            x: Math.min(size.x - 1, lx + 1),
+            y: Math.min(size.y - 1, ly + 1),
+            z: Math.min(size.z - 1, lz + 1),
+          },
+        },
+        intensity: "locked",
+        landmarkProtection: "strict",
+        allowMove: false,
+        allowTerrainEdit: false,
+        note: `out_of_box_boundary_dep:redstone_circuit: ${dep.note}`,
+      });
+    }
+  }
+
+  return rules;
+}
+
+/** Projects an expanded active IR back onto `baseIr`'s exact coordinate frame for exemplar extraction. */
+function projectExpandedIrToBaseFrame(
+  baseIr: CanonicalVoxelIR,
+  expandedIr: CanonicalVoxelIR,
+  baseOffset: Vec3,
+): CanonicalVoxelIR {
+  if (
+    expandedIr.size.x === baseIr.size.x &&
+    expandedIr.size.y === baseIr.size.y &&
+    expandedIr.size.z === baseIr.size.z &&
+    baseOffset.x === 0 &&
+    baseOffset.y === 0 &&
+    baseOffset.z === 0
+  ) {
+    return expandedIr;
+  }
+  const { size } = baseIr;
+  const vol = size.x * size.y * size.z;
+  const presence = new Uint8Array(vol);
+  const paletteIndices = new Uint16Array(vol);
+  for (let y = 0; y < size.y; y++) {
+    for (let z = 0; z < size.z; z++) {
+      for (let x = 0; x < size.x; x++) {
+        const bi = voxelIndex(x, y, z, size);
+        const ex = x + baseOffset.x;
+        const ey = y + baseOffset.y;
+        const ez = z + baseOffset.z;
+        if (
+          ex >= 0 &&
+          ey >= 0 &&
+          ez >= 0 &&
+          ex < expandedIr.size.x &&
+          ey < expandedIr.size.y &&
+          ez < expandedIr.size.z
+        ) {
+          const ei = voxelIndex(ex, ey, ez, expandedIr.size);
+          presence[bi] = expandedIr.presence[ei]!;
+          paletteIndices[bi] = expandedIr.paletteIndices[ei]!;
+        } else {
+          presence[bi] = VoxelPresence.AIR;
+          paletteIndices[bi] = 0;
+        }
+      }
+    }
+  }
+  return {
+    ...baseIr,
+    palette: [...expandedIr.palette],
+    presence,
+    paletteIndices,
+  };
+}
+
 export interface ProjectStoreOptions {
   readonly homeDir: string;
   readonly vanillaCacheDir?: string;
@@ -4134,6 +4623,7 @@ export class ProjectStore {
     readonly displayName?: string;
     readonly buildProfile?: BuildProfile;
     readonly customPackPaths?: readonly string[];
+    readonly initialZoneRules?: readonly ZoneIntentRule[];
     readonly actor?: string;
     readonly renderOverview?: boolean;
     readonly layout?: "grid" | "separate";
@@ -4178,6 +4668,9 @@ export class ProjectStore {
       opts.displayName?.trim() || origName.replace(/\.litematic$/i, "") || projectId;
     const buildProfile: BuildProfile = opts.buildProfile ?? "survival_base";
     const actor = opts.actor ?? "mcp:unknown";
+    const resolvedInitialZoneRules: ZoneIntentRule[] = (opts.initialZoneRules ?? []).map(
+      (r) => resolveZoneIntentRule(r).rule,
+    );
 
     const record: ProjectRecord = {
       projectId,
@@ -4198,7 +4691,7 @@ export class ProjectStore {
       customPackPaths: opts.customPackPaths ? opts.customPackPaths.map((p) => path.resolve(p)) : [],
       revision: 1,
       lastWriter: { client: actor, updatedAtIso: now },
-      zoneRules: [],
+      zoneRules: resolvedInitialZoneRules,
       survivalFilter: { ...DEFAULT_SURVIVAL_FILTER, enabled: buildProfile === "survival_base" },
     };
 
@@ -4261,6 +4754,681 @@ export class ProjectStore {
       is2dFallback,
       ...(fallbackNotice ? { fallbackNotice } : {}),
       ...(renderError ? { renderError } : {}),
+    };
+  }
+
+  /**
+   * P1-01: Strictly read-only progressive `.mca` world scan returning region/chunk stats,
+   * elapsedMs, and `candidateHintsOnly: true` palette hints (NEVER modifies world files!).
+   */
+  async scanWorld(opts: {
+    readonly worldDir: string;
+    readonly dimensionId?: DimensionId | string;
+    readonly sampleRegions?: number | readonly RegionCoord[];
+    readonly maxChunksPerRegion?: number;
+    readonly inspectChunkHeaders?: boolean;
+  }): Promise<{
+    readonly readOnly: true;
+    readonly candidateHintsOnly: true;
+    readonly worldDir: string;
+    readonly dimensionId: DimensionId;
+    readonly levelName?: string;
+    readonly dataVersion?: number;
+    readonly versionName?: string;
+    readonly regionCount: number;
+    readonly validRegionCount: number;
+    readonly populatedChunkSlots: number;
+    readonly emptyChunkSlots: number;
+    readonly corruptRegionCount: number;
+    readonly corruptRegions: ScanWorldRegionsResult["corruptRegions"];
+    readonly sampledRegionCount: number;
+    readonly paletteHints: {
+      readonly candidateHintsOnly: true;
+      readonly aggregatedCandidateBlockCounts: Readonly<Record<string, number>>;
+      readonly sampledRegions: readonly {
+        readonly rx: number;
+        readonly rz: number;
+        readonly fileName: string;
+        readonly worldBoundsXZ: { readonly minX: number; readonly maxX: number; readonly minZ: number; readonly maxZ: number };
+        readonly populatedChunkSlots: number;
+        readonly sample: NonNullable<ScanWorldRegionsResult["regionSummaries"][number]["sample"]>;
+      }[];
+    };
+    readonly regionSummaries: ScanWorldRegionsResult["regionSummaries"];
+    readonly elapsedMs: number;
+    readonly warnings: readonly string[];
+  }> {
+    const sampleOpts =
+      typeof opts.sampleRegions === "number"
+        ? { maxRegionsToSample: opts.sampleRegions }
+        : Array.isArray(opts.sampleRegions)
+          ? { sampleRegionCoords: opts.sampleRegions }
+          : {};
+    const scan = await scanWorldRegionsProgressive(opts.worldDir, {
+      dimensionId: opts.dimensionId,
+      ...sampleOpts,
+      ...(opts.maxChunksPerRegion !== undefined ? { maxChunksPerRegion: opts.maxChunksPerRegion } : {}),
+      ...(opts.inspectChunkHeaders !== undefined ? { inspectChunkHeaders: opts.inspectChunkHeaders } : {}),
+    });
+
+    const sampledRegions = scan.regionSummaries
+      .filter((r): r is typeof r & { readonly sample: NonNullable<typeof r.sample> } => r.sample !== undefined)
+      .map((r) => ({
+        rx: r.rx,
+        rz: r.rz,
+        fileName: r.fileName,
+        worldBoundsXZ: r.worldBoundsXZ,
+        populatedChunkSlots: r.populatedChunkSlots,
+        sample: r.sample,
+      }));
+
+    const aggCounts = new Map<string, number>();
+    for (const sr of sampledRegions) {
+      for (const [blk, cnt] of Object.entries(sr.sample.candidateBlockCounts)) {
+        aggCounts.set(blk, (aggCounts.get(blk) ?? 0) + cnt);
+      }
+    }
+    const aggregatedCandidateBlockCounts: Record<string, number> = {};
+    for (const [blk, cnt] of [...aggCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))) {
+      aggregatedCandidateBlockCounts[blk] = cnt;
+    }
+
+    const sortedSummaries = [...scan.regionSummaries]
+      .sort((a, b) => b.populatedChunkSlots - a.populatedChunkSlots || a.rx - b.rx || a.rz - b.rz)
+      .slice(0, 64);
+
+    return {
+      readOnly: true,
+      candidateHintsOnly: true,
+      worldDir: scan.worldDir,
+      dimensionId: scan.dimensionId,
+      ...(scan.levelName !== undefined ? { levelName: scan.levelName } : {}),
+      ...(scan.dataVersion !== undefined ? { dataVersion: scan.dataVersion } : {}),
+      ...(scan.versionName !== undefined ? { versionName: scan.versionName } : {}),
+      regionCount: scan.regionCount,
+      validRegionCount: scan.validRegionCount,
+      populatedChunkSlots: scan.populatedChunkSlots,
+      emptyChunkSlots: scan.emptyChunkSlots,
+      corruptRegionCount: scan.corruptRegions.length,
+      corruptRegions: scan.corruptRegions.slice(0, 64),
+      sampledRegionCount: sampledRegions.length,
+      paletteHints: {
+        candidateHintsOnly: true,
+        aggregatedCandidateBlockCounts,
+        sampledRegions,
+      },
+      regionSummaries: sortedSummaries,
+      elapsedMs: scan.elapsedMs,
+      warnings: scan.warnings,
+    };
+  }
+
+  /**
+   * P1-01 + P1-02 + P1-03 + P0-01:
+   * Strictly read-only `.mca` window extract + out-of-box boundary dependency trace +
+   * automatic RED boundary lock injection + lossless `<projectDir>/source.litematic` export
+   * preserving world `origin = bounds.min` for 0-offset in-place export!
+   */
+  async createProjectFromWorld(opts: {
+    readonly worldDir: string;
+    readonly dimensionId?: DimensionId | string;
+    readonly bounds: Bounds3;
+    readonly displayName?: string;
+    readonly buildProfile?: BuildProfile;
+    readonly customPackPaths?: readonly string[];
+    readonly maxTraceDepth?: number;
+    readonly skipRender?: boolean;
+    readonly layout?: "grid" | "separate";
+    readonly allowUnsetPreview?: boolean;
+    readonly actor?: string;
+    readonly forceCpuFallback?: boolean;
+    readonly budgetOverrides?: Partial<WorldWindowBudgetLimits>;
+  }): Promise<
+    | {
+        readonly previewOnly: true;
+        readonly readOnlyPreview: true;
+        readonly projectId: null;
+        readonly worldDir: string;
+        readonly dimensionId: DimensionId;
+        readonly origin: Vec3;
+        readonly size: Size3;
+        readonly budget: WorldWindowBudgetReport;
+        readonly unsetVoxelCount: number;
+        readonly skipVoxelCount: number;
+        readonly incompleteChunkCount: number;
+        readonly missingChunkSlotCount: number;
+        readonly corruptChunkCount: number;
+        readonly firstUnsetWorldPos: Vec3 | null;
+        readonly suggestedShrinkableBounds: Bounds3 | null;
+        readonly boundaryDeps: TraceOutOfBoxBoundaryDepsResult;
+        readonly coverage: readonly CoverageRegionSpec[];
+        readonly warnings: readonly string[];
+      }
+    | {
+        readonly previewOnly: false;
+        readonly state: PersistedProjectState;
+        readonly syncHeader: StatelessSyncHeader;
+        readonly compactSkeleton: string;
+        readonly analysisPaths: AnalysisArtifactPaths;
+        readonly images: readonly SavedImageArtifact[];
+        readonly vanillaAssetsMissing: boolean;
+        readonly is2dFallback: boolean;
+        readonly fallbackNotice?: string;
+        readonly renderError?: string;
+        readonly sourceLitematicPath: string;
+        readonly origin: Vec3;
+        readonly dimensionId: DimensionId;
+        readonly budget: WorldWindowBudgetReport;
+        readonly boundaryDeps: TraceOutOfBoxBoundaryDepsResult;
+        readonly injectedBoundaryLockCount: number;
+        readonly injectedBoundaryRules: readonly ZoneIntentRule[];
+        readonly preservedEntityCount: number;
+        readonly preservedBlockEntityCount: number;
+        readonly warnings: readonly string[];
+      }
+  > {
+    // 1. P1-03: Pre-check volume, surface area, spanned chunks, and spanned region files BEFORE allocating!
+    const budget = checkWorldWindowBudget(opts.worldDir, opts.bounds, opts.dimensionId, opts.budgetOverrides);
+
+    // 2. Read-only extract + out-of-box boundary dependency trace
+    const extracted = await extractWorldWindowToIr(opts.worldDir, opts.bounds, {
+      dimensionId: opts.dimensionId,
+      maxVoxels: budget.limits.maxVoxels,
+      snapshot: this.mcSnapshot,
+    });
+    const boundaryDeps = await traceOutOfBoxBoundaryDeps(opts.worldDir, opts.bounds, {
+      dimensionId: opts.dimensionId,
+      maxTraceDepth: opts.maxTraceDepth ?? 64,
+    });
+
+    // 3. P0-01: Refuse formal project creation whenever UNSET/SKIP or incomplete chunk coverage exists
+    const unsetCheck = analyzeWorldWindowUnsetCoverage(extracted, opts.bounds);
+    if (unsetCheck.hasUnsetOrIncomplete) {
+      if (opts.allowUnsetPreview === true) {
+        return {
+          previewOnly: true,
+          readOnlyPreview: true,
+          projectId: null,
+          worldDir: budget.worldDir,
+          dimensionId: extracted.dimensionId,
+          origin: extracted.origin,
+          size: extracted.ir.size,
+          budget,
+          unsetVoxelCount: unsetCheck.unsetVoxelCount,
+          skipVoxelCount: unsetCheck.skipVoxelCount,
+          incompleteChunkCount: unsetCheck.incompleteChunkCount,
+          missingChunkSlotCount: unsetCheck.missingChunkSlotCount,
+          corruptChunkCount: unsetCheck.corruptChunkCount,
+          firstUnsetWorldPos: unsetCheck.firstUnsetWorldPos,
+          suggestedShrinkableBounds: unsetCheck.suggestedShrinkableBounds,
+          boundaryDeps,
+          coverage: extracted.coverage,
+          warnings: extracted.warnings,
+        };
+      }
+      const suggestStr = unsetCheck.suggestedShrinkableBounds
+        ? JSON.stringify(unsetCheck.suggestedShrinkableBounds)
+        : "null (no complete chunk inside window)";
+      throw new Error(
+        `WORLD_WINDOW_CONTAINS_UNSET_CHUNKS: Refusing formal project creation because extracted window contains ` +
+          `${unsetCheck.unsetVoxelCount} UNSET voxel(s), ${unsetCheck.skipVoxelCount} SKIP voxel(s), ` +
+          `${unsetCheck.incompleteChunkCount} incomplete chunk(s), ${unsetCheck.missingChunkSlotCount} missing chunk slot(s), ` +
+          `and ${unsetCheck.corruptChunkCount} corrupt chunk(s). ` +
+          `Suggested shrinkable bounds: ${suggestStr}`,
+      );
+    }
+
+    // Validate same-version renovation compatibility (1.21.11 / DV 4671) before creating project
+    assertSupportedRenovationVersion(extracted.ir.dataVersion, "create_from_world");
+
+    // 4. P1-02: Convert confirmed out-of-box vertical wall signal columns & redstone circuits to locked ZoneIntentRules
+    const injectedBoundaryRules = buildOutOfBoxBoundaryLockRules(extracted.ir, boundaryDeps);
+
+    // 5. Export clean window to lossless .litematic preserving world origin = bounds.min (0-offset in-place export!)
+    const litematicBytes = await writeLitematic(extracted.ir);
+    const defaultName =
+      opts.displayName?.trim() ||
+      `${path.basename(budget.worldDir)}_${opts.bounds.min.x}_${opts.bounds.min.y}_${opts.bounds.min.z}`;
+    const safeFileName = `${slugifyFileSegment(defaultName)}.litematic`;
+
+    const created = await this.createProjectFromBytes({
+      rawBytes: litematicBytes,
+      originalFileName: safeFileName,
+      displayName: defaultName,
+      buildProfile: opts.buildProfile,
+      customPackPaths: opts.customPackPaths,
+      initialZoneRules: injectedBoundaryRules,
+      actor: opts.actor,
+      renderOverview: opts.skipRender !== true,
+      layout: opts.layout,
+      forceCpuFallback: opts.forceCpuFallback,
+    });
+
+    // Also persist exact `<projectDir>/source.litematic` alongside `source/base.litematic`
+    const projectDir = getProjectDir(this.homeDir, created.state.record.projectId);
+    const sourceLitematicPath = assertPathInside(projectDir, path.join(projectDir, "source.litematic"));
+    await atomicWriteBytes(sourceLitematicPath, litematicBytes);
+
+    return {
+      previewOnly: false,
+      ...created,
+      sourceLitematicPath,
+      origin: extracted.origin,
+      dimensionId: extracted.dimensionId,
+      budget,
+      boundaryDeps,
+      injectedBoundaryLockCount: injectedBoundaryRules.length,
+      injectedBoundaryRules,
+      preservedEntityCount: extracted.preservedEntityCount,
+      preservedBlockEntityCount: extracted.preservedBlockEntityCount,
+      warnings: extracted.warnings,
+    };
+  }
+
+  /**
+   * P1-13 Pillar C: Two-phase strictly read-only exemplar transfer preview.
+   * Extracts Before/After/Do-Not-Copy triple, plans D4 transfer onto project base IR & locks with real
+   * `projectId`, `expectedRevision`, and `baseSiteIdentity`, writes candidate `transferablePatch` JSON to
+   * `<projectDir>/exemplar_previews/<timestamp>_<id>.json`, and NEVER mutates active project state!
+   */
+  async previewExemplarTransfer(opts: {
+    readonly projectId: ProjectId;
+    readonly beforeSchematicPath?: string;
+    readonly afterSchematicPath?: string;
+    readonly exemplarBounds: Bounds3;
+    readonly targetAnchor: Vec3;
+    readonly doNotCopyBounds?: readonly Bounds3[];
+    readonly targetDoNotCopyBounds?: readonly Bounds3[];
+    readonly transformD4?: TransformD4;
+    readonly keepNotes?: readonly string[];
+    readonly changeNotes?: readonly string[];
+    readonly avoidNotes?: readonly string[];
+    readonly groupId?: string;
+  }): Promise<{
+    readonly syncHeader: StatelessSyncHeader;
+    readonly readOnly: true;
+    readonly projectId: ProjectId;
+    readonly expectedRevision: number;
+    readonly exemplarId: string;
+    readonly groupId: string;
+    readonly targetAnchor: Vec3;
+    readonly transformD4: TransformD4;
+    readonly patchPath: string;
+    readonly totalSourceOps: number;
+    readonly appliedOpCount: number;
+    readonly skippedByExceptionCount: number;
+    readonly exceptions: ExemplarTransferPlan["exceptions"];
+    readonly exceptionCountsByKind: ExemplarTransferPlan["exceptionCountsByKind"];
+    readonly hasCriticalExceptions: boolean;
+    readonly requiresPlayerReview: boolean;
+    readonly warnings: ExemplarTransferPlan["warnings"];
+    readonly summary: string;
+  }> {
+    const state = this.readPersistedState(opts.projectId);
+    const cache = await this.ensureProjectCache(state);
+    const syncHeader = this.buildSyncHeader(state);
+    const baseSiteIdentity = this.getBaseSiteIdentity(state, cache);
+
+    let beforeIr: CanonicalVoxelIR;
+    if (opts.beforeSchematicPath) {
+      const resolvedBefore = this.resolveInputFilePath(state, opts.beforeSchematicPath, "beforeSchematicPath");
+      beforeIr = await readLitematic(new Uint8Array(fs.readFileSync(resolvedBefore)), {
+        requireSupportedDataVersion: true,
+      });
+    } else {
+      beforeIr = cache.baseIr;
+    }
+
+    let afterIr: CanonicalVoxelIR;
+    if (opts.afterSchematicPath) {
+      const resolvedAfter = this.resolveInputFilePath(state, opts.afterSchematicPath, "afterSchematicPath");
+      afterIr = await readLitematic(new Uint8Array(fs.readFileSync(resolvedAfter)), {
+        requireSupportedDataVersion: true,
+      });
+    } else {
+      const snap = cache.activeSnapshot;
+      if (!snap) {
+        throw new Error(
+          'EXEMPLAR_AFTER_REQUIRED: Project has no active iteration; supply `afterSchematicPath` or apply an exemplar edit first.',
+        );
+      }
+      afterIr = opts.beforeSchematicPath
+        ? snap.mat.ir
+        : projectExpandedIrToBaseFrame(cache.baseIr, snap.mat.ir, snap.mat.baseOffset);
+    }
+
+    const previewId = crypto.randomBytes(4).toString("hex");
+    const exemplarId = `ex_${previewId}`;
+    const triple = extractExemplarTransferTriple({
+      exemplarId,
+      projectId: state.record.projectId,
+      beforeIr,
+      afterIr,
+      targetSelectionBounds: opts.exemplarBounds,
+      doNotCopyBounds: opts.doNotCopyBounds,
+      keepNotes: opts.keepNotes ?? [],
+      changeNotes: opts.changeNotes ?? [],
+      avoidNotes: opts.avoidNotes ?? [],
+      groupId: opts.groupId,
+      sourceFileSha256: baseSiteIdentity.sourceFileSha256,
+    });
+
+    const plan = planExemplarTransfer({
+      targetIr: cache.baseIr,
+      targetLocks: cache.lockResult,
+      triple,
+      targetAnchor: opts.targetAnchor,
+      transformD4: opts.transformD4,
+      targetDoNotCopyBounds: opts.targetDoNotCopyBounds,
+      groupId: opts.groupId,
+      snapshot: this.mcSnapshot,
+      projectId: state.record.projectId,
+      expectedRevision: state.record.revision,
+      baseSiteIdentity,
+      sourceFileSha256: baseSiteIdentity.sourceFileSha256,
+    });
+
+    const projectDir = getProjectDir(this.homeDir, opts.projectId);
+    const previewsDir = assertPathInside(projectDir, path.join(projectDir, "exemplar_previews"));
+    fs.mkdirSync(previewsDir, { recursive: true });
+    const ts = new Date().toISOString().replace(/[:.]/g, "-");
+    const patchPath = assertPathInside(previewsDir, path.join(previewsDir, `${ts}_${previewId}.json`));
+    await atomicWriteJson(patchPath, plan.transferablePatch);
+
+    return {
+      syncHeader,
+      readOnly: true,
+      projectId: state.record.projectId,
+      expectedRevision: state.record.revision,
+      exemplarId: plan.exemplarId,
+      groupId: plan.groupId,
+      targetAnchor: plan.targetAnchor,
+      transformD4: plan.transformD4,
+      patchPath,
+      totalSourceOps: plan.totalSourceOps,
+      appliedOpCount: plan.appliedOpCount,
+      skippedByExceptionCount: plan.skippedByExceptionCount,
+      exceptions: plan.exceptions,
+      exceptionCountsByKind: plan.exceptionCountsByKind,
+      hasCriticalExceptions: plan.hasCriticalExceptions,
+      requiresPlayerReview: plan.requiresPlayerReview,
+      warnings: plan.warnings,
+      summary: plan.summary,
+    };
+  }
+
+  /**
+   * P1-13 Pillar C: Strictly read-only tri-way live-site reconciliation (`baseIr` + last active patch/materialized IR
+   * + player group decisions vs `liveSchematicPath`). NEVER mutates project state!
+   */
+  async reconcileLiveSite(opts: {
+    readonly projectId: ProjectId;
+    readonly liveSchematicPath: string;
+    readonly liveRegionName?: string;
+  }): Promise<{
+    readonly syncHeader: StatelessSyncHeader;
+    readonly readOnly: true;
+    readonly frameAligned: boolean;
+    readonly canAutoContinue: boolean;
+    readonly baseSiteDigest: string;
+    readonly liveSiteDigest: string;
+    readonly protectedHandEditPositions: ConstructionLedgerReport["protectedHandEditPositions"];
+    readonly permanentlyRejectedGroupIds: ConstructionLedgerReport["permanentlyRejectedGroupIds"];
+    readonly temporarilyHiddenGroupIds: ConstructionLedgerReport["temporarilyHiddenGroupIds"];
+    readonly ambiguousConflicts: ConstructionLedgerReport["ambiguousConflicts"];
+    readonly groupProgress: ConstructionLedgerReport["groupProgress"];
+    readonly summary: ConstructionLedgerReport["summary"];
+  }> {
+    const state = this.readPersistedState(opts.projectId);
+    const cache = await this.ensureProjectCache(state);
+    const syncHeader = this.buildSyncHeader(state);
+    const baseSiteIdentity = this.getBaseSiteIdentity(state, cache);
+
+    const resolvedLive = this.resolveInputFilePath(state, opts.liveSchematicPath, "liveSchematicPath");
+    const liveBytes = new Uint8Array(fs.readFileSync(resolvedLive));
+    const liveSha = crypto.createHash("sha256").update(liveBytes).digest("hex");
+    const liveIr = await readLitematic(liveBytes, {
+      regionName: opts.liveRegionName,
+      requireSupportedDataVersion: true,
+    });
+
+    const previousPatch: GroupedPatchArtifact =
+      cache.activePatchArtifact ??
+      convertScriptResultToGroupedPatch({
+        projectId: state.record.projectId,
+        expectedRevision: state.record.revision,
+        baseIr: cache.baseIr,
+        baseSiteIdentity,
+        groups: cache.activeGroups ?? [],
+      });
+
+    const report = reconcileConstructionLedger({
+      lastConfirmedBaseIr: cache.baseIr,
+      previousPatch,
+      lastMaterializedIr: cache.activeSnapshot?.mat.ir ?? cache.baseIr,
+      groupDecisions: state.groupDecisions ?? [],
+      permanentlyRejectedGroupIds: [...getRejectedGroupSet(state)],
+      temporarilyHiddenGroupIds: [...getTemporarilyHiddenGroupSet(state)],
+      currentLiveSiteIr: liveIr,
+      baseSourceFileSha256: baseSiteIdentity.sourceFileSha256,
+      liveSourceFileSha256: liveSha,
+      snapshot: this.mcSnapshot,
+    });
+
+    return {
+      syncHeader,
+      readOnly: true,
+      frameAligned: report.frameAligned,
+      canAutoContinue: report.summary.canAutoContinue,
+      baseSiteDigest: report.baseSiteDigest,
+      liveSiteDigest: report.liveSiteDigest,
+      protectedHandEditPositions: report.protectedHandEditPositions,
+      permanentlyRejectedGroupIds: report.permanentlyRejectedGroupIds,
+      temporarilyHiddenGroupIds: report.temporarilyHiddenGroupIds,
+      ambiguousConflicts: report.ambiguousConflicts,
+      groupProgress: report.groupProgress,
+      summary: report.summary,
+    };
+  }
+
+  /**
+   * P1-13 Player-only helper: adds `locked` `ZoneIntentRule`s for confirmed `protectedHandEditPositions`
+   * (either explicitly supplied or derived read-only from `liveSchematicPath`).
+   */
+  async lockHandEditPositions(opts: {
+    readonly projectId: ProjectId;
+    readonly positions?: readonly Vec3[];
+    readonly liveSchematicPath?: string;
+    readonly liveRegionName?: string;
+    readonly expectedRevision?: number;
+    readonly reason?: string;
+    readonly actor: string;
+  }): Promise<{
+    readonly lockedPositions: readonly Vec3[];
+    readonly addedRuleCount: number;
+    readonly totalZoneRuleCount: number;
+    readonly zoneRules: readonly ZoneIntentRule[];
+    readonly syncHeader: StatelessSyncHeader;
+    readonly warnings: readonly string[];
+  }> {
+    if (!isPlayerAuthorityActor(opts.actor)) {
+      throw new Error(
+        `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${opts.actor}) cannot lock hand-edit coordinates via player ledger endpoint. Only the player (WebUI/CLI) can confirm hand-edit locks.`,
+      );
+    }
+
+    let rawPositions = opts.positions;
+    if (!rawPositions && opts.liveSchematicPath) {
+      const rec = await this.reconcileLiveSite({
+        projectId: opts.projectId,
+        liveSchematicPath: opts.liveSchematicPath,
+        liveRegionName: opts.liveRegionName,
+      });
+      rawPositions = rec.protectedHandEditPositions;
+    }
+    if (!rawPositions) {
+      throw new Error("lockHandEditPositions requires `positions[]` or `liveSchematicPath`");
+    }
+
+    const state = this.readPersistedState(opts.projectId);
+    const cache = await this.ensureProjectCache(state);
+    const { size } = cache.baseIr;
+    const existingIds = new Set(state.record.zoneRules.map((r) => r.id));
+    const seenKeys = new Set<string>();
+    const lockedPositions: Vec3[] = [];
+    const addedRules: ZoneIntentRule[] = [];
+
+    for (const p of rawPositions) {
+      if (!Number.isInteger(p.x) || !Number.isInteger(p.y) || !Number.isInteger(p.z)) {
+        throw new RangeError(`Invalid hand-edit coordinate (${String(p.x)},${String(p.y)},${String(p.z)}): must be integers`);
+      }
+      if (p.x < 0 || p.y < 0 || p.z < 0 || p.x >= size.x || p.y >= size.y || p.z >= size.z) {
+        continue;
+      }
+      const k = posKey(p.x, p.y, p.z);
+      if (seenKeys.has(k)) continue;
+      seenKeys.add(k);
+      const pos: Vec3 = { x: p.x, y: p.y, z: p.z };
+      lockedPositions.push(pos);
+
+      const id = `hand_edit_lock_${pos.x}_${pos.y}_${pos.z}`;
+      if (existingIds.has(id)) continue;
+      existingIds.add(id);
+      addedRules.push({
+        id,
+        label: `Player hand-edit (${pos.x},${pos.y},${pos.z})`,
+        bounds: { min: pos, max: pos },
+        intensity: "locked",
+        landmarkProtection: "strict",
+        allowMove: false,
+        allowTerrainEdit: false,
+        note: opts.reason?.trim() || "Confirmed player hand-edit locked via live-site reconciliation",
+      });
+    }
+
+    if (addedRules.length === 0) {
+      return {
+        lockedPositions,
+        addedRuleCount: 0,
+        totalZoneRuleCount: state.record.zoneRules.length,
+        zoneRules: state.record.zoneRules,
+        syncHeader: this.buildSyncHeader(state),
+        warnings: [],
+      };
+    }
+
+    const updated = await this.configureProject({
+      projectId: opts.projectId,
+      expectedRevision: opts.expectedRevision ?? state.record.revision,
+      actor: opts.actor,
+      patch: {
+        zoneRules: [...state.record.zoneRules, ...addedRules],
+      },
+    });
+    return {
+      lockedPositions,
+      addedRuleCount: addedRules.length,
+      totalZoneRuleCount: updated.state.record.zoneRules.length,
+      zoneRules: updated.state.record.zoneRules,
+      syncHeader: updated.syncHeader,
+      warnings: updated.warnings,
+    };
+  }
+
+  /**
+   * P1-13 / P0-15: Player-only on-demand real-MC 1.21.11 GameTest trigger for a project's current or base build.
+   * Uses isolated per-batch temp dir under `<projectDir>/gametest_batches`, enforces explicit Mojang EULA opt-in,
+   * and enforces offline audit pass for positive current-iteration tests.
+   */
+  async runProjectGameTest(opts: {
+    readonly projectId: ProjectId;
+    readonly actor: string;
+    readonly target?: "current" | "base";
+    readonly testId?: string;
+    readonly actionContract?: RedstoneActionContract;
+    readonly expectPass?: boolean;
+    readonly expectedFailureMatch?: string;
+    readonly setupTicks?: number;
+    readonly maxTicks?: number;
+    readonly acceptMojangEula: boolean;
+    readonly mirror?: "auto" | "mojang" | "bmclapi";
+    readonly javaBin?: string;
+    readonly timeoutMs?: number;
+    readonly cleanupBatchDir?: boolean;
+    readonly allowFailedAudit?: boolean;
+    readonly log?: (msg: string) => void;
+  }): Promise<
+    HeadlessGameTestSummary & {
+      readonly projectId: ProjectId;
+      readonly target: "current" | "base";
+      readonly revision: number;
+    }
+  > {
+    if (!isPlayerAuthorityActor(opts.actor)) {
+      throw new Error(
+        `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${opts.actor}) cannot trigger headless GameTest directly. Only the player (WebUI/CLI) can run on-demand GameTests.`,
+      );
+    }
+    if (opts.acceptMojangEula !== true) {
+      throw new Error(
+        "GAMETEST_EULA_REQUIRED: Explicit acceptMojangEula=true is required to launch Minecraft 1.21.11 headless GameTest.",
+      );
+    }
+    const state = this.readPersistedState(opts.projectId);
+    const cache = await this.ensureProjectCache(state);
+    const target: "current" | "base" =
+      opts.target === "base" || state.activeIteration === null ? "base" : "current";
+
+    let ir = cache.baseIr;
+    if (target === "current") {
+      if (cache.activeReplayError) {
+        throw new Error(`GAMETEST_OFFLINE_AUDIT_REQUIRED: Active iteration replay failed (${cache.activeReplayError}).`);
+      }
+      const snap = cache.activeSnapshot;
+      if (!snap) {
+        throw new Error("GAMETEST_OFFLINE_AUDIT_REQUIRED: No active materialized snapshot available.");
+      }
+      if (
+        opts.expectPass !== false &&
+        opts.allowFailedAudit !== true &&
+        (!snap.audit.offline_checks.passed || snap.impact?.allRequestedPromisesMet === false)
+      ) {
+        throw new Error(
+          "GAMETEST_OFFLINE_AUDIT_REQUIRED: Active build has not passed offline audit/promises. Fix offline blockers first or pass allowFailedAudit=true for diagnostics.",
+        );
+      }
+      ir = snap.mat.ir;
+    }
+
+    const projectDir = getProjectDir(this.homeDir, opts.projectId);
+    const workDir = assertPathInside(projectDir, path.join(projectDir, "gametest_batches"));
+    const testId = (opts.testId ?? `${opts.projectId}_${target}`).toLowerCase().replace(/[^a-z0-9_]/g, "_");
+    const summary = await runHeadlessGameTests({
+      builds: [
+        {
+          testId,
+          ir,
+          expectPass: opts.expectPass ?? true,
+          ...(opts.expectedFailureMatch ? { expectedFailureMatch: opts.expectedFailureMatch } : {}),
+          ...(opts.actionContract ? { actionContract: opts.actionContract } : {}),
+        },
+      ],
+      workDir,
+      setupTicks: opts.setupTicks,
+      maxTicks: opts.maxTicks,
+      acceptMojangEula: true,
+      mirror: opts.mirror,
+      javaBin: opts.javaBin,
+      timeoutMs: opts.timeoutMs,
+      cleanupBatchDir: opts.cleanupBatchDir,
+      log: opts.log,
+    });
+
+    return {
+      projectId: opts.projectId,
+      target,
+      revision: state.record.revision,
+      ...summary,
     };
   }
 
@@ -5021,7 +6189,9 @@ export class ProjectStore {
       | "dark_spots"
       | "heightmap"
       | "export_workspace"
-      | "compare_candidate";
+      | "compare_candidate"
+      | "exemplar_preview"
+      | "reconcile_live";
     readonly target?: "current" | "base";
     readonly axis?: "x" | "y" | "z";
     readonly coord?: number;
@@ -5047,11 +6217,74 @@ export class ProjectStore {
     readonly candidateLitematicPath?: string;
     readonly candidateRegionName?: string;
     readonly boundaryTruncated?: boolean;
+    readonly beforeSchematicPath?: string;
+    readonly afterSchematicPath?: string;
+    readonly exemplarBounds?: Bounds3;
+    readonly targetAnchor?: Vec3;
+    readonly doNotCopyBounds?: readonly Bounds3[];
+    readonly targetDoNotCopyBounds?: readonly Bounds3[];
+    readonly transformD4?: TransformD4;
+    readonly keepNotes?: readonly string[];
+    readonly changeNotes?: readonly string[];
+    readonly avoidNotes?: readonly string[];
+    readonly groupId?: string;
+    readonly liveSchematicPath?: string;
+    readonly liveRegionName?: string;
   }): Promise<{
     readonly syncHeader: StatelessSyncHeader;
     readonly data: Record<string, unknown>;
     readonly images?: readonly SavedImageArtifact[];
   }> {
+    if (opts.mode === "exemplar_preview") {
+      if (!opts.exemplarBounds) {
+        throw new Error('inspect_space(mode="exemplar_preview") requires `exemplarBounds`');
+      }
+      if (!opts.targetAnchor) {
+        throw new Error('inspect_space(mode="exemplar_preview") requires `targetAnchor`');
+      }
+      const preview = await this.previewExemplarTransfer({
+        projectId: opts.projectId,
+        beforeSchematicPath: opts.beforeSchematicPath,
+        afterSchematicPath: opts.afterSchematicPath,
+        exemplarBounds: opts.exemplarBounds,
+        targetAnchor: opts.targetAnchor,
+        doNotCopyBounds: opts.doNotCopyBounds,
+        targetDoNotCopyBounds: opts.targetDoNotCopyBounds,
+        transformD4: opts.transformD4,
+        keepNotes: opts.keepNotes,
+        changeNotes: opts.changeNotes,
+        avoidNotes: opts.avoidNotes,
+        groupId: opts.groupId,
+      });
+      const { syncHeader: sh, ...rest } = preview;
+      return {
+        syncHeader: sh,
+        data: {
+          mode: "exemplar_preview",
+          ...rest,
+        },
+      };
+    }
+
+    if (opts.mode === "reconcile_live") {
+      if (!opts.liveSchematicPath) {
+        throw new Error('inspect_space(mode="reconcile_live") requires `liveSchematicPath`');
+      }
+      const rec = await this.reconcileLiveSite({
+        projectId: opts.projectId,
+        liveSchematicPath: opts.liveSchematicPath,
+        liveRegionName: opts.liveRegionName,
+      });
+      const { syncHeader: sh, ...rest } = rec;
+      return {
+        syncHeader: sh,
+        data: {
+          mode: "reconcile_live",
+          ...rest,
+        },
+      };
+    }
+
     if (opts.mode === "export_workspace") {
       const state = this.readPersistedState(opts.projectId);
       const syncHeader = this.buildSyncHeader(state);
@@ -5333,12 +6566,47 @@ export class ProjectStore {
         y: opts.start.y + coordOffset.y,
         z: opts.start.z + coordOffset.z,
       };
-      const res = traceNetwork(ir, shiftedStart, opts.networkKind ?? "auto");
-      return { syncHeader, data: { mode: "trace", target: useCurrent ? "current" : "base", ...res } };
+      if (
+        shiftedStart.x < 0 ||
+        shiftedStart.y < 0 ||
+        shiftedStart.z < 0 ||
+        shiftedStart.x >= ir.size.x ||
+        shiftedStart.y >= ir.size.y ||
+        shiftedStart.z >= ir.size.z
+      ) {
+        throw new RangeError(
+          `inspect_space(mode="trace") start (${opts.start.x},${opts.start.y},${opts.start.z}) is out of ${useCurrent ? "current" : "base"} bounds`,
+        );
+      }
+      const rawRes = traceNetwork(ir, shiftedStart, opts.networkKind ?? "auto");
+      // P1-08: Translate returned bounds, endpoints, and waypoints back by -coordOffset into base-anchored script coords!
+      const toBasePos = (p: Vec3): Vec3 => ({
+        x: p.x - coordOffset.x,
+        y: p.y - coordOffset.y,
+        z: p.z - coordOffset.z,
+      });
+      const res = {
+        ...rawRes,
+        bounds: {
+          min: toBasePos(rawRes.bounds.min),
+          max: toBasePos(rawRes.bounds.max),
+        },
+        endpoints: rawRes.endpoints.map(toBasePos),
+        waypoints: rawRes.waypoints.map(toBasePos),
+      };
+      return {
+        syncHeader,
+        data: {
+          mode: "trace",
+          target: useCurrent ? "current" : "base",
+          coordinateFrame: "base_anchored",
+          ...res,
+        },
+      };
     }
 
-    // mode === "pack_blocks"
-    const blockIds = (opts.blockIds ?? []).slice(0, 16);
+    // mode === "pack_blocks" (P1-08: consistent 24-block cap matching MCP zod schema)
+    const blockIds = (opts.blockIds ?? []).slice(0, 24);
     if (blockIds.length === 0) {
       throw new Error('inspect_space(mode="pack_blocks") requires non-empty `blockIds[]`');
     }

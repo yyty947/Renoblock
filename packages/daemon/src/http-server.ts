@@ -5,15 +5,20 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type {
+  Bounds3,
   BuildProfile,
   GroupToggleState,
   ProjectEdgePolicy,
   ProjectId,
   SurvivalPaletteFilter,
+  TransformD4,
+  Vec3,
   ZoneIntentRule,
 } from "@renoblock/contracts";
+import type { RegionCoord } from "@renoblock/io";
 import type { AssetMirrorMode } from "@renoblock/render";
 import { ConflictRevisionStaleError } from "./concurrency.js";
+import type { RedstoneActionContract } from "./gametest.js";
 import { createRenoblockMcpServer, resolveMcpRequestContext } from "./mcp-server.js";
 import { pickNativeFolderDialog } from "./native-dialog.js";
 import {
@@ -648,6 +653,88 @@ export class RenoblockDaemonServer {
         }
       }
 
+      if (pathname === "/api/world/scan" && method === "POST") {
+        const body = (await readJsonBody(req)) as {
+          worldDir?: string;
+          dimensionId?: string;
+          sampleRegions?: number | RegionCoord[];
+          maxChunksPerRegion?: number;
+          inspectChunkHeaders?: boolean;
+        };
+        if (!body.worldDir || typeof body.worldDir !== "string") {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "worldDir is required" });
+          return;
+        }
+        const scanned = await this.store.scanWorld({
+          worldDir: body.worldDir,
+          dimensionId: body.dimensionId,
+          sampleRegions: body.sampleRegions,
+          maxChunksPerRegion: body.maxChunksPerRegion,
+          inspectChunkHeaders: body.inspectChunkHeaders,
+        });
+        sendJson(res, 200, scanned);
+        return;
+      }
+
+      if (pathname === "/api/projects/from-world" && method === "POST") {
+        const body = (await readJsonBody(req)) as {
+          worldDir?: string;
+          dimensionId?: string;
+          bounds?: Bounds3;
+          displayName?: string;
+          buildProfile?: BuildProfile;
+          customPackPaths?: string[];
+          maxTraceDepth?: number;
+          skipRender?: boolean;
+          layout?: "grid" | "separate";
+          allowUnsetPreview?: boolean;
+        };
+        if (!body.worldDir || typeof body.worldDir !== "string") {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "worldDir is required" });
+          return;
+        }
+        if (!body.bounds || !body.bounds.min || !body.bounds.max) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "bounds ({ min, max }) is required" });
+          return;
+        }
+        const created = await this.store.createProjectFromWorld({
+          worldDir: body.worldDir,
+          dimensionId: body.dimensionId,
+          bounds: body.bounds,
+          displayName: body.displayName,
+          buildProfile: body.buildProfile,
+          customPackPaths: body.customPackPaths,
+          maxTraceDepth: body.maxTraceDepth,
+          skipRender: body.skipRender ?? true,
+          layout: body.layout,
+          allowUnsetPreview: body.allowUnsetPreview,
+          actor,
+        });
+        if (created.previewOnly) {
+          sendJson(res, 200, created);
+          return;
+        }
+        sendJson(res, 201, {
+          project: created.state,
+          projectId: created.state.record.projectId,
+          syncHeader: created.syncHeader,
+          compactSkeleton: created.compactSkeleton,
+          sourceLitematicPath: created.sourceLitematicPath,
+          origin: created.origin,
+          dimensionId: created.dimensionId,
+          budget: created.budget,
+          boundaryDeps: created.boundaryDeps,
+          injectedBoundaryLockCount: created.injectedBoundaryLockCount,
+          injectedBoundaryRules: created.injectedBoundaryRules,
+          preservedEntityCount: created.preservedEntityCount,
+          preservedBlockEntityCount: created.preservedBlockEntityCount,
+          warnings: created.warnings,
+          vanillaAssetsMissing: created.vanillaAssetsMissing,
+          recommendedScriptPath: this.store.getRecommendedScriptPath(created.state),
+        });
+        return;
+      }
+
       if (pathname === "/api/projects/upload" && method === "POST") {
         const rawBytes = await readRawBody(req, MAX_SCHEMATIC_UPLOAD_BYTES);
         const fileName = decodeHeaderFilename(req.headers["x-renoblock-filename"], "upload.litematic");
@@ -770,6 +857,131 @@ export class RenoblockDaemonServer {
         const body = (await readJsonBody(req)) as { displayName?: string };
         const cloned = await this.store.cloneProject(projectId, body.displayName, actor);
         sendJson(res, 201, { project: cloned });
+        return;
+      }
+
+      if (sub === "exemplar/preview" && method === "POST") {
+        const body = (await readJsonBody(req)) as {
+          beforeSchematicPath?: string;
+          afterSchematicPath?: string;
+          exemplarBounds?: Bounds3;
+          targetAnchor?: Vec3;
+          doNotCopyBounds?: Bounds3[];
+          targetDoNotCopyBounds?: Bounds3[];
+          transformD4?: TransformD4;
+          keepNotes?: string[];
+          changeNotes?: string[];
+          avoidNotes?: string[];
+          groupId?: string;
+        };
+        if (!body.exemplarBounds || !body.targetAnchor) {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "exemplarBounds and targetAnchor are required",
+          });
+          return;
+        }
+        const preview = await this.store.previewExemplarTransfer({
+          projectId,
+          beforeSchematicPath: body.beforeSchematicPath,
+          afterSchematicPath: body.afterSchematicPath,
+          exemplarBounds: body.exemplarBounds,
+          targetAnchor: body.targetAnchor,
+          doNotCopyBounds: body.doNotCopyBounds,
+          targetDoNotCopyBounds: body.targetDoNotCopyBounds,
+          transformD4: body.transformD4,
+          keepNotes: body.keepNotes,
+          changeNotes: body.changeNotes,
+          avoidNotes: body.avoidNotes,
+          groupId: body.groupId,
+        });
+        sendJson(res, 200, preview);
+        return;
+      }
+
+      if (sub === "ledger/reconcile" && method === "POST") {
+        const body = (await readJsonBody(req)) as {
+          liveSchematicPath?: string;
+          liveRegionName?: string;
+        };
+        if (!body.liveSchematicPath || typeof body.liveSchematicPath !== "string") {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "liveSchematicPath is required",
+          });
+          return;
+        }
+        const rec = await this.store.reconcileLiveSite({
+          projectId,
+          liveSchematicPath: body.liveSchematicPath,
+          liveRegionName: body.liveRegionName,
+        });
+        sendJson(res, 200, rec);
+        return;
+      }
+
+      if (sub === "ledger/lock-hand-edits" && method === "POST") {
+        const body = (await readJsonBody(req)) as {
+          positions?: Vec3[];
+          liveSchematicPath?: string;
+          liveRegionName?: string;
+          expectedRevision?: number;
+          reason?: string;
+        };
+        if (!body.positions && !body.liveSchematicPath) {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "positions[] or liveSchematicPath is required",
+          });
+          return;
+        }
+        const locked = await this.store.lockHandEditPositions({
+          projectId,
+          positions: body.positions,
+          liveSchematicPath: body.liveSchematicPath,
+          liveRegionName: body.liveRegionName,
+          expectedRevision: body.expectedRevision,
+          reason: body.reason,
+          actor,
+        });
+        sendJson(res, 200, locked);
+        return;
+      }
+
+      if (sub === "gametest" && method === "POST") {
+        const body = (await readJsonBody(req)) as {
+          target?: "current" | "base";
+          testId?: string;
+          actionContract?: RedstoneActionContract;
+          expectPass?: boolean;
+          expectedFailureMatch?: string;
+          setupTicks?: number;
+          maxTicks?: number;
+          acceptMojangEula?: boolean;
+          mirror?: "auto" | "mojang" | "bmclapi";
+          javaBin?: string;
+          timeoutMs?: number;
+          cleanupBatchDir?: boolean;
+          allowFailedAudit?: boolean;
+        };
+        const summary = await this.store.runProjectGameTest({
+          projectId,
+          actor,
+          target: body.target,
+          testId: body.testId,
+          actionContract: body.actionContract,
+          expectPass: body.expectPass,
+          expectedFailureMatch: body.expectedFailureMatch,
+          setupTicks: body.setupTicks,
+          maxTicks: body.maxTicks,
+          acceptMojangEula: body.acceptMojangEula === true,
+          mirror: body.mirror,
+          javaBin: body.javaBin,
+          timeoutMs: body.timeoutMs,
+          cleanupBatchDir: body.cleanupBatchDir,
+          allowFailedAudit: body.allowFailedAudit,
+        });
+        sendJson(res, 200, summary);
         return;
       }
 

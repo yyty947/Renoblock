@@ -65,7 +65,8 @@ function isSignalLockReason(reason: string | undefined): boolean {
     reason.startsWith("noteblock_") ||
     reason.startsWith("sculk_") ||
     reason.startsWith("climbing_wire") ||
-    reason.startsWith("sticky_block")
+    reason.startsWith("sticky_block") ||
+    reason.startsWith("out_of_box_boundary_dep")
   );
 }
 
@@ -265,6 +266,33 @@ export function settleIndirectConnections(
     return null;
   };
 
+  const hasBaseUnknownNeighbor = (x: number, y: number, z: number, includeVertical: boolean): boolean => {
+    const isBaseUnknown = (tx: number, ty: number, tz: number): boolean => {
+      const bx = tx - baseOffset.x;
+      const by = ty - baseOffset.y;
+      const bz = tz - baseOffset.z;
+      if (
+        bx < 0 ||
+        by < 0 ||
+        bz < 0 ||
+        bx >= baseIr.size.x ||
+        by >= baseIr.size.y ||
+        bz >= baseIr.size.z
+      ) {
+        return false;
+      }
+      const p = baseIr.presence[voxelIndex(bx, by, bz, baseIr.size)]!;
+      return p === VoxelPresence.UNSET || p === VoxelPresence.SKIP;
+    };
+    for (const [dx, dz] of HORIZ4) {
+      if (isBaseUnknown(x + dx, y, z + dz)) return true;
+    }
+    if (includeVertical) {
+      if (isBaseUnknown(x, y + 1, z) || isBaseUnknown(x, y - 1, z)) return true;
+    }
+    return false;
+  };
+
   const blockAt: BlockLookupFn = (x, y, z) => {
     if (!inBounds(x, y, z)) return null;
     const i = voxelIndex(x, y, z, size);
@@ -308,9 +336,18 @@ export function settleIndirectConnections(
     y: number,
     z: number,
     inSignalWallSegment: boolean,
+    inheritedMismatch?: { readonly curStateStr: string; readonly expectedStateStr: string } | null,
   ): { readonly kind: IndirectRiskBranch["kind"]; readonly reason: string } => {
     const perm = permissionMask[idx] ?? PermissionCode.GREEN;
     const lockReason = lockReasons?.get(idx);
+    // P1-06: Distinguish pre-existing inherited base connection mismatch (expectedOnBase === expectedOnDirect !== currentOnDirect)
+    // from genuine candidate-introduced signal-chain changes. Keep mutation paused, but report honestly!
+    if (inheritedMismatch) {
+      return {
+        kind: "locked_neighbor",
+        reason: `inherited_base_connection_mismatch: Paused update on locked voxel (${x},${y},${z}) [${lockReason ?? permLevelLabel(perm)}]; expected connection state (${inheritedMismatch.expectedStateStr}) already differed from base state (${inheritedMismatch.curStateStr}) before candidate edit`,
+      };
+    }
     if (observerWatchedIndices.has(idx)) {
       return {
         kind: "signal_chain_suspect",
@@ -490,7 +527,23 @@ export function settleIndirectConnections(
     const isProtected =
       perm !== PermissionCode.GREEN || observerWatchedIndices.has(ni) || wallSignalColumnIndices.has(ni);
     if (isProtected) {
-      const risk = classifyBlockedRisk(ni, x, y, z, false);
+      // P1-06: Compute expected connection state on BOTH baseIr and directIr to detect inherited base mismatch
+      const baseCurSpec = baseBlockAtDirectPos(x, y, z);
+      const expectedOnBase =
+        baseCurSpec &&
+        baseCurSpec.stateStr === curSpec.stateStr &&
+        !hasBaseUnknownNeighbor(x, y, z, false)
+          ? isStairsBlock(baseCurSpec.blockId)
+            ? computeStairConnectionState(x, y, z, baseCurSpec, baseBlockAtDirectPos)
+            : computeFenceOrPaneConnectionState(x, y, z, baseCurSpec, baseBlockAtDirectPos, snapshot)
+          : null;
+      const inheritedMismatch =
+        expectedOnBase !== null &&
+        expectedOnBase.stateStr === nextSpec.stateStr &&
+        nextSpec.stateStr !== curSpec.stateStr
+          ? { curStateStr: curSpec.stateStr, expectedStateStr: nextSpec.stateStr }
+          : null;
+      const risk = classifyBlockedRisk(ni, x, y, z, false, inheritedMismatch);
       pushRiskBranch({
         kind: risk.kind,
         triggerPos: trig.triggerPos,
@@ -680,7 +733,21 @@ export function settleIndirectConnections(
           segIsSignal;
 
         if (isProtected) {
-          const risk = classifyBlockedRisk(idx, x, y, z, segIsSignal);
+          // P1-06: Distinguish pre-existing base wall mismatch vs genuine candidate-introduced wall change
+          const baseCurSpec = baseBlockAtDirectPos(x, y, z);
+          const expectedOnBase =
+            baseCurSpec &&
+            baseCurSpec.stateStr === curSpec.stateStr &&
+            !hasBaseUnknownNeighbor(x, y, z, true)
+              ? computeWallConnectionState(x, y, z, baseCurSpec, baseBlockAtDirectPos, snapshot)
+              : null;
+          const inheritedMismatch =
+            expectedOnBase !== null &&
+            expectedOnBase.stateStr === nextSpec.stateStr &&
+            nextSpec.stateStr !== curSpec.stateStr
+              ? { curStateStr: curSpec.stateStr, expectedStateStr: nextSpec.stateStr }
+              : null;
+          const risk = classifyBlockedRisk(idx, x, y, z, segIsSignal, inheritedMismatch);
           pushRiskBranch({
             kind: risk.kind,
             triggerPos: activeTrig.triggerPos,

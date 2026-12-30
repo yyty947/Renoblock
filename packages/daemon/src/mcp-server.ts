@@ -8,7 +8,7 @@ import {
   normalizeViewPitch,
   type CustomViewRequest,
 } from "@renoblock/render";
-import type { Bounds3, GroupToggleState, HorizontalDir, ZoneIntentRule } from "@renoblock/contracts";
+import type { Bounds3, GroupToggleState, HorizontalDir, TransformD4, ZoneIntentRule } from "@renoblock/contracts";
 import { ConflictRevisionStaleError } from "./concurrency.js";
 import { loadGuideContent, type GuideTopic } from "./guides.js";
 import type { ProjectStore, SavedImageArtifact } from "./project-store.js";
@@ -208,18 +208,47 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     });
   };
 
-  // 1. projects (list | overview | create | configure — strictly NO delete!)
+  // 1. projects (list | overview | create | configure | scan_world | create_from_world — strictly NO delete!)
   server.registerTool(
     "projects",
     {
-      title: "Manage Renoblock Projects",
+      title: "Manage Renoblock Projects & Read-Only World Windows",
       description:
-        "List projects, inspect full project overview + renders, create a project from a .litematic file, or configure profile/zoneRules/survivalFilter/displayName. Never deletes projects.",
+        "List projects, inspect full project overview + renders, create a project from a .litematic file, scan a read-only .mca world (scan_world), extract a clean world window with automatic out-of-box boundary lock injection (create_from_world), or configure profile/zoneRules/survivalFilter/displayName. Never deletes projects and never writes to world directories.",
       inputSchema: {
-        action: z.enum(["list", "overview", "create", "configure"]),
+        action: z.enum(["list", "overview", "create", "configure", "scan_world", "create_from_world"]),
         projectId: z.string().optional(),
         schematicPath: z.string().optional(),
         regionName: z.string().optional(),
+        worldDir: z
+          .string()
+          .optional()
+          .describe('For action="scan_world"|"create_from_world": path to read-only Minecraft world save directory'),
+        dimensionId: z
+          .string()
+          .optional()
+          .describe('For action="scan_world"|"create_from_world": dimension ID (e.g. minecraft:overworld, minecraft:the_nether, minecraft:the_end, or mod:dim)'),
+        sampleRegions: z
+          .union([
+            z.number().int().min(0).max(32),
+            z.array(z.object({ rx: z.number().int(), rz: z.number().int() })).max(32),
+          ])
+          .optional()
+          .describe('For action="scan_world": count of top populated regions to sample or explicit [{rx,rz}] region coords (candidateHintsOnly)'),
+        bounds: Bounds3Schema.optional().describe(
+          'For action="create_from_world": inclusive world coordinate box { min: {x,y,z}, max: {x,y,z} }',
+        ),
+        maxTraceDepth: z
+          .number()
+          .int()
+          .min(1)
+          .max(256)
+          .optional()
+          .describe('For action="create_from_world": out-of-box boundary dependency trace depth (default 64)'),
+        allowUnsetPreview: z
+          .boolean()
+          .optional()
+          .describe('For action="create_from_world": return read-only coverage preview instead of throwing when window contains UNSET/SKIP chunks'),
         displayName: z.string().optional(),
         buildProfile: z.enum(["survival_base", "creative_landmark"]).optional(),
         customPackPaths: z.array(z.string()).optional(),
@@ -245,6 +274,67 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
               projects: store.listProjects(),
             },
             undefined,
+            reqCtx,
+          );
+        }
+        if (args.action === "scan_world") {
+          if (!args.worldDir) throw new Error('projects(action="scan_world") requires `worldDir`');
+          const scanned = await store.scanWorld({
+            worldDir: args.worldDir,
+            dimensionId: args.dimensionId,
+            sampleRegions: args.sampleRegions,
+          });
+          return formatToolResponse(scanned as unknown as Record<string, unknown>, undefined, reqCtx);
+        }
+        if (args.action === "create_from_world") {
+          if (!args.worldDir) throw new Error('projects(action="create_from_world") requires `worldDir`');
+          if (!args.bounds) throw new Error('projects(action="create_from_world") requires `bounds: { min, max }`');
+          const created = await store.createProjectFromWorld({
+            worldDir: args.worldDir,
+            dimensionId: args.dimensionId,
+            bounds: args.bounds as Bounds3,
+            displayName: args.displayName,
+            buildProfile: args.buildProfile,
+            customPackPaths: args.customPackPaths,
+            maxTraceDepth: args.maxTraceDepth,
+            skipRender: args.skipRender,
+            layout: args.layout ?? reqCtx.defaultLayout,
+            allowUnsetPreview: args.allowUnsetPreview,
+            actor,
+          });
+          if (created.previewOnly) {
+            return formatToolResponse(created as unknown as Record<string, unknown>, undefined, reqCtx);
+          }
+          markAiSynced(
+            created.state.record.projectId,
+            "projects:create_from_world",
+            created.state.record.revision,
+          );
+          const recScript = store.getRecommendedScriptPath(created.state);
+          return formatToolResponse(
+            {
+              projectId: created.state.record.projectId,
+              displayName: created.state.record.displayName,
+              syncHeader: created.syncHeader,
+              activeResourcePacks: store.getActiveResourcePacksSummary(created.state),
+              compactSkeleton: created.compactSkeleton,
+              analysisPaths: created.analysisPaths,
+              sourceLitematicPath: created.sourceLitematicPath,
+              origin: created.origin,
+              dimensionId: created.dimensionId,
+              budget: created.budget,
+              boundaryDeps: created.boundaryDeps,
+              injectedBoundaryLockCount: created.injectedBoundaryLockCount,
+              injectedBoundaryRules: created.injectedBoundaryRules,
+              preservedEntityCount: created.preservedEntityCount,
+              preservedBlockEntityCount: created.preservedBlockEntityCount,
+              warnings: created.warnings,
+              vanillaAssetsMissing: created.vanillaAssetsMissing,
+              ...(created.is2dFallback ? { is2dFallback: true, fallbackNotice: created.fallbackNotice } : {}),
+              ...(created.renderError ? { renderError: created.renderError } : {}),
+              recommendedScriptPath: recScript,
+            },
+            created.images,
             reqCtx,
           );
         }
@@ -362,13 +452,13 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     },
   );
 
-  // 2. inspect_space (slice | elevation | locks | probe | trace | pack_blocks | query | point | dark_spots | heightmap | export_workspace | compare_candidate)
+  // 2. inspect_space (slice | elevation | locks | probe | trace | pack_blocks | query | point | dark_spots | heightmap | export_workspace | compare_candidate | exemplar_preview | reconcile_live)
   server.registerTool(
     "inspect_space",
     {
-      title: "Inspect Build Geometry, Blocks, Points, Dark Spots, Heightmap, Locks, Desensitized Export & Read-Only Candidate Compare",
+      title: "Inspect Build Geometry, Blocks, Points, Dark Spots, Heightmap, Locks, Exemplar Preview & Live-Site Reconciliation",
       description:
-        "Deterministic read-only spatial probes: ruled 2D slice (batch coords[]), orthogonal N/S/E/W facade elevation sheets, compact locks summary, aggregated region probe, network trace, pack texture compare, untruncated block histogram + coord lookup (query, optional includeText when player enabled global opt-in), batch 1..32 voxel properties/lock lookup (point, optional includeText when player enabled global opt-in), filtered spawnable dark-spot coords (dark_spots), natural terrain 2D heightmap (heightmap), strictly desensitized local workspace bundle export (export_workspace), or pure read-only full .litematic candidate comparison (compare_candidate, zero project mutation).",
+        "Deterministic read-only spatial probes: ruled 2D slice (batch coords[]), orthogonal N/S/E/W facade elevation sheets, compact locks summary, aggregated region probe, base-anchored network trace, pack texture compare, untruncated block histogram + coord lookup (query), batch 1..32 voxel properties/lock lookup (point), filtered spawnable dark-spot coords (dark_spots), natural terrain 2D heightmap (heightmap), strictly desensitized local workspace bundle export (export_workspace), pure read-only full .litematic candidate comparison (compare_candidate), two-phase read-only exemplar transfer preview writing candidate transferablePatch JSON without mutating project (exemplar_preview), or tri-way live-site construction ledger reconciliation (reconcile_live).",
       inputSchema: {
         projectId: z.string().min(1),
         mode: z.enum([
@@ -384,6 +474,8 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
           "heightmap",
           "export_workspace",
           "compare_candidate",
+          "exemplar_preview",
+          "reconcile_live",
         ]),
         target: z.enum(["current", "base"]).optional(),
         axis: z.enum(["x", "y", "z"]).optional(),
@@ -426,6 +518,41 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
           .boolean()
           .optional()
           .describe("For mode='compare_candidate': flag when schematic vertical bounds are cropped"),
+        beforeSchematicPath: z
+          .string()
+          .optional()
+          .describe("For mode='exemplar_preview': optional before .litematic path (defaults to project base IR)"),
+        afterSchematicPath: z
+          .string()
+          .optional()
+          .describe("For mode='exemplar_preview': optional after .litematic path (defaults to current active materialized IR)"),
+        exemplarBounds: Bounds3Schema.optional().describe(
+          "For mode='exemplar_preview': inclusive source exemplar box { min, max }",
+        ),
+        targetAnchor: Vec3Schema.optional().describe(
+          "For mode='exemplar_preview': target anchor min-corner { x, y, z } in project base coords",
+        ),
+        doNotCopyBounds: z.array(Bounds3Schema).max(32).optional(),
+        targetDoNotCopyBounds: z.array(Bounds3Schema).max(32).optional(),
+        transformD4: z
+          .object({
+            rotY: z.union([z.literal(0), z.literal(90), z.literal(180), z.literal(270)]),
+            mirrorX: z.boolean(),
+          })
+          .optional()
+          .describe("For mode='exemplar_preview': horizontal D4 symmetry transform { rotY: 0|90|180|270, mirrorX: boolean }"),
+        keepNotes: z.array(z.string()).max(32).optional(),
+        changeNotes: z.array(z.string()).max(32).optional(),
+        avoidNotes: z.array(z.string()).max(32).optional(),
+        groupId: z.string().optional(),
+        liveSchematicPath: z
+          .string()
+          .optional()
+          .describe("For mode='reconcile_live': read-only path to live-site .litematic exported from in-game"),
+        liveRegionName: z
+          .string()
+          .optional()
+          .describe("For mode='reconcile_live': optional region name when live schematic has multiple regions"),
       },
     },
     async (args) => {
@@ -462,6 +589,19 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
           candidateLitematicPath: args.candidateLitematicPath,
           candidateRegionName: args.candidateRegionName,
           boundaryTruncated: args.boundaryTruncated,
+          beforeSchematicPath: args.beforeSchematicPath,
+          afterSchematicPath: args.afterSchematicPath,
+          exemplarBounds: args.exemplarBounds as Bounds3 | undefined,
+          targetAnchor: args.targetAnchor,
+          doNotCopyBounds: args.doNotCopyBounds as readonly Bounds3[] | undefined,
+          targetDoNotCopyBounds: args.targetDoNotCopyBounds as readonly Bounds3[] | undefined,
+          transformD4: args.transformD4 as TransformD4 | undefined,
+          keepNotes: args.keepNotes,
+          changeNotes: args.changeNotes,
+          avoidNotes: args.avoidNotes,
+          groupId: args.groupId,
+          liveSchematicPath: args.liveSchematicPath,
+          liveRegionName: args.liveRegionName,
         });
         markAiSynced(args.projectId, `inspect_space:${args.mode}`, res.syncHeader.currentRevision);
         return formatToolResponse({ syncHeader: res.syncHeader, ...res.data }, res.images, reqCtx);

@@ -3,11 +3,25 @@ import fs from "node:fs";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { readLitematic } from "@renoblock/io";
+import type { Bounds3, BuildProfile, ProjectId, TransformD4, Vec3 } from "@renoblock/contracts";
+import {
+  extractWorldWindowToIr,
+  readLitematic,
+  scanWorldRegionsProgressive,
+  traceOutOfBoxBoundaryDeps,
+  writeLitematic,
+} from "@renoblock/io";
 import type { AssetMirrorMode } from "@renoblock/render";
-import { runHeadlessGameTests } from "./gametest.js";
+import { runHeadlessGameTests, type RedstoneActionContract } from "./gametest.js";
 import { DAEMON_VERSION, RenoblockDaemonServer } from "./http-server.js";
 import { DEFAULT_DAEMON_PORT, getDaemonInfoPath, getRenoblockHome, readDaemonInfo } from "./paths.js";
+import {
+  analyzeWorldWindowUnsetCoverage,
+  buildOutOfBoxBoundaryLockRules,
+  checkWorldWindowBudget,
+  compareSchematicsReadOnly,
+  ProjectStore,
+} from "./project-store.js";
 import {
   applyHostSetup,
   buildCopyPasteAiPrompt,
@@ -69,7 +83,11 @@ Usage:
   renoblock setup --host <agy|claude-code|codex|opencode|pi|dsh|all> [--print|--apply] [--port 19417] [--config-root <dir>]
   renoblock call <toolName> [--json '<json>' | --file <path>] [--client cli] [--images inline|path] [--layout separate|grid] [--port 19417]
   renoblock player <group-decide|approve|configure|global-settings> [--project <proj_id>] [--home <dir>] [--port 19417]
-  renoblock gametest --schematic <file.litematic> [--region <name>] [--test-id <id>] [--accept-mojang-eula] [--mirror auto|mojang|bmclapi] [--workdir <dir>]
+  renoblock world <scan|extract|trace> --world <worldDir> [--dimension <dim>] [--bounds <x0,y0,z0,x1,y1,z1>] [--out <file.litematic>] [--create-project] [--max-trace-depth <n>] [--sample-regions <n>]
+  renoblock compare <base.litematic> <candidate.litematic> [--profile survival_base|creative_landmark] [--boundary-truncated]
+  renoblock ledger reconcile --project <proj_id> --live <live.litematic> [--lock-hand-edits] [--home <dir>] [--port 19417]
+  renoblock exemplar preview --project <proj_id> --exemplar-bounds <x0,y0,z0,x1,y1,z1> --target-anchor <x,y,z> [--before <path>] [--after <path>] [--rot-y <0|90|180|270>] [--mirror-x] [--home <dir>] [--port 19417]
+  renoblock gametest (--project <proj_id> [--target current|base] | --schematic <file.litematic> [--region <name>]) [--contract <jsonOrFile>] [--test-id <id>] [--accept-mojang-eula] [--mirror auto|mojang|bmclapi] [--workdir <dir>]
 `);
 }
 
@@ -291,11 +309,609 @@ async function cmdCall(
   }
 }
 
-async function cmdGametest(flags: Readonly<Record<string, string | boolean>>): Promise<void> {
-  const schematicPath = typeof flags.schematic === "string" ? flags.schematic : "";
-  if (!schematicPath) {
-    throw new Error("Usage: renoblock gametest --schematic <file.litematic> [--region <name>] [--accept-mojang-eula] [--mirror auto|mojang|bmclapi]");
+function parseVec3Arg(raw: string, flagName: string): Vec3 {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{")) {
+    const parsed = JSON.parse(trimmed) as { x?: unknown; y?: unknown; z?: unknown };
+    if (
+      typeof parsed.x === "number" &&
+      Number.isInteger(parsed.x) &&
+      typeof parsed.y === "number" &&
+      Number.isInteger(parsed.y) &&
+      typeof parsed.z === "number" &&
+      Number.isInteger(parsed.z)
+    ) {
+      return { x: parsed.x, y: parsed.y, z: parsed.z };
+    }
+    throw new Error(`Invalid JSON Vec3 for --${flagName}`);
   }
+  const parts = trimmed.split(",").map((s) => Number(s.trim()));
+  if (parts.length !== 3 || parts.some((n) => !Number.isInteger(n))) {
+    throw new Error(`Invalid --${flagName} "${raw}": expected x,y,z integers`);
+  }
+  return { x: parts[0]!, y: parts[1]!, z: parts[2]! };
+}
+
+function parseBoundsArg(
+  flags: Readonly<Record<string, string | boolean>>,
+  primaryFlag: string,
+): Bounds3 {
+  const raw = flags[primaryFlag];
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("{")) {
+      const parsed = JSON.parse(trimmed) as { min?: Vec3; max?: Vec3 };
+      if (!parsed.min || !parsed.max) {
+        throw new Error(`Invalid JSON Bounds3 for --${primaryFlag}: expected { min, max }`);
+      }
+      return { min: parsed.min, max: parsed.max };
+    }
+    const parts = trimmed.split(",").map((s) => Number(s.trim()));
+    if (parts.length !== 6 || parts.some((n) => !Number.isInteger(n))) {
+      throw new Error(`Invalid --${primaryFlag} "${raw}": expected x0,y0,z0,x1,y1,z1 or JSON {min,max}`);
+    }
+    return {
+      min: { x: parts[0]!, y: parts[1]!, z: parts[2]! },
+      max: { x: parts[3]!, y: parts[4]!, z: parts[5]! },
+    };
+  }
+  if (typeof flags.min === "string" && typeof flags.max === "string") {
+    return {
+      min: parseVec3Arg(flags.min, "min"),
+      max: parseVec3Arg(flags.max, "max"),
+    };
+  }
+  throw new Error(`Missing --${primaryFlag} <x0,y0,z0,x1,y1,z1> (or --min x,y,z --max x,y,z)`);
+}
+
+function parseBoundsListArg(raw: string | boolean | undefined, flagName: string): Bounds3[] | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("[")) {
+    return JSON.parse(trimmed) as Bounds3[];
+  }
+  return trimmed
+    .split(";")
+    .map((seg) => seg.trim())
+    .filter(Boolean)
+    .map((seg) => parseBoundsArg({ [flagName]: seg }, flagName));
+}
+
+function parseContractArg(raw: string | boolean | undefined): RedstoneActionContract | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{")) {
+    return JSON.parse(trimmed) as RedstoneActionContract;
+  }
+  const abs = path.resolve(trimmed);
+  if (!fs.existsSync(abs)) {
+    throw new Error(`Contract JSON file not found: ${abs}`);
+  }
+  return JSON.parse(fs.readFileSync(abs, "utf8")) as RedstoneActionContract;
+}
+
+async function tryReadLiveCliPlayerAuth(
+  home: string,
+  portOverride?: number,
+): Promise<{ readonly port: number; readonly cliPlayerSecret: string } | null> {
+  const infoPath = getDaemonInfoPath(home);
+  if (!fs.existsSync(infoPath)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(infoPath, "utf8")) as {
+      port?: unknown;
+      cliPlayerSecret?: unknown;
+    };
+    const port = portOverride ?? (typeof raw.port === "number" ? raw.port : DEFAULT_DAEMON_PORT);
+    if (typeof raw.cliPlayerSecret !== "string" || raw.cliPlayerSecret.length === 0) return null;
+    const health = await probeHealth(port);
+    if (!health || health.ok !== true) return null;
+    return { port, cliPlayerSecret: raw.cliPlayerSecret };
+  } catch {
+    return null;
+  }
+}
+
+async function cmdWorld(
+  positionals: readonly string[],
+  flags: Readonly<Record<string, string | boolean>>,
+): Promise<void> {
+  const sub = positionals[0] ?? "";
+  const worldDir =
+    typeof flags.world === "string"
+      ? flags.world
+      : typeof flags["world-dir"] === "string"
+        ? flags["world-dir"]
+        : positionals[1] ?? "";
+  if (!worldDir) {
+    throw new Error(
+      "Usage: renoblock world <scan|extract|trace> --world <worldDir> [--dimension <dim>] [--bounds x0,y0,z0,x1,y1,z1]",
+    );
+  }
+  const dimensionId = typeof flags.dimension === "string" ? flags.dimension : undefined;
+
+  if (sub === "scan") {
+    const sampleRegions =
+      typeof flags["sample-regions"] === "string" ? Number(flags["sample-regions"]) : undefined;
+    const maxChunksPerRegion =
+      typeof flags["max-chunks-per-region"] === "string" ? Number(flags["max-chunks-per-region"]) : undefined;
+    const scan = await scanWorldRegionsProgressive(worldDir, {
+      dimensionId,
+      ...(sampleRegions !== undefined && Number.isInteger(sampleRegions) ? { maxRegionsToSample: sampleRegions } : {}),
+      ...(maxChunksPerRegion !== undefined && Number.isInteger(maxChunksPerRegion)
+        ? { maxChunksPerRegion }
+        : {}),
+    });
+    const sampledRegions = scan.regionSummaries.filter((r) => r.sample !== undefined);
+    console.log(
+      JSON.stringify(
+        {
+          readOnly: true,
+          candidateHintsOnly: true,
+          worldDir: scan.worldDir,
+          dimensionId: scan.dimensionId,
+          levelName: scan.levelName,
+          dataVersion: scan.dataVersion,
+          versionName: scan.versionName,
+          regionCount: scan.regionCount,
+          validRegionCount: scan.validRegionCount,
+          populatedChunkSlots: scan.populatedChunkSlots,
+          emptyChunkSlots: scan.emptyChunkSlots,
+          corruptRegionCount: scan.corruptRegions.length,
+          sampledRegionCount: sampledRegions.length,
+          elapsedMs: scan.elapsedMs,
+          regionSummaries: scan.regionSummaries.slice(0, 64),
+          warnings: scan.warnings,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  if (sub === "trace") {
+    const bounds = parseBoundsArg(flags, "bounds");
+    const budget = checkWorldWindowBudget(worldDir, bounds, dimensionId);
+    const maxTraceDepth =
+      typeof flags["max-trace-depth"] === "string" ? Number(flags["max-trace-depth"]) : 64;
+    const traced = await traceOutOfBoxBoundaryDeps(worldDir, bounds, {
+      dimensionId,
+      maxTraceDepth,
+    });
+    console.log(JSON.stringify({ readOnly: true, budget, ...traced }, null, 2));
+    return;
+  }
+
+  if (sub === "extract") {
+    const bounds = parseBoundsArg(flags, "bounds");
+    const maxTraceDepth =
+      typeof flags["max-trace-depth"] === "string" ? Number(flags["max-trace-depth"]) : 64;
+    const allowUnsetPreview = flags["allow-unset-preview"] === true;
+
+    if (flags["create-project"] === true) {
+      const home = getRenoblockHome(typeof flags.home === "string" ? flags.home : undefined);
+      const portOverride = typeof flags.port === "string" ? Number(flags.port) : undefined;
+      const liveAuth = await tryReadLiveCliPlayerAuth(home, portOverride);
+      const displayName = typeof flags["display-name"] === "string" ? flags["display-name"] : undefined;
+      const buildProfile = (typeof flags.profile === "string" ? flags.profile : undefined) as BuildProfile | undefined;
+      if (liveAuth) {
+        const res = await fetch(`http://127.0.0.1:${liveAuth.port}/api/projects/from-world`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Renoblock-Player-Secret": liveAuth.cliPlayerSecret,
+          },
+          body: JSON.stringify({
+            worldDir: path.resolve(worldDir),
+            dimensionId,
+            bounds,
+            displayName,
+            buildProfile,
+            maxTraceDepth,
+            skipRender: true,
+            allowUnsetPreview,
+          }),
+        });
+        console.log(await res.text());
+        if (!res.ok) process.exitCode = 1;
+        return;
+      }
+      const store = new ProjectStore({ homeDir: home, disableBrowserRender: true });
+      try {
+        const created = await store.createProjectFromWorld({
+          worldDir,
+          dimensionId,
+          bounds,
+          displayName,
+          buildProfile,
+          maxTraceDepth,
+          skipRender: true,
+          allowUnsetPreview,
+          actor: "cli_player",
+        });
+        console.log(JSON.stringify(created, null, 2));
+      } finally {
+        await store.close();
+      }
+      return;
+    }
+
+    const budget = checkWorldWindowBudget(worldDir, bounds, dimensionId);
+    const extracted = await extractWorldWindowToIr(worldDir, bounds, {
+      dimensionId,
+      maxVoxels: budget.limits.maxVoxels,
+    });
+    const boundaryDeps = await traceOutOfBoxBoundaryDeps(worldDir, bounds, {
+      dimensionId,
+      maxTraceDepth,
+    });
+    const unsetCheck = analyzeWorldWindowUnsetCoverage(extracted, bounds);
+    if (unsetCheck.hasUnsetOrIncomplete && !allowUnsetPreview) {
+      throw new Error(
+        `WORLD_WINDOW_CONTAINS_UNSET_CHUNKS: ${unsetCheck.unsetVoxelCount} UNSET, ${unsetCheck.skipVoxelCount} SKIP, ${unsetCheck.incompleteChunkCount} incomplete chunk(s). Suggested shrinkable bounds: ${JSON.stringify(unsetCheck.suggestedShrinkableBounds)}`,
+      );
+    }
+    const injectedBoundaryRules = buildOutOfBoxBoundaryLockRules(extracted.ir, boundaryDeps);
+    let outPath: string | undefined;
+    if (typeof flags.out === "string" && flags.out.trim()) {
+      if (unsetCheck.hasUnsetOrIncomplete) {
+        throw new Error(
+          `WORLD_WINDOW_CONTAINS_UNSET_CHUNKS: Refusing to write .litematic with ${unsetCheck.unsetVoxelCount} UNSET voxels.`,
+        );
+      }
+      const bytes = await writeLitematic(extracted.ir);
+      outPath = path.resolve(flags.out);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, bytes);
+    }
+    console.log(
+      JSON.stringify(
+        {
+          readOnlyOnWorld: true,
+          budget,
+          origin: extracted.origin,
+          dimensionId: extracted.dimensionId,
+          size: extracted.ir.size,
+          ...unsetCheck,
+          preservedEntityCount: extracted.preservedEntityCount,
+          preservedBlockEntityCount: extracted.preservedBlockEntityCount,
+          boundaryDeps,
+          injectedBoundaryLockCount: injectedBoundaryRules.length,
+          injectedBoundaryRules,
+          ...(outPath ? { outputPath: outPath } : {}),
+          warnings: extracted.warnings,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  throw new Error(`Unknown world subcommand "${sub}". Expected one of: scan | extract | trace`);
+}
+
+async function cmdCompare(
+  positionals: readonly string[],
+  flags: Readonly<Record<string, string | boolean>>,
+): Promise<void> {
+  const basePath = typeof flags.base === "string" ? flags.base : positionals[0] ?? "";
+  const candPath = typeof flags.candidate === "string" ? flags.candidate : positionals[1] ?? "";
+  if (!basePath || !candPath) {
+    throw new Error(
+      "Usage: renoblock compare <base.litematic> <candidate.litematic> [--profile survival_base|creative_landmark] [--boundary-truncated]",
+    );
+  }
+  const baseAbs = path.resolve(basePath);
+  const candAbs = path.resolve(candPath);
+  const buildProfile = (typeof flags.profile === "string" ? flags.profile : "survival_base") as BuildProfile;
+  const result = await compareSchematicsReadOnly(baseAbs, candAbs, {
+    baseRegionName: typeof flags["base-region"] === "string" ? flags["base-region"] : undefined,
+    candidateRegionName: typeof flags["candidate-region"] === "string" ? flags["candidate-region"] : undefined,
+    buildProfile,
+    boundaryTruncated: flags["boundary-truncated"] === true,
+  });
+  console.log(
+    JSON.stringify(
+      {
+        readOnly: true,
+        basePath: baseAbs,
+        candidatePath: candAbs,
+        passed: result.passed,
+        baseSiteIdentity: result.baseSiteIdentity,
+        candidateSiteIdentity: result.candidateSiteIdentity,
+        impact: result.impact,
+        diff: result.diff,
+        auditSummary: {
+          passed: result.audit.offline_checks.passed,
+          newRegressions: result.audit.offline_checks.new_regressions.slice(0, 20),
+          inheritedWarningsCount: result.audit.offline_checks.inherited_warnings.length,
+          advisories: result.audit.offline_checks.advisories.slice(0, 12),
+        },
+        bomSummary: {
+          recycleSavingsCount: result.bom.recycleSavingsCount,
+          netPlaceTop: result.bom.netPlace.slice(0, 12),
+          demolishCount: result.bom.demolish.reduce((s, e) => s + e.count, 0),
+        },
+      },
+      null,
+      2,
+    ),
+  );
+  if (!result.passed) process.exitCode = 1;
+}
+
+async function cmdLedger(
+  positionals: readonly string[],
+  flags: Readonly<Record<string, string | boolean>>,
+): Promise<void> {
+  const sub = positionals[0] ?? "";
+  if (sub !== "reconcile") {
+    throw new Error(
+      "Usage: renoblock ledger reconcile --project <proj_id> --live <live.litematic> [--lock-hand-edits] [--home <dir>] [--port <port>]",
+    );
+  }
+  const projectId = (typeof flags.project === "string" ? flags.project.trim() : "") as ProjectId;
+  const livePath = typeof flags.live === "string" ? flags.live : positionals[1] ?? "";
+  if (!projectId || !livePath) {
+    throw new Error(
+      "Usage: renoblock ledger reconcile --project <proj_id> --live <live.litematic> [--lock-hand-edits] [--home <dir>] [--port <port>]",
+    );
+  }
+  const absLive = path.resolve(livePath);
+  const liveRegionName = typeof flags["live-region"] === "string" ? flags["live-region"] : undefined;
+  const lockHandEdits = flags["lock-hand-edits"] === true;
+  const home = getRenoblockHome(typeof flags.home === "string" ? flags.home : undefined);
+  const portOverride = typeof flags.port === "string" ? Number(flags.port) : undefined;
+  const liveAuth = await tryReadLiveCliPlayerAuth(home, portOverride);
+
+  if (liveAuth) {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "X-Renoblock-Player-Secret": liveAuth.cliPlayerSecret,
+    };
+    const res = await fetch(
+      `http://127.0.0.1:${liveAuth.port}/api/projects/${encodeURIComponent(projectId)}/ledger/reconcile`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ liveSchematicPath: absLive, ...(liveRegionName ? { liveRegionName } : {}) }),
+      },
+    );
+    const text = await res.text();
+    if (!res.ok) {
+      console.log(text);
+      process.exitCode = 1;
+      return;
+    }
+    const parsed = JSON.parse(text) as { protectedHandEditPositions?: Vec3[] };
+    if (lockHandEdits && (parsed.protectedHandEditPositions?.length ?? 0) > 0) {
+      const lockRes = await fetch(
+        `http://127.0.0.1:${liveAuth.port}/api/projects/${encodeURIComponent(projectId)}/ledger/lock-hand-edits`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            positions: parsed.protectedHandEditPositions,
+            reason: typeof flags.reason === "string" ? flags.reason : undefined,
+          }),
+        },
+      );
+      const lockJson = JSON.parse(await lockRes.text()) as unknown;
+      console.log(JSON.stringify({ reconcile: parsed, handEditLocks: lockJson }, null, 2));
+      if (!lockRes.ok) process.exitCode = 1;
+      return;
+    }
+    console.log(JSON.stringify(parsed, null, 2));
+    return;
+  }
+
+  const store = new ProjectStore({ homeDir: home, disableBrowserRender: true });
+  try {
+    const rec = await store.reconcileLiveSite({
+      projectId,
+      liveSchematicPath: absLive,
+      liveRegionName,
+    });
+    if (lockHandEdits && rec.protectedHandEditPositions.length > 0) {
+      const locked = await store.lockHandEditPositions({
+        projectId,
+        positions: rec.protectedHandEditPositions,
+        reason: typeof flags.reason === "string" ? flags.reason : undefined,
+        actor: "cli_player",
+      });
+      console.log(JSON.stringify({ reconcile: rec, handEditLocks: locked }, null, 2));
+    } else {
+      console.log(JSON.stringify(rec, null, 2));
+    }
+  } finally {
+    await store.close();
+  }
+}
+
+async function cmdExemplar(
+  positionals: readonly string[],
+  flags: Readonly<Record<string, string | boolean>>,
+): Promise<void> {
+  const sub = positionals[0] ?? "";
+  if (sub !== "preview") {
+    throw new Error(
+      "Usage: renoblock exemplar preview --project <proj_id> --exemplar-bounds <x0,y0,z0,x1,y1,z1> --target-anchor <x,y,z> [--before <path>] [--after <path>] [--rot-y <0|90|180|270>] [--mirror-x]",
+    );
+  }
+  let body: Record<string, unknown> = {};
+  if (typeof flags.file === "string") {
+    body = JSON.parse(fs.readFileSync(path.resolve(flags.file), "utf8")) as Record<string, unknown>;
+  } else if (typeof flags.json === "string") {
+    body = JSON.parse(flags.json) as Record<string, unknown>;
+  }
+  const projectId = (
+    typeof flags.project === "string" ? flags.project.trim() : String(body.projectId ?? "")
+  ) as ProjectId;
+  if (!projectId) {
+    throw new Error("renoblock exemplar preview requires --project <proj_id>");
+  }
+
+  const exemplarBounds =
+    flags["exemplar-bounds"] !== undefined
+      ? parseBoundsArg(flags, "exemplar-bounds")
+      : flags.bounds !== undefined
+        ? parseBoundsArg(flags, "bounds")
+        : (body.exemplarBounds as Bounds3 | undefined);
+  const targetAnchor =
+    typeof flags["target-anchor"] === "string"
+      ? parseVec3Arg(flags["target-anchor"], "target-anchor")
+      : typeof flags.anchor === "string"
+        ? parseVec3Arg(flags.anchor, "anchor")
+        : (body.targetAnchor as Vec3 | undefined);
+
+  if (!exemplarBounds || !targetAnchor) {
+    throw new Error("renoblock exemplar preview requires --exemplar-bounds and --target-anchor");
+  }
+
+  let transformD4 = body.transformD4 as TransformD4 | undefined;
+  if (flags["rot-y"] !== undefined || flags["mirror-x"] !== undefined) {
+    const rotY = typeof flags["rot-y"] === "string" ? Number(flags["rot-y"]) : 0;
+    if (rotY !== 0 && rotY !== 90 && rotY !== 180 && rotY !== 270) {
+      throw new Error(`Invalid --rot-y "${String(flags["rot-y"])}": expected 0|90|180|270`);
+    }
+    transformD4 = { rotY, mirrorX: flags["mirror-x"] === true };
+  }
+
+  const payload = {
+    beforeSchematicPath:
+      typeof flags.before === "string" ? path.resolve(flags.before) : (body.beforeSchematicPath as string | undefined),
+    afterSchematicPath:
+      typeof flags.after === "string" ? path.resolve(flags.after) : (body.afterSchematicPath as string | undefined),
+    exemplarBounds,
+    targetAnchor,
+    doNotCopyBounds: parseBoundsListArg(flags["do-not-copy"], "do-not-copy") ?? (body.doNotCopyBounds as Bounds3[] | undefined),
+    targetDoNotCopyBounds:
+      parseBoundsListArg(flags["target-do-not-copy"], "target-do-not-copy") ??
+      (body.targetDoNotCopyBounds as Bounds3[] | undefined),
+    transformD4,
+    keepNotes: body.keepNotes as string[] | undefined,
+    changeNotes: body.changeNotes as string[] | undefined,
+    avoidNotes: body.avoidNotes as string[] | undefined,
+    groupId: typeof flags["group-id"] === "string" ? flags["group-id"] : (body.groupId as string | undefined),
+  };
+
+  const home = getRenoblockHome(typeof flags.home === "string" ? flags.home : undefined);
+  const portOverride = typeof flags.port === "string" ? Number(flags.port) : undefined;
+  const liveAuth = await tryReadLiveCliPlayerAuth(home, portOverride);
+  if (liveAuth) {
+    const res = await fetch(
+      `http://127.0.0.1:${liveAuth.port}/api/projects/${encodeURIComponent(projectId)}/exemplar/preview`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Renoblock-Player-Secret": liveAuth.cliPlayerSecret,
+        },
+        body: JSON.stringify(payload),
+      },
+    );
+    console.log(await res.text());
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
+  const store = new ProjectStore({ homeDir: home, disableBrowserRender: true });
+  try {
+    const preview = await store.previewExemplarTransfer({
+      projectId,
+      ...payload,
+    });
+    console.log(JSON.stringify(preview, null, 2));
+  } finally {
+    await store.close();
+  }
+}
+
+async function cmdGametest(flags: Readonly<Record<string, string | boolean>>): Promise<void> {
+  const projectId = (typeof flags.project === "string" ? flags.project.trim() : "") as ProjectId;
+  const schematicPath = typeof flags.schematic === "string" ? flags.schematic : "";
+  if (!projectId && !schematicPath) {
+    throw new Error(
+      "Usage: renoblock gametest (--project <proj_id> [--target current|base] | --schematic <file.litematic> [--region <name>]) [--contract <jsonOrFile>] [--accept-mojang-eula] [--mirror auto|mojang|bmclapi]",
+    );
+  }
+  const actionContract = parseContractArg(flags.contract);
+  const expectPass =
+    flags["expect-pass"] !== undefined ? parseBoolFlag(flags["expect-pass"], "expect-pass") : true;
+  const expectedFailureMatch =
+    typeof flags["expected-failure-match"] === "string" ? flags["expected-failure-match"] : undefined;
+  const setupTicks = typeof flags["setup-ticks"] === "string" ? Number(flags["setup-ticks"]) : undefined;
+  const maxTicks = typeof flags["max-ticks"] === "string" ? Number(flags["max-ticks"]) : undefined;
+  const mirror = (typeof flags.mirror === "string" ? flags.mirror : "auto") as "auto" | "mojang" | "bmclapi";
+  const acceptMojangEula = flags["accept-mojang-eula"] === true;
+  const cleanupBatchDir = flags.cleanup === true;
+
+  if (projectId) {
+    const home = getRenoblockHome(typeof flags.home === "string" ? flags.home : undefined);
+    const portOverride = typeof flags.port === "string" ? Number(flags.port) : undefined;
+    const target = flags.target === "base" ? "base" : "current";
+    const testId = typeof flags["test-id"] === "string" ? flags["test-id"] : undefined;
+    const liveAuth = await tryReadLiveCliPlayerAuth(home, portOverride);
+    if (liveAuth) {
+      const res = await fetch(
+        `http://127.0.0.1:${liveAuth.port}/api/projects/${encodeURIComponent(projectId)}/gametest`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Renoblock-Player-Secret": liveAuth.cliPlayerSecret,
+          },
+          body: JSON.stringify({
+            target,
+            ...(testId ? { testId } : {}),
+            ...(actionContract ? { actionContract } : {}),
+            expectPass,
+            ...(expectedFailureMatch ? { expectedFailureMatch } : {}),
+            ...(setupTicks !== undefined ? { setupTicks } : {}),
+            ...(maxTicks !== undefined ? { maxTicks } : {}),
+            acceptMojangEula,
+            mirror,
+            cleanupBatchDir,
+          }),
+        },
+      );
+      const text = await res.text();
+      console.log(text);
+      if (!res.ok) {
+        process.exitCode = 1;
+        return;
+      }
+      const parsed = JSON.parse(text) as { passed?: boolean };
+      if (!parsed.passed) process.exitCode = 1;
+      return;
+    }
+
+    const store = new ProjectStore({ homeDir: home, disableBrowserRender: true });
+    try {
+      const summary = await store.runProjectGameTest({
+        projectId,
+        actor: "cli_player",
+        target,
+        testId,
+        actionContract,
+        expectPass,
+        expectedFailureMatch,
+        setupTicks,
+        maxTicks,
+        acceptMojangEula,
+        mirror,
+        cleanupBatchDir,
+        log: (m: string) => console.error(`[gametest] ${m}`),
+      });
+      console.log(JSON.stringify(summary, null, 2));
+      if (!summary.passed) process.exitCode = 1;
+    } finally {
+      await store.close();
+    }
+    return;
+  }
+
   const abs = path.resolve(schematicPath);
   const ir = await readLitematic(new Uint8Array(fs.readFileSync(abs)), {
     regionName: typeof flags.region === "string" ? flags.region : undefined,
@@ -308,12 +924,22 @@ async function cmdGametest(flags: Readonly<Record<string, string | boolean>>): P
   const workDir = path.resolve(
     typeof flags.workdir === "string" ? flags.workdir : path.join(getRenoblockHome(), "gametest_work"),
   );
-  const mirror = (typeof flags.mirror === "string" ? flags.mirror : "auto") as "auto" | "mojang" | "bmclapi";
   const summary = await runHeadlessGameTests({
-    builds: [{ testId, ir, expectPass: true }],
+    builds: [
+      {
+        testId,
+        ir,
+        expectPass,
+        ...(expectedFailureMatch ? { expectedFailureMatch } : {}),
+        ...(actionContract ? { actionContract } : {}),
+      },
+    ],
     workDir,
-    acceptMojangEula: flags["accept-mojang-eula"] === true,
+    setupTicks,
+    maxTicks,
+    acceptMojangEula,
     mirror,
+    cleanupBatchDir,
     log: (m: string) => console.error(`[gametest] ${m}`),
   });
   console.log(JSON.stringify(summary, null, 2));
@@ -511,6 +1137,10 @@ async function main(): Promise<void> {
   if (cmd === "setup") return await cmdSetup(flags);
   if (cmd === "call") return await cmdCall(positionals, flags);
   if (cmd === "player") return await cmdPlayer(positionals, flags);
+  if (cmd === "world") return await cmdWorld(positionals, flags);
+  if (cmd === "compare") return await cmdCompare(positionals, flags);
+  if (cmd === "ledger") return await cmdLedger(positionals, flags);
+  if (cmd === "exemplar") return await cmdExemplar(positionals, flags);
   if (cmd === "gametest") return await cmdGametest(flags);
   throw new Error(`Unknown command "${cmd}". Run \`renoblock --help\` for usage.`);
 }
