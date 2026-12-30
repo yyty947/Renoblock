@@ -23,8 +23,13 @@ import {
   type McVersionSnapshot,
 } from "./snapshot.js";
 
-const DEFAULT_MAX_VOXELS = 2_500_000;
+export const DEFAULT_MAX_VOXELS = 2_500_000;
+export const HARD_MAX_VOXELS = 8_500_000;
+export const MAX_LITEMATIC_PALETTE_LENGTH = 65_535;
+const MAX_NBT_DEPTH = 512;
+const MAX_METADATA_COLLECTION_LENGTH = 4096;
 const MASK_64 = (1n << 64n) - 1n;
+const UTF8_DECODER = new TextDecoder("utf-8");
 
 export interface LitematicRegionHeader {
   readonly name: string;
@@ -38,6 +43,24 @@ export interface LitematicRegionHeader {
   readonly entityCount: number;
 }
 
+export interface LitematicInspectedRegion {
+  readonly name: string;
+  readonly position: Vec3;
+  readonly signedSize: Vec3;
+  readonly absSize: Size3;
+  readonly minCorner: Vec3;
+  readonly maxCorner: Vec3;
+  readonly volume: number;
+  readonly paletteLength: number;
+  readonly paletteSize: number;
+  readonly blockStatesLongCount: number;
+  readonly blockEntityCount: number;
+  readonly entityCount: number;
+  readonly exceedsDefaultVoxelLimit: boolean;
+  readonly exceedsHardVoxelLimit: boolean;
+  readonly exceedsPaletteLimit: boolean;
+}
+
 export interface LitematicHeaderSummary {
   readonly version: number;
   readonly subVersion: number;
@@ -46,6 +69,25 @@ export interface LitematicHeaderSummary {
   readonly overlapCount: number;
   readonly totalVolume: number;
   readonly metadata: Readonly<Record<string, unknown>>;
+}
+
+export interface LitematicHeaderInspection {
+  readonly dataVersion: number;
+  readonly litematicVersion: number;
+  readonly litematicSubVersion: number;
+  readonly regionNames: readonly string[];
+  readonly regions: readonly LitematicInspectedRegion[];
+  readonly overlapCount: number;
+  readonly totalVolume: number;
+  readonly defaultMaxVoxels: number;
+  readonly hardMaxVoxels: number;
+  readonly exceedsDefaultVoxelLimit: boolean;
+  readonly exceedsHardVoxelLimit: boolean;
+  readonly metadata: Readonly<Record<string, unknown>>;
+}
+
+export interface InspectLitematicHeaderOptions {
+  readonly maxDecompressedBytes?: number;
 }
 
 export interface ReadLitematicOptions {
@@ -90,8 +132,24 @@ function computeAbsSize(signedSize: Vec3): Size3 {
   return { x: Math.abs(signedSize.x), y: Math.abs(signedSize.y), z: Math.abs(signedSize.z) };
 }
 
+function computeLitematicaBitsPerEntry(paletteLength: number): number {
+  if (!Number.isSafeInteger(paletteLength) || paletteLength < 1) {
+    throw new RangeError(`Invalid Litematica paletteLength ${paletteLength}: must be an integer >= 1`);
+  }
+  if (paletteLength > MAX_LITEMATIC_PALETTE_LENGTH) {
+    throw new RangeError(
+      `PALETTE_LIMIT_EXCEEDED: Litematica paletteLength ${paletteLength} exceeds maximum supported Uint16 palette size (${MAX_LITEMATIC_PALETTE_LENGTH})`,
+    );
+  }
+  const bitsPerEntry = Math.max(2, Math.ceil(Math.log2(Math.max(2, paletteLength))));
+  if (!Number.isSafeInteger(bitsPerEntry) || bitsPerEntry < 2 || bitsPerEntry > 16) {
+    throw new RangeError(`Invalid Litematica bitsPerEntry ${bitsPerEntry} for paletteLength ${paletteLength}`);
+  }
+  return bitsPerEntry;
+}
+
 /**
- * Litematica bit-array unpacker: bitsPerEntry = max(2, ceil(log2(paletteSize))),
+ * Litematica bit-array unpacker: bitsPerEntry = max(2, ceil(log2(max(2, paletteSize)))),
  * entries packed tightly across 64-bit unsigned little-bit-order longs (may span two consecutive longs).
  */
 export function unpackLitematicaBlockStates(
@@ -99,14 +157,35 @@ export function unpackLitematicaBlockStates(
   volume: number,
   paletteSize: number,
 ): Uint16Array {
-  const bitsPerEntry = Math.max(2, Math.ceil(Math.log2(Math.max(2, paletteSize))));
-  const mask = (1n << BigInt(bitsPerEntry)) - 1n;
+  if (!(longs instanceof BigInt64Array)) {
+    throw new TypeError("Invalid Litematica BlockStates: expected BigInt64Array");
+  }
+  if (!Number.isSafeInteger(volume) || volume < 0) {
+    throw new RangeError(`Invalid Litematica volume ${volume}: must be a non-negative integer`);
+  }
+  const bitsPerEntry = computeLitematicaBitsPerEntry(paletteSize);
+  if (volume === 0) {
+    return new Uint16Array(0);
+  }
+  const requiredLongs = Number((BigInt(volume) * BigInt(bitsPerEntry) + 63n) / 64n);
+  if (paletteSize > 1 && longs.length < requiredLongs) {
+    throw new RangeError(
+      `TRUNCATED_BLOCK_STATES: BlockStates has ${longs.length} longs, expected at least ${requiredLongs} for volume=${volume}, paletteLength=${paletteSize}, bitsPerEntry=${bitsPerEntry}`,
+    );
+  }
+
   const out = new Uint16Array(volume);
+  if (paletteSize === 1 && longs.length === 0) {
+    // Single-entry palette can legally omit or provide an empty BlockStates array; all voxels are index 0.
+    return out;
+  }
+
+  const mask = (1n << BigInt(bitsPerEntry)) - 1n;
 
   for (let i = 0; i < volume; i++) {
     const startBit = i * bitsPerEntry;
-    const startLong = startBit >>> 6;
-    const bitOffset = startBit & 63;
+    const startLong = Math.floor(startBit / 64);
+    const bitOffset = startBit - startLong * 64;
     const lo = BigInt.asUintN(64, longs[startLong] ?? 0n);
     let val: bigint;
     if (bitOffset + bitsPerEntry <= 64) {
@@ -117,7 +196,7 @@ export function unpackLitematicaBlockStates(
     }
     const idx = Number(val);
     if (idx >= paletteSize) {
-      throw new Error(`Corrupt BlockStates: palette index ${idx} >= palette size ${paletteSize} at voxel ${i}`);
+      throw new RangeError(`Corrupt BlockStates: palette index ${idx} >= palette size ${paletteSize} at voxel ${i}`);
     }
     out[i] = idx;
   }
@@ -128,16 +207,19 @@ export function packLitematicaBlockStates(
   paletteIndices: Uint16Array,
   paletteSize: number,
 ): BigInt64Array {
-  const bitsPerEntry = Math.max(2, Math.ceil(Math.log2(Math.max(2, paletteSize))));
-  const totalBits = paletteIndices.length * bitsPerEntry;
-  const longCount = Math.ceil(totalBits / 64);
+  const bitsPerEntry = computeLitematicaBitsPerEntry(paletteSize);
+  const longCount = Number((BigInt(paletteIndices.length) * BigInt(bitsPerEntry) + 63n) / 64n);
   const unsigned = new BigUint64Array(longCount);
 
   for (let i = 0; i < paletteIndices.length; i++) {
-    const val = BigInt(paletteIndices[i]!);
+    const idx = paletteIndices[i]!;
+    if (idx >= paletteSize) {
+      throw new RangeError(`Corrupt palette index ${idx} >= palette size ${paletteSize} at voxel ${i}`);
+    }
+    const val = BigInt(idx);
     const startBit = i * bitsPerEntry;
-    const startLong = startBit >>> 6;
-    const bitOffset = startBit & 63;
+    const startLong = Math.floor(startBit / 64);
+    const bitOffset = startBit - startLong * 64;
     unsigned[startLong] = (unsigned[startLong]! | ((val << BigInt(bitOffset)) & MASK_64)) & MASK_64;
     if (bitOffset + bitsPerEntry > 64) {
       unsigned[startLong + 1] = (unsigned[startLong + 1]! | (val >> BigInt(64 - bitOffset))) & MASK_64;
@@ -321,10 +403,388 @@ function deepCloneNbt<T>(val: T): T {
   return out as T;
 }
 
-async function parseLitematicRoot(bytes: Uint8Array, maxDecompressedBytes: number): Promise<Record<string, unknown>> {
-  const inflated = gunzipConcatSafe(bytes, maxDecompressedBytes);
-  const parsed = await NBT.read(inflated, { endian: "big", compression: null, bedrockLevel: false });
-  return parsed.data as Record<string, unknown>;
+/**
+ * Zero-voxel-allocation selective big-endian Java NBT scanner for `.litematic` headers.
+ * Skips `BlockStates` long-array payloads in O(1) and skips palette/entity/tile-entity payloads
+ * without allocating `Uint8Array(volume)`, `Uint16Array(volume)`, or `BigInt64Array`.
+ */
+function inspectLitematicHeaderFromInflated(inflated: Uint8Array): LitematicHeaderInspection {
+  const view = new DataView(inflated.buffer, inflated.byteOffset, inflated.byteLength);
+  let offset = 0;
+
+  const ensure = (n: number): void => {
+    if (n < 0 || offset + n > inflated.byteLength) {
+      throw new RangeError(
+        `Truncated Litematic NBT stream at offset ${offset} (needed ${n} bytes, length=${inflated.byteLength})`,
+      );
+    }
+  };
+  const readU8 = (): number => {
+    ensure(1);
+    return inflated[offset++]!;
+  };
+  const readU16 = (): number => {
+    ensure(2);
+    const v = view.getUint16(offset, false);
+    offset += 2;
+    return v;
+  };
+  const readI8 = (): number => {
+    ensure(1);
+    const v = view.getInt8(offset);
+    offset += 1;
+    return v;
+  };
+  const readI16 = (): number => {
+    ensure(2);
+    const v = view.getInt16(offset, false);
+    offset += 2;
+    return v;
+  };
+  const readI32 = (): number => {
+    ensure(4);
+    const v = view.getInt32(offset, false);
+    offset += 4;
+    return v;
+  };
+  const readI64 = (): bigint => {
+    ensure(8);
+    const v = view.getBigInt64(offset, false);
+    offset += 8;
+    return v;
+  };
+  const readF32 = (): number => {
+    ensure(4);
+    const v = view.getFloat32(offset, false);
+    offset += 4;
+    return v;
+  };
+  const readF64 = (): number => {
+    ensure(8);
+    const v = view.getFloat64(offset, false);
+    offset += 8;
+    return v;
+  };
+  const readString = (): string => {
+    const len = readU16();
+    ensure(len);
+    const str = UTF8_DECODER.decode(inflated.subarray(offset, offset + len));
+    offset += len;
+    return str;
+  };
+  const skipString = (): void => {
+    const len = readU16();
+    ensure(len);
+    offset += len;
+  };
+
+  const skipPayload = (tagType: number, depth: number): void => {
+    if (depth > MAX_NBT_DEPTH) {
+      throw new RangeError(`Litematic NBT nesting depth exceeded limit (${MAX_NBT_DEPTH})`);
+    }
+    switch (tagType) {
+      case 1: ensure(1); offset += 1; return;
+      case 2: ensure(2); offset += 2; return;
+      case 3:
+      case 5: ensure(4); offset += 4; return;
+      case 4:
+      case 6: ensure(8); offset += 8; return;
+      case 7: {
+        const len = readI32();
+        if (len < 0) throw new RangeError(`Invalid NBT ByteArray length ${len}`);
+        ensure(len);
+        offset += len;
+        return;
+      }
+      case 8: skipString(); return;
+      case 9: {
+        const elemType = readU8();
+        const len = readI32();
+        if (len <= 0) return;
+        if (elemType === 0) throw new Error(`Invalid NBT List: non-empty TAG_End list (length=${len})`);
+        if (elemType === 1) { ensure(len); offset += len; return; }
+        if (elemType === 2) { ensure(len * 2); offset += len * 2; return; }
+        if (elemType === 3 || elemType === 5) { ensure(len * 4); offset += len * 4; return; }
+        if (elemType === 4 || elemType === 6) { ensure(len * 8); offset += len * 8; return; }
+        for (let i = 0; i < len; i++) skipPayload(elemType, depth + 1);
+        return;
+      }
+      case 10: {
+        while (true) {
+          const childType = readU8();
+          if (childType === 0) return;
+          skipString();
+          skipPayload(childType, depth + 1);
+        }
+      }
+      case 11: {
+        const len = readI32();
+        if (len < 0) throw new RangeError(`Invalid NBT IntArray length ${len}`);
+        ensure(len * 4);
+        offset += len * 4;
+        return;
+      }
+      case 12: {
+        const len = readI32();
+        if (len < 0) throw new RangeError(`Invalid NBT LongArray length ${len}`);
+        ensure(len * 8);
+        offset += len * 8;
+        return;
+      }
+      default:
+        throw new Error(`Unsupported NBT tag type ${tagType} at offset ${offset - 1}`);
+    }
+  };
+
+  const readNumeric = (tagType: number, depth: number): number => {
+    switch (tagType) {
+      case 1: return readI8();
+      case 2: return readI16();
+      case 3: return readI32();
+      case 4: return Number(readI64());
+      case 5: return readF32();
+      case 6: return readF64();
+      default:
+        skipPayload(tagType, depth);
+        return 0;
+    }
+  };
+
+  const readVec3Compound = (depth: number): Vec3 => {
+    if (depth > MAX_NBT_DEPTH) {
+      throw new RangeError(`Litematic NBT nesting depth exceeded limit (${MAX_NBT_DEPTH})`);
+    }
+    let x = 0;
+    let y = 0;
+    let z = 0;
+    while (true) {
+      const childType = readU8();
+      if (childType === 0) break;
+      const key = readString();
+      if (key === "x") x = readNumeric(childType, depth + 1);
+      else if (key === "y") y = readNumeric(childType, depth + 1);
+      else if (key === "z") z = readNumeric(childType, depth + 1);
+      else skipPayload(childType, depth + 1);
+    }
+    return { x, y, z };
+  };
+
+  const readListCountAndSkip = (tagType: number, depth: number): number => {
+    if (tagType !== 9) {
+      skipPayload(tagType, depth);
+      return 0;
+    }
+    const elemType = readU8();
+    const len = readI32();
+    if (len <= 0) return 0;
+    if (elemType === 0) throw new Error(`Invalid NBT List: non-empty TAG_End list (length=${len})`);
+    if (elemType === 1) { ensure(len); offset += len; return len; }
+    if (elemType === 2) { ensure(len * 2); offset += len * 2; return len; }
+    if (elemType === 3 || elemType === 5) { ensure(len * 4); offset += len * 4; return len; }
+    if (elemType === 4 || elemType === 6) { ensure(len * 8); offset += len * 8; return len; }
+    for (let i = 0; i < len; i++) skipPayload(elemType, depth + 1);
+    return len;
+  };
+
+  const readLongArrayCountAndSkip = (tagType: number, depth: number): number => {
+    if (tagType !== 12) {
+      skipPayload(tagType, depth);
+      return 0;
+    }
+    const len = readI32();
+    if (len < 0) throw new RangeError(`Invalid NBT LongArray length ${len}`);
+    ensure(len * 8);
+    offset += len * 8;
+    return len;
+  };
+
+  const readMetadataValue = (tagType: number, depth: number): unknown => {
+    if (depth > MAX_NBT_DEPTH) {
+      throw new RangeError(`Litematic NBT nesting depth exceeded limit (${MAX_NBT_DEPTH})`);
+    }
+    switch (tagType) {
+      case 1: return readI8();
+      case 2: return readI16();
+      case 3: return readI32();
+      case 4: return readI64();
+      case 5: return readF32();
+      case 6: return readF64();
+      case 7: {
+        const len = readI32();
+        if (len < 0) throw new RangeError(`Invalid NBT ByteArray length ${len}`);
+        ensure(len);
+        if (len > MAX_METADATA_COLLECTION_LENGTH) {
+          offset += len;
+          return { truncatedByteArrayLength: len };
+        }
+        const arr = new Int8Array(len);
+        for (let i = 0; i < len; i++) arr[i] = view.getInt8(offset + i);
+        offset += len;
+        return arr;
+      }
+      case 8: return readString();
+      case 9: {
+        const elemType = readU8();
+        const len = readI32();
+        if (len <= 0) return [];
+        if (elemType === 0) throw new Error(`Invalid NBT List: non-empty TAG_End list (length=${len})`);
+        if (len > MAX_METADATA_COLLECTION_LENGTH) {
+          for (let i = 0; i < len; i++) skipPayload(elemType, depth + 1);
+          return { truncatedListLength: len };
+        }
+        const out: unknown[] = [];
+        for (let i = 0; i < len; i++) out.push(readMetadataValue(elemType, depth + 1));
+        return out;
+      }
+      case 10: {
+        const obj: Record<string, unknown> = {};
+        while (true) {
+          const childType = readU8();
+          if (childType === 0) break;
+          const k = readString();
+          obj[k] = readMetadataValue(childType, depth + 1);
+        }
+        return obj;
+      }
+      case 11: {
+        const len = readI32();
+        if (len < 0) throw new RangeError(`Invalid NBT IntArray length ${len}`);
+        ensure(len * 4);
+        if (len > MAX_METADATA_COLLECTION_LENGTH) {
+          offset += len * 4;
+          return { truncatedIntArrayLength: len };
+        }
+        const arr = new Int32Array(len);
+        for (let i = 0; i < len; i++) arr[i] = view.getInt32(offset + i * 4, false);
+        offset += len * 4;
+        return arr;
+      }
+      case 12: {
+        const len = readI32();
+        if (len < 0) throw new RangeError(`Invalid NBT LongArray length ${len}`);
+        ensure(len * 8);
+        if (len > MAX_METADATA_COLLECTION_LENGTH) {
+          offset += len * 8;
+          return { truncatedLongArrayLength: len };
+        }
+        const arr = new BigInt64Array(len);
+        for (let i = 0; i < len; i++) arr[i] = view.getBigInt64(offset + i * 8, false);
+        offset += len * 8;
+        return arr;
+      }
+      default:
+        throw new Error(`Unsupported NBT tag type ${tagType} at offset ${offset - 1}`);
+    }
+  };
+
+  const rootType = readU8();
+  if (rootType !== 10) {
+    throw new Error(`Invalid Litematic NBT root tag ${rootType}: expected TAG_Compound (10)`);
+  }
+  skipString();
+
+  let litematicVersion = 0;
+  let litematicSubVersion = 0;
+  let dataVersion = 0;
+  let metadata: Record<string, unknown> = {};
+  const regions: LitematicInspectedRegion[] = [];
+  let totalVolume = 0;
+
+  while (true) {
+    const tagType = readU8();
+    if (tagType === 0) break;
+    const key = readString();
+    if (key === "Version") {
+      litematicVersion = readNumeric(tagType, 1);
+    } else if (key === "SubVersion") {
+      litematicSubVersion = readNumeric(tagType, 1);
+    } else if (key === "MinecraftDataVersion") {
+      dataVersion = readNumeric(tagType, 1);
+    } else if (key === "Metadata" && tagType === 10) {
+      metadata = readMetadataValue(10, 1) as Record<string, unknown>;
+    } else if (key === "Regions" && tagType === 10) {
+      while (true) {
+        const regTagType = readU8();
+        if (regTagType === 0) break;
+        const regionName = readString();
+        if (regTagType !== 10) {
+          skipPayload(regTagType, 2);
+          continue;
+        }
+        let position: Vec3 = { x: 0, y: 0, z: 0 };
+        let signedSize: Vec3 = { x: 0, y: 0, z: 0 };
+        let paletteLength = 0;
+        let blockStatesLongCount = 0;
+        let blockEntityCount = 0;
+        let entityCount = 0;
+
+        while (true) {
+          const fieldType = readU8();
+          if (fieldType === 0) break;
+          const fieldName = readString();
+          if (fieldName === "Position" && fieldType === 10) {
+            position = readVec3Compound(3);
+          } else if (fieldName === "Size" && fieldType === 10) {
+            signedSize = readVec3Compound(3);
+          } else if (fieldName === "BlockStatePalette") {
+            paletteLength = readListCountAndSkip(fieldType, 3);
+          } else if (fieldName === "BlockStates") {
+            blockStatesLongCount = readLongArrayCountAndSkip(fieldType, 3);
+          } else if (fieldName === "TileEntities") {
+            blockEntityCount = readListCountAndSkip(fieldType, 3);
+          } else if (fieldName === "Entities") {
+            entityCount = readListCountAndSkip(fieldType, 3);
+          } else {
+            skipPayload(fieldType, 3);
+          }
+        }
+
+        const absSize = computeAbsSize(signedSize);
+        const minCorner = computeMinCorner(position, signedSize);
+        const maxCorner: Vec3 = {
+          x: minCorner.x + Math.max(0, absSize.x - 1),
+          y: minCorner.y + Math.max(0, absSize.y - 1),
+          z: minCorner.z + Math.max(0, absSize.z - 1),
+        };
+        const volume = absSize.x * absSize.y * absSize.z;
+        totalVolume += volume;
+        regions.push({
+          name: regionName,
+          position,
+          signedSize,
+          absSize,
+          minCorner,
+          maxCorner,
+          volume,
+          paletteLength,
+          paletteSize: paletteLength,
+          blockStatesLongCount,
+          blockEntityCount,
+          entityCount,
+          exceedsDefaultVoxelLimit: volume > DEFAULT_MAX_VOXELS,
+          exceedsHardVoxelLimit: volume > HARD_MAX_VOXELS,
+          exceedsPaletteLimit: paletteLength > MAX_LITEMATIC_PALETTE_LENGTH,
+        });
+      }
+    } else {
+      skipPayload(tagType, 1);
+    }
+  }
+
+  return {
+    dataVersion,
+    litematicVersion,
+    litematicSubVersion,
+    regionNames: regions.map((r) => r.name),
+    regions,
+    overlapCount: countRegionOverlaps(regions),
+    totalVolume,
+    defaultMaxVoxels: DEFAULT_MAX_VOXELS,
+    hardMaxVoxels: HARD_MAX_VOXELS,
+    exceedsDefaultVoxelLimit: regions.some((r) => r.exceedsDefaultVoxelLimit) || totalVolume > DEFAULT_MAX_VOXELS,
+    exceedsHardVoxelLimit: regions.some((r) => r.exceedsHardVoxelLimit) || totalVolume > HARD_MAX_VOXELS,
+    metadata,
+  };
 }
 
 function countRegionOverlaps(regions: readonly LitematicRegionHeader[]): number {
@@ -351,41 +811,42 @@ function countRegionOverlaps(regions: readonly LitematicRegionHeader[]): number 
   return overlaps;
 }
 
+/**
+ * Inspects `.litematic` metadata and region bounds/palette sizes without allocating
+ * `Uint8Array(volume)` / `Uint16Array(volume)` or unpacking `BlockStates`.
+ */
+export async function inspectLitematicHeader(
+  bytes: Uint8Array,
+  options: InspectLitematicHeaderOptions = {},
+): Promise<LitematicHeaderInspection> {
+  const maxDecompressedBytes = options.maxDecompressedBytes ?? DEFAULT_MAX_DECOMPRESSED_BYTES;
+  const inflated = gunzipConcatSafe(bytes, maxDecompressedBytes);
+  return inspectLitematicHeaderFromInflated(inflated);
+}
+
 export async function peekLitematicHeader(
   bytes: Uint8Array,
   maxDecompressedBytes: number = DEFAULT_MAX_DECOMPRESSED_BYTES,
 ): Promise<LitematicHeaderSummary> {
-  const root = await parseLitematicRoot(bytes, maxDecompressedBytes);
-  const regionsObj = (root.Regions ?? {}) as Record<string, Record<string, unknown>>;
-  const regions: LitematicRegionHeader[] = [];
-  let totalVolume = 0;
-  for (const [name, reg] of Object.entries(regionsObj)) {
-    const position = readVec3Int(reg.Position as Record<string, unknown>);
-    const signedSize = readVec3Int(reg.Size as Record<string, unknown>);
-    const absSize = computeAbsSize(signedSize);
-    const minCorner = computeMinCorner(position, signedSize);
-    const volume = absSize.x * absSize.y * absSize.z;
-    totalVolume += volume;
-    regions.push({
-      name,
-      position,
-      signedSize,
-      absSize,
-      minCorner,
-      volume,
-      paletteSize: Array.isArray(reg.BlockStatePalette) ? reg.BlockStatePalette.length : 0,
-      blockEntityCount: Array.isArray(reg.TileEntities) ? reg.TileEntities.length : 0,
-      entityCount: Array.isArray(reg.Entities) ? reg.Entities.length : 0,
-    });
-  }
+  const inspected = await inspectLitematicHeader(bytes, { maxDecompressedBytes });
   return {
-    version: toNum(root.Version),
-    subVersion: toNum(root.SubVersion),
-    dataVersion: toNum(root.MinecraftDataVersion),
-    regions,
-    overlapCount: countRegionOverlaps(regions),
-    totalVolume,
-    metadata: (root.Metadata ?? {}) as Record<string, unknown>,
+    version: inspected.litematicVersion,
+    subVersion: inspected.litematicSubVersion,
+    dataVersion: inspected.dataVersion,
+    regions: inspected.regions.map((r) => ({
+      name: r.name,
+      position: r.position,
+      signedSize: r.signedSize,
+      absSize: r.absSize,
+      minCorner: r.minCorner,
+      volume: r.volume,
+      paletteSize: r.paletteLength,
+      blockEntityCount: r.blockEntityCount,
+      entityCount: r.entityCount,
+    })),
+    overlapCount: inspected.overlapCount,
+    totalVolume: inspected.totalVolume,
+    metadata: inspected.metadata,
   };
 }
 
@@ -395,50 +856,68 @@ export async function readLitematic(
 ): Promise<CanonicalVoxelIR> {
   const maxBytes = options.maxDecompressedBytes ?? DEFAULT_MAX_DECOMPRESSED_BYTES;
   const maxVoxels = options.maxVoxels ?? DEFAULT_MAX_VOXELS;
-  const snapshot = options.snapshot ?? loadMc12111Snapshot();
-  const root = await parseLitematicRoot(bytes, maxBytes);
-
-  const litematicVersion = toNum(root.Version);
-  const litematicSubVersion = toNum(root.SubVersion);
-  const dataVersion = toNum(root.MinecraftDataVersion);
-  if (options.requireSupportedDataVersion) {
-    assertSupportedRenovationVersion(dataVersion, "litematic import");
+  if (!Number.isSafeInteger(maxVoxels) || maxVoxels < 1) {
+    throw new RangeError(`Invalid maxVoxels ${maxVoxels}: must be a positive safe integer`);
   }
-  const regionsObj = (root.Regions ?? {}) as Record<string, Record<string, unknown>>;
-  const regionNames = Object.keys(regionsObj);
-  if (regionNames.length === 0) throw new Error("Litematic file contains no regions");
+  if (maxVoxels > HARD_MAX_VOXELS) {
+    throw new RangeError(
+      `VOXEL_LIMIT_EXCEEDED: Requested maxVoxels ${maxVoxels} exceeds hard safety ceiling ${HARD_MAX_VOXELS}`,
+    );
+  }
 
-  if (regionNames.length > 1 && !options.regionName) {
-    const headers: LitematicRegionHeader[] = regionNames.map((name) => {
-      const regEntry = regionsObj[name]!;
-      const position = readVec3Int(regEntry.Position as Record<string, unknown>);
-      const signedSize = readVec3Int(regEntry.Size as Record<string, unknown>);
-      const absSize = computeAbsSize(signedSize);
-      return {
-        name,
-        position,
-        signedSize,
-        absSize,
-        minCorner: computeMinCorner(position, signedSize),
-        volume: absSize.x * absSize.y * absSize.z,
-        paletteSize: Array.isArray(regEntry.BlockStatePalette) ? regEntry.BlockStatePalette.length : 0,
-        blockEntityCount: Array.isArray(regEntry.TileEntities) ? regEntry.TileEntities.length : 0,
-        entityCount: Array.isArray(regEntry.Entities) ? regEntry.Entities.length : 0,
-      };
-    });
-    const overlapCount = countRegionOverlaps(headers);
-    const summary = headers
+  const inflated = gunzipConcatSafe(bytes, maxBytes);
+  const header = inspectLitematicHeaderFromInflated(inflated);
+
+  if (options.requireSupportedDataVersion) {
+    assertSupportedRenovationVersion(header.dataVersion, "litematic import");
+  }
+  if (header.regionNames.length === 0) throw new Error("Litematic file contains no regions");
+
+  if (header.regionNames.length > 1 && !options.regionName) {
+    const summary = header.regions
       .map(
         (h) =>
           `${h.name}(${h.absSize.x}x${h.absSize.y}x${h.absSize.z}@${h.minCorner.x},${h.minCorner.y},${h.minCorner.z}, be=${h.blockEntityCount}, ent=${h.entityCount})`,
       )
       .join(", ");
     throw new Error(
-      `MULTI_REGION_UNSUPPORTED: Litematic contains ${regionNames.length} regions (overlaps=${overlapCount}): [${summary}]. Full multi-region export is not yet supported in v0.1a; pass an explicit regionName to work on a single-region subset.`,
+      `MULTI_REGION_UNSUPPORTED: Litematic contains ${header.regionNames.length} regions (overlaps=${header.overlapCount}): [${summary}]. Full multi-region export is not yet supported in v0.1a; pass an explicit regionName to work on a single-region subset.`,
     );
   }
 
-  const regionName = options.regionName ?? regionNames[0]!;
+  const regionName = options.regionName ?? header.regionNames[0]!;
+  const regionHeader = header.regions.find((r) => r.name === regionName);
+  if (!regionHeader) {
+    throw new Error(`Region "${regionName}" not found (available: ${header.regionNames.join(", ")})`);
+  }
+  if (regionHeader.volume <= 0 || !Number.isFinite(regionHeader.volume)) {
+    throw new Error(`Invalid region volume ${regionHeader.volume}`);
+  }
+  if (regionHeader.volume > maxVoxels) {
+    throw new RangeError(
+      `VOXEL_LIMIT_EXCEEDED: Region "${regionName}" volume ${regionHeader.volume} exceeds limit ${maxVoxels} ` +
+      `(size=${regionHeader.absSize.x}x${regionHeader.absSize.y}x${regionHeader.absSize.z}, ` +
+      `bounds=[${regionHeader.minCorner.x},${regionHeader.minCorner.y},${regionHeader.minCorner.z}]..[${regionHeader.maxCorner.x},${regionHeader.maxCorner.y},${regionHeader.maxCorner.z}]).`,
+    );
+  }
+  if (regionHeader.paletteLength === 0) {
+    throw new Error(`Region "${regionName}" has empty BlockStatePalette`);
+  }
+  if (regionHeader.paletteLength > MAX_LITEMATIC_PALETTE_LENGTH) {
+    throw new RangeError(
+      `PALETTE_LIMIT_EXCEEDED: Region "${regionName}" BlockStatePalette length ${regionHeader.paletteLength} exceeds maximum supported Uint16 palette size (${MAX_LITEMATIC_PALETTE_LENGTH})`,
+    );
+  }
+
+  const snapshot = options.snapshot ?? loadMc12111Snapshot();
+  const parsed = await NBT.read(inflated, { endian: "big", compression: null, bedrockLevel: false });
+  const root = parsed.data as Record<string, unknown>;
+
+  const litematicVersion = toNum(root.Version);
+  const litematicSubVersion = toNum(root.SubVersion);
+  const dataVersion = toNum(root.MinecraftDataVersion);
+  const regionsObj = (root.Regions ?? {}) as Record<string, Record<string, unknown>>;
+  const regionNames = Object.keys(regionsObj);
   const reg = regionsObj[regionName];
   if (!reg) throw new Error(`Region "${regionName}" not found (available: ${regionNames.join(", ")})`);
 
@@ -447,13 +926,14 @@ export async function readLitematic(
   const size = computeAbsSize(originalSignedSize);
   const minCorner = computeMinCorner(originalPosition, originalSignedSize);
   const volume = size.x * size.y * size.z;
-  if (volume <= 0) throw new Error(`Invalid region volume ${volume}`);
-  if (volume > maxVoxels) {
-    throw new Error(`Region "${regionName}" volume ${volume} exceeds safety limit ${maxVoxels}`);
-  }
 
   const rawPalette = (reg.BlockStatePalette ?? []) as Array<Record<string, unknown>>;
   if (rawPalette.length === 0) throw new Error(`Region "${regionName}" has empty BlockStatePalette`);
+  if (rawPalette.length > MAX_LITEMATIC_PALETTE_LENGTH) {
+    throw new RangeError(
+      `PALETTE_LIMIT_EXCEEDED: Region "${regionName}" BlockStatePalette length ${rawPalette.length} exceeds maximum supported Uint16 palette size (${MAX_LITEMATIC_PALETTE_LENGTH})`,
+    );
+  }
 
   const palette: BlockStateSpec[] = rawPalette.map((entry) => {
     const blockId = String(entry.Name ?? "minecraft:air");
@@ -854,6 +1334,11 @@ export async function writeLitematic(
   ir: CanonicalVoxelIR,
   options: WriteLitematicOptions = {},
 ): Promise<Uint8Array> {
+  if (ir.palette.length > MAX_LITEMATIC_PALETTE_LENGTH) {
+    throw new RangeError(
+      `PALETTE_LIMIT_EXCEEDED: Cannot write litematic with palette length ${ir.palette.length} (max ${MAX_LITEMATIC_PALETTE_LENGTH})`,
+    );
+  }
   // Compact palette & convert UNSET/SKIP to air in exported region (single-region v7 export)
   const usedPalette: BlockStateSpec[] = [];
   const stateToNewIdx = new Map<string, number>();
@@ -861,6 +1346,11 @@ export async function writeLitematic(
     const existing = stateToNewIdx.get(spec.stateStr);
     if (existing !== undefined) return existing;
     const idx = usedPalette.length;
+    if (idx >= MAX_LITEMATIC_PALETTE_LENGTH) {
+      throw new RangeError(
+        `PALETTE_LIMIT_EXCEEDED: Exported palette length exceeds maximum supported Uint16 palette size (${MAX_LITEMATIC_PALETTE_LENGTH})`,
+      );
+    }
     usedPalette.push(spec);
     stateToNewIdx.set(spec.stateStr, idx);
     return idx;
@@ -874,7 +1364,11 @@ export async function writeLitematic(
   for (let i = 0; i < volume; i++) {
     const pres = ir.presence[i]!;
     if (pres === VoxelPresence.BLOCK) {
-      const spec = ir.palette[ir.paletteIndices[i]!]!;
+      const pIdx = ir.paletteIndices[i]!;
+      const spec = ir.palette[pIdx];
+      if (!spec) {
+        throw new RangeError(`Corrupt IR palette index ${pIdx} >= palette length ${ir.palette.length} at voxel ${i}`);
+      }
       remapped[i] = intern(spec);
       totalBlocks++;
     } else {

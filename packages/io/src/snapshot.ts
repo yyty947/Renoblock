@@ -1,7 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { BlockPhysicsPredicate, BlockStateSpec, ItemCategoryBucket } from "@renoblock/contracts";
+import {
+  MC_1_21_11_VERSION_CONTEXT,
+  type BlockPhysicsPredicate,
+  type BlockStateSpec,
+  type ItemCategoryBucket,
+  type VersionContext,
+} from "@renoblock/contracts";
 
 export interface BlockWhitelistEntry {
   readonly properties: Readonly<Record<string, readonly string[]>>;
@@ -62,6 +68,29 @@ export const SUPPORTED_RENOVATION_VERSION_ID = "1.21.11";
 
 export function isSupportedRenovationDataVersion(dataVersion: number): boolean {
   return dataVersion === SUPPORTED_RENOVATION_DATA_VERSION;
+}
+
+export function getVersionContext(dataVersion: number): VersionContext {
+  if (dataVersion === SUPPORTED_RENOVATION_DATA_VERSION) {
+    return MC_1_21_11_VERSION_CONTEXT;
+  }
+  const normalizedDv = Number.isFinite(dataVersion) ? Math.trunc(dataVersion) : 0;
+  return {
+    edition: "java",
+    versionId: `dv-${normalizedDv}`,
+    dataVersion: normalizedDv,
+    physicsSnapshotId: "unsupported",
+    rulesVersion: MC_1_21_11_VERSION_CONTEXT.rulesVersion,
+    capabilities: {
+      identify: normalizedDv > 0,
+      readOnly: true,
+      sameVersionEdit: false,
+      render: false,
+      blueprintExport: false,
+      worldWriteBack: false,
+      liveActionVerify: false,
+    },
+  };
 }
 
 export function assertSupportedRenovationVersion(dataVersion: number, context = "renovation"): void {
