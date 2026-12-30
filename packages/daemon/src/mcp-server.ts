@@ -805,9 +805,9 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     {
       title: "Load On-Demand Renovation Craft Guide",
       description:
-        "Read concise original craft references on demand: aesthetics (depth/proportion/lineage), roof_and_openings, palette_and_light, survival_rules, api_cheatsheet, or all.",
+        "Read concise original craft references on demand: aesthetics (depth/proportion/lineage), anti_ai_slop (pilot_bay/structural remastering/keep_as_is), roof_and_openings, palette_and_light, survival_rules, api_cheatsheet, or all.",
       inputSchema: {
-        topic: z.enum(["aesthetics", "roof_and_openings", "palette_and_light", "survival_rules", "api_cheatsheet", "all"]),
+        topic: z.enum(["aesthetics", "anti_ai_slop", "roof_and_openings", "palette_and_light", "survival_rules", "api_cheatsheet", "all"]),
       },
     },
     async (args) => {
