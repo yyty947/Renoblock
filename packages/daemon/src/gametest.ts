@@ -624,6 +624,15 @@ export interface GameTestBuildSpec {
 
 export type JunitCaseStatus = "passed" | "failed" | "timeout" | "error" | "skipped" | "missing" | "unexpected" | "duplicate";
 
+export interface GameTestStdoutTelemetry {
+  readonly actualFinalTick: number | null;
+  readonly observedTicks: readonly number[];
+  readonly executedAssertionNames: readonly string[];
+  readonly passedAssertionNames: readonly string[];
+  readonly failedAssertionNames: readonly string[];
+  readonly failReasons: readonly string[];
+}
+
 export interface GameTestCaseResult {
   readonly testId: string;
   readonly status: JunitCaseStatus;
@@ -635,6 +644,14 @@ export interface GameTestCaseResult {
   readonly tileCount?: number;
   readonly arenaOrigin?: Vec3;
   readonly seamCrossings?: readonly TileSeamCrossing[];
+  /** Highest actually executed mcfunction tick observed from `[RB-TICK:<id>:<tick>]` stdout telemetry (null if never emitted). */
+  readonly actualFinalTick: number | null;
+  /** Ordered deduplicated list of executed assertion names observed from `[RB-ASSERT:<id>:<stepName>:ok|fail]` stdout telemetry. */
+  readonly executedAssertionNames: readonly string[];
+  /** Ordered deduplicated list of failed assertion names observed from `[RB-ASSERT:<id>:<stepName>:fail]` stdout telemetry. */
+  readonly failedAssertionNames: readonly string[];
+  /** Real observed outcome summary derived from stdout telemetry + JUnit XML (never silently echoing plannedTicks). */
+  readonly observedReason: string;
 }
 
 export interface HeadlessGameTestSummary {
@@ -642,12 +659,20 @@ export interface HeadlessGameTestSummary {
   readonly engine: "gametest";
   readonly ticksRun: number;
   readonly plannedTicks: number;
+  /** Maximum actually observed `[RB-TICK:<id>:<tick>]` tick across the batch (null if no tick telemetry was observed). */
+  readonly actualFinalTick: number | null;
+  /** Ordered deduplicated list of executed assertion names observed from `[RB-ASSERT:...]` stdout telemetry across the batch. */
+  readonly executedAssertionNames: readonly string[];
+  /** Real observed outcome summary derived from stdout telemetry + JUnit XML. */
+  readonly observedReason: string;
   readonly cases: readonly GameTestCaseResult[];
   readonly junitXmlPath: string;
   readonly batchDir: string;
   readonly seamCrossings: Readonly<Record<string, readonly TileSeamCrossing[]>>;
   readonly notes: string;
 }
+
+export type HeadlessGameTestResult = HeadlessGameTestSummary;
 
 // ============================================================================
 // Entity Security/Fidelity Helpers
@@ -1662,6 +1687,7 @@ function compileActionContract(params: {
   readonly acceptTriggerCmd: string;
   readonly failTriggerCmd: string;
   readonly cleanupBeforeFinishCmd?: string;
+  readonly minSettleTicks?: number;
 }): CompiledActionContract {
   const {
     testId,
@@ -1680,9 +1706,11 @@ function compileActionContract(params: {
     acceptTriggerCmd,
     failTriggerCmd,
     cleanupBeforeFinishCmd,
+    minSettleTicks = 1,
   } = params;
 
-  const settleTicks = clampInt(contract.settleTicks ?? 25, 1, 600, 25);
+  const minSettle = clampInt(minSettleTicks, 1, 600, 1);
+  const settleTicks = clampInt(contract.settleTicks ?? 25, minSettle, 600, Math.max(25, minSettle));
   const { x: sx, y: sy, z: sz } = ir.size;
   const bePosSet = new Set(ir.sidecar.blockEntities.map((be) => `${be.pos.x},${be.pos.y},${be.pos.z}`));
   const key = scoreKeyForTestId(testId);
@@ -1731,6 +1759,7 @@ function compileActionContract(params: {
         const phase = ensurePhase(cursorTick);
         const leverSpec = blockSpecAt(ir, pos.x, pos.y, pos.z);
         if (!leverSpec || leverSpec.blockId !== "minecraft:lever") {
+          phase.bodyLines.push(`say [RB-ASSERT:${testId}:${safeLabel}:fail]`);
           phase.bodyLines.push(`say [RB-FAIL:${testId}] toggle_lever_missing_${safeLabel}_${pos.x}_${pos.y}_${pos.z}`);
           phase.bodyLines.push(`scoreboard players add ${errPlayer} rb_err 1`);
           totalChecks++;
@@ -1743,6 +1772,7 @@ function compileActionContract(params: {
         const coord = rel(pos.x, pos.y, pos.z);
 
         // Fail loudly if the lever popped off before we tried to toggle it
+        phase.bodyLines.push(`execute unless block ${coord} minecraft:lever run say [RB-ASSERT:${testId}:${safeLabel}:fail]`);
         phase.bodyLines.push(`execute unless block ${coord} minecraft:lever run say [RB-FAIL:${testId}] toggle_lever_popped_${safeLabel}_${pos.x}_${pos.y}_${pos.z}`);
         phase.bodyLines.push(`execute unless block ${coord} minecraft:lever run scoreboard players add ${errPlayer} rb_err 1`);
         totalChecks++;
@@ -1765,6 +1795,7 @@ function compileActionContract(params: {
         const phase = ensurePhase(cursorTick);
         const btnSpec = blockSpecAt(ir, pos.x, pos.y, pos.z);
         if (!btnSpec || !btnSpec.blockId.endsWith("_button")) {
+          phase.bodyLines.push(`say [RB-ASSERT:${testId}:${safeLabel}:fail]`);
           phase.bodyLines.push(`say [RB-FAIL:${testId}] press_button_missing_${safeLabel}_${pos.x}_${pos.y}_${pos.z}`);
           phase.bodyLines.push(`scoreboard players add ${errPlayer} rb_err 1`);
           totalChecks++;
@@ -1783,6 +1814,7 @@ function compileActionContract(params: {
         const coord = rel(pos.x, pos.y, pos.z);
         const supCoord = getSupportCoordForFaceBlock(pos, btnSpec);
 
+        phase.bodyLines.push(`execute unless block ${coord} ${btnSpec.blockId} run say [RB-ASSERT:${testId}:${safeLabel}:fail]`);
         phase.bodyLines.push(`execute unless block ${coord} ${btnSpec.blockId} run say [RB-FAIL:${testId}] press_button_popped_${safeLabel}_${pos.x}_${pos.y}_${pos.z}`);
         phase.bodyLines.push(`execute unless block ${coord} ${btnSpec.blockId} run scoreboard players add ${errPlayer} rb_err 1`);
         totalChecks++;
@@ -1807,12 +1839,19 @@ function compileActionContract(params: {
         const pos = assertValidIntCoord(step.pos, `assert_block[${stepIdx}]`);
         const selector = formatValidatedBlockSelector(step.blockId, step.properties, `assert_block[${stepIdx}]`);
         const phase = ensurePhase(cursorTick);
-        const cond = step.negate ? "if" : "unless";
+        const condOk = step.negate ? "unless" : "if";
+        const condFail = step.negate ? "if" : "unless";
         phase.bodyLines.push(
-          `execute ${cond} block ${rel(pos.x, pos.y, pos.z)} ${selector} run say [RB-FAIL:${testId}] assert_block_failed_${safeLabel}_${pos.x}_${pos.y}_${pos.z}`,
+          `execute ${condOk} block ${rel(pos.x, pos.y, pos.z)} ${selector} run say [RB-ASSERT:${testId}:${safeLabel}:ok]`,
         );
         phase.bodyLines.push(
-          `execute ${cond} block ${rel(pos.x, pos.y, pos.z)} ${selector} run scoreboard players add ${errPlayer} rb_err 1`,
+          `execute ${condFail} block ${rel(pos.x, pos.y, pos.z)} ${selector} run say [RB-ASSERT:${testId}:${safeLabel}:fail]`,
+        );
+        phase.bodyLines.push(
+          `execute ${condFail} block ${rel(pos.x, pos.y, pos.z)} ${selector} run say [RB-FAIL:${testId}] assert_block_failed_${safeLabel}_${pos.x}_${pos.y}_${pos.z}`,
+        );
+        phase.bodyLines.push(
+          `execute ${condFail} block ${rel(pos.x, pos.y, pos.z)} ${selector} run scoreboard players add ${errPlayer} rb_err 1`,
         );
         totalChecks++;
         break;
@@ -1837,6 +1876,8 @@ function compileActionContract(params: {
         const pollBodyName = `${pollFnName}_b`;
         const evalFnName = `act_${testId}_peval_${stepIdx}`;
         const cond = step.negate ? "unless" : "if";
+        const evalOffset = step.durationTicks + 1;
+        const evalTick = cursorTick + evalOffset;
 
         functions[pollBodyName] = `execute ${cond} block ${rel(pos.x, pos.y, pos.z)} ${selector} run scoreboard players add ${pollPlayer} rb_err 1\n`;
         functions[pollFnName] = `execute at @e[type=minecraft:marker,tag=${buildMarkerTag},limit=1] run function renoblock:${pollBodyName}\n`;
@@ -1848,6 +1889,9 @@ function compileActionContract(params: {
               : `${minHits}..${maxHits}`
             : `${minHits}..`;
         functions[evalFnName] = [
+          `say [RB-TICK:${testId}:${evalTick}]`,
+          `execute if score ${pollPlayer} rb_err matches ${rangeExpr} run say [RB-ASSERT:${testId}:${safeLabel}:ok]`,
+          `execute unless score ${pollPlayer} rb_err matches ${rangeExpr} run say [RB-ASSERT:${testId}:${safeLabel}:fail]`,
           `execute unless score ${pollPlayer} rb_err matches ${rangeExpr} run say [RB-FAIL:${testId}] poll_failed_${safeLabel}_${pos.x}_${pos.y}_${pos.z}_expected_${rangeExpr}`,
           `execute unless score ${pollPlayer} rb_err matches ${rangeExpr} run scoreboard players add ${errPlayer} rb_err 1`,
         ].join("\n") + "\n";
@@ -1858,9 +1902,8 @@ function compileActionContract(params: {
           phase.directLines.push(`schedule function renoblock:${pollFnName} ${t}t append`);
         }
         // Evaluate 1 tick after the final poll tick so all 1..durationTicks polls have completed!
-        const evalOffset = step.durationTicks + 1;
         phase.directLines.push(`schedule function renoblock:${evalFnName} ${evalOffset}t append`);
-        maxScheduledTick = Math.max(maxScheduledTick, cursorTick + evalOffset);
+        maxScheduledTick = Math.max(maxScheduledTick, evalTick);
         if (!step.concurrent) {
           cursorTick += evalOffset;
         }
@@ -1870,6 +1913,12 @@ function compileActionContract(params: {
 
       case "assert_no_dropped_items": {
         const phase = ensurePhase(cursorTick);
+        phase.bodyLines.push(
+          `execute positioned ${itemBoxOriginRel} unless entity @e[type=minecraft:item,dx=${sx + 4},dy=${sy + 4},dz=${sz + 4}] run say [RB-ASSERT:${testId}:${safeLabel}:ok]`,
+        );
+        phase.bodyLines.push(
+          `execute positioned ${itemBoxOriginRel} if entity @e[type=minecraft:item,dx=${sx + 4},dy=${sy + 4},dz=${sz + 4}] run say [RB-ASSERT:${testId}:${safeLabel}:fail]`,
+        );
         phase.bodyLines.push(
           `execute positioned ${itemBoxOriginRel} if entity @e[type=minecraft:item,dx=${sx + 4},dy=${sy + 4},dz=${sz + 4}] run say [RB-FAIL:${testId}] popped_item_detected_${safeLabel}`,
         );
@@ -1899,6 +1948,12 @@ function compileActionContract(params: {
           `execute positioned ${entityBoxOriginRel} store result score ${cntPlayer} rb_err if entity @e[type=${entId},dx=${sx + 2},dy=${sy + 2},dz=${sz + 2}]`,
         );
         phase.bodyLines.push(
+          `execute if score ${cntPlayer} rb_err matches ${rangeExpr} run say [RB-ASSERT:${testId}:${safeLabel}:ok]`,
+        );
+        phase.bodyLines.push(
+          `execute unless score ${cntPlayer} rb_err matches ${rangeExpr} run say [RB-ASSERT:${testId}:${safeLabel}:fail]`,
+        );
+        phase.bodyLines.push(
           `execute unless score ${cntPlayer} rb_err matches ${rangeExpr} run say [RB-FAIL:${testId}] entity_count_failed_${safeLabel}_${entId}_expected_${rangeExpr}`,
         );
         phase.bodyLines.push(
@@ -1925,6 +1980,12 @@ function compileActionContract(params: {
                 : `Items[${minSlots - 1}]`;
         const phase = ensurePhase(cursorTick);
         phase.bodyLines.push(
+          `execute if data block ${rel(pos.x, pos.y, pos.z)} ${nbtPath} run say [RB-ASSERT:${testId}:${safeLabel}:ok]`,
+        );
+        phase.bodyLines.push(
+          `execute unless data block ${rel(pos.x, pos.y, pos.z)} ${nbtPath} run say [RB-ASSERT:${testId}:${safeLabel}:fail]`,
+        );
+        phase.bodyLines.push(
           `execute unless data block ${rel(pos.x, pos.y, pos.z)} ${nbtPath} run say [RB-FAIL:${testId}] container_empty_${safeLabel}_${pos.x}_${pos.y}_${pos.z}`,
         );
         phase.bodyLines.push(
@@ -1944,6 +2005,7 @@ function compileActionContract(params: {
   // Optional baseline retention pass at end of contract
   if (contract.runBaselineRetentionChecks) {
     const endPhase = ensurePhase(Math.max(cursorTick, maxScheduledTick));
+    const baseSnapPlayer = `#b_${key}`;
     const baseVer = buildBaselineVerificationLines({
       testId,
       ir,
@@ -1955,7 +2017,14 @@ function compileActionContract(params: {
       cntPlayer,
       entityCountByType,
     });
+    endPhase.bodyLines.push(`scoreboard players operation ${baseSnapPlayer} rb_err = ${errPlayer} rb_err`);
     endPhase.bodyLines.push(...baseVer.lines);
+    endPhase.bodyLines.push(
+      `execute if score ${errPlayer} rb_err = ${baseSnapPlayer} rb_err run say [RB-ASSERT:${testId}:baseline_retention:ok]`,
+    );
+    endPhase.bodyLines.push(
+      `execute unless score ${errPlayer} rb_err = ${baseSnapPlayer} rb_err run say [RB-ASSERT:${testId}:baseline_retention:fail]`,
+    );
     totalChecks += baseVer.totalChecks;
   }
 
@@ -1968,6 +2037,8 @@ function compileActionContract(params: {
 
   const finishFnName = `act_${testId}_finish`;
   const finishLines: string[] = [
+    `say [RB-TICK:${testId}:${finishTick}]`,
+    `execute unless entity @e[type=minecraft:marker,tag=${buildMarkerTag}] run say [RB-ASSERT:${testId}:build_marker_present:fail]`,
     `execute unless entity @e[type=minecraft:marker,tag=${buildMarkerTag}] run say [RB-FAIL:${testId}] missing_build_marker`,
     `execute unless entity @e[type=minecraft:marker,tag=${buildMarkerTag}] run scoreboard players add ${errPlayer} rb_err 1`,
   ];
@@ -1994,7 +2065,7 @@ function compileActionContract(params: {
     const ph = phases[i]!;
     const fnName = `act_${testId}_p${i}`;
     const bodyFnName = `${fnName}_b`;
-    const fnLines: string[] = [];
+    const fnLines: string[] = [`say [RB-TICK:${testId}:${ph.tick}]`];
     if (ph.bodyLines.length > 0) {
       functions[bodyFnName] = ph.bodyLines.join("\n") + "\n";
       fnLines.push(`execute at @e[type=minecraft:marker,tag=${buildMarkerTag},limit=1] run function renoblock:${bodyFnName}`);
@@ -2161,6 +2232,7 @@ export async function buildGameTestStructureAndFunction(
   const entities: Array<{ blockPos: [Int32, Int32, Int32]; pos: [number, number, number]; nbt: Record<string, unknown> }> = [];
   const entityCountByType = new Map<string, number>();
   const setupLines: string[] = [
+    `say [RB-TICK:${testId}:0]`,
     `scoreboard objectives add rb_err dummy`,
     `scoreboard players set ${errPlayer} rb_err 0`,
     `scoreboard players set ${cntPlayer} rb_err 0`,
@@ -2231,10 +2303,13 @@ export async function buildGameTestStructureAndFunction(
       entityCountByType,
     });
     const verifyLines = [
+      `say [RB-TICK:${testId}:${setupTicks}]`,
       `scoreboard objectives add rb_err dummy`,
       `scoreboard players set ${errPlayer} rb_err 0`,
       `scoreboard players set ${cntPlayer} rb_err 0`,
       ...baseVer.lines,
+      `execute if score ${errPlayer} rb_err matches 0 run say [RB-ASSERT:${testId}:baseline_retention:ok]`,
+      `execute unless score ${errPlayer} rb_err matches 0 run say [RB-ASSERT:${testId}:baseline_retention:fail]`,
       `execute if score ${errPlayer} rb_err matches 0 run setblock ~1 ~ ~ minecraft:redstone_block`,
       `execute unless score ${errPlayer} rb_err matches 0 run setblock ~ ~1 ~ minecraft:redstone_block`,
     ];
@@ -2516,6 +2591,7 @@ export async function buildMultiTileGameTestArtifacts(
   const forceloadRemoveCmd = `forceload remove ${arena.forceloadMin.x} ${arena.forceloadMin.z} ${arena.forceloadMax.x} ${arena.forceloadMax.z}`;
 
   const setupLines: string[] = [
+    `say [RB-TICK:${testId}:0]`,
     forceloadAddCmd,
     `scoreboard objectives add rb_err dummy`,
     `scoreboard players set ${errPlayer} rb_err 0`,
@@ -2572,12 +2648,12 @@ export async function buildMultiTileGameTestArtifacts(
       acceptTriggerCmd: "setblock ~2 ~0 ~0 minecraft:redstone_block",
       failTriggerCmd: "setblock ~0 ~0 ~2 minecraft:redstone_block",
       cleanupBeforeFinishCmd: forceloadRemoveCmd,
+      minSettleTicks: hangingEntities.length > 0 ? 4 : 1,
     });
-    const entryDelay = hangingEntities.length > 0 ? Math.max(4, compiled.entryDelayTicks) : compiled.entryDelayTicks;
-    setupLines.push(`schedule function renoblock:${compiled.entryFunctionName} ${entryDelay}t append`);
+    setupLines.push(`schedule function renoblock:${compiled.entryFunctionName} ${compiled.entryDelayTicks}t append`);
     Object.assign(functions, compiled.functions);
     totalChecks = compiled.totalChecks;
-    requiredMaxTicks = compiled.totalPlannedTicks + Math.max(0, entryDelay - compiled.entryDelayTicks) + 60;
+    requiredMaxTicks = compiled.totalPlannedTicks + 60;
   } else {
     const tickDelay = hangingEntities.length > 0 ? Math.max(4, setupTicks) : setupTicks;
     setupLines.push(`schedule function renoblock:tick200_${testId} ${tickDelay}t append`);
@@ -2598,8 +2674,12 @@ export async function buildMultiTileGameTestArtifacts(
       `scoreboard players set ${errPlayer} rb_err 0`,
       `scoreboard players set ${cntPlayer} rb_err 0`,
       ...baseVer.lines,
+      `execute if score ${errPlayer} rb_err matches 0 run say [RB-ASSERT:${testId}:baseline_retention:ok]`,
+      `execute unless score ${errPlayer} rb_err matches 0 run say [RB-ASSERT:${testId}:baseline_retention:fail]`,
     ].join("\n") + "\n";
     functions[`tick200_${testId}`] = [
+      `say [RB-TICK:${testId}:${tickDelay}]`,
+      `execute unless entity @e[type=minecraft:marker,tag=${buildMarkerTag}] run say [RB-ASSERT:${testId}:build_marker_present:fail]`,
       `execute unless entity @e[type=minecraft:marker,tag=${buildMarkerTag}] run say [RB-FAIL:${testId}] missing_build_marker`,
       `execute unless entity @e[type=minecraft:marker,tag=${buildMarkerTag}] run scoreboard players add ${errPlayer} rb_err 1`,
       `execute at @e[type=minecraft:marker,tag=${buildMarkerTag},limit=1] run function renoblock:verify_${testId}`,
@@ -2693,20 +2773,77 @@ export function parseJunitXml(
   return results;
 }
 
+export function extractGameTestTelemetryFromStdout(stdout: string): Map<string, GameTestStdoutTelemetry> {
+  interface MutableTelemetry {
+    actualFinalTick: number | null;
+    observedTicks: number[];
+    executedAssertionNames: string[];
+    passedAssertionNames: string[];
+    failedAssertionNames: string[];
+    failReasons: string[];
+  }
+  const map = new Map<string, MutableTelemetry>();
+  const ensure = (testId: string): MutableTelemetry => {
+    let entry = map.get(testId);
+    if (!entry) {
+      entry = {
+        actualFinalTick: null,
+        observedTicks: [],
+        executedAssertionNames: [],
+        passedAssertionNames: [],
+        failedAssertionNames: [],
+        failReasons: [],
+      };
+      map.set(testId, entry);
+    }
+    return entry;
+  };
+
+  const tickRe = /\[RB-TICK:([a-z0-9_]+):(\d+)\]/g;
+  let tm: RegExpExecArray | null;
+  while ((tm = tickRe.exec(stdout)) !== null) {
+    const testId = tm[1]!;
+    const tick = Number(tm[2]);
+    if (!Number.isSafeInteger(tick)) continue;
+    const entry = ensure(testId);
+    if (!entry.observedTicks.includes(tick)) entry.observedTicks.push(tick);
+    entry.actualFinalTick = entry.actualFinalTick === null ? tick : Math.max(entry.actualFinalTick, tick);
+  }
+
+  const assertRe = /\[RB-ASSERT:([a-z0-9_]+):([a-z0-9_.-]+):(ok|fail)\]/g;
+  let am: RegExpExecArray | null;
+  while ((am = assertRe.exec(stdout)) !== null) {
+    const testId = am[1]!;
+    const stepName = am[2]!;
+    const outcome = am[3]!;
+    const entry = ensure(testId);
+    if (!entry.executedAssertionNames.includes(stepName)) entry.executedAssertionNames.push(stepName);
+    if (outcome === "ok") {
+      if (!entry.passedAssertionNames.includes(stepName)) entry.passedAssertionNames.push(stepName);
+    } else {
+      if (!entry.failedAssertionNames.includes(stepName)) entry.failedAssertionNames.push(stepName);
+    }
+  }
+
+  const failRe = /\[RB-FAIL:([a-z0-9_]+)\]\s+([^\r\n]+)/g;
+  let fm: RegExpExecArray | null;
+  while ((fm = failRe.exec(stdout)) !== null) {
+    const testId = fm[1]!;
+    const reason = fm[2]!.trim();
+    if (!reason) continue;
+    const entry = ensure(testId);
+    if (!entry.failReasons.includes(reason)) entry.failReasons.push(reason);
+  }
+
+  return map;
+}
+
 export function extractRbFailReasonsFromStdout(stdout: string): Map<string, string[]> {
   const out = new Map<string, string[]>();
-  const re = /\[RB-FAIL:([a-z0-9_]+)\]\s+([^\r\n]+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(stdout)) !== null) {
-    const testId = m[1]!;
-    const reason = m[2]!.trim();
-    if (!reason) continue;
-    let arr = out.get(testId);
-    if (!arr) {
-      arr = [];
-      out.set(testId, arr);
+  for (const [testId, tel] of extractGameTestTelemetryFromStdout(stdout).entries()) {
+    if (tel.failReasons.length > 0) {
+      out.set(testId, [...tel.failReasons]);
     }
-    if (!arr.includes(reason)) arr.push(reason);
   }
   return out;
 }
@@ -2715,6 +2852,7 @@ export function evaluateJunitCasesAgainstPlan(
   parsedCases: readonly ReturnType<typeof parseJunitXml>[number][],
   plannedSpecs: ReadonlyArray<{ readonly testId: string; readonly expectPass: boolean; readonly expectedFailureMatch?: string }>,
   logFailReasonsByTestId?: ReadonlyMap<string, readonly string[]>,
+  telemetryByTestId?: ReadonlyMap<string, GameTestStdoutTelemetry>,
 ): { readonly passed: boolean; readonly cases: readonly GameTestCaseResult[] } {
   const planById = new Map(plannedSpecs.map((p) => [p.testId, p]));
   const seenIds = new Set<string>();
@@ -2723,9 +2861,15 @@ export function evaluateJunitCasesAgainstPlan(
 
   for (const c of parsedCases) {
     const cleanId = c.name.replace(/^renoblock:/, "").split("/")[0]!;
+    const tel = telemetryByTestId?.get(cleanId);
+    const actualFinalTick = tel?.actualFinalTick ?? null;
+    const executedAssertionNames = tel?.executedAssertionNames ?? [];
+    const passedAssertionNames = tel?.passedAssertionNames ?? [];
+    const failedAssertionNames = tel?.failedAssertionNames ?? [];
     const plan = planById.get(cleanId);
     if (!plan) {
       hasIntegrityIssue = true;
+      const msg = c.failureMessage || `Unexpected testcase "${cleanId}" not in planned suite`;
       cases.push({
         testId: cleanId,
         status: c.status === "error" ? "error" : "unexpected",
@@ -2733,12 +2877,17 @@ export function evaluateJunitCasesAgainstPlan(
         expectedPass: false,
         matchesExpectation: false,
         durationSec: c.durationSec,
-        failureMessage: c.failureMessage || `Unexpected testcase "${cleanId}" not in planned suite`,
+        failureMessage: msg,
+        actualFinalTick,
+        executedAssertionNames,
+        failedAssertionNames,
+        observedReason: `${c.status === "error" ? "error" : "unexpected"}: ${msg}`,
       });
       continue;
     }
     if (seenIds.has(cleanId)) {
       hasIntegrityIssue = true;
+      const msg = `Duplicate testcase "${cleanId}" in junit.xml`;
       cases.push({
         testId: cleanId,
         status: "duplicate",
@@ -2746,7 +2895,11 @@ export function evaluateJunitCasesAgainstPlan(
         expectedPass: plan.expectPass,
         matchesExpectation: false,
         durationSec: c.durationSec,
-        failureMessage: `Duplicate testcase "${cleanId}" in junit.xml`,
+        failureMessage: msg,
+        actualFinalTick,
+        executedAssertionNames,
+        failedAssertionNames,
+        observedReason: `duplicate: ${msg}`,
       });
       continue;
     }
@@ -2757,7 +2910,8 @@ export function evaluateJunitCasesAgainstPlan(
     const rawMsg = (c.failureMessage ?? "").trim();
     const isGenuineHarnessFailTrigger =
       c.status === "failed" && rawMsg.length > 0 && !TIMEOUT_FAILURE_RE.test(rawMsg) && rawMsg.includes(`FAIL:${cleanId}`);
-    const logReasons = isGenuineHarnessFailTrigger ? (logFailReasonsByTestId?.get(cleanId) ?? []) : [];
+    const rawLogReasons = logFailReasonsByTestId?.get(cleanId) ?? tel?.failReasons ?? [];
+    const logReasons = isGenuineHarnessFailTrigger ? rawLogReasons : [];
     const effectiveFailureMessage =
       logReasons.length > 0 ? `${rawMsg} | ${logReasons.join("; ")}` : c.failureMessage;
 
@@ -2778,6 +2932,28 @@ export function evaluateJunitCasesAgainstPlan(
       }
     }
 
+    let observedReason: string;
+    if (c.status === "passed") {
+      observedReason =
+        actualFinalTick !== null
+          ? `passed_at_tick_${actualFinalTick} (${passedAssertionNames.length}/${executedAssertionNames.length} assertions ok)`
+          : "passed_without_stdout_telemetry";
+    } else if (c.status === "failed") {
+      const tickLabel = actualFinalTick !== null ? String(actualFinalTick) : "unknown";
+      if (logReasons.length > 0) {
+        observedReason = `failed_at_tick_${tickLabel}: ${logReasons.join("; ")}`;
+      } else if (failedAssertionNames.length > 0) {
+        observedReason = `failed_at_tick_${tickLabel}: ${failedAssertionNames.join(", ")}`;
+      } else {
+        observedReason = `failed_at_tick_${tickLabel}: ${rawMsg || "unknown_failure"}`;
+      }
+    } else if (c.status === "timeout") {
+      const tickLabel = actualFinalTick !== null ? String(actualFinalTick) : "none";
+      observedReason = `timeout_after_observed_tick_${tickLabel}: ${rawMsg || "timed_out"}`;
+    } else {
+      observedReason = `${c.status}: ${rawMsg || c.status}`;
+    }
+
     cases.push({
       testId: cleanId,
       status: c.status,
@@ -2786,12 +2962,18 @@ export function evaluateJunitCasesAgainstPlan(
       matchesExpectation,
       durationSec: c.durationSec,
       ...(effectiveFailureMessage ? { failureMessage: effectiveFailureMessage } : {}),
+      actualFinalTick,
+      executedAssertionNames,
+      failedAssertionNames,
+      observedReason,
     });
   }
 
   for (const plan of plannedSpecs) {
     if (!seenIds.has(plan.testId)) {
       hasIntegrityIssue = true;
+      const tel = telemetryByTestId?.get(plan.testId);
+      const msg = `Planned testcase "${plan.testId}" missing from junit.xml`;
       cases.push({
         testId: plan.testId,
         status: "missing",
@@ -2799,7 +2981,11 @@ export function evaluateJunitCasesAgainstPlan(
         expectedPass: plan.expectPass,
         matchesExpectation: false,
         durationSec: 0,
-        failureMessage: `Planned testcase "${plan.testId}" missing from junit.xml`,
+        failureMessage: msg,
+        actualFinalTick: tel?.actualFinalTick ?? null,
+        executedAssertionNames: tel?.executedAssertionNames ?? [],
+        failedAssertionNames: tel?.failedAssertionNames ?? [],
+        observedReason: `missing: ${msg}`,
       });
     }
   }
@@ -2908,7 +3094,7 @@ export async function runHeadlessGameTests(opts: {
       { readonly tileCount: number; readonly arenaOrigin?: Vec3; readonly seamCrossings: readonly TileSeamCrossing[] }
     >();
     const seamCrossingsByTestId: Record<string, readonly TileSeamCrossing[]> = {};
-    let maxPlannedTicks = setupTicks;
+    let maxPlannedTicks = 0;
 
     for (let i = 0; i < opts.builds.length; i++) {
       const b = opts.builds[i]!;
@@ -2938,7 +3124,8 @@ export async function runHeadlessGameTests(opts: {
           fs.writeFileSync(path.join(funcDir, `${fnName}.mcfunction`), fnBody);
         }
         const effectiveMaxTicks = Math.max(opts.maxTicks ?? setupTicks + 40, built.requiredMaxTicks);
-        maxPlannedTicks = Math.max(maxPlannedTicks, built.requiredMaxTicks - 60);
+        const casePlannedTicks = b.actionContract ? built.requiredMaxTicks - 60 : built.requiredMaxTicks - 40;
+        maxPlannedTicks = Math.max(maxPlannedTicks, casePlannedTicks);
         fs.writeFileSync(
           path.join(instDir, `${built.testId}.json`),
           JSON.stringify(
@@ -2981,7 +3168,8 @@ export async function runHeadlessGameTests(opts: {
           fs.writeFileSync(path.join(funcDir, `${fnName}.mcfunction`), fnBody);
         }
         const effectiveMaxTicks = Math.max(opts.maxTicks ?? setupTicks + 40, built.requiredMaxTicks);
-        maxPlannedTicks = Math.max(maxPlannedTicks, built.requiredMaxTicks - 40);
+        const casePlannedTicks = b.actionContract ? built.requiredMaxTicks - 60 : built.requiredMaxTicks - 40;
+        maxPlannedTicks = Math.max(maxPlannedTicks, casePlannedTicks);
         fs.writeFileSync(
           path.join(instDir, `${built.testId}.json`),
           JSON.stringify(
@@ -3060,8 +3248,9 @@ export async function runHeadlessGameTests(opts: {
     }
 
     const parsedCases = parseJunitXml(fs.readFileSync(junitXmlPath, "utf8"));
+    const telemetryByTestId = extractGameTestTelemetryFromStdout(stdout);
     const logFailReasons = extractRbFailReasonsFromStdout(stdout);
-    const evaluated = evaluateJunitCasesAgainstPlan(parsedCases, plannedSpecs, logFailReasons);
+    const evaluated = evaluateJunitCasesAgainstPlan(parsedCases, plannedSpecs, logFailReasons, telemetryByTestId);
     const expectedFailuresCount = plannedSpecs.filter((p) => !p.expectPass).length;
     // MC 1.21.11 GameTest exits with code 0 when all tests pass, or the failed-test count (1..N) when negative controls fail.
     const exitCodeOk =
@@ -3069,14 +3258,30 @@ export async function runHeadlessGameTests(opts: {
         ? exitCode === 0
         : exitCode !== null && exitCode >= 0 && exitCode <= plannedSpecs.length;
 
-    let ticksRun = maxPlannedTicks;
+    let actualFinalTick: number | null = null;
+    const executedAssertionNames: string[] = [];
     for (const c of evaluated.cases) {
-      if (c.status === "timeout" && c.failureMessage) {
-        const tm = TIMEOUT_FAILURE_RE.exec(c.failureMessage);
-        if (tm && tm[1]) {
-          ticksRun = Math.min(ticksRun, Number(tm[1]));
+      if (c.actualFinalTick !== null) {
+        actualFinalTick = actualFinalTick === null ? c.actualFinalTick : Math.max(actualFinalTick, c.actualFinalTick);
+      }
+      for (const name of c.executedAssertionNames) {
+        if (!executedAssertionNames.includes(name)) executedAssertionNames.push(name);
+      }
+    }
+
+    let ticksRun = actualFinalTick ?? 0;
+    if (actualFinalTick === null) {
+      let minTimeoutTick: number | null = null;
+      for (const c of evaluated.cases) {
+        if (c.status === "timeout" && c.failureMessage) {
+          const tm = TIMEOUT_FAILURE_RE.exec(c.failureMessage);
+          if (tm && tm[1]) {
+            const parsedTick = Number(tm[1]);
+            minTimeoutTick = minTimeoutTick === null ? parsedTick : Math.min(minTimeoutTick, parsedTick);
+          }
         }
       }
+      if (minTimeoutTick !== null) ticksRun = minTimeoutTick;
     }
 
     const enrichedCases: GameTestCaseResult[] = evaluated.cases.map((c) => {
@@ -3090,17 +3295,21 @@ export async function runHeadlessGameTests(opts: {
       };
     });
 
+    const observedReason = enrichedCases.map((c) => `${c.testId}: ${c.observedReason}`).join("; ");
     const passed = evaluated.passed && exitCodeOk;
     return {
       passed,
       engine: "gametest",
       ticksRun,
       plannedTicks: maxPlannedTicks,
+      actualFinalTick,
+      executedAssertionNames,
+      observedReason,
       cases: enrichedCases,
       junitXmlPath,
       batchDir,
       seamCrossings: seamCrossingsByTestId,
-      notes: `MC 1.21.11 official headless GameTest (planned=${maxPlannedTicks}t, observed=${ticksRun}t): ${enrichedCases.filter((c) => c.matchesExpectation).length}/${plannedSpecs.length} cases matched expectations (exitCode=${exitCode}).`,
+      notes: `MC 1.21.11 official headless GameTest (planned=${maxPlannedTicks}t, observed=${actualFinalTick !== null ? `${actualFinalTick}t` : "unobserved"}): ${enrichedCases.filter((c) => c.matchesExpectation).length}/${plannedSpecs.length} cases matched expectations (exitCode=${exitCode}).`,
     };
   } finally {
     if (opts.cleanupBatchDir) {

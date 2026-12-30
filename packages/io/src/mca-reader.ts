@@ -235,6 +235,12 @@ export type BoundaryDependencyKind =
   | "rail_corridor"
   | "redstone_circuit";
 
+export type BoundaryTraceTerminationReason =
+  | "receiver_found"
+  | "natural_end"
+  | "budget_exhausted"
+  | "missing_chunk";
+
 export interface BoundaryDependency {
   readonly kind: BoundaryDependencyKind;
   readonly face: CardinalDir;
@@ -246,6 +252,8 @@ export interface BoundaryDependency {
   readonly terminalPosWorld: Vec3;
   readonly hasObserverOrRedstoneReceiver: boolean;
   readonly truncatedByMissingChunk: boolean;
+  readonly truncatedByBudget: boolean;
+  readonly terminationReason: BoundaryTraceTerminationReason;
   readonly note: string;
 }
 
@@ -260,6 +268,7 @@ export interface TraceOutOfBoxBoundaryDepsResult {
   readonly inspectedBoundaryBlocks: number;
   readonly outsideChunksLoaded: number;
   readonly truncatedByMissingChunkCount: number;
+  readonly truncatedByBudgetCount: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -2108,6 +2117,17 @@ function isInsideBounds(x: number, y: number, z: number, b: Bounds3): boolean {
   );
 }
 
+function resolveBoundaryTerminationReason(params: {
+  readonly hasObserverOrRedstoneReceiver: boolean;
+  readonly truncatedByMissingChunk: boolean;
+  readonly truncatedByBudget: boolean;
+}): BoundaryTraceTerminationReason {
+  if (params.hasObserverOrRedstoneReceiver) return "receiver_found";
+  if (params.truncatedByMissingChunk) return "missing_chunk";
+  if (params.truncatedByBudget) return "budget_exhausted";
+  return "natural_end";
+}
+
 function observerFacesToward(
   obsPos: Vec3,
   obsProps: Readonly<Record<string, string>>,
@@ -2322,6 +2342,8 @@ export async function traceOutOfBoxBoundaryDeps(
     let lastWallPos: Vec3 | null = null;
     let lastWallBlockId = entryBlockId;
     let truncatedByMissingChunk = false;
+    let truncatedByBudget = false;
+    let continuedPosWorld: Vec3 | null = null;
 
     interface ReceiverHit {
       readonly blockId: string;
@@ -2398,18 +2420,32 @@ export async function traceOutOfBoxBoundaryDeps(
       return null;
     }
 
-    // Also check one axial step beyond maxTraceDepth if we hit the depth cap while still in wall
-    if (outsideLength === maxTraceDepth && !inlineReceiver && !endBlock && !truncatedByMissingChunk) {
+    // Check one axial step beyond maxTraceDepth when all maxTraceDepth steps were wall blocks
+    // to distinguish confirmed inert natural termination vs continuing column (budget_exhausted)
+    // vs immediate receiver vs missing/incomplete chunk.
+    if (outsideLength === maxTraceDepth && !inlineReceiver && !endBlock) {
       const beyondY = entryPosWorld.y + dy * (maxTraceDepth + 1);
-      const beyond = await probeWorldBlock(entryPosWorld.x, beyondY, entryPosWorld.z);
+      const beyondPos: Vec3 = { x: entryPosWorld.x, y: beyondY, z: entryPosWorld.z };
+      const beyond = await probeWorldBlock(beyondPos.x, beyondPos.y, beyondPos.z);
       if (beyond.isUnknownOrIncomplete) {
         truncatedByMissingChunk = true;
       } else if (WALL_SIGNAL_RECEIVER_IDS.has(beyond.blockId)) {
+        const pri =
+          beyond.blockId === "minecraft:observer"
+            ? observerFacesToward(beyondPos, beyond.properties, lastWallPos ?? entryPosWorld)
+              ? 3
+              : 2
+            : 1;
         inlineReceiver = {
           blockId: beyond.blockId,
-          pos: { x: entryPosWorld.x, y: beyondY, z: entryPosWorld.z },
-          priority: beyond.blockId === "minecraft:observer" ? 3 : 1,
+          pos: beyondPos,
+          priority: pri,
         };
+      } else if (isWallBlockId(beyond.blockId)) {
+        truncatedByBudget = true;
+        continuedPosWorld = beyondPos;
+      } else {
+        endBlock = { blockId: beyond.blockId, pos: beyondPos };
       }
     }
 
@@ -2436,11 +2472,20 @@ export async function traceOutOfBoxBoundaryDeps(
       terminalPosWorld = lastWallPos ?? entryPosWorld;
     }
 
-    const note = hasObserverOrRedstoneReceiver
-      ? `Vertical wall column extends ${outsideLength} blocks ${face} from Y=${entryPosWorld.y} and couples to ${terminalBlockId} at (${terminalPosWorld.x},${terminalPosWorld.y},${terminalPosWorld.z}).`
-      : truncatedByMissingChunk
-        ? `Vertical wall column extends ${outsideLength} blocks ${face} from Y=${entryPosWorld.y} and is truncated by missing/incomplete chunk.`
-        : `Vertical wall column extends ${outsideLength} blocks ${face} from Y=${entryPosWorld.y}, terminating at ${terminalBlockId} (${terminalPosWorld.x},${terminalPosWorld.y},${terminalPosWorld.z}).`;
+    const terminationReason = resolveBoundaryTerminationReason({
+      hasObserverOrRedstoneReceiver,
+      truncatedByMissingChunk,
+      truncatedByBudget,
+    });
+
+    const note =
+      terminationReason === "receiver_found"
+        ? `Vertical wall column extends ${outsideLength} blocks ${face} from Y=${entryPosWorld.y} and couples to ${terminalBlockId} at (${terminalPosWorld.x},${terminalPosWorld.y},${terminalPosWorld.z}).`
+        : terminationReason === "missing_chunk"
+          ? `Vertical wall column extends ${outsideLength} blocks ${face} from Y=${entryPosWorld.y} and is truncated by missing/incomplete chunk.`
+          : terminationReason === "budget_exhausted"
+            ? `Vertical wall column extends ${outsideLength} blocks ${face} from Y=${entryPosWorld.y} and exhausted maxTraceDepth=${maxTraceDepth} while wall continues at (${(continuedPosWorld ?? terminalPosWorld).x},${(continuedPosWorld ?? terminalPosWorld).y},${(continuedPosWorld ?? terminalPosWorld).z}).`
+            : `Vertical wall column extends ${outsideLength} blocks ${face} from Y=${entryPosWorld.y}, terminating naturally at ${terminalBlockId} (${terminalPosWorld.x},${terminalPosWorld.y},${terminalPosWorld.z}).`;
 
     return {
       kind: "vertical_wall_signal_column",
@@ -2453,6 +2498,8 @@ export async function traceOutOfBoxBoundaryDeps(
       terminalPosWorld,
       hasObserverOrRedstoneReceiver,
       truncatedByMissingChunk,
+      truncatedByBudget,
+      terminationReason,
       note,
     };
   };
@@ -2467,6 +2514,7 @@ export async function traceOutOfBoxBoundaryDeps(
     const [dx, dy, dz] = outDir;
     const seeds: Array<{ readonly pos: Vec3; readonly blockId: string; readonly depth: number }> = [];
     let truncatedByMissingChunk = false;
+    let truncatedByBudget = false;
 
     const candidateSteps: Vec3[] =
       dy === 0
@@ -2489,13 +2537,18 @@ export async function traceOutOfBoxBoundaryDeps(
 
     if (seeds.length === 0 && !truncatedByMissingChunk) return null;
 
+    const maxVisited = maxTraceDepth * 4;
     const visited = new Set<string>();
     const queue: Array<{ readonly pos: Vec3; readonly blockId: string; readonly depth: number }> = [];
     for (const s of seeds) {
       const k = `${s.pos.x},${s.pos.y},${s.pos.z}`;
       if (!visited.has(k)) {
-        visited.add(k);
-        queue.push(s);
+        if (visited.size >= maxVisited) {
+          truncatedByBudget = true;
+        } else {
+          visited.add(k);
+          queue.push(s);
+        }
       }
     }
 
@@ -2508,9 +2561,8 @@ export async function traceOutOfBoxBoundaryDeps(
     };
     let hasObserverOrRedstoneReceiver = entryBlockId === "minecraft:detector_rail";
 
-    const maxVisited = maxTraceDepth * 4;
     let head = 0;
-    while (head < queue.length && visited.size <= maxVisited) {
+    while (head < queue.length) {
       const cur = queue[head++]!;
       if (cur.depth >= maxDepthReached) {
         maxDepthReached = cur.depth;
@@ -2543,7 +2595,7 @@ export async function traceOutOfBoxBoundaryDeps(
         }
       }
 
-      if (cur.depth >= maxTraceDepth) continue;
+      const atDepthCap = cur.depth >= maxTraceDepth;
 
       const horizSteps: readonly (readonly [number, number])[] = [
         [1, 0],
@@ -2563,12 +2615,29 @@ export async function traceOutOfBoxBoundaryDeps(
           if (nb.isUnknownOrIncomplete) {
             truncatedByMissingChunk = true;
           } else if (isRailBlockId(nb.blockId)) {
-            visited.add(k);
-            queue.push({ pos: { x: nx, y: ny, z: nz }, blockId: nb.blockId, depth: cur.depth + 1 });
+            if (atDepthCap || visited.size >= maxVisited) {
+              truncatedByBudget = true;
+            } else {
+              visited.add(k);
+              queue.push({ pos: { x: nx, y: ny, z: nz }, blockId: nb.blockId, depth: cur.depth + 1 });
+            }
           }
         }
       }
     }
+
+    const terminationReason = resolveBoundaryTerminationReason({
+      hasObserverOrRedstoneReceiver,
+      truncatedByMissingChunk,
+      truncatedByBudget,
+    });
+
+    const note =
+      terminationReason === "missing_chunk"
+        ? `Rail corridor exits ${face} face at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), traced ${maxDepthReached} blocks outside before hitting missing/incomplete chunk.`
+        : terminationReason === "budget_exhausted"
+          ? `Rail corridor exits ${face} face at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), exhausted trace budget (maxTraceDepth=${maxTraceDepth}, maxVisited=${maxVisited}) while rails continue past (${terminalPosWorld.x},${terminalPosWorld.y},${terminalPosWorld.z}).`
+          : `Rail corridor exits ${face} face at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), traced ${maxDepthReached} blocks outside to ${terminalBlockId} at (${terminalPosWorld.x},${terminalPosWorld.y},${terminalPosWorld.z}).`;
 
     return {
       kind: "rail_corridor",
@@ -2581,9 +2650,9 @@ export async function traceOutOfBoxBoundaryDeps(
       terminalPosWorld,
       hasObserverOrRedstoneReceiver,
       truncatedByMissingChunk,
-      note: truncatedByMissingChunk
-        ? `Rail corridor exits ${face} face at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), traced ${maxDepthReached} blocks outside before hitting missing/incomplete chunk.`
-        : `Rail corridor exits ${face} face at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), traced ${maxDepthReached} blocks outside to ${terminalBlockId} at (${terminalPosWorld.x},${terminalPosWorld.y},${terminalPosWorld.z}).`,
+      truncatedByBudget,
+      terminationReason,
+      note,
     };
   };
 
@@ -2606,6 +2675,9 @@ export async function traceOutOfBoxBoundaryDeps(
 
     const seeds: Array<{ readonly pos: Vec3; readonly blockId: string; readonly depth: number }> = [];
     let truncatedByMissingChunk = false;
+    let truncatedByBudget = false;
+    let hasObserverOrRedstoneReceiver = false;
+    let immediateReceiver: { readonly blockId: string; readonly pos: Vec3 } | null = null;
 
     for (const cPos of candidateSteps) {
       if (isInsideBounds(cPos.x, cPos.y, cPos.z, bounds)) continue;
@@ -2614,39 +2686,59 @@ export async function traceOutOfBoxBoundaryDeps(
         truncatedByMissingChunk = true;
       } else if (REDSTONE_COMPONENT_IDS.has(probe.blockId)) {
         seeds.push({ pos: cPos, blockId: probe.blockId, depth: 1 });
+        if (probe.blockId !== "minecraft:redstone_wire") {
+          hasObserverOrRedstoneReceiver = true;
+        }
+      } else if (WALL_SIGNAL_RECEIVER_IDS.has(probe.blockId)) {
+        hasObserverOrRedstoneReceiver = true;
+        if (!immediateReceiver) {
+          immediateReceiver = { blockId: probe.blockId, pos: cPos };
+        }
       }
     }
 
-    if (seeds.length === 0 && !truncatedByMissingChunk) return null;
+    if (seeds.length === 0 && !immediateReceiver && !truncatedByMissingChunk) return null;
 
+    const maxVisited = maxTraceDepth * 4;
     const visited = new Set<string>();
     const queue: Array<{ readonly pos: Vec3; readonly blockId: string; readonly depth: number }> = [];
     for (const s of seeds) {
       const k = `${s.pos.x},${s.pos.y},${s.pos.z}`;
       if (!visited.has(k)) {
-        visited.add(k);
-        queue.push(s);
+        if (visited.size >= maxVisited) {
+          truncatedByBudget = true;
+        } else {
+          visited.add(k);
+          queue.push(s);
+        }
       }
     }
 
-    let maxDepthReached = seeds.length > 0 ? 1 : 0;
-    let terminalBlockId = seeds[0]?.blockId ?? entryBlockId;
-    let terminalPosWorld: Vec3 = seeds[0]?.pos ?? {
-      x: entryPosWorld.x + dx,
-      y: entryPosWorld.y + dy,
-      z: entryPosWorld.z + dz,
-    };
+    let maxDepthReached = seeds.length > 0 || immediateReceiver ? 1 : 0;
+    let terminalBlockId = seeds[0]?.blockId ?? immediateReceiver?.blockId ?? entryBlockId;
+    let terminalPosWorld: Vec3 =
+      seeds[0]?.pos ??
+      immediateReceiver?.pos ?? {
+        x: entryPosWorld.x + dx,
+        y: entryPosWorld.y + dy,
+        z: entryPosWorld.z + dz,
+      };
+    let receiverTerminal: { readonly blockId: string; readonly pos: Vec3 } | null = immediateReceiver;
 
-    const maxVisited = maxTraceDepth * 4;
     let head = 0;
-    while (head < queue.length && visited.size <= maxVisited) {
+    while (head < queue.length) {
       const cur = queue[head++]!;
       if (cur.depth >= maxDepthReached) {
         maxDepthReached = cur.depth;
         terminalBlockId = cur.blockId;
         terminalPosWorld = cur.pos;
       }
-      if (cur.depth >= maxTraceDepth) continue;
+      if (cur.blockId !== "minecraft:redstone_wire") {
+        hasObserverOrRedstoneReceiver = true;
+        receiverTerminal = { blockId: cur.blockId, pos: cur.pos };
+      }
+
+      const atDepthCap = cur.depth >= maxTraceDepth;
 
       const stepDirs: Array<readonly [number, number, number]> = [
         [1, 0, 0],
@@ -2679,11 +2771,43 @@ export async function traceOutOfBoxBoundaryDeps(
         if (nb.isUnknownOrIncomplete) {
           truncatedByMissingChunk = true;
         } else if (REDSTONE_COMPONENT_IDS.has(nb.blockId)) {
-          visited.add(k);
-          queue.push({ pos: { x: nx, y: ny, z: nz }, blockId: nb.blockId, depth: cur.depth + 1 });
+          if (nb.blockId !== "minecraft:redstone_wire") {
+            hasObserverOrRedstoneReceiver = true;
+            receiverTerminal = { blockId: nb.blockId, pos: { x: nx, y: ny, z: nz } };
+          }
+          if (atDepthCap || visited.size >= maxVisited) {
+            truncatedByBudget = true;
+          } else {
+            visited.add(k);
+            queue.push({ pos: { x: nx, y: ny, z: nz }, blockId: nb.blockId, depth: cur.depth + 1 });
+          }
+        } else if (
+          Math.abs(sx) + Math.abs(sy) + Math.abs(sz) === 1 &&
+          WALL_SIGNAL_RECEIVER_IDS.has(nb.blockId)
+        ) {
+          hasObserverOrRedstoneReceiver = true;
+          receiverTerminal = { blockId: nb.blockId, pos: { x: nx, y: ny, z: nz } };
         }
       }
     }
+
+    if (receiverTerminal) {
+      terminalBlockId = receiverTerminal.blockId;
+      terminalPosWorld = receiverTerminal.pos;
+    }
+
+    const terminationReason = resolveBoundaryTerminationReason({
+      hasObserverOrRedstoneReceiver,
+      truncatedByMissingChunk,
+      truncatedByBudget,
+    });
+
+    const note =
+      terminationReason === "missing_chunk"
+        ? `Redstone circuit (${entryBlockId}) exits ${face} face at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), truncated by missing/incomplete chunk after ${maxDepthReached} blocks.`
+        : terminationReason === "budget_exhausted"
+          ? `Redstone circuit (${entryBlockId}) exits ${face} face at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), exhausted trace budget (maxTraceDepth=${maxTraceDepth}, maxVisited=${maxVisited}) while circuit continues past (${terminalPosWorld.x},${terminalPosWorld.y},${terminalPosWorld.z}).`
+          : `Redstone circuit (${entryBlockId}) exits ${face} face at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), traced ${maxDepthReached} blocks outside to ${terminalBlockId} at (${terminalPosWorld.x},${terminalPosWorld.y},${terminalPosWorld.z}).`;
 
     return {
       kind: "redstone_circuit",
@@ -2694,11 +2818,11 @@ export async function traceOutOfBoxBoundaryDeps(
       outsideLength: maxDepthReached,
       terminalBlockId,
       terminalPosWorld,
-      hasObserverOrRedstoneReceiver: true,
+      hasObserverOrRedstoneReceiver,
       truncatedByMissingChunk,
-      note: truncatedByMissingChunk
-        ? `Redstone circuit (${entryBlockId}) exits ${face} face at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), truncated by missing/incomplete chunk after ${maxDepthReached} blocks.`
-        : `Redstone circuit (${entryBlockId}) exits ${face} face at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), traced ${maxDepthReached} blocks outside to ${terminalBlockId} at (${terminalPosWorld.x},${terminalPosWorld.y},${terminalPosWorld.z}).`,
+      truncatedByBudget,
+      terminationReason,
+      note,
     };
   };
 
@@ -2768,8 +2892,10 @@ export async function traceOutOfBoxBoundaryDeps(
   }
 
   let truncatedByMissingChunkCount = 0;
+  let truncatedByBudgetCount = 0;
   for (const dep of dependencies) {
     if (dep.truncatedByMissingChunk) truncatedByMissingChunkCount++;
+    if (dep.truncatedByBudget) truncatedByBudgetCount++;
   }
 
   return {
@@ -2777,5 +2903,6 @@ export async function traceOutOfBoxBoundaryDeps(
     inspectedBoundaryBlocks,
     outsideChunksLoaded,
     truncatedByMissingChunkCount,
+    truncatedByBudgetCount,
   };
 }

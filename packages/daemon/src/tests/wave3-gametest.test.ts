@@ -23,6 +23,7 @@ import {
   computeDisjointArenaLayouts,
   createIsolatedGameTestBatchDir,
   evaluateJunitCasesAgainstPlan,
+  extractGameTestTelemetryFromStdout,
   extractRbFailReasonsFromStdout,
   GAMETEST_BATCH_MARKER_FILE,
   parseJunitXml,
@@ -30,6 +31,7 @@ import {
   scanUntrustedControlBlocks,
   shiftEntityForStructure,
   type RedstoneActionContract,
+  type RedstoneActionStep,
 } from "../gametest.js";
 
 function makeIr(size: Size3): {
@@ -87,7 +89,11 @@ function makeIr(size: Size3): {
   return { ir, set };
 }
 
-function resolveBuilding15Paths(): { rawPath: string | null; repairedPath: string | null } {
+function resolveBuilding15Paths(): {
+  rawPath: string | null;
+  repairedPath: string | null;
+  slowInterlockPath: string | null;
+} {
   const rawCandidates = [
     path.resolve("temp/存档或建筑/建筑15-复杂红石.litematic"),
     "C:/Users/y/Desktop/vibecoding/Renoblock/temp/存档或建筑/建筑15-复杂红石.litematic",
@@ -95,9 +101,83 @@ function resolveBuilding15Paths(): { rawPath: string | null; repairedPath: strin
   const repCandidates = [
     "C:/Users/y/Desktop/vibecoding/Renoblock_test/probe_b1_real_codex/repaired.litematic",
   ];
+  const slowCandidates = [
+    "C:/Users/y/Desktop/vibecoding/Renoblock_test/probe_b1_real_ctrl/repaired.litematic",
+  ];
   const rawPath = rawCandidates.find((p) => fs.existsSync(p)) ?? null;
   const repairedPath = repCandidates.find((p) => fs.existsSync(p)) ?? null;
-  return { rawPath, repairedPath };
+  const slowInterlockPath = slowCandidates.find((p) => fs.existsSync(p)) ?? null;
+  return { rawPath, repairedPath, slowInterlockPath };
+}
+
+const DOOR_A_CELLS: ReadonlyArray<{ readonly x: number; readonly y: number; readonly z: number; readonly tag: string }> = [
+  { x: 20, y: 9, z: 21, tag: "20_9" },
+  { x: 20, y: 10, z: 21, tag: "20_10" },
+  { x: 21, y: 9, z: 21, tag: "21_9" },
+  { x: 21, y: 10, z: 21, tag: "21_10" },
+];
+
+const DOOR_B_CELLS: ReadonlyArray<{ readonly x: number; readonly y: number; readonly z: number; readonly tag: string }> = [
+  { x: 20, y: 9, z: 31, tag: "20_9" },
+  { x: 20, y: 10, z: 31, tag: "20_10" },
+  { x: 21, y: 9, z: 31, tag: "21_9" },
+  { x: 21, y: 10, z: 31, tag: "21_10" },
+];
+
+function assertDoorAll4Steps(
+  cells: ReadonlyArray<{ readonly x: number; readonly y: number; readonly z: number; readonly tag: string }>,
+  blockId: string,
+  prefix: string,
+): RedstoneActionStep[] {
+  return cells.map((c) => ({
+    kind: "assert_block" as const,
+    pos: { x: c.x, y: c.y, z: c.z },
+    blockId,
+    label: `${prefix}_${c.tag}`,
+  }));
+}
+
+function pollDoorStaysClosedAll4Steps(
+  cells: ReadonlyArray<{ readonly x: number; readonly y: number; readonly z: number; readonly tag: string }>,
+  durationTicks: number,
+  prefix: string,
+): RedstoneActionStep[] {
+  return cells.map((c) => ({
+    kind: "poll_every_tick" as const,
+    pos: { x: c.x, y: c.y, z: c.z },
+    blockId: "minecraft:white_concrete",
+    negate: true,
+    durationTicks,
+    minHits: 0,
+    maxHits: 0,
+    concurrent: true,
+    label: `${prefix}_${c.tag}`,
+  }));
+}
+
+/**
+ * Clones a repaired Building 15 IR and cuts Codex's A->B interlock feedback wire
+ * so Door A opens normally from a closed initial state, while toggling Door B mid-window
+ * breaks the airlock interlock (fallback negative control if Neon's slow-interlock file is absent).
+ */
+function makeInterlockBrokenVariant(ir: CanonicalVoxelIR): CanonicalVoxelIR {
+  const presence = new Uint8Array(ir.presence);
+  const paletteIndices = new Uint16Array(ir.paletteIndices);
+  const airIdx = ir.palette.findIndex((p) => p.blockId === "minecraft:air");
+  for (const pos of [
+    { x: 19, y: 2, z: 20 },
+    { x: 20, y: 2, z: 20 },
+    { x: 21, y: 2, z: 20 },
+  ]) {
+    const idx = voxelIndex(pos.x, pos.y, pos.z, ir.size);
+    presence[idx] = VoxelPresence.AIR;
+    paletteIndices[idx] = airIdx >= 0 ? airIdx : 0;
+  }
+  return {
+    ...ir,
+    presence,
+    paletteIndices,
+  };
 }
 
 function buildBuilding15ActionContract(): RedstoneActionContract {
@@ -107,12 +187,12 @@ function buildBuilding15ActionContract(): RedstoneActionContract {
       { kind: "assert_no_dropped_items", label: "init_no_drops" },
       { kind: "assert_entity_count", entityId: "minecraft:item_frame", minCount: 2, maxCount: 2, label: "init_item_frames" },
       { kind: "assert_entity_count", entityId: "minecraft:painting", minCount: 3, maxCount: 3, label: "init_paintings" },
-      // Initial closed state of Door A & Door B (repaired starts closed; raw broken starts AIR!)
-      { kind: "assert_block", pos: { x: 20, y: 9, z: 21 }, blockId: "minecraft:white_concrete", label: "door_a_init_closed" },
-      { kind: "assert_block", pos: { x: 20, y: 10, z: 21 }, blockId: "minecraft:white_concrete", label: "door_a_top_init_closed" },
-      { kind: "assert_block", pos: { x: 20, y: 9, z: 31 }, blockId: "minecraft:white_concrete", label: "door_b_init_closed" },
-      { kind: "assert_block", pos: { x: 20, y: 10, z: 31 }, blockId: "minecraft:white_concrete", label: "door_b_top_init_closed" },
-      // Open Door A via A_out lever (22,10,19) and 1-tick poll Note Block A (20,8,23)
+
+      // 0. Initial closed state across ALL 4 blocks of Door A & ALL 4 blocks of Door B
+      ...assertDoorAll4Steps(DOOR_A_CELLS, "minecraft:white_concrete", "door_a_init_closed"),
+      ...assertDoorAll4Steps(DOOR_B_CELLS, "minecraft:white_concrete", "door_b_init_closed"),
+
+      // 1. Open Door A via A_out lever (22,10,19) and concurrently watch Note Block A + ALL 4 Door B blocks every tick
       { kind: "toggle_lever", pos: { x: 22, y: 10, z: 19 }, label: "open_a_out" },
       {
         kind: "poll_every_tick",
@@ -121,21 +201,31 @@ function buildBuilding15ActionContract(): RedstoneActionContract {
         properties: { powered: "true" },
         durationTicks: 40,
         minHits: 1,
+        concurrent: true,
         label: "note_block_a_pulse",
       },
-      { kind: "wait_ticks", ticks: 10, label: "settle_a_open" },
-      { kind: "assert_block", pos: { x: 20, y: 9, z: 21 }, blockId: "minecraft:air", label: "door_a_opened" },
-      { kind: "assert_block", pos: { x: 20, y: 10, z: 21 }, blockId: "minecraft:air", label: "door_a_top_opened" },
-      // Interlock: while Door A is open, toggling B_in (21,10,30) MUST NOT open Door B!
-      { kind: "toggle_lever", pos: { x: 21, y: 10, z: 30 }, label: "try_b_in_while_a_open" },
-      { kind: "wait_ticks", ticks: 30, label: "wait_interlock" },
-      { kind: "assert_block", pos: { x: 20, y: 9, z: 31 }, blockId: "minecraft:white_concrete", label: "door_b_interlocked" },
-      // Restore B_in and close Door A via A_in (21,10,22)
-      { kind: "toggle_lever", pos: { x: 21, y: 10, z: 30 }, label: "restore_b_in" },
+      // Every-tick invariant across tick +1..+70: ZERO of Door B's 4 blocks may leave white_concrete during mid-window race!
+      ...pollDoorStaysClosedAll4Steps(DOOR_B_CELLS, 70, "door_b_midwin_poll"),
+
+      // 2. Mid-window race attempt at t=+22 (inside the tick 21-35 / 21-43 slow-interlock race window!)
+      { kind: "wait_ticks", ticks: 22, label: "enter_a_midwin_22t" },
+      { kind: "toggle_lever", pos: { x: 22, y: 10, z: 33 }, label: "race_try_b_out_midwin" },
+
+      // Let Door A settle open (t=+55) & mid-window B attempt propagate (+33t):
+      // ALL 4 Door A blocks MUST be open (air), ALL 4 Door B blocks MUST stay closed (white_concrete)!
+      { kind: "wait_ticks", ticks: 33, label: "settle_a_open_and_b_race" },
+      ...assertDoorAll4Steps(DOOR_A_CELLS, "minecraft:air", "door_a_open"),
+      ...assertDoorAll4Steps(DOOR_B_CELLS, "minecraft:white_concrete", "door_b_midwin_locked"),
+
+      // 3. Cancel B_out request, wait for drain, then close Door A via A_in (21,10,22) and verify full 4-block reset
+      { kind: "toggle_lever", pos: { x: 22, y: 10, z: 33 }, label: "restore_b_out_after_race" },
+      { kind: "wait_ticks", ticks: 15, label: "drain_b_out_after_race" },
       { kind: "toggle_lever", pos: { x: 21, y: 10, z: 22 }, label: "close_a_in" },
-      { kind: "wait_ticks", ticks: 40, label: "wait_a_close" },
-      { kind: "assert_block", pos: { x: 20, y: 9, z: 21 }, blockId: "minecraft:white_concrete", label: "door_a_reclosed" },
-      // Open Door B via B_out (22,10,33) and 1-tick poll Note Block B (20,8,29)
+      { kind: "wait_ticks", ticks: 55, label: "wait_a_full_reset" },
+      ...assertDoorAll4Steps(DOOR_A_CELLS, "minecraft:white_concrete", "door_a_reset"),
+      ...assertDoorAll4Steps(DOOR_B_CELLS, "minecraft:white_concrete", "door_b_closed_after_a_reset"),
+
+      // 4. Reverse-order mid-window race: open Door B via B_out (22,10,33), concurrently watch Note Block B + ALL 4 Door A blocks
       { kind: "toggle_lever", pos: { x: 22, y: 10, z: 33 }, label: "open_b_out" },
       {
         kind: "poll_every_tick",
@@ -144,12 +234,29 @@ function buildBuilding15ActionContract(): RedstoneActionContract {
         properties: { powered: "true" },
         durationTicks: 40,
         minHits: 1,
+        concurrent: true,
         label: "note_block_b_pulse",
       },
-      { kind: "wait_ticks", ticks: 10, label: "settle_b_open" },
-      { kind: "assert_block", pos: { x: 20, y: 9, z: 31 }, blockId: "minecraft:air", label: "door_b_opened" },
-      { kind: "assert_block", pos: { x: 20, y: 10, z: 31 }, blockId: "minecraft:air", label: "door_b_top_opened" },
-      // Final survival & hanging-entity integrity check
+      ...pollDoorStaysClosedAll4Steps(DOOR_A_CELLS, 70, "door_a_rev_midwin_poll"),
+
+      // Reverse mid-window race attempt at t_B=+22 (inside tick 21-35 window while Door B is active!)
+      { kind: "wait_ticks", ticks: 22, label: "enter_b_midwin_22t" },
+      { kind: "toggle_lever", pos: { x: 22, y: 10, z: 19 }, label: "race_try_a_out_midwin" },
+
+      // Verify ALL 4 Door B blocks opened cleanly AND ALL 4 Door A blocks stayed strictly CLOSED!
+      { kind: "wait_ticks", ticks: 33, label: "settle_b_open_and_a_race" },
+      ...assertDoorAll4Steps(DOOR_B_CELLS, "minecraft:air", "door_b_open"),
+      ...assertDoorAll4Steps(DOOR_A_CELLS, "minecraft:white_concrete", "door_a_rev_midwin_locked"),
+
+      // 5. Cancel A_out request, wait for drain, then close Door B via B_in (21,10,30) and verify full 4-block reset
+      { kind: "toggle_lever", pos: { x: 22, y: 10, z: 19 }, label: "restore_a_out_after_race" },
+      { kind: "wait_ticks", ticks: 15, label: "drain_a_out_after_race" },
+      { kind: "toggle_lever", pos: { x: 21, y: 10, z: 30 }, label: "close_b_in" },
+      { kind: "wait_ticks", ticks: 55, label: "wait_b_full_reset" },
+      ...assertDoorAll4Steps(DOOR_B_CELLS, "minecraft:white_concrete", "door_b_reset"),
+      ...assertDoorAll4Steps(DOOR_A_CELLS, "minecraft:white_concrete", "door_a_closed_after_b_reset"),
+
+      // 6. Final survival & hanging-entity integrity check
       { kind: "assert_no_dropped_items", label: "final_no_drops" },
       { kind: "assert_entity_count", entityId: "minecraft:item_frame", minCount: 2, maxCount: 2, label: "final_item_frames" },
       { kind: "assert_entity_count", entityId: "minecraft:painting", minCount: 3, maxCount: 3, label: "final_paintings" },
@@ -577,9 +684,84 @@ test("Wave 3 · Disjoint multi-case arena layout & declarative RedstoneActionCon
   assert.ok(allFnText.includes("schedule function renoblock:act_case_a_poll_2 1t append"));
   assert.ok(allFnText.includes("schedule function renoblock:act_case_a_poll_2 10t append"));
   assert.ok(allFnText.includes("schedule function renoblock:act_case_a_peval_2 11t append"));
-  // Assertions
+  // Assertions + stdout telemetry tags ([RB-TICK] & [RB-ASSERT])
+  assert.ok(allFnText.includes("say [RB-TICK:case_a:0]"), "setup must emit [RB-TICK:case_a:0]");
+  assert.ok(allFnText.includes("say [RB-TICK:case_a:20]"), "phase 0 must emit [RB-TICK:case_a:20]");
+  assert.ok(allFnText.includes("say [RB-TICK:case_a:31]"), "poll evaluation must emit [RB-TICK:case_a:31]");
+  assert.ok(allFnText.includes("say [RB-TICK:case_a:47]"), "finish phase must emit [RB-TICK:case_a:47]");
+  assert.ok(allFnText.includes("execute if block ~4 ~3 ~4 minecraft:white_concrete run say [RB-ASSERT:case_a:wall_ok:ok]"));
+  assert.ok(allFnText.includes("execute unless block ~4 ~3 ~4 minecraft:white_concrete run say [RB-ASSERT:case_a:wall_ok:fail]"));
   assert.ok(allFnText.includes("execute unless block ~4 ~3 ~4 minecraft:white_concrete run say [RB-FAIL:case_a] assert_block_failed_wall_ok_4_2_4"));
   assert.ok(allFnText.includes("execute unless data block ~7 ~3 ~4 Items[1] run say [RB-FAIL:case_a] container_empty_chest_ok_7_2_4"));
+
+  // 2b) Telemetry parser & evaluator extract real actualFinalTick, executedAssertionNames, observedReason (never fabricating planned values!)
+  const telStdout = [
+    "[Server] [RB-TICK:ok_case:0]",
+    "[Server] [RB-TICK:ok_case:25]",
+    "[Server] [RB-ASSERT:ok_case:init_no_drops:ok]",
+    "[Server] [RB-ASSERT:ok_case:door_a_open_20_9:ok]",
+    "[Server] [RB-TICK:ok_case:276]",
+    "[Server] [RB-TICK:stalled_case:0]",
+    "[Server] [RB-TICK:stalled_case:25]",
+    "[Server] [RB-ASSERT:stalled_case:init_no_drops:ok]",
+    "[Server] [RB-TICK:stalled_case:47]",
+  ].join("\n");
+  const telemetry = extractGameTestTelemetryFromStdout(telStdout);
+  assert.equal(telemetry.get("ok_case")?.actualFinalTick, 276);
+  assert.deepEqual(telemetry.get("ok_case")?.executedAssertionNames, ["init_no_drops", "door_a_open_20_9"]);
+  assert.equal(telemetry.get("stalled_case")?.actualFinalTick, 47);
+
+  const xmlTel = [
+    `<testsuite>`,
+    `<testcase name="renoblock:ok_case" time="1.2"/>`,
+    `<testcase name="renoblock:silent_pass" time="0.5"/>`,
+    `<testcase name="renoblock:stalled_case" time="10.0"><failure message="Didn't succeed or fail within 300 ticks"/></testcase>`,
+    `</testsuite>`,
+  ].join("");
+  const evalTel = evaluateJunitCasesAgainstPlan(
+    parseJunitXml(xmlTel),
+    [
+      { testId: "ok_case", expectPass: true },
+      { testId: "silent_pass", expectPass: true },
+      { testId: "stalled_case", expectPass: true },
+    ],
+    extractRbFailReasonsFromStdout(telStdout),
+    telemetry,
+  );
+  const okRes = evalTel.cases.find((c) => c.testId === "ok_case")!;
+  assert.equal(okRes.actualFinalTick, 276);
+  assert.deepEqual(okRes.executedAssertionNames, ["init_no_drops", "door_a_open_20_9"]);
+  assert.match(okRes.observedReason, /^passed_at_tick_276 \(2\/2 assertions ok\)$/);
+
+  const silentRes = evalTel.cases.find((c) => c.testId === "silent_pass")!;
+  assert.equal(silentRes.actualFinalTick, null);
+  assert.deepEqual(silentRes.executedAssertionNames, []);
+  assert.equal(silentRes.observedReason, "passed_without_stdout_telemetry");
+
+  const stalledRes = evalTel.cases.find((c) => c.testId === "stalled_case")!;
+  assert.equal(stalledRes.actualFinalTick, 47);
+  assert.deepEqual(stalledRes.executedAssertionNames, ["init_no_drops"]);
+  assert.match(stalledRes.observedReason, /^timeout_after_observed_tick_47:/);
+
+  // 2c) Verify Building 15 contract structure covers all 4 blocks of Door A & B + tick 22 mid-window race + reverse race
+  const b15Contract = buildBuilding15ActionContract();
+  const labels = b15Contract.steps.map((s) => s.label ?? "");
+  for (const tag of ["20_9", "20_10", "21_9", "21_10"]) {
+    assert.ok(labels.includes(`door_a_init_closed_${tag}`), `Missing door_a_init_closed_${tag}`);
+    assert.ok(labels.includes(`door_b_init_closed_${tag}`), `Missing door_b_init_closed_${tag}`);
+    assert.ok(labels.includes(`door_a_open_${tag}`), `Missing door_a_open_${tag}`);
+    assert.ok(labels.includes(`door_b_midwin_poll_${tag}`), `Missing door_b_midwin_poll_${tag}`);
+    assert.ok(labels.includes(`door_b_midwin_locked_${tag}`), `Missing door_b_midwin_locked_${tag}`);
+    assert.ok(labels.includes(`door_a_reset_${tag}`), `Missing door_a_reset_${tag}`);
+    assert.ok(labels.includes(`door_b_open_${tag}`), `Missing door_b_open_${tag}`);
+    assert.ok(labels.includes(`door_a_rev_midwin_poll_${tag}`), `Missing door_a_rev_midwin_poll_${tag}`);
+    assert.ok(labels.includes(`door_a_rev_midwin_locked_${tag}`), `Missing door_a_rev_midwin_locked_${tag}`);
+    assert.ok(labels.includes(`door_b_reset_${tag}`), `Missing door_b_reset_${tag}`);
+  }
+  const midwinWaitA = b15Contract.steps.find((s) => s.label === "enter_a_midwin_22t");
+  assert.ok(midwinWaitA && midwinWaitA.kind === "wait_ticks" && midwinWaitA.ticks >= 21 && midwinWaitA.ticks <= 35);
+  const midwinWaitB = b15Contract.steps.find((s) => s.label === "enter_b_midwin_22t");
+  assert.ok(midwinWaitB && midwinWaitB.kind === "wait_ticks" && midwinWaitB.ticks >= 21 && midwinWaitB.ticks <= 35);
 
   // 3) Reject command injection attempts inside declarative actionContract
   await assert.rejects(
@@ -628,15 +810,19 @@ test("Wave 3 · Disjoint multi-case arena layout & declarative RedstoneActionCon
 });
 
 test(
-  "Wave 3 · LIVE MC 1.21.11 GameTest multi-tile disjoint-arena batch on 建筑15 (repaired PASS + raw broken FAIL)",
+  "Wave 3 · LIVE MC 1.21.11 GameTest multi-tile disjoint-arena batch on 建筑15 (repaired mid-window interlock PASS + slow-interlock race FAIL + raw broken FAIL)",
   { skip: process.env.RENOBLOCK_LIVE_GAMETEST !== "1" },
   async () => {
-    const { rawPath, repairedPath } = resolveBuilding15Paths();
+    const { rawPath, repairedPath, slowInterlockPath } = resolveBuilding15Paths();
     assert.ok(rawPath && fs.existsSync(rawPath), "Missing raw Building 15 litematic for live GameTest");
     assert.ok(repairedPath && fs.existsSync(repairedPath), "Missing repaired Building 15 litematic for live GameTest");
 
     const rawIr = await readLitematic(new Uint8Array(fs.readFileSync(rawPath)), { requireSupportedDataVersion: true });
     const repIr = await readLitematic(new Uint8Array(fs.readFileSync(repairedPath)), { requireSupportedDataVersion: true });
+    const slowInterlockIr =
+      slowInterlockPath && fs.existsSync(slowInterlockPath)
+        ? await readLitematic(new Uint8Array(fs.readFileSync(slowInterlockPath)), { requireSupportedDataVersion: true })
+        : makeInterlockBrokenVariant(repIr);
     const contract = buildBuilding15ActionContract();
 
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "rb-w3-live-b15-"));
@@ -650,6 +836,13 @@ test(
             testId: "b15_repaired_ok",
             ir: repIr,
             expectPass: true,
+            actionContract: contract,
+          },
+          {
+            testId: "b15_slow_interlock_race",
+            ir: slowInterlockIr,
+            expectPass: false,
+            expectedFailureMatch: "door_b_midwin",
             actionContract: contract,
           },
           {
@@ -667,25 +860,77 @@ test(
       });
 
       assert.equal(summary.passed, true, `Live MC 1.21.11 batch failed: ${JSON.stringify(summary, null, 2)}`);
-      assert.equal(summary.cases.length, 2);
+      assert.equal(summary.cases.length, 3);
+      assert.ok(summary.actualFinalTick !== null && summary.actualFinalTick >= 250, `Expected real observed actualFinalTick >= 250, got ${summary.actualFinalTick}`);
+      assert.equal(summary.ticksRun, summary.actualFinalTick);
+      assert.ok(summary.executedAssertionNames.length >= 40, `Expected >= 40 observed executed assertions, got ${summary.executedAssertionNames.length}`);
+      assert.ok(summary.observedReason.includes("b15_repaired_ok: passed_at_tick_"));
 
       const posCase = summary.cases.find((c) => c.testId === "b15_repaired_ok");
+      const raceCase = summary.cases.find((c) => c.testId === "b15_slow_interlock_race");
       const negCase = summary.cases.find((c) => c.testId === "b15_raw_broken");
-      assert.ok(posCase && negCase);
+      assert.ok(posCase && raceCase && negCase);
+
+      // 1. Repaired build MUST PASS all 4-block Door A/B checks, mid-window A->B race, reset, reverse B->A race, reset!
       assert.equal(posCase.status, "passed");
       assert.equal(posCase.matchesExpectation, true);
       assert.equal(posCase.tileCount, 2);
       assert.equal(posCase.seamCrossings?.length, 0);
+      assert.ok(posCase.actualFinalTick !== null && posCase.actualFinalTick >= 250);
+      assert.equal(posCase.failedAssertionNames.length, 0);
+      for (const expectedStep of [
+        "door_a_init_closed_20_9",
+        "door_a_init_closed_21_10",
+        "door_a_open_20_9",
+        "door_a_open_21_10",
+        "door_b_midwin_poll_20_9",
+        "door_b_midwin_poll_21_10",
+        "door_b_midwin_locked_20_9",
+        "door_b_midwin_locked_21_10",
+        "door_a_reset_20_9",
+        "door_a_reset_21_10",
+        "door_b_open_20_9",
+        "door_b_open_21_10",
+        "door_a_rev_midwin_poll_20_9",
+        "door_a_rev_midwin_poll_21_10",
+        "door_a_rev_midwin_locked_20_9",
+        "door_a_rev_midwin_locked_21_10",
+        "door_b_reset_20_9",
+        "door_b_reset_21_10",
+      ]) {
+        assert.ok(
+          posCase.executedAssertionNames.includes(expectedStep),
+          `Missing observed assertion "${expectedStep}" in posCase.executedAssertionNames`,
+        );
+      }
 
+      // 2. Slow-interlock negative control: passes initial closed checks, then MUST FAIL specifically on mid-window Door B interlock!
+      assert.equal(raceCase.status, "failed");
+      assert.equal(raceCase.matchesExpectation, true);
+      assert.equal(raceCase.tileCount, 2);
+      assert.ok(raceCase.actualFinalTick !== null && raceCase.actualFinalTick >= 250);
+      assert.equal(
+        raceCase.failedAssertionNames.some((n) => n.startsWith("door_a_init_closed")),
+        false,
+        `Slow-interlock control should start closed (not fail init), failed: ${JSON.stringify(raceCase.failedAssertionNames)}`,
+      );
+      assert.ok(
+        raceCase.failedAssertionNames.some((n) => n.includes("door_b_midwin")),
+        `Slow-interlock control MUST fail on door_b_midwin race assertion, failed: ${JSON.stringify(raceCase.failedAssertionNames)}`,
+      );
+      assert.ok(raceCase.failureMessage?.includes("door_b_midwin"), `Unexpected raceCase failure: ${raceCase.failureMessage}`);
+      assert.ok(raceCase.observedReason.includes("door_b_midwin"), `Unexpected raceCase observedReason: ${raceCase.observedReason}`);
+
+      // 3. Original raw broken Building 15 still caught on initial door_a_init_closed!
       assert.equal(negCase.status, "failed");
       assert.equal(negCase.matchesExpectation, true);
       assert.equal(negCase.tileCount, 2);
       assert.equal(negCase.seamCrossings?.length, 0);
       assert.ok(negCase.failureMessage?.includes("door_a_init_closed"), `Unexpected neg failure: ${negCase.failureMessage}`);
 
-      // Disjoint arenas proven in live run!
-      assert.ok(posCase.arenaOrigin && negCase.arenaOrigin);
-      assert.notEqual(posCase.arenaOrigin.x, negCase.arenaOrigin.x);
+      // Disjoint arenas proven across all 3 parallel live cases!
+      assert.ok(posCase.arenaOrigin && raceCase.arenaOrigin && negCase.arenaOrigin);
+      assert.equal(new Set([posCase.arenaOrigin.x, raceCase.arenaOrigin.x, negCase.arenaOrigin.x]).size, 3);
 
       // Isolated cleanup left sibling untouched and removed batchDir!
       assert.equal(fs.readFileSync(siblingSentinel, "utf8"), "LIVE_SENTINEL");

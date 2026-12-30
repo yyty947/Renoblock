@@ -755,6 +755,8 @@ test("synthetic .mca: traceOutOfBoxBoundaryDeps catches 20-block vertical wall c
     assert.deepEqual(wallDep.terminalPosWorld, { x: 5, y: 39, z: 5 });
     assert.equal(wallDep.hasObserverOrRedstoneReceiver, true);
     assert.equal(wallDep.truncatedByMissingChunk, false);
+    assert.equal(wallDep.truncatedByBudget, false);
+    assert.equal(wallDep.terminationReason, "receiver_found");
 
     const railDep = trace.dependencies.find((d) => d.kind === "rail_corridor");
     assert.ok(railDep, "Expected rail_corridor dependency");
@@ -764,12 +766,215 @@ test("synthetic .mca: traceOutOfBoxBoundaryDeps catches 20-block vertical wall c
     assert.equal(railDep.terminalBlockId, "minecraft:detector_rail");
     assert.deepEqual(railDep.terminalPosWorld, { x: 20, y: 62, z: 8 });
     assert.equal(railDep.hasObserverOrRedstoneReceiver, true);
+    assert.equal(railDep.truncatedByBudget, false);
+    assert.equal(railDep.terminationReason, "receiver_found");
 
     const rsDep = trace.dependencies.find((d) => d.kind === "redstone_circuit");
     assert.ok(rsDep, "Expected truncated redstone_circuit dependency into missing chunk (-1,0)");
     assert.equal(rsDep.face, "west");
     assert.equal(rsDep.truncatedByMissingChunk, true);
+    assert.equal(rsDep.truncatedByBudget, false);
+    assert.equal(rsDep.terminationReason, "missing_chunk");
     assert.equal(trace.truncatedByMissingChunkCount, 1);
+    assert.equal(trace.truncatedByBudgetCount, 0);
+  } finally {
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});
+
+test("synthetic .mca (P0-03): traceOutOfBoxBoundaryDeps strictly distinguishes receiver_found, natural_end, budget_exhausted, and missing_chunk", async () => {
+  const worldDir = makeTempWorldDir("boundary-termination-reasons");
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    await writeSyntheticLevelDat(worldDir, "TerminationReasonsWorld");
+
+    // Crop box: X[0..15], Y[60..67], Z[0..15] inside chunk (0,0)
+    // Inside chunk (0,0):
+    // 1. Short decorative wall at (2,60,2): extends 3 wall blocks outside (Y=59,58,57), ends on plain stone at Y=56 -> natural_end!
+    // 2. Exact-depth decorative wall at (4,60,2): extends 4 wall blocks outside (Y=59..56), ends on plain stone at Y=55 -> natural_end even at maxTraceDepth=4!
+    // 3. Deep signal wall at (6,60,2): extends 10 wall blocks outside (Y=59..50), observer at Y=49 -> budget_exhausted at depth=4, receiver_found at depth=64!
+    // 4. Plain rail corridor exiting +X at (15,62,4) into chunk (1,0): 8 plain minecraft:rail (X=16..23) -> budget_exhausted at depth=4, natural_end at depth=64!
+    // 5. Dense 3x4 rail pad exiting +X at (15,62,10) into chunk (1,0) (X=16..18, Z=9..12 = 12 rails) -> hits BFS maxVisited=8 at maxTraceDepth=2 -> budget_exhausted!
+    // 6. Plain 8-block redstone_wire exiting +Z at (8,62,15) into chunk (0,1) (Z=16..23) -> budget_exhausted at depth=4, natural_end at depth=64!
+    // 7. Short 2-block redstone_wire exiting +Z at (12,62,15) into chunk (0,1) (Z=16..17) + redstone_lamp at Z=18 -> receiver_found!
+    // 8. Wall column at (0,60,12) adjacent to missing chunk (-1,0) -> horizontal neighbor unknown -> missing_chunk!
+    const sec3Blocks: Array<{ lx: number; ly: number; lz: number; Name: string; Properties?: Record<string, string> }> = [];
+    // Section Y=3 covers Y=48..63 (ly = wy - 48)
+    // Wall 1 (x=2, z=2): wall at Y=60,59,58,57 (ly=12..9), stone at Y=56 (ly=8)
+    for (let wy = 57; wy <= 60; wy++) {
+      sec3Blocks.push({ lx: 2, ly: wy - 48, lz: 2, Name: "minecraft:stone_brick_wall" });
+    }
+    sec3Blocks.push({ lx: 2, ly: 56 - 48, lz: 2, Name: "minecraft:stone" });
+
+    // Wall 2 (x=4, z=2): wall at Y=60,59,58,57,56 (ly=12..8), stone at Y=55 (ly=7)
+    for (let wy = 56; wy <= 60; wy++) {
+      sec3Blocks.push({ lx: 4, ly: wy - 48, lz: 2, Name: "minecraft:stone_brick_wall" });
+    }
+    sec3Blocks.push({ lx: 4, ly: 55 - 48, lz: 2, Name: "minecraft:stone" });
+
+    // Wall 3 (x=6, z=2): wall at Y=60..50 (ly=12..2), observer at Y=49 (ly=1)
+    for (let wy = 50; wy <= 60; wy++) {
+      sec3Blocks.push({ lx: 6, ly: wy - 48, lz: 2, Name: "minecraft:stone_brick_wall" });
+    }
+    sec3Blocks.push({
+      lx: 6,
+      ly: 49 - 48,
+      lz: 2,
+      Name: "minecraft:observer",
+      Properties: { facing: "up", powered: "false" },
+    });
+
+    // Wall 8 (x=0, z=12): wall at Y=60,59,58 (ly=12..10), stone at Y=57 (ly=9), west neighbor is missing chunk (-1,0)!
+    for (let wy = 58; wy <= 60; wy++) {
+      sec3Blocks.push({ lx: 0, ly: wy - 48, lz: 12, Name: "minecraft:stone_brick_wall" });
+    }
+    sec3Blocks.push({ lx: 0, ly: 57 - 48, lz: 12, Name: "minecraft:stone" });
+
+    // Boundary entries inside chunk (0,0)
+    sec3Blocks.push({ lx: 15, ly: 62 - 48, lz: 4, Name: "minecraft:rail" });
+    sec3Blocks.push({ lx: 15, ly: 62 - 48, lz: 10, Name: "minecraft:rail" });
+    sec3Blocks.push({ lx: 8, ly: 62 - 48, lz: 15, Name: "minecraft:redstone_wire" });
+    sec3Blocks.push({ lx: 12, ly: 62 - 48, lz: 15, Name: "minecraft:redstone_wire" });
+
+    const chunk00 = {
+      DataVersion: new NBT.Int32(4671),
+      Status: "minecraft:full",
+      xPos: new NBT.Int32(0),
+      zPos: new NBT.Int32(0),
+      sections: [makeSection(3, sec3Blocks), makeSection(4, [])],
+    };
+
+    // Chunk (1,0): plain 8-block rail corridor at z=4 (lx=0..7) + 3x4 dense rail pad at z=9..12 (lx=0..2)
+    const c10Blocks: Array<{ lx: number; ly: number; lz: number; Name: string }> = [];
+    for (let lx = 0; lx < 8; lx++) {
+      c10Blocks.push({ lx, ly: 62 - 48, lz: 4, Name: "minecraft:rail" });
+    }
+    for (let lx = 0; lx < 3; lx++) {
+      for (let lz = 9; lz <= 12; lz++) {
+        c10Blocks.push({ lx, ly: 62 - 48, lz, Name: "minecraft:rail" });
+      }
+    }
+    const chunk10 = {
+      DataVersion: new NBT.Int32(4671),
+      Status: "minecraft:full",
+      xPos: new NBT.Int32(1),
+      zPos: new NBT.Int32(0),
+      sections: [makeSection(3, c10Blocks), makeSection(4, [])],
+    };
+
+    // Chunk (0,1): 8-block plain redstone_wire at x=8 (lz=0..7) + 2-block wire + lamp at x=12 (lz=0..2)
+    const c01Blocks: Array<{ lx: number; ly: number; lz: number; Name: string }> = [];
+    for (let lz = 0; lz < 8; lz++) {
+      c01Blocks.push({ lx: 8, ly: 62 - 48, lz, Name: "minecraft:redstone_wire" });
+    }
+    c01Blocks.push({ lx: 12, ly: 62 - 48, lz: 0, Name: "minecraft:redstone_wire" });
+    c01Blocks.push({ lx: 12, ly: 62 - 48, lz: 1, Name: "minecraft:redstone_wire" });
+    c01Blocks.push({ lx: 12, ly: 62 - 48, lz: 2, Name: "minecraft:redstone_lamp" });
+    const chunk01 = {
+      DataVersion: new NBT.Int32(4671),
+      Status: "minecraft:full",
+      xPos: new NBT.Int32(0),
+      zPos: new NBT.Int32(1),
+      sections: [makeSection(3, c01Blocks), makeSection(4, [])],
+    };
+
+    const mca = await buildSyntheticMcaBuffer([
+      { lx: 0, lz: 0, compressionType: 2, nbt: chunk00 },
+      { lx: 1, lz: 0, compressionType: 2, nbt: chunk10 },
+      { lx: 0, lz: 1, compressionType: 2, nbt: chunk01 },
+    ]);
+    fs.writeFileSync(path.join(worldDir, "region", "r.0.0.mca"), mca);
+
+    const bounds: Bounds3 = {
+      min: { x: 0, y: 60, z: 0 },
+      max: { x: 15, y: 67, z: 15 },
+    };
+
+    // Pass 1: maxTraceDepth = 4
+    const trace4 = await traceOutOfBoxBoundaryDeps(worldDir, bounds, { maxTraceDepth: 4 });
+    const findAt = (res: typeof trace4, kind: string, wx: number, wy: number, wz: number) =>
+      res.dependencies.find(
+        (d) =>
+          d.kind === kind &&
+          d.entryPosWorld.x === wx &&
+          d.entryPosWorld.y === wy &&
+          d.entryPosWorld.z === wz,
+      );
+
+    const shortWall4 = findAt(trace4, "vertical_wall_signal_column", 2, 60, 2);
+    assert.ok(shortWall4);
+    assert.equal(shortWall4.outsideLength, 3);
+    assert.equal(shortWall4.terminalBlockId, "minecraft:stone");
+    assert.equal(shortWall4.terminationReason, "natural_end");
+    assert.equal(shortWall4.truncatedByBudget, false);
+    assert.equal(shortWall4.truncatedByMissingChunk, false);
+
+    const exactWall4 = findAt(trace4, "vertical_wall_signal_column", 4, 60, 2);
+    assert.ok(exactWall4);
+    assert.equal(exactWall4.outsideLength, 4);
+    assert.equal(exactWall4.terminalBlockId, "minecraft:stone");
+    assert.equal(exactWall4.terminationReason, "natural_end");
+    assert.equal(exactWall4.truncatedByBudget, false);
+
+    const deepWall4 = findAt(trace4, "vertical_wall_signal_column", 6, 60, 2);
+    assert.ok(deepWall4);
+    assert.equal(deepWall4.outsideLength, 4);
+    assert.equal(deepWall4.hasObserverOrRedstoneReceiver, false);
+    assert.equal(deepWall4.truncatedByBudget, true);
+    assert.equal(deepWall4.terminationReason, "budget_exhausted");
+
+    const missingNeighborWall4 = findAt(trace4, "vertical_wall_signal_column", 0, 60, 12);
+    assert.ok(missingNeighborWall4);
+    assert.equal(missingNeighborWall4.truncatedByMissingChunk, true);
+    assert.equal(missingNeighborWall4.terminationReason, "missing_chunk");
+
+    const rail4 = findAt(trace4, "rail_corridor", 15, 62, 4);
+    assert.ok(rail4);
+    assert.equal(rail4.truncatedByBudget, true);
+    assert.equal(rail4.terminationReason, "budget_exhausted");
+
+    const wireLong4 = findAt(trace4, "redstone_circuit", 8, 62, 15);
+    assert.ok(wireLong4);
+    assert.equal(wireLong4.truncatedByBudget, true);
+    assert.equal(wireLong4.terminationReason, "budget_exhausted");
+
+    const wireLamp4 = findAt(trace4, "redstone_circuit", 12, 62, 15);
+    assert.ok(wireLamp4);
+    assert.equal(wireLamp4.hasObserverOrRedstoneReceiver, true);
+    assert.equal(wireLamp4.terminalBlockId, "minecraft:redstone_lamp");
+    assert.equal(wireLamp4.truncatedByBudget, false);
+    assert.equal(wireLamp4.terminationReason, "receiver_found");
+
+    assert.ok(trace4.truncatedByBudgetCount >= 3);
+
+    // Pass 2: maxTraceDepth = 2 -> dense 12-rail pad exceeds maxVisited=8 -> budget_exhausted!
+    const trace2 = await traceOutOfBoxBoundaryDeps(worldDir, bounds, { maxTraceDepth: 2 });
+    const railPad2 = findAt(trace2, "rail_corridor", 15, 62, 10);
+    assert.ok(railPad2);
+    assert.equal(railPad2.truncatedByBudget, true);
+    assert.equal(railPad2.terminationReason, "budget_exhausted");
+
+    // Pass 3: maxTraceDepth = 64 -> deep wall finds observer; 8-block plain rail & wire reach natural_end!
+    const trace64 = await traceOutOfBoxBoundaryDeps(worldDir, bounds, { maxTraceDepth: 64 });
+    const deepWall64 = findAt(trace64, "vertical_wall_signal_column", 6, 60, 2);
+    assert.ok(deepWall64);
+    assert.equal(deepWall64.outsideLength, 10);
+    assert.equal(deepWall64.terminalBlockId, "minecraft:observer");
+    assert.equal(deepWall64.hasObserverOrRedstoneReceiver, true);
+    assert.equal(deepWall64.truncatedByBudget, false);
+    assert.equal(deepWall64.terminationReason, "receiver_found");
+
+    const rail64 = findAt(trace64, "rail_corridor", 15, 62, 4);
+    assert.ok(rail64);
+    assert.equal(rail64.outsideLength, 8);
+    assert.equal(rail64.truncatedByBudget, false);
+    assert.equal(rail64.terminationReason, "natural_end");
+
+    const wireLong64 = findAt(trace64, "redstone_circuit", 8, 62, 15);
+    assert.ok(wireLong64);
+    assert.equal(wireLong64.outsideLength, 8);
+    assert.equal(wireLong64.truncatedByBudget, false);
+    assert.equal(wireLong64.terminationReason, "natural_end");
   } finally {
     fs.rmSync(worldDir, { recursive: true, force: true });
   }
@@ -823,7 +1028,7 @@ test("real-world read-only regression: City 3 compressed scan (<2s), W4 boundary
     min: { x: 160, y: 60, z: -468 },
     max: { x: 319, y: 127, z: -348 },
   };
-  const deps = await traceOutOfBoxBoundaryDeps(city3Dir, w4Bounds);
+  const deps = await traceOutOfBoxBoundaryDeps(city3Dir, w4Bounds, { maxTraceDepth: 64 });
   const wallDeps = deps.dependencies.filter(
     (d) =>
       d.kind === "vertical_wall_signal_column" &&
@@ -841,9 +1046,64 @@ test("real-world read-only regression: City 3 compressed scan (<2s), W4 boundary
       wd.terminalPosWorld.y >= 20 && wd.terminalPosWorld.y <= 39,
       `Expected observer Y in 20..39, got ${wd.terminalPosWorld.y}`,
     );
+    assert.equal(wd.terminationReason, "receiver_found");
+    assert.equal(wd.truncatedByBudget, false);
+    assert.equal(wd.truncatedByMissingChunk, false);
   }
   const railDeps = deps.dependencies.filter((d) => d.kind === "rail_corridor");
   assert.ok(railDeps.length >= 2, `Expected W4 rail corridor exits, got ${railDeps.length}`);
+
+  // 3b. P0-03 regression on real City 3 W4: at maxTraceDepth=4, W4's wall columns MUST report
+  //     terminationReason === "budget_exhausted" and truncatedByBudget === true (NEVER "natural_end"!)
+  const w4ShortTrace = await traceOutOfBoxBoundaryDeps(city3Dir, w4Bounds, { maxTraceDepth: 4 });
+  const w4ShortWalls = w4ShortTrace.dependencies.filter(
+    (d) => d.kind === "vertical_wall_signal_column" && d.face === "down",
+  );
+  assert.ok(w4ShortWalls.length >= 3, `Expected >= 3 W4 downward wall columns at depth=4, got ${w4ShortWalls.length}`);
+  for (const expectedCol of wallDeps) {
+    const matched = w4ShortWalls.find(
+      (d) =>
+        d.entryPosWorld.x === expectedCol.entryPosWorld.x &&
+        d.entryPosWorld.y === expectedCol.entryPosWorld.y &&
+        d.entryPosWorld.z === expectedCol.entryPosWorld.z,
+    );
+    assert.ok(
+      matched,
+      `Expected W4 wall column at (${expectedCol.entryPosWorld.x},${expectedCol.entryPosWorld.y},${expectedCol.entryPosWorld.z}) in maxTraceDepth=4 trace`,
+    );
+    assert.equal(matched.outsideLength, 4);
+    assert.equal(matched.terminationReason, "budget_exhausted");
+    assert.equal(matched.truncatedByBudget, true);
+    assert.notEqual(matched.terminationReason, "natural_end");
+  }
+  assert.ok(w4ShortTrace.truncatedByBudgetCount >= 3);
+
+  // Also check Codex audit's exact cropped W4 box (303,60,-373)..(309,63,-369) at depth 4 vs 64
+  const w4StubBounds: Bounds3 = {
+    min: { x: 303, y: 60, z: -373 },
+    max: { x: 309, y: 63, z: -369 },
+  };
+  const stubTrace4 = await traceOutOfBoxBoundaryDeps(city3Dir, w4StubBounds, { maxTraceDepth: 4 });
+  const stubWalls4 = stubTrace4.dependencies.filter(
+    (d) => d.kind === "vertical_wall_signal_column" && d.face === "down",
+  );
+  assert.equal(stubWalls4.length, 2, `Expected 2 wall columns in cropped W4 box, got ${JSON.stringify(stubWalls4)}`);
+  for (const sw of stubWalls4) {
+    assert.equal(sw.terminationReason, "budget_exhausted");
+    assert.equal(sw.truncatedByBudget, true);
+    assert.equal(sw.truncatedByMissingChunk, false);
+  }
+  const stubTrace64 = await traceOutOfBoxBoundaryDeps(city3Dir, w4StubBounds, { maxTraceDepth: 64 });
+  const stubWalls64 = stubTrace64.dependencies.filter(
+    (d) => d.kind === "vertical_wall_signal_column" && d.face === "down",
+  );
+  assert.equal(stubWalls64.length, 2);
+  for (const sw of stubWalls64) {
+    assert.equal(sw.terminationReason, "receiver_found");
+    assert.equal(sw.truncatedByBudget, false);
+    assert.equal(sw.hasObserverOrRedstoneReceiver, true);
+    assert.equal(sw.terminalBlockId, "minecraft:observer");
+  }
 
   // 4. W4 extraction preserves real entities & flags incomplete structure_starts / initialize_light chunks as UNSET (never AIR)
   const ext = await extractWorldWindowToIr(city3Dir, w4Bounds);
