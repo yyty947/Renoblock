@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import {
   makeBlockState,
+  PermissionCode,
   posKey,
   voxelIndex,
   VoxelPresence,
@@ -16,10 +19,56 @@ import {
   type Size3,
   type Vec3,
 } from "@renoblock/contracts";
-import { loadMc12111Snapshot } from "@renoblock/io";
+import { loadMc12111Snapshot, readLitematic } from "@renoblock/io";
 import { computeSiteIdentityDigest, computeTopologicalPermissionMask } from "../locks.js";
 import { reconcileConstructionLedger } from "../ledger.js";
 import { extractExemplarTransferTriple, planExemplarTransfer } from "../exemplar.js";
+import { postEditSnap2Hop } from "../update-shape.js";
+
+function resolveLocalRealAsset(assetName: string): string | null {
+  const direct = path.resolve(process.cwd(), "temp/存档或建筑", assetName);
+  if (fs.existsSync(direct)) return direct;
+  const dotGit = path.resolve(process.cwd(), ".git");
+  if (fs.existsSync(dotGit) && fs.statSync(dotGit).isFile()) {
+    const text = fs.readFileSync(dotGit, "utf8").trim();
+    const match = /^gitdir:\s*(.+)$/m.exec(text);
+    if (match) {
+      const gitDir = path.resolve(process.cwd(), match[1]!.trim());
+      const mainRepo = path.resolve(gitDir, "../../..");
+      const viaMain = path.resolve(mainRepo, "temp/存档或建筑", assetName);
+      if (fs.existsSync(viaMain)) return viaMain;
+    }
+  }
+  return null;
+}
+
+function cloneIrWithBlockEdits(
+  ir: CanonicalVoxelIR,
+  edits: ReadonlyArray<readonly [number, number, number, string, Record<string, string>?]>,
+): CanonicalVoxelIR {
+  const palette = [...ir.palette];
+  const pMap = new Map<string, number>(palette.map((p, i) => [p.stateStr, i]));
+  const presence = new Uint8Array(ir.presence);
+  const paletteIndices = new Uint16Array(ir.paletteIndices);
+  for (const [x, y, z, id, props] of edits) {
+    const i = voxelIndex(x, y, z, ir.size);
+    if (id === "minecraft:air") {
+      presence[i] = VoxelPresence.AIR;
+      paletteIndices[i] = 0;
+    } else {
+      const spec = makeBlockState(id, props ?? {});
+      let idx = pMap.get(spec.stateStr);
+      if (idx === undefined) {
+        idx = palette.length;
+        palette.push(spec);
+        pMap.set(spec.stateStr, idx);
+      }
+      presence[i] = VoxelPresence.BLOCK;
+      paletteIndices[i] = idx;
+    }
+  }
+  return { ...ir, palette, presence, paletteIndices };
+}
 
 function makeIr(
   size: Size3,
@@ -47,6 +96,8 @@ function makeIr(
 
   const blockEntities: Array<{ pos: Vec3; meta: DesensitizedBlockEntityMeta; rawNbt: unknown }> = [];
   const entities: Array<{ meta: DesensitizedEntityMeta; rawNbt: unknown }> = [];
+  const pendingBlockTicks: unknown[] = [];
+  const pendingFluidTicks: unknown[] = [];
 
   const ir: CanonicalVoxelIR = {
     edition: "java",
@@ -69,12 +120,12 @@ function makeIr(
     sidecar: {
       blockEntities,
       entities,
-      pendingBlockTicks: [],
-      pendingFluidTicks: [],
+      pendingBlockTicks,
+      pendingFluidTicks,
     },
   };
 
-  return { ir, set, blockEntities, entities };
+  return { ir, set, blockEntities, entities, pendingBlockTicks, pendingFluidTicks };
 }
 
 function computeBounds(ops: readonly CompactPatchOp[]): Bounds3 {
@@ -857,4 +908,840 @@ test("Wave 2 Exemplar (4): mirrorX chiral stair flip, 2x2 painting corner overla
   assert.equal(m.get(posKey(1, 1, 1))?.status, "temporarily_hidden");
   assert.equal(m.get(posKey(2, 1, 1))?.status, "player_hand_edited");
   assert.equal(ledgerRep.summary.canAutoContinue, true);
+});
+
+test("Wave 2.5 P0-12 Exemplar (5): synthetic door/climbable/functional protection, coupled door/doorway atomicity, malformed/UNSET rejection, targetLocks identity check, and real envelope metadata", () => {
+  const mcSnap = loadMc12111Snapshot();
+
+  // Exemplar: 2-tall light_gray_wool -> glass (synthetic twin of 建筑16 (82,7,133)..(82,8,133))
+  const exBefore = makeIr({ x: 5, y: 5, z: 5 });
+  const exAfter = makeIr({ x: 5, y: 5, z: 5 });
+  for (let x = 0; x < 5; x++) {
+    for (let z = 0; z < 5; z++) {
+      exBefore.set(x, 0, z, "minecraft:stone");
+      exAfter.set(x, 0, z, "minecraft:stone");
+    }
+  }
+  exBefore.set(2, 1, 2, "minecraft:light_gray_wool");
+  exBefore.set(2, 2, 2, "minecraft:light_gray_wool");
+  exAfter.set(2, 1, 2, "minecraft:glass");
+  exAfter.set(2, 2, 2, "minecraft:glass");
+
+  const woolToGlassTriple = extractExemplarTransferTriple({
+    exemplarId: "p012_wool_to_glass",
+    projectId: "proj_a1b2c3d4",
+    beforeIr: exBefore.ir,
+    afterIr: exAfter.ir,
+    targetSelectionBounds: { min: { x: 2, y: 1, z: 2 }, max: { x: 2, y: 2, z: 2 } },
+    keepNotes: ["Preserve cabin doors and climbables"],
+    changeNotes: ["Turn wool wall panels into glass"],
+    avoidNotes: ["Never overwrite doors, ladders, rails, or workstations"],
+  });
+
+  // Target with oak_door, iron_door, fence_gate+trapdoor, ladder, rail, crafting_table, and clean wool column
+  const target = makeIr({ x: 16, y: 6, z: 8 });
+  for (let x = 0; x < 16; x++) {
+    for (let z = 0; z < 8; z++) {
+      target.set(x, 0, z, "minecraft:stone");
+    }
+  }
+  // (2,1..2,3): oak_door (GREEN in locks.ts!)
+  target.set(2, 1, 3, "minecraft:oak_door", { facing: "east", half: "lower", hinge: "left", open: "false", powered: "false" });
+  target.set(2, 2, 3, "minecraft:oak_door", { facing: "east", half: "upper", hinge: "left", open: "false", powered: "false" });
+  // (4,1..2,3): iron_door (GREEN in locks.ts!)
+  target.set(4, 1, 3, "minecraft:iron_door", { facing: "east", half: "lower", hinge: "left", open: "false", powered: "false" });
+  target.set(4, 2, 3, "minecraft:iron_door", { facing: "east", half: "upper", hinge: "left", open: "false", powered: "false" });
+  // (6,1..2,3): oak_fence_gate + oak_trapdoor
+  target.set(6, 1, 3, "minecraft:oak_fence_gate", { facing: "north", in_wall: "false", open: "false", powered: "false" });
+  target.set(6, 2, 3, "minecraft:oak_trapdoor", { facing: "north", half: "bottom", open: "true", powered: "false", waterlogged: "false" });
+  // (8,1..2,3): ladders (climbable_or_rail)
+  target.set(8, 1, 4, "minecraft:stone");
+  target.set(8, 2, 4, "minecraft:stone");
+  target.set(8, 1, 3, "minecraft:ladder", { facing: "north", waterlogged: "false" });
+  target.set(8, 2, 3, "minecraft:ladder", { facing: "north", waterlogged: "false" });
+  // (10,1..2,3): rail + crafting_table (climbable_or_rail + functional_or_container)
+  target.set(10, 1, 3, "minecraft:rail", { shape: "north_south", waterlogged: "false" });
+  target.set(10, 2, 3, "minecraft:crafting_table");
+  // (12,1..2,3): clean standalone light_gray_wool column (for real envelope check)
+  target.set(12, 1, 3, "minecraft:light_gray_wool");
+  target.set(12, 2, 3, "minecraft:light_gray_wool");
+  // (14,1,3) UNSET and (14,2,3) SKIP
+  target.ir.presence[voxelIndex(14, 1, 3, target.ir.size)] = VoxelPresence.UNSET;
+  target.ir.presence[voxelIndex(14, 2, 3, target.ir.size)] = VoxelPresence.SKIP;
+
+  const targetLocks = computeTopologicalPermissionMask(target.ir, mcSnap);
+
+  // 1) Oak door MUST be 0/2 transferable with 2 door_headroom_blocked exceptions
+  const oakDoorPlan = planExemplarTransfer({
+    targetIr: target.ir,
+    targetLocks,
+    triple: woolToGlassTriple,
+    targetAnchor: { x: 2, y: 1, z: 3 },
+    snapshot: mcSnap,
+  });
+  assert.equal(oakDoorPlan.appliedOpCount, 0);
+  assert.equal(oakDoorPlan.exceptions.length, 2);
+  assert.equal(oakDoorPlan.exceptionCountsByKind.door_headroom_blocked, 2);
+  assert.equal(oakDoorPlan.hasCriticalExceptions, true);
+  assert.equal(oakDoorPlan.requiresPlayerReview, true);
+
+  // 2) Iron door MUST be 0/2 transferable with 2 door_headroom_blocked exceptions
+  const ironDoorPlan = planExemplarTransfer({
+    targetIr: target.ir,
+    targetLocks,
+    triple: woolToGlassTriple,
+    targetAnchor: { x: 4, y: 1, z: 3 },
+    snapshot: mcSnap,
+  });
+  assert.equal(ironDoorPlan.appliedOpCount, 0);
+  assert.equal(ironDoorPlan.exceptions.length, 2);
+  assert.equal(ironDoorPlan.exceptionCountsByKind.door_headroom_blocked, 2);
+  assert.equal(ironDoorPlan.hasCriticalExceptions, true);
+
+  // 3) Fence gate + trapdoor MUST be 0/2 transferable with 2 door_headroom_blocked exceptions
+  const gatePlan = planExemplarTransfer({
+    targetIr: target.ir,
+    targetLocks,
+    triple: woolToGlassTriple,
+    targetAnchor: { x: 6, y: 1, z: 3 },
+    snapshot: mcSnap,
+  });
+  assert.equal(gatePlan.appliedOpCount, 0);
+  assert.equal(gatePlan.exceptionCountsByKind.door_headroom_blocked, 2);
+
+  // 4) Ladder MUST be 0/2 transferable with 2 incompatible_host_geometry exceptions
+  const ladderPlan = planExemplarTransfer({
+    targetIr: target.ir,
+    targetLocks,
+    triple: woolToGlassTriple,
+    targetAnchor: { x: 8, y: 1, z: 3 },
+    snapshot: mcSnap,
+  });
+  assert.equal(ladderPlan.appliedOpCount, 0);
+  assert.equal(ladderPlan.exceptionCountsByKind.incompatible_host_geometry, 2);
+
+  // 5) Rail + crafting_table MUST be 0/2 transferable with 2 incompatible_host_geometry exceptions
+  const funcPlan = planExemplarTransfer({
+    targetIr: target.ir,
+    targetLocks,
+    triple: woolToGlassTriple,
+    targetAnchor: { x: 10, y: 1, z: 3 },
+    snapshot: mcSnap,
+  });
+  assert.equal(funcPlan.appliedOpCount, 0);
+  assert.equal(funcPlan.exceptionCountsByKind.incompatible_host_geometry, 2);
+
+  // 6) Target UNSET / SKIP cells MUST be withheld cleanly (0/2)
+  const unsetSkipPlan = planExemplarTransfer({
+    targetIr: target.ir,
+    targetLocks,
+    triple: woolToGlassTriple,
+    targetAnchor: { x: 14, y: 1, z: 3 },
+    snapshot: mcSnap,
+  });
+  assert.equal(unsetSkipPlan.appliedOpCount, 0);
+  assert.equal(unsetSkipPlan.exceptions.length, 2);
+  assert.equal(unsetSkipPlan.hasCriticalExceptions, true);
+
+  // 7) Malformed op with newPresence=BLOCK missing newStateIdx MUST fail cleanly (incompatible_host_geometry, NEVER fallback to AIR!)
+  const malformedTriple = {
+    ...woolToGlassTriple,
+    extractedGroupDiff: {
+      ...woolToGlassTriple.extractedGroupDiff,
+      groups: [
+        {
+          ...woolToGlassTriple.extractedGroupDiff.groups[0]!,
+          ops: [
+            {
+              pos: { x: 0, y: 0, z: 0 },
+              expectedOldPresence: VoxelPresence.BLOCK,
+              expectedOldStateIdx: 1,
+              newPresence: VoxelPresence.BLOCK,
+              // intentionally omitted newStateIdx!
+            },
+            {
+              pos: { x: 0, y: 1, z: 0 },
+              expectedOldPresence: VoxelPresence.BLOCK,
+              expectedOldStateIdx: 1,
+              newPresence: VoxelPresence.BLOCK,
+              newStateIdx: 999, // out-of-range palette index!
+            },
+          ],
+        },
+      ],
+    },
+  };
+  const malformedPlan = planExemplarTransfer({
+    targetIr: target.ir,
+    targetLocks,
+    triple: malformedTriple,
+    targetAnchor: { x: 12, y: 1, z: 3 },
+    snapshot: mcSnap,
+  });
+  assert.equal(malformedPlan.appliedOpCount, 0);
+  assert.equal(malformedPlan.exceptionCountsByKind.incompatible_host_geometry, 2);
+  assert.ok(malformedPlan.exceptions.every((e) => e.reason.includes("missing_or_invalid_newStateIdx")));
+
+  // 8) Coupled 2-block door atomicity: door-to-door reskin where ONLY upper half is blocked -> BOTH halves withheld!
+  const doorBefore = makeIr({ x: 3, y: 4, z: 3 });
+  const doorAfter = makeIr({ x: 3, y: 4, z: 3 });
+  doorBefore.set(1, 1, 1, "minecraft:oak_door", { facing: "east", half: "lower", hinge: "left", open: "false", powered: "false" });
+  doorBefore.set(1, 2, 1, "minecraft:oak_door", { facing: "east", half: "upper", hinge: "left", open: "false", powered: "false" });
+  doorAfter.set(1, 1, 1, "minecraft:spruce_door", { facing: "east", half: "lower", hinge: "left", open: "false", powered: "false" });
+  doorAfter.set(1, 2, 1, "minecraft:spruce_door", { facing: "east", half: "upper", hinge: "left", open: "false", powered: "false" });
+  const doorReskinTriple = extractExemplarTransferTriple({
+    exemplarId: "door_reskin_atomic",
+    projectId: "proj_a1b2c3d4",
+    beforeIr: doorBefore.ir,
+    afterIr: doorAfter.ir,
+    targetSelectionBounds: { min: { x: 1, y: 1, z: 1 }, max: { x: 1, y: 2, z: 1 } },
+    keepNotes: [],
+    changeNotes: ["Reskin oak door to spruce door"],
+    avoidNotes: [],
+  });
+  const halfBlockedDoorPlan = planExemplarTransfer({
+    targetIr: target.ir,
+    targetLocks,
+    triple: doorReskinTriple,
+    targetAnchor: { x: 2, y: 1, z: 3 },
+    // Block ONLY the upper half (2,2,3) via doNotCopyBounds -> lower half (2,1,3) MUST also be withheld!
+    targetDoNotCopyBounds: [{ min: { x: 2, y: 2, z: 3 }, max: { x: 2, y: 2, z: 3 } }],
+    snapshot: mcSnap,
+  });
+  assert.equal(halfBlockedDoorPlan.appliedOpCount, 0, "Must never emit a half-reskinned broken door!");
+  assert.equal(halfBlockedDoorPlan.exceptions.length, 2);
+  assert.equal(halfBlockedDoorPlan.exceptionCountsByKind.do_not_copy_zone, 1);
+  assert.equal(halfBlockedDoorPlan.exceptionCountsByKind.door_headroom_blocked, 1);
+
+  // 9) Coupled 2-tall doorway carve atomicity: upper half blocked by RED lock -> lower half also withheld!
+  const carveBefore = makeIr({ x: 3, y: 4, z: 3 });
+  const carveAfter = makeIr({ x: 3, y: 4, z: 3 });
+  carveBefore.set(1, 1, 1, "minecraft:stone");
+  carveBefore.set(1, 2, 1, "minecraft:stone");
+  carveAfter.set(1, 1, 1, "minecraft:air");
+  carveAfter.set(1, 2, 1, "minecraft:air");
+  const carveTriple = extractExemplarTransferTriple({
+    exemplarId: "carve_doorway_2tall",
+    projectId: "proj_a1b2c3d4",
+    beforeIr: carveBefore.ir,
+    afterIr: carveAfter.ir,
+    targetSelectionBounds: { min: { x: 1, y: 1, z: 1 }, max: { x: 1, y: 2, z: 1 } },
+    keepNotes: [],
+    changeNotes: ["Carve 2-tall doorway opening"],
+    avoidNotes: [],
+  });
+  const carveTarget = makeIr({ x: 6, y: 6, z: 6 });
+  for (let x = 0; x < 6; x++) for (let z = 0; z < 6; z++) carveTarget.set(x, 0, z, "minecraft:stone");
+  carveTarget.set(3, 1, 3, "minecraft:stone");
+  carveTarget.set(3, 2, 3, "minecraft:stone");
+  carveTarget.set(3, 3, 3, "minecraft:observer", { facing: "down", powered: "false" }); // locks (3,2,3) RED as observer_watched_face!
+  const carveLocks = computeTopologicalPermissionMask(carveTarget.ir, mcSnap);
+  const carvePlan = planExemplarTransfer({
+    targetIr: carveTarget.ir,
+    targetLocks: carveLocks,
+    triple: carveTriple,
+    targetAnchor: { x: 3, y: 1, z: 3 },
+    snapshot: mcSnap,
+  });
+  assert.equal(carvePlan.appliedOpCount, 0, "Must withhold lower half when upper half of doorway carve is RED-locked");
+  assert.equal(carvePlan.exceptions.length, 2);
+
+  // 10) Real project metadata & baseSiteIdentity injection + mismatch guard + targetLocks identity mismatch guard
+  const realIdentity = computeSiteIdentityDigest(target.ir, "e".repeat(64), "minecraft:overworld");
+  const cleanWoolPlan = planExemplarTransfer({
+    targetIr: target.ir,
+    targetLocks,
+    triple: woolToGlassTriple,
+    targetAnchor: { x: 12, y: 1, z: 3 },
+    projectId: "proj_99887766",
+    expectedRevision: 7,
+    baseSiteIdentity: realIdentity,
+    snapshot: mcSnap,
+  });
+  assert.equal(cleanWoolPlan.appliedOpCount, 2);
+  assert.equal(cleanWoolPlan.exceptions.length, 0);
+  assert.equal(cleanWoolPlan.hasCriticalExceptions, false);
+  assert.equal(cleanWoolPlan.requiresPlayerReview, false);
+  assert.equal(cleanWoolPlan.transferablePatch.projectId, "proj_99887766");
+  assert.equal(cleanWoolPlan.transferablePatch.expectedRevision, 7);
+  assert.equal(cleanWoolPlan.transferablePatch.baseSiteIdentity.compositeDigest, realIdentity.compositeDigest);
+
+  // Mismatched baseSiteIdentity MUST throw
+  const wrongIdentity = computeSiteIdentityDigest(exBefore.ir, "e".repeat(64), "minecraft:overworld");
+  assert.throws(
+    () =>
+      planExemplarTransfer({
+        targetIr: target.ir,
+        targetLocks,
+        triple: woolToGlassTriple,
+        targetAnchor: { x: 12, y: 1, z: 3 },
+        baseSiteIdentity: wrongIdentity,
+        snapshot: mcSnap,
+      }),
+    /baseSiteIdentity/i,
+  );
+
+  // Stale targetLocks computed from a DIFFERENT IR of identical dimensions MUST throw!
+  const otherSameSize = makeIr({ x: 16, y: 6, z: 8 });
+  otherSameSize.set(1, 1, 1, "minecraft:observer", { facing: "up", powered: "false" });
+  const staleLocks = computeTopologicalPermissionMask(otherSameSize.ir, mcSnap);
+  assert.throws(
+    () =>
+      planExemplarTransfer({
+        targetIr: target.ir,
+        targetLocks: staleLocks,
+        triple: woolToGlassTriple,
+        targetAnchor: { x: 12, y: 1, z: 3 },
+        snapshot: mcSnap,
+      }),
+    /targetLocks identity mismatch/i,
+  );
+
+  // Creative-mode smart-graded isolated empty structure_block / jigsaw (GREEN in targetLocks) MUST NOT false-throw in validateTargetLocks,
+  // while still preventing wall-fabric exemplar ops from overwriting them (via functional_or_container role protection)!
+  const creativeSpecial = makeIr({ x: 6, y: 5, z: 6 });
+  creativeSpecial.set(2, 1, 2, "minecraft:structure_block", { mode: "data" });
+  creativeSpecial.set(2, 2, 2, "minecraft:jigsaw", { orientation: "north_up" });
+  creativeSpecial.blockEntities.push({
+    pos: { x: 2, y: 1, z: 2 },
+    meta: { id: "minecraft:structure_block", pos: { x: 2, y: 1, z: 2 }, isNonEmpty: false, hasSignText: false },
+    rawNbt: { id: "minecraft:structure_block", name: "" },
+  });
+  creativeSpecial.set(4, 1, 2, "minecraft:light_gray_wool");
+  creativeSpecial.set(4, 2, 2, "minecraft:light_gray_wool");
+  const creativeVol = creativeSpecial.ir.size.x * creativeSpecial.ir.size.y * creativeSpecial.ir.size.z;
+  const creativeSmartLocks = {
+    permissionMask: new Uint8Array(creativeVol).fill(PermissionCode.GREEN),
+    lockReasons: new Map<number, string>(),
+    observerWatchedIndices: new Set<number>(),
+    stats: { red: 0, yellow: 0, orangeReskin: 0, customState: 0, readonly: 0, green: creativeVol },
+  };
+  const creativeCleanPlan = planExemplarTransfer({
+    targetIr: creativeSpecial.ir,
+    targetLocks: creativeSmartLocks,
+    triple: woolToGlassTriple,
+    targetAnchor: { x: 4, y: 1, z: 2 },
+    snapshot: mcSnap,
+  });
+  assert.equal(creativeCleanPlan.appliedOpCount, 2);
+  const creativeBlockedPlan = planExemplarTransfer({
+    targetIr: creativeSpecial.ir,
+    targetLocks: creativeSmartLocks,
+    triple: woolToGlassTriple,
+    targetAnchor: { x: 2, y: 1, z: 2 },
+    snapshot: mcSnap,
+  });
+  assert.equal(creativeBlockedPlan.appliedOpCount, 0);
+  assert.equal(creativeBlockedPlan.exceptionCountsByKind.incompatible_host_geometry, 2);
+});
+
+test("Wave 2.5 P0-12 & P1-09 Exemplar (6): real 建筑16 spaceship doors, solid interior partitions, and glass_pane dividers", async (t) => {
+  const shipPath = resolveLocalRealAsset("建筑16-复杂内部-飞船.litematic");
+  if (!shipPath) {
+    t.skip("temp/存档或建筑/建筑16-复杂内部-飞船.litematic not present");
+    return;
+  }
+
+  const mcSnap = loadMc12111Snapshot();
+  const baseIr = await readLitematic(new Uint8Array(fs.readFileSync(shipPath)));
+  const locks = computeTopologicalPermissionMask(baseIr, mcSnap);
+
+  const afterGlass = cloneIrWithBlockEdits(baseIr, [
+    [82, 7, 133, "minecraft:glass"],
+    [82, 8, 133, "minecraft:glass"],
+  ]);
+  const afterAir = cloneIrWithBlockEdits(baseIr, [
+    [82, 7, 133, "minecraft:air"],
+    [82, 8, 133, "minecraft:air"],
+  ]);
+  const sel: Bounds3 = { min: { x: 82, y: 7, z: 133 }, max: { x: 82, y: 8, z: 133 } };
+
+  const tripleGlass = extractExemplarTransferTriple({
+    exemplarId: "ship16_wool_to_glass",
+    projectId: "proj_16161616",
+    beforeIr: baseIr,
+    afterIr: afterGlass,
+    targetSelectionBounds: sel,
+    keepNotes: ["Keep doors and airtight cabin dividers"],
+    changeNotes: ["Glaze wool wall column"],
+    avoidNotes: [],
+  });
+  const tripleAir = extractExemplarTransferTriple({
+    exemplarId: "ship16_wool_to_air",
+    projectId: "proj_16161616",
+    beforeIr: baseIr,
+    afterIr: afterAir,
+    targetSelectionBounds: sel,
+    keepNotes: ["Keep doors and airtight cabin dividers"],
+    changeNotes: ["Open wool wall column"],
+    avoidNotes: [],
+  });
+
+  // P0-12 exact coordinates: oak_door (84,7,130) & iron_door (63,8,154) MUST produce 0/2 transferable ops and 2 exceptions!
+  for (const anchor of [
+    { x: 84, y: 7, z: 130 },
+    { x: 63, y: 8, z: 154 },
+  ]) {
+    const glassPlan = planExemplarTransfer({ targetIr: baseIr, targetLocks: locks, triple: tripleGlass, targetAnchor: anchor, snapshot: mcSnap });
+    assert.equal(glassPlan.appliedOpCount, 0, `Glass exemplar must NOT overwrite door at (${anchor.x},${anchor.y},${anchor.z})`);
+    assert.equal(glassPlan.exceptions.length, 2);
+    assert.equal(glassPlan.exceptionCountsByKind.door_headroom_blocked, 2);
+    assert.equal(glassPlan.hasCriticalExceptions, true);
+    assert.equal(glassPlan.requiresPlayerReview, true);
+
+    const airPlan = planExemplarTransfer({ targetIr: baseIr, targetLocks: locks, triple: tripleAir, targetAnchor: anchor, snapshot: mcSnap });
+    assert.equal(airPlan.appliedOpCount, 0, `Air exemplar must NOT overwrite door at (${anchor.x},${anchor.y},${anchor.z})`);
+    assert.equal(airPlan.exceptions.length, 2);
+    assert.equal(airPlan.exceptionCountsByKind.door_headroom_blocked, 2);
+  }
+
+  // P1-09 exact solid interior partitions: air opening blocked as thin_shared_wall_breach; full glass preserves collision (allowed + privacy warning)
+  for (const anchor of [
+    { x: 59, y: 8, z: 139 },
+    { x: 59, y: 8, z: 143 },
+    { x: 108, y: 13, z: 149 },
+    { x: 57, y: 13, z: 52 },
+    { x: 79, y: 13, z: 52 },
+  ]) {
+    const airPlan = planExemplarTransfer({ targetIr: baseIr, targetLocks: locks, triple: tripleAir, targetAnchor: anchor, snapshot: mcSnap });
+    assert.equal(airPlan.appliedOpCount, 0, `Air breach at (${anchor.x},${anchor.y},${anchor.z}) must be blocked`);
+    assert.equal(airPlan.exceptionCountsByKind.thin_shared_wall_breach, 2);
+    assert.equal(airPlan.hasCriticalExceptions, true);
+
+    const glassPlan = planExemplarTransfer({ targetIr: baseIr, targetLocks: locks, triple: tripleGlass, targetAnchor: anchor, snapshot: mcSnap });
+    assert.equal(glassPlan.appliedOpCount, 2, `Full glass at (${anchor.x},${anchor.y},${anchor.z}) preserves physical collision`);
+    assert.equal(glassPlan.exceptions.length, 0);
+    assert.equal(glassPlan.warnings.length, 2);
+    assert.equal(glassPlan.hasCriticalExceptions, false);
+    assert.equal(glassPlan.requiresPlayerReview, true);
+  }
+
+  // P1-09 exact glass_pane compartment dividers (63,20,178..180): air removal MUST trigger thin_shared_wall_breach!
+  for (const z of [178, 179, 180]) {
+    const anchor = { x: 63, y: 20, z };
+    const airPlan = planExemplarTransfer({ targetIr: baseIr, targetLocks: locks, triple: tripleAir, targetAnchor: anchor, snapshot: mcSnap });
+    assert.equal(airPlan.appliedOpCount, 0, `Removing glass_pane divider at (63,20,${z}) must be blocked`);
+    assert.equal(airPlan.exceptionCountsByKind.thin_shared_wall_breach, 2);
+    assert.equal(airPlan.hasCriticalExceptions, true);
+  }
+});
+
+test("Wave 2.5 P1-09 Exemplar (7): full glass vs air hole vs glass_pane divider vs multi-layer 2-block wall vs same-room nib wall", () => {
+  const mcSnap = loadMc12111Snapshot();
+
+  // Build synthetic multi-room arena with solid floor at y=0 and ceiling at y=4:
+  // - Room A (z=1..3) and Room B (z=5..7) separated by 1-block solid stone wall at z=4 (x=1..6)
+  //   with a glass_pane divider section at x=5, z=4, y=1..2
+  // - Room C (z=10..12) and Room D (z=15..17) separated by 2-block-thick solid stone wall at z=13..14 (x=1..6)
+  // - Open Hall E (x=10..16, z=1..7) containing a freestanding 1-block interior nib wall at x=12..13, z=4 (walkable around x=11 and x=14!)
+  const arena = makeIr({ x: 18, y: 6, z: 19 });
+  for (let x = 0; x < 18; x++) {
+    for (let z = 0; z < 19; z++) {
+      arena.set(x, 0, z, "minecraft:stone");
+      arena.set(x, 4, z, "minecraft:stone");
+    }
+  }
+  // Enclose Room A + Room B (x=0..7, z=0..8) with shared wall z=4
+  for (let y = 1; y <= 3; y++) {
+    for (let x = 0; x <= 7; x++) {
+      arena.set(x, y, 0, "minecraft:stone");
+      arena.set(x, y, 4, "minecraft:stone");
+      arena.set(x, y, 8, "minecraft:stone");
+    }
+    for (let z = 0; z <= 8; z++) {
+      arena.set(0, y, z, "minecraft:stone");
+      arena.set(7, y, z, "minecraft:stone");
+    }
+  }
+  // Glass pane divider at (5, 1..2, 4)
+  arena.set(5, 1, 4, "minecraft:glass_pane", { east: "true", north: "false", south: "false", waterlogged: "false", west: "true" });
+  arena.set(5, 2, 4, "minecraft:glass_pane", { east: "true", north: "false", south: "false", waterlogged: "false", west: "true" });
+
+  // Enclose Room C + Room D (x=0..7, z=9..18) with 2-block-thick wall at z=13 AND z=14
+  for (let y = 1; y <= 3; y++) {
+    for (let x = 0; x <= 7; x++) {
+      arena.set(x, y, 9, "minecraft:stone");
+      arena.set(x, y, 13, "minecraft:stone");
+      arena.set(x, y, 14, "minecraft:stone");
+      arena.set(x, y, 18, "minecraft:stone");
+    }
+    for (let z = 9; z <= 18; z++) {
+      arena.set(0, y, z, "minecraft:stone");
+      arena.set(7, y, z, "minecraft:stone");
+    }
+  }
+
+  // Enclose Open Hall E (x=9..17, z=0..8) with an interior decorative nib wall at x=12..13, z=4 (open passage at x=10..11 and x=14..16!)
+  for (let y = 1; y <= 3; y++) {
+    for (let x = 9; x <= 17; x++) {
+      arena.set(x, y, 0, "minecraft:stone");
+      arena.set(x, y, 8, "minecraft:stone");
+    }
+    for (let z = 0; z <= 8; z++) {
+      arena.set(9, y, z, "minecraft:stone");
+      arena.set(17, y, z, "minecraft:stone");
+    }
+    arena.set(12, y, 4, "minecraft:stone");
+    arena.set(13, y, 4, "minecraft:stone");
+  }
+
+  const arenaLocks = computeTopologicalPermissionMask(arena.ir, mcSnap);
+
+  // Exemplar A: 1x2x1 stone -> glass
+  const b1 = makeIr({ x: 3, y: 4, z: 3 });
+  const a1Glass = makeIr({ x: 3, y: 4, z: 3 });
+  const a1Air = makeIr({ x: 3, y: 4, z: 3 });
+  b1.set(1, 1, 1, "minecraft:stone");
+  b1.set(1, 2, 1, "minecraft:stone");
+  a1Glass.set(1, 1, 1, "minecraft:glass");
+  a1Glass.set(1, 2, 1, "minecraft:glass");
+  a1Air.set(1, 1, 1, "minecraft:air");
+  a1Air.set(1, 2, 1, "minecraft:air");
+  const triple1Glass = extractExemplarTransferTriple({
+    exemplarId: "p109_solid_to_glass",
+    projectId: "proj_10901090",
+    beforeIr: b1.ir,
+    afterIr: a1Glass.ir,
+    targetSelectionBounds: { min: { x: 1, y: 1, z: 1 }, max: { x: 1, y: 2, z: 1 } },
+    keepNotes: [],
+    changeNotes: [],
+    avoidNotes: [],
+  });
+  const triple1Air = extractExemplarTransferTriple({
+    exemplarId: "p109_solid_to_air",
+    projectId: "proj_10901090",
+    beforeIr: b1.ir,
+    afterIr: a1Air.ir,
+    targetSelectionBounds: { min: { x: 1, y: 1, z: 1 }, max: { x: 1, y: 2, z: 1 } },
+    keepNotes: [],
+    changeNotes: [],
+    avoidNotes: [],
+  });
+
+  // Exemplar B: 1x2x2 two-layer stone -> air (carves 2 layers deep!)
+  const b2 = makeIr({ x: 3, y: 4, z: 4 });
+  const a2Air = makeIr({ x: 3, y: 4, z: 4 });
+  for (let y = 1; y <= 2; y++) {
+    for (let z = 1; z <= 2; z++) {
+      b2.set(1, y, z, "minecraft:stone");
+      a2Air.set(1, y, z, "minecraft:air");
+    }
+  }
+  const triple2LayerAir = extractExemplarTransferTriple({
+    exemplarId: "p109_2layer_to_air",
+    projectId: "proj_10901090",
+    beforeIr: b2.ir,
+    afterIr: a2Air.ir,
+    targetSelectionBounds: { min: { x: 1, y: 1, z: 1 }, max: { x: 1, y: 2, z: 2 } },
+    keepNotes: [],
+    changeNotes: [],
+    avoidNotes: [],
+  });
+
+  // 1) Solid 1-block shared partition (3, 1..2, 4): full glass allowed w/ warning vs air hole blocked!
+  const solidGlassPlan = planExemplarTransfer({
+    targetIr: arena.ir,
+    targetLocks: arenaLocks,
+    triple: triple1Glass,
+    targetAnchor: { x: 3, y: 1, z: 4 },
+    snapshot: mcSnap,
+  });
+  assert.equal(solidGlassPlan.appliedOpCount, 2);
+  assert.equal(solidGlassPlan.exceptions.length, 0);
+  assert.equal(solidGlassPlan.warnings.length, 2);
+  assert.equal(solidGlassPlan.warnings[0]?.kind, "shared_wall_transparency_change");
+  assert.equal(solidGlassPlan.hasCriticalExceptions, false);
+  assert.equal(solidGlassPlan.requiresPlayerReview, true);
+
+  const solidAirPlan = planExemplarTransfer({
+    targetIr: arena.ir,
+    targetLocks: arenaLocks,
+    triple: triple1Air,
+    targetAnchor: { x: 3, y: 1, z: 4 },
+    snapshot: mcSnap,
+  });
+  assert.equal(solidAirPlan.appliedOpCount, 0);
+  assert.equal(solidAirPlan.exceptionCountsByKind.thin_shared_wall_breach, 2);
+  assert.equal(solidAirPlan.hasCriticalExceptions, true);
+
+  // 2) glass_pane divider (5, 1..2, 4): removing to air MUST trigger thin_shared_wall_breach; replacing with full glass allowed!
+  const paneAirPlan = planExemplarTransfer({
+    targetIr: arena.ir,
+    targetLocks: arenaLocks,
+    triple: triple1Air,
+    targetAnchor: { x: 5, y: 1, z: 4 },
+    snapshot: mcSnap,
+  });
+  assert.equal(paneAirPlan.appliedOpCount, 0);
+  assert.equal(paneAirPlan.exceptionCountsByKind.thin_shared_wall_breach, 2);
+
+  const paneGlassPlan = planExemplarTransfer({
+    targetIr: arena.ir,
+    targetLocks: arenaLocks,
+    triple: triple1Glass,
+    targetAnchor: { x: 5, y: 1, z: 4 },
+    snapshot: mcSnap,
+  });
+  assert.equal(paneGlassPlan.appliedOpCount, 2);
+  assert.equal(paneGlassPlan.exceptions.length, 0);
+
+  // 3) 2-block-thick wall (3, 1..2, 13..14):
+  //    (a) Carving ONLY 1 layer (z=13) leaves z=14 intact -> ALLOWED (2/2, 0 exceptions)!
+  const oneLayerRecess = planExemplarTransfer({
+    targetIr: arena.ir,
+    targetLocks: arenaLocks,
+    triple: triple1Air,
+    targetAnchor: { x: 3, y: 1, z: 13 },
+    snapshot: mcSnap,
+  });
+  assert.equal(oneLayerRecess.appliedOpCount, 2, "Carving 1 layer on a 2-block thick wall leaves solid backing intact");
+  assert.equal(oneLayerRecess.exceptions.length, 0);
+
+  //    (b) Carving BOTH layers (z=13..14) in one exemplar -> BLOCKED (0/4, 4 thin_shared_wall_breach)!
+  const twoLayerBreach = planExemplarTransfer({
+    targetIr: arena.ir,
+    targetLocks: arenaLocks,
+    triple: triple2LayerAir,
+    targetAnchor: { x: 3, y: 1, z: 13 },
+    snapshot: mcSnap,
+  });
+  assert.equal(twoLayerBreach.appliedOpCount, 0, "Carving both layers of a 2-block wall between Room C and Room D must be caught!");
+  assert.equal(twoLayerBreach.exceptionCountsByKind.thin_shared_wall_breach, 4);
+
+  // 4) Same-room decorative nib wall (12, 1..2, 4) inside Open Hall E:
+  //    Both sides z=3 and z=5 are already walkably connected around x=11/14 -> ALLOWED (0 false positives)!
+  const nibWallPlan = planExemplarTransfer({
+    targetIr: arena.ir,
+    targetLocks: arenaLocks,
+    triple: triple1Air,
+    targetAnchor: { x: 12, y: 1, z: 4 },
+    snapshot: mcSnap,
+  });
+  assert.equal(nibWallPlan.appliedOpCount, 2, "Interior nib wall inside a single open room must not false-trigger thin_shared_wall_breach");
+  assert.equal(nibWallPlan.exceptions.length, 0);
+});
+
+test("Wave 2.5 P0-14 Ledger (8): auto-connected fence/stair/wall match, manual property edits caught, enabled+rejected same-voxel ownership, pending tick conflict, and baseSiteIdentity mismatch", () => {
+  const mcSnap = loadMc12111Snapshot();
+
+  // --- (a) Auto-connected oak_fence (east=true), oak_stairs (shape=outer_right), and cobblestone_wall ---
+  const baseA = makeIr({ x: 8, y: 5, z: 8 });
+  baseA.set(3, 1, 2, "minecraft:oak_fence", { east: "false", north: "false", south: "false", waterlogged: "false", west: "false" });
+  baseA.set(3, 1, 5, "minecraft:oak_stairs", { facing: "north", half: "bottom", shape: "straight", waterlogged: "false" });
+  baseA.set(6, 1, 2, "minecraft:cobblestone_wall", { east: "none", north: "none", south: "none", up: "true", waterlogged: "false", west: "none" });
+
+  // Previous patch places ONLY stone at (4,1,2), east-facing stair at (3,1,4), and stone at (5,1,2)
+  const patchA: GroupedPatchArtifact = {
+    schemaVersion: 1,
+    artifactId: "patch_p014_conn",
+    projectId: "proj_01400140",
+    expectedRevision: 1,
+    producer: "script_apply",
+    baseSiteIdentity: computeSiteIdentityDigest(baseA.ir, "f".repeat(64)),
+    coordinateFrame: {
+      origin: { ...baseA.ir.originalFrame.originalPosition },
+      signedSize: { ...baseA.ir.originalFrame.originalSignedSize },
+      negativeShift: { ...baseA.ir.originalFrame.negativeShift },
+    },
+    palette: [
+      makeBlockState("minecraft:air"),
+      makeBlockState("minecraft:stone"),
+      makeBlockState("minecraft:oak_stairs", { facing: "east", half: "bottom", shape: "straight", waterlogged: "false" }),
+    ],
+    groups: [
+      {
+        groupId: "add_neighbors",
+        order: 0,
+        description: "Place blocks adjacent to existing fence, stairs, and wall",
+        ops: [
+          { pos: { x: 4, y: 1, z: 2 }, expectedOldPresence: VoxelPresence.AIR, newPresence: VoxelPresence.BLOCK, newStateIdx: 1 },
+          { pos: { x: 3, y: 1, z: 4 }, expectedOldPresence: VoxelPresence.AIR, newPresence: VoxelPresence.BLOCK, newStateIdx: 2 },
+          { pos: { x: 5, y: 1, z: 2 }, expectedOldPresence: VoxelPresence.AIR, newPresence: VoxelPresence.BLOCK, newStateIdx: 1 },
+        ],
+      },
+    ],
+  };
+
+  // Materialize using Renoblock's own postEditSnap2Hop (exact P0-14 scenario: workbench output used as live site!)
+  const directA = cloneIrWithBlockEdits(baseA.ir, [
+    [4, 1, 2, "minecraft:stone"],
+    [3, 1, 4, "minecraft:oak_stairs", { facing: "east", half: "bottom", shape: "straight", waterlogged: "false" }],
+    [5, 1, 2, "minecraft:stone"],
+  ]);
+  const editedSetA = new Set<number>([
+    voxelIndex(4, 1, 2, baseA.ir.size),
+    voxelIndex(3, 1, 4, baseA.ir.size),
+    voxelIndex(5, 1, 2, baseA.ir.size),
+  ]);
+  const greenMaskA = new Uint8Array(baseA.ir.size.x * baseA.ir.size.y * baseA.ir.size.z).fill(PermissionCode.GREEN);
+  const materializedA = postEditSnap2Hop(directA, editedSetA, greenMaskA, new Set(), mcSnap);
+
+  // Verify postEditSnap2Hop actually flipped fence east=true, stair shape=outer_right, and wall west=low!
+  assert.equal(materializedA.palette[materializedA.paletteIndices[voxelIndex(3, 1, 2, baseA.ir.size)]!]?.properties.east, "true");
+  assert.equal(materializedA.palette[materializedA.paletteIndices[voxelIndex(3, 1, 5, baseA.ir.size)]!]?.properties.shape, "outer_right");
+  assert.equal(materializedA.palette[materializedA.paletteIndices[voxelIndex(6, 1, 2, baseA.ir.size)]!]?.properties.west, "low");
+
+  // Reconcile WITHOUT passing lastMaterializedIr (auto-computed via postEditSnap2Hop) AND WITH passing lastMaterializedIr
+  for (const passMat of [false, true]) {
+    const rep = reconcileConstructionLedger({
+      lastConfirmedBaseIr: baseA.ir,
+      previousPatch: patchA,
+      ...(passMat ? { lastMaterializedIr: materializedA } : {}),
+      currentLiveSiteIr: materializedA,
+      snapshot: mcSnap,
+    });
+    assert.equal(rep.frameAligned, true);
+    assert.equal(rep.summary.playerHandEditedCount, 0, `Auto-connected neighbors must produce 0 false player_hand_edited (passMat=${passMat})`);
+    assert.equal(rep.protectedHandEditPositions.length, 0);
+    assert.equal(rep.summary.canAutoContinue, true);
+    const byPos = new Map(rep.entries.map((e) => [posKey(e.pos.x, e.pos.y, e.pos.z), e]));
+    assert.equal(byPos.get(posKey(4, 1, 2))?.status, "built_as_planned");
+    assert.equal(byPos.get(posKey(3, 1, 2))?.status, "built_as_planned");
+    assert.equal(byPos.get(posKey(3, 1, 2))?.note, "derived_connection_match");
+    assert.equal(byPos.get(posKey(3, 1, 5))?.status, "built_as_planned");
+    assert.equal(byPos.get(posKey(3, 1, 5))?.note, "derived_connection_match");
+    assert.equal(byPos.get(posKey(6, 1, 2))?.status, "built_as_planned");
+    assert.equal(byPos.get(posKey(6, 1, 2))?.note, "derived_connection_match");
+  }
+
+  // Genuine player changes on those same neighbors MUST STILL be caught as player_hand_edited!
+  const handEditedConn = cloneIrWithBlockEdits(materializedA, [
+    // Waterlogged fence (non-connection property changed!)
+    [3, 1, 2, "minecraft:oak_fence", { east: "true", north: "false", south: "false", waterlogged: "true", west: "false" }],
+    // Rotated stair facing (facing changed from north -> south!)
+    [3, 1, 5, "minecraft:oak_stairs", { facing: "south", half: "bottom", shape: "outer_right", waterlogged: "false" }],
+    // Changed wall blockId (cobblestone_wall -> stone_brick_wall!)
+    [6, 1, 2, "minecraft:stone_brick_wall", { east: "none", north: "none", south: "none", up: "true", waterlogged: "false", west: "low" }],
+  ]);
+  const handConnRep = reconcileConstructionLedger({
+    lastConfirmedBaseIr: baseA.ir,
+    previousPatch: patchA,
+    lastMaterializedIr: materializedA,
+    currentLiveSiteIr: handEditedConn,
+    snapshot: mcSnap,
+  });
+  assert.equal(handConnRep.summary.playerHandEditedCount, 3, "Manual waterlogged/facing/blockId edits must remain player_hand_edited");
+  const handByPos = new Map(handConnRep.entries.map((e) => [posKey(e.pos.x, e.pos.y, e.pos.z), e]));
+  assert.equal(handByPos.get(posKey(3, 1, 2))?.status, "player_hand_edited");
+  assert.equal(handByPos.get(posKey(3, 1, 5))?.status, "player_hand_edited");
+  assert.equal(handByPos.get(posKey(6, 1, 2))?.status, "player_hand_edited");
+
+  // --- (b) Same-voxel overlap: A=stone (enabled) + B=gold_block (permanently_rejected) ---
+  const baseB = makeIr({ x: 5, y: 4, z: 5 });
+  baseB.set(2, 1, 2, "minecraft:dirt");
+  const liveBStone = makeIr({ x: 5, y: 4, z: 5 });
+  liveBStone.set(2, 1, 2, "minecraft:stone");
+  const liveBGold = makeIr({ x: 5, y: 4, z: 5 });
+  liveBGold.set(2, 1, 2, "minecraft:gold_block");
+
+  const patchB: GroupedPatchArtifact = {
+    schemaVersion: 1,
+    artifactId: "patch_p014_overlap_reject",
+    projectId: "proj_01400141",
+    expectedRevision: 1,
+    producer: "script_apply",
+    baseSiteIdentity: computeSiteIdentityDigest(baseB.ir, "a".repeat(64)),
+    coordinateFrame: {
+      origin: { ...baseB.ir.originalFrame.originalPosition },
+      signedSize: { ...baseB.ir.originalFrame.originalSignedSize },
+      negativeShift: { ...baseB.ir.originalFrame.negativeShift },
+    },
+    palette: [
+      makeBlockState("minecraft:air"),
+      makeBlockState("minecraft:dirt"),
+      makeBlockState("minecraft:stone"),
+      makeBlockState("minecraft:gold_block"),
+    ],
+    groups: [
+      {
+        groupId: "group_a_stone",
+        order: 0,
+        description: "Accepted stone",
+        ops: [{ pos: { x: 2, y: 1, z: 2 }, expectedOldPresence: VoxelPresence.BLOCK, expectedOldStateIdx: 1, newPresence: VoxelPresence.BLOCK, newStateIdx: 2 }],
+      },
+      {
+        groupId: "group_b_gold",
+        order: 1,
+        description: "Rejected gold overwrite",
+        ops: [{ pos: { x: 2, y: 1, z: 2 }, expectedOldPresence: VoxelPresence.BLOCK, expectedOldStateIdx: 1, newPresence: VoxelPresence.BLOCK, newStateIdx: 3 }],
+      },
+    ],
+  };
+
+  const overlapStoneRep = reconcileConstructionLedger({
+    lastConfirmedBaseIr: baseB.ir,
+    previousPatch: patchB,
+    permanentlyRejectedGroupIds: ["group_b_gold"],
+    currentLiveSiteIr: liveBStone.ir,
+    snapshot: mcSnap,
+  });
+  assert.equal(overlapStoneRep.frameAligned, true);
+  assert.equal(overlapStoneRep.entries.length, 1);
+  assert.equal(overlapStoneRep.entries[0]?.status, "built_as_planned");
+  assert.equal(overlapStoneRep.entries[0]?.ownerGroupId, "group_a_stone");
+  assert.equal(overlapStoneRep.entries[0]?.decisionState, "enabled");
+  assert.equal(overlapStoneRep.summary.playerHandEditedCount, 0);
+  assert.equal(overlapStoneRep.summary.canAutoContinue, true);
+
+  // If live site has the rejected gold_block instead -> ambiguous_conflict (permanently_rejected_manually_built)!
+  const overlapGoldRep = reconcileConstructionLedger({
+    lastConfirmedBaseIr: baseB.ir,
+    previousPatch: patchB,
+    permanentlyRejectedGroupIds: ["group_b_gold"],
+    currentLiveSiteIr: liveBGold.ir,
+    snapshot: mcSnap,
+  });
+  assert.equal(overlapGoldRep.entries[0]?.status, "ambiguous_conflict");
+  assert.equal(overlapGoldRep.entries[0]?.reason, "permanently_rejected_manually_built");
+  assert.equal(overlapGoldRep.summary.canAutoContinue, false);
+
+  // --- (c) Pending block tick & pending fluid tick mutation -> ambiguous_conflict (sidecar_modified) ---
+  const liveTickMutated = makeIr({ x: 5, y: 4, z: 5 });
+  liveTickMutated.set(2, 1, 2, "minecraft:stone");
+  liveTickMutated.pendingBlockTicks.push({ Block: "minecraft:repeater", Priority: 0, SubTick: 0, Time: 4, x: 1, y: 1, z: 1 });
+  const tickRep = reconcileConstructionLedger({
+    lastConfirmedBaseIr: baseB.ir,
+    previousPatch: patchB,
+    permanentlyRejectedGroupIds: ["group_b_gold"],
+    currentLiveSiteIr: liveTickMutated.ir,
+    snapshot: mcSnap,
+  });
+  assert.equal(tickRep.frameAligned, true);
+  const tickEntry = tickRep.entries.find((e) => e.pos.x === 1 && e.pos.y === 1 && e.pos.z === 1);
+  assert.ok(tickEntry, "Mutated pendingBlockTick voxel must appear in ledger");
+  assert.equal(tickEntry.status, "ambiguous_conflict");
+  assert.equal(tickEntry.reason, "sidecar_modified");
+  assert.equal(tickEntry.sidecarChanged, true);
+  assert.equal(tickRep.summary.hasBlockingConflicts, true);
+  assert.equal(tickRep.summary.canAutoContinue, false);
+
+  const liveFluidTickMutated = makeIr({ x: 5, y: 4, z: 5 });
+  liveFluidTickMutated.set(2, 1, 2, "minecraft:stone");
+  liveFluidTickMutated.pendingFluidTicks.push({ Fluid: "minecraft:water", Priority: 0, SubTick: 0, Time: 5, x: 3, y: 2, z: 3 });
+  const fluidTickRep = reconcileConstructionLedger({
+    lastConfirmedBaseIr: baseB.ir,
+    previousPatch: patchB,
+    permanentlyRejectedGroupIds: ["group_b_gold"],
+    currentLiveSiteIr: liveFluidTickMutated.ir,
+    snapshot: mcSnap,
+  });
+  const fluidTickEntry = fluidTickRep.entries.find((e) => e.pos.x === 3 && e.pos.y === 2 && e.pos.z === 3);
+  assert.equal(fluidTickEntry?.status, "ambiguous_conflict");
+  assert.equal(fluidTickEntry?.reason, "sidecar_modified");
+  assert.equal(fluidTickRep.summary.canAutoContinue, false);
+
+  // --- (d) Mismatched previousPatch.baseSiteIdentity -> halts safely (frameAligned=false, canAutoContinue=false) ---
+  const differentBase = makeIr({ x: 5, y: 4, z: 5 });
+  differentBase.set(2, 1, 2, "minecraft:cobblestone"); // differs from baseB (dirt), so compositeDigest differs!
+  const mismatchIdentityRep = reconcileConstructionLedger({
+    lastConfirmedBaseIr: differentBase.ir,
+    previousPatch: patchB,
+    permanentlyRejectedGroupIds: ["group_b_gold"],
+    currentLiveSiteIr: liveBStone.ir,
+    snapshot: mcSnap,
+  });
+  assert.equal(mismatchIdentityRep.frameAligned, false);
+  assert.equal(mismatchIdentityRep.summary.hasBlockingConflicts, true);
+  assert.equal(mismatchIdentityRep.summary.canAutoContinue, false);
+  assert.ok(mismatchIdentityRep.ambiguousConflicts[0]?.reason?.includes("base_site_identity_mismatch"));
 });
