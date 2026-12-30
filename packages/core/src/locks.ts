@@ -10,9 +10,13 @@ import {
   type CanonicalVoxelIR,
   type CardinalDir,
   type DefectFingerprint,
+  type DesensitizedEntityMeta,
+  type DimensionId,
   type PalettePolicy,
   type PermissionCodeValue,
   type ProjectVersionPair,
+  type RawNbtSidecar,
+  type SiteIdentityDigest,
   type SpatialIntentPin,
   type Vec3,
 } from "@renoblock/contracts";
@@ -201,6 +205,91 @@ const NON_MOVABLE_OR_DESTROY_ON_PUSH = new Set<string>([
   "minecraft:heavy_core",
 ]);
 
+export const PROTECTED_SPECIAL_BLOCK_IDS: ReadonlySet<string> = new Set<string>([
+  "minecraft:command_block",
+  "minecraft:chain_command_block",
+  "minecraft:repeating_command_block",
+  "minecraft:structure_block",
+  "minecraft:jigsaw",
+  "minecraft:barrier",
+  "minecraft:light",
+]);
+
+export function isProtectedSpecialBlock(blockId: string): boolean {
+  return PROTECTED_SPECIAL_BLOCK_IDS.has(blockId);
+}
+
+/** Complete 1.21.11 vanilla painting variant dimensions [width, height] (all 48 variants). */
+export const PAINTING_VARIANT_DIMS: Readonly<Record<string, readonly [number, number]>> = {
+  kebab: [1, 1], aztec: [1, 1], alban: [1, 1], aztec2: [1, 1], bomb: [1, 1], plant: [1, 1], wasteland: [1, 1], meditative: [1, 1],
+  pool: [2, 1], courbet: [2, 1], sea: [2, 1], sunset: [2, 1], creebet: [2, 1],
+  wanderer: [1, 2], graham: [1, 2], prairie_ride: [1, 2],
+  match: [2, 2], bust: [2, 2], stage: [2, 2], void: [2, 2], skull_and_roses: [2, 2], wither: [2, 2],
+  baroque: [2, 2], humble: [2, 2], earth: [2, 2], wind: [2, 2], water: [2, 2], fire: [2, 2],
+  bouquet: [3, 3], cavebird: [3, 3], cotan: [3, 3], endboss: [3, 3], fern: [3, 3], owlemons: [3, 3],
+  sunflowers: [3, 3], tides: [3, 3], backyard: [3, 4], pond: [3, 4],
+  fighters: [4, 2], changing: [4, 2], finding: [4, 2], lowmist: [4, 2], passage: [4, 2],
+  skeleton: [4, 3], donkey_kong: [4, 3], pointer: [4, 4], pigscene: [4, 4], burning_skull: [4, 4], orb: [4, 4], unpacked: [4, 4],
+};
+
+/**
+ * Returns every occupied face-air voxel for a hanging entity (`painting`, `item_frame`, `glow_item_frame`).
+ * Matches MC Java painting footprint along `facing.rotateYCCW()` and `start = -floor((dim - 1) / 2)`.
+ */
+export function getHangingEntityFootprint(ent: {
+  readonly meta: DesensitizedEntityMeta;
+  readonly rawNbt: unknown;
+}): Vec3[] {
+  const ap = ent.meta.anchor.pos;
+  const id = ent.meta.id;
+  const facing = ent.meta.facing;
+  if (id !== "minecraft:painting" || !facing || facing === "up" || facing === "down") {
+    return [{ x: ap.x, y: ap.y, z: ap.z }];
+  }
+
+  let pw = 1;
+  let ph = 1;
+  const raw = ent.rawNbt && typeof ent.rawNbt === "object" ? (ent.rawNbt as Record<string, unknown>) : null;
+  const rawVariant = raw?.variant ?? raw?.Motive;
+  if (typeof rawVariant === "string" && rawVariant.trim().length > 0) {
+    const key = rawVariant.trim().replace(/^minecraft:/, "");
+    const dims = PAINTING_VARIANT_DIMS[key];
+    if (dims) {
+      pw = dims[0];
+      ph = dims[1];
+    }
+  } else if (rawVariant && typeof rawVariant === "object") {
+    const rv = rawVariant as Record<string, unknown>;
+    const rw = Number(rv.width);
+    const rh = Number(rv.height);
+    if (Number.isFinite(rw) && rw >= 1 && Number.isFinite(rh) && rh >= 1) {
+      pw = Math.round(rw);
+      ph = Math.round(rh);
+    }
+  } else if (ent.meta.boundingSize) {
+    const bs = ent.meta.boundingSize;
+    const horiz = facing === "north" || facing === "south" ? bs.x : bs.z;
+    if (Number.isFinite(horiz) && horiz >= 1) pw = Math.round(horiz);
+    if (Number.isFinite(bs.y) && bs.y >= 1) ph = Math.round(bs.y);
+  }
+
+  const ccw: readonly [number, number] =
+    facing === "north" ? [-1, 0] : facing === "east" ? [0, -1] : facing === "south" ? [1, 0] : [0, 1];
+  const startW = -Math.floor((pw - 1) / 2);
+  const startH = -Math.floor((ph - 1) / 2);
+  const cells: Vec3[] = [];
+  for (let dw = 0; dw < pw; dw++) {
+    for (let dh = 0; dh < ph; dh++) {
+      cells.push({
+        x: ap.x + ccw[0] * (startW + dw),
+        y: ap.y + startH + dh,
+        z: ap.z + ccw[1] * (startW + dw),
+      });
+    }
+  }
+  return cells;
+}
+
 export function isFullGlassBlock(blockId: string): boolean {
   return blockId === "minecraft:glass" || blockId.endsWith("_stained_glass");
 }
@@ -246,7 +335,13 @@ export function isInertSolidConductor(
   if (!spec) return false;
   const id = spec.blockId;
   if (!id.startsWith("minecraft:")) return false;
-  if (isRedstoneComponent(id) || isProtectedFunctionalBlock(id) || isAntiStickBlock(id) || isGravityOrHazardBlock(id)) {
+  if (
+    isRedstoneComponent(id) ||
+    isProtectedFunctionalBlock(id) ||
+    isProtectedSpecialBlock(id) ||
+    isAntiStickBlock(id) ||
+    isGravityOrHazardBlock(id)
+  ) {
     return false;
   }
   if (id.endsWith("_leaves") || id.endsWith("_slab") || id.endsWith("_stairs") || id.endsWith("_door") || id.endsWith("_trapdoor") || id.endsWith("_fence") || id.endsWith("_fence_gate") || id.endsWith("_wall") || id.endsWith("_pane")) {
@@ -359,6 +454,7 @@ export interface LockComputationResult {
     readonly yellow: number;
     readonly orangeReskin: number;
     readonly customState: number;
+    readonly readonly?: number;
     readonly green: number;
   };
 }
@@ -425,19 +521,6 @@ export function computeTopologicalPermissionMask(
     setPerm(be.pos.x, be.pos.y, be.pos.z, PermissionCode.RED, `block_entity:${be.meta.id}`);
   }
 
-  // Complete 1.21.11 vanilla painting variant dimensions [width, height] (all 48 variants)
-  const paintingDims: Readonly<Record<string, readonly [number, number]>> = {
-    kebab: [1, 1], aztec: [1, 1], alban: [1, 1], aztec2: [1, 1], bomb: [1, 1], plant: [1, 1], wasteland: [1, 1], meditative: [1, 1],
-    pool: [2, 1], courbet: [2, 1], sea: [2, 1], sunset: [2, 1], creebet: [2, 1],
-    wanderer: [1, 2], graham: [1, 2], prairie_ride: [1, 2],
-    match: [2, 2], bust: [2, 2], stage: [2, 2], void: [2, 2], skull_and_roses: [2, 2], wither: [2, 2],
-    baroque: [2, 2], humble: [2, 2], earth: [2, 2], wind: [2, 2], water: [2, 2], fire: [2, 2],
-    bouquet: [3, 3], cavebird: [3, 3], cotan: [3, 3], endboss: [3, 3], fern: [3, 3], owlemons: [3, 3],
-    sunflowers: [3, 3], tides: [3, 3], backyard: [3, 4], pond: [3, 4],
-    fighters: [4, 2], changing: [4, 2], finding: [4, 2], lowmist: [4, 2], passage: [4, 2],
-    skeleton: [4, 3], donkey_kong: [4, 3], pointer: [4, 4], pigscene: [4, 4], burning_skull: [4, 4], orb: [4, 4], unpacked: [4, 4],
-  };
-
   for (const ent of ir.sidecar.entities) {
     const ap = ent.meta.anchor.pos;
     const id = ent.meta.id;
@@ -447,20 +530,9 @@ export function computeTopologicalPermissionMask(
       const fVec = DIR_VEC[ent.meta.facing];
       // Wall block directly behind hanging entity = anchor - facing
       if (id === "minecraft:painting") {
-        const variant = String((ent.rawNbt as Record<string, unknown>).variant ?? "kebab").replace(/^minecraft:/, "");
-        const [pw, ph] = paintingDims[variant] ?? [1, 1];
-        const ccw: readonly [number, number] =
-          ent.meta.facing === "north" ? [-1, 0] : ent.meta.facing === "east" ? [0, -1] : ent.meta.facing === "south" ? [1, 0] : [0, 1];
-        const startW = -Math.floor((pw - 1) / 2);
-        const startH = -Math.floor((ph - 1) / 2);
-        for (let dw = 0; dw < pw; dw++) {
-          for (let dh = 0; dh < ph; dh++) {
-            const ox = ap.x + ccw[0] * (startW + dw);
-            const oy = ap.y + startH + dh;
-            const oz = ap.z + ccw[1] * (startW + dw);
-            setPerm(ox, oy, oz, PermissionCode.RED, "painting_occupied_air");
-            setReskinOrStrict(ox - fVec[0], oy - fVec[1], oz - fVec[2], PermissionCode.RED, "painting_support_wall", true);
-          }
+        for (const fp of getHangingEntityFootprint(ent)) {
+          setPerm(fp.x, fp.y, fp.z, PermissionCode.RED, "painting_occupied_air");
+          setReskinOrStrict(fp.x - fVec[0], fp.y - fVec[1], fp.z - fVec[2], PermissionCode.RED, "painting_support_wall", true);
         }
       } else {
         setReskinOrStrict(ap.x - fVec[0], ap.y - fVec[1], ap.z - fVec[2], PermissionCode.RED, "item_frame_support_wall", true);
@@ -624,6 +696,11 @@ export function computeTopologicalPermissionMask(
       setPerm(x, y, z, PermissionCode.RED, `mod_block:${id}`);
       for (const [dx, dy, dz] of DIRS6) setPerm(x + dx, y + dy, z + dz, PermissionCode.YELLOW, "mod_buffer");
       continue;
+    }
+
+    // 1b. Special map/technical/command blocks: always RED even when sidecar.blockEntities is empty!
+    if (isProtectedSpecialBlock(id)) {
+      setPerm(x, y, z, PermissionCode.RED, `protected_special_block:${id}`);
     }
 
     // 2. Functional blocks, containers, beds, signs, portals
@@ -858,14 +935,6 @@ export function computeTopologicalPermissionMask(
         }
       }
     }
-
-    // 8. Custom intentional states (preserve original waterlogged / persistent decorative leaves from updateShape clobber)
-    if (
-      mask[i] === PermissionCode.GREEN &&
-      (spec.properties.waterlogged === "true" || (id.endsWith("_leaves") && spec.properties.persistent === "true"))
-    ) {
-      setPerm(x, y, z, PermissionCode.CUSTOM_STATE, "custom_intentional_state");
-    }
   }
 
   // 6b. Decision 1A: Ordinary `minecraft:rail` 12-neighbor connected BFS.
@@ -970,17 +1039,105 @@ export function computeTopologicalPermissionMask(
     }
   }
 
-  let red = 0, yellow = 0, orangeReskin = 0, customState = 0, green = 0;
+  // 6c. Non-dust vertical wall-signal column lock (Wave 1 P0, e.g. City 3 W4 instant vertical wallstone):
+  // Detect vertical contiguous `*_wall` columns of height >= 6 with adjacent redstone / `*_trapdoor` / piston /
+  // observer / detector_rail (top, bottom, or any of the 4 horizontal sides along the column).
+  // Locks the wall column RED and its 4 horizontal neighbors READONLY (preserving higher locks) so neither direct
+  // edits nor postEditSnap2Hop break the vertical wall-state cascade. Short (<6) or standalone decorative walls stay GREEN.
+  const isWallBlock = (bid: string): boolean => bid.startsWith("minecraft:") && bid.endsWith("_wall");
+  const isWallSignalTrigger = (bid: string): boolean =>
+    isRedstoneComponent(bid) ||
+    bid.endsWith("_trapdoor") ||
+    bid === "minecraft:piston" ||
+    bid === "minecraft:sticky_piston" ||
+    bid === "minecraft:piston_head" ||
+    bid === "minecraft:observer" ||
+    bid === "minecraft:detector_rail";
+
+  for (let z = 0; z < size.z; z++) {
+    for (let x = 0; x < size.x; x++) {
+      let y = 0;
+      while (y < size.y) {
+        const b = blockAt(x, y, z);
+        if (!b || !isWallBlock(b.blockId)) {
+          y++;
+          continue;
+        }
+        const yStart = y;
+        while (y + 1 < size.y) {
+          const nb = blockAt(x, y + 1, z);
+          if (!nb || !isWallBlock(nb.blockId)) break;
+          y++;
+        }
+        const yEnd = y;
+        y++;
+        if (yEnd - yStart + 1 < 6) continue;
+
+        let hasTriggerAdj = false;
+        const topBlock = blockAt(x, yEnd + 1, z);
+        if (topBlock && isWallSignalTrigger(topBlock.blockId)) hasTriggerAdj = true;
+        const botBlock = blockAt(x, yStart - 1, z);
+        if (!hasTriggerAdj && botBlock && isWallSignalTrigger(botBlock.blockId)) hasTriggerAdj = true;
+        if (!hasTriggerAdj) {
+          for (let cy = yStart; cy <= yEnd && !hasTriggerAdj; cy++) {
+            for (const [dx, dz] of HORIZ4) {
+              const side = blockAt(x + dx, cy, z + dz);
+              if (side && isWallSignalTrigger(side.blockId)) {
+                hasTriggerAdj = true;
+                break;
+              }
+            }
+          }
+        }
+        if (!hasTriggerAdj) continue;
+
+        for (let cy = yStart; cy <= yEnd; cy++) {
+          setPerm(x, cy, z, PermissionCode.RED, "wall_signal_column");
+          for (const [dx, dz] of HORIZ4) {
+            setPerm(x + dx, cy, z + dz, PermissionCode.READONLY, "wall_signal_neighbor");
+          }
+        }
+        if (topBlock && topBlock.blockId.endsWith("_trapdoor")) {
+          setPerm(x, yEnd + 1, z, PermissionCode.RED, "wall_signal_trigger");
+        } else if (inBounds(x, yEnd + 1, z)) {
+          setPerm(x, yEnd + 1, z, PermissionCode.READONLY, "wall_signal_cap");
+        }
+        if (botBlock && botBlock.blockId.endsWith("_trapdoor")) {
+          setPerm(x, yStart - 1, z, PermissionCode.RED, "wall_signal_trigger");
+        }
+      }
+    }
+  }
+
+  // 8. Custom intentional states (preserve original waterlogged / persistent decorative leaves from updateShape clobber).
+  // Runs after 6b/6c so still-GREEN cells get CUSTOM_STATE without overriding READONLY wall-signal neighbors!
+  for (let i = 0; i < vol; i++) {
+    if (presence[i] !== VoxelPresence.BLOCK || mask[i] !== PermissionCode.GREEN) continue;
+    const spec = palette[paletteIndices[i]!]!;
+    const id = spec.blockId;
+    if (spec.properties.waterlogged === "true" || (id.endsWith("_leaves") && spec.properties.persistent === "true")) {
+      const { x, y, z } = coordsFromIndex(i, size);
+      setPerm(x, y, z, PermissionCode.CUSTOM_STATE, "custom_intentional_state");
+    }
+  }
+
+  let red = 0, yellow = 0, orangeReskin = 0, customState = 0, readonlyCount = 0, green = 0;
   for (let i = 0; i < vol; i++) {
     const p = mask[i]!;
     if (p === PermissionCode.RED) red++;
     else if (p === PermissionCode.YELLOW) yellow++;
     else if (p === PermissionCode.ORANGE_RESKIN) orangeReskin++;
     else if (p === PermissionCode.CUSTOM_STATE) customState++;
+    else if (p === PermissionCode.READONLY) readonlyCount++;
     else green++;
   }
 
-  return { permissionMask: mask, lockReasons: reasons, observerWatchedIndices, stats: { red, yellow, orangeReskin, customState, green } };
+  return {
+    permissionMask: mask,
+    lockReasons: reasons,
+    observerWatchedIndices,
+    stats: { red, yellow, orangeReskin, customState, readonly: readonlyCount, green },
+  };
 }
 
 export function computeBaseVolumeHash(ir: CanonicalVoxelIR): string {
@@ -990,6 +1147,138 @@ export function computeBaseVolumeHash(ir: CanonicalVoxelIR): string {
   h.update(Buffer.from(ir.presence.buffer, ir.presence.byteOffset, ir.presence.byteLength));
   h.update(Buffer.from(ir.paletteIndices.buffer, ir.paletteIndices.byteOffset, ir.paletteIndices.byteLength));
   return h.digest("hex").slice(0, 16);
+}
+
+/** Deterministic canonical serializer handling raw NBT values (BigInt, TypedArrays, nbtify boxed Numbers, sorted object keys). */
+function canonicalizeForHash(val: unknown): string {
+  if (val === null) return "null";
+  if (val === undefined) return "undefined";
+  const t = typeof val;
+  if (t === "boolean") return val ? "b:true" : "b:false";
+  if (t === "number") {
+    const n = val as number;
+    return Number.isNaN(n) ? "n:NaN" : Object.is(n, -0) ? "n:-0" : `n:${String(n)}`;
+  }
+  if (t === "bigint") return `bi:${(val as bigint).toString()}`;
+  if (t === "string") return `s:${JSON.stringify(val)}`;
+  if (val instanceof Number) {
+    const tag = val.constructor?.name ?? "Number";
+    const n = val.valueOf();
+    return `${tag}:${Number.isNaN(n) ? "NaN" : Object.is(n, -0) ? "-0" : String(n)}`;
+  }
+  if (val instanceof Boolean) return `B:${String(val.valueOf())}`;
+  if (val instanceof String) return `S:${JSON.stringify(val.valueOf())}`;
+  if (ArrayBuffer.isView(val)) {
+    const tag = val.constructor?.name ?? "TypedArray";
+    if (val instanceof BigInt64Array || val instanceof BigUint64Array) {
+      return `${tag}[${Array.from(val, (x) => x.toString()).join(",")}]`;
+    }
+    if (val instanceof DataView) {
+      const bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+      return `${tag}[${Array.from(bytes, (x) => String(x)).join(",")}]`;
+    }
+    return `${tag}[${Array.from(val as unknown as ArrayLike<number>, (x) => String(x)).join(",")}]`;
+  }
+  if (Array.isArray(val)) {
+    return `[${val.map((item) => canonicalizeForHash(item)).join(",")}]`;
+  }
+  if (val instanceof Map) {
+    const entries = [...val.entries()]
+      .map(([k, v]) => `${canonicalizeForHash(k)}=>${canonicalizeForHash(v)}`)
+      .sort();
+    return `Map{${entries.join(",")}}`;
+  }
+  if (val instanceof Set) {
+    const items = [...val.values()].map((item) => canonicalizeForHash(item)).sort();
+    return `Set[${items.join(",")}]`;
+  }
+  if (t === "object") {
+    const obj = val as Record<string, unknown>;
+    if (typeof obj.valueOf === "function") {
+      const prim = obj.valueOf();
+      if (prim !== val && (typeof prim === "number" || typeof prim === "bigint" || typeof prim === "boolean" || typeof prim === "string")) {
+        const tag = (val as object).constructor?.name ?? "Box";
+        return `${tag}:${canonicalizeForHash(prim)}`;
+      }
+    }
+    const keys = Object.keys(obj).sort();
+    const parts: string[] = [];
+    for (const k of keys) {
+      const v = obj[k];
+      if (v === undefined) continue;
+      parts.push(`${JSON.stringify(k)}:${canonicalizeForHash(v)}`);
+    }
+    return `{${parts.join(",")}}`;
+  }
+  return `u:${String(val)}`;
+}
+
+/**
+ * Canonical deterministic SHA-256 hex hash of `RawNbtSidecar`
+ * (`blockEntities`, `entities`, `pendingBlockTicks`, `pendingFluidTicks`, including `rawNbt`).
+ */
+export function computeSidecarHash(sidecar: RawNbtSidecar): string {
+  const h = crypto.createHash("sha256");
+  const feedSorted = (tag: string, items: readonly unknown[]) => {
+    const encoded = items.map((item) => canonicalizeForHash(item)).sort();
+    h.update(`${tag}:${encoded.length}\n`);
+    for (const s of encoded) {
+      h.update(`${s.length}:${s}\n`);
+    }
+  };
+  feedSorted("BE", sidecar.blockEntities);
+  feedSorted("ENT", sidecar.entities);
+  feedSorted("PBT", sidecar.pendingBlockTicks);
+  feedSorted("PFT", sidecar.pendingFluidTicks);
+  return h.digest("hex");
+}
+
+/**
+ * Computes semantic `SiteIdentityDigest` binding voxel geometry + sidecar NBT + source file SHA-256 + coordinate frame.
+ */
+export function computeSiteIdentityDigest(
+  ir: CanonicalVoxelIR,
+  sourceFileSha256: string,
+  dimensionId?: DimensionId,
+): SiteIdentityDigest {
+  const geometryHash = computeBaseVolumeHash(ir);
+  const sidecarHash = computeSidecarHash(ir.sidecar);
+  const frameOrigin: Vec3 = {
+    x: ir.originalFrame.originalPosition.x,
+    y: ir.originalFrame.originalPosition.y,
+    z: ir.originalFrame.originalPosition.z,
+  };
+  const frameSignedSize: Vec3 = {
+    x: ir.originalFrame.originalSignedSize.x,
+    y: ir.originalFrame.originalSignedSize.y,
+    z: ir.originalFrame.originalSignedSize.z,
+  };
+
+  const h = crypto.createHash("sha256");
+  h.update(
+    [
+      "site_v1",
+      geometryHash,
+      sidecarHash,
+      sourceFileSha256,
+      String(ir.dataVersion),
+      dimensionId ?? "",
+      `${frameOrigin.x},${frameOrigin.y},${frameOrigin.z}`,
+      `${frameSignedSize.x},${frameSignedSize.y},${frameSignedSize.z}`,
+    ].join("|"),
+  );
+  const compositeDigest = h.digest("hex");
+
+  return {
+    geometryHash,
+    sidecarHash,
+    sourceFileSha256,
+    dataVersion: ir.dataVersion,
+    ...(dimensionId !== undefined ? { dimensionId } : {}),
+    frameOrigin,
+    frameSignedSize,
+    compositeDigest,
+  };
 }
 
 export interface BuildSnapshotOptions {

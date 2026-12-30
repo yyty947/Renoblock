@@ -65,7 +65,7 @@ function canWallConnect(nb: BlockStateSpec | null, dirFromSelf: HorizontalDir, s
 /**
  * Hard-clamped 2-hop deterministic updateShape (`postEditSnap2Hop`, D-05 / D-11):
  * - Updates stairs (`shape`), fences/panes/iron_bars (`north/south/east/west`), and walls (`none/low/tall`, `up`, top-down cascade).
- * - HARD CLAMP: NEVER mutates RED, YELLOW, CUSTOM_STATE, or observer-watched voxels!
+ * - HARD CLAMP: NEVER mutates RED, YELLOW, ORANGE_RESKIN, CUSTOM_STATE, READONLY, or observer-watched voxels!
  */
 export function postEditSnap2Hop(
   ir: CanonicalVoxelIR,
@@ -112,9 +112,15 @@ export function postEditSnap2Hop(
           if (!inBounds(nx, ny, nz)) continue;
           const ni = voxelIndex(nx, ny, nz, size);
           if (presence[ni] !== VoxelPresence.BLOCK) continue;
-          // HARD CLAMP: never touch RED, YELLOW, ORANGE_RESKIN, CUSTOM_STATE, or observer-watched voxels!
+          // HARD CLAMP: never touch RED, YELLOW, ORANGE_RESKIN, CUSTOM_STATE, READONLY, or observer-watched voxels!
           const perm = permissionMask[ni]!;
-          if (perm === PermissionCode.RED || perm === PermissionCode.YELLOW || perm === PermissionCode.ORANGE_RESKIN || perm === PermissionCode.CUSTOM_STATE) continue;
+          if (
+            perm === PermissionCode.RED ||
+            perm === PermissionCode.YELLOW ||
+            perm === PermissionCode.ORANGE_RESKIN ||
+            perm === PermissionCode.CUSTOM_STATE ||
+            perm === PermissionCode.READONLY
+          ) continue;
           if (observerWatchedIndices.has(ni)) continue;
           dirty.add(ni);
         }

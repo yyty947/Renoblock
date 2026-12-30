@@ -11,12 +11,13 @@ import {
   type CheckFinding,
   type DefectFingerprint,
   type DeliveryBom,
+  type HorizontalDir,
   type PaletteMetricsSummary,
   type Vec3,
   type VerifyAndDeliveryReport,
 } from "@renoblock/contracts";
 import { getBlockPhysics, loadMc12111Snapshot, type McVersionSnapshot } from "@renoblock/io";
-import { isProtectedFunctionalBlock, isRedstoneComponent } from "./locks.js";
+import { getHangingEntityFootprint, isProtectedFunctionalBlock, isRedstoneComponent } from "./locks.js";
 
 const DIRS6: readonly [number, number, number][] = [
   [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
@@ -434,6 +435,7 @@ export function auditSurvival(
   const newRegressions: CheckFinding[] = [];
   const inheritedWarnings: CheckFinding[] = [];
   const advisories: CheckFinding[] = [];
+  let totalNewRegressionsCount = 0;
 
   const toBase = (p: Vec3): Vec3 => ({ x: p.x - ox, y: p.y - oy, z: p.z - oz });
 
@@ -457,16 +459,21 @@ export function auditSurvival(
     return false;
   };
 
-  const pushFinding = (raw: CheckFinding) => {
+  const pushFinding = (raw: CheckFinding, suppressDisplay = false): "advisory" | "inherited" | "new_regression" => {
     const f = normalizeToBaseFinding(raw);
     if (f.advisoryOnly) {
-      advisories.push(f);
+      if (!suppressDisplay) advisories.push(f);
+      return "advisory";
     } else if (isInheritedBaseDefect(raw) || baseFps.has(f.fingerprint)) {
-      inheritedWarnings.push({ ...f, severity: "WARNING" });
+      if (!suppressDisplay) inheritedWarnings.push({ ...f, severity: "WARNING" });
+      return "inherited";
     } else if (f.severity === "ERROR") {
-      newRegressions.push(f);
+      totalNewRegressionsCount++;
+      if (!suppressDisplay) newRegressions.push(f);
+      return "new_regression";
     } else {
-      advisories.push(f);
+      if (!suppressDisplay) advisories.push(f);
+      return "advisory";
     }
   };
 
@@ -513,21 +520,34 @@ export function auditSurvival(
         }
       }
     }
-    let floatCap = 0;
+    // Always evaluate EVERY unanchored voxel against baseDefectFingerprints (never break early on inherited defects!).
+    // Display truncation applies only to output lists when !opts.scanAllFloating, never to evaluation or new regressions.
+    const maxInheritedFloatDisplay = opts.scanAllFloating ? Number.POSITIVE_INFINITY : 64;
+    const maxNewFloatDisplay = opts.scanAllFloating ? Number.POSITIVE_INFINITY : 256;
+    let inheritedFloatDisplay = 0;
+    let newFloatDisplay = 0;
     for (let i = 0; i < vol; i++) {
       if (presence[i] === VoxelPresence.BLOCK && !anchored[i]) {
         const pos = coordsFromIndex(i, size);
         const id = palette[paletteIndices[i]!]!.blockId;
-        if (!opts.scanAllFloating && floatCap >= 64) break;
-        floatCap++;
-        pushFinding({
+        const finding: CheckFinding = {
           ruleId: "FLOATING_26ADJ",
           severity: "ERROR",
           pos,
           causeSignature: id,
           fingerprint: makeFingerprint("FLOATING_26ADJ", pos, id),
           message: `Floating disconnected ${id} at (${pos.x},${pos.y},${pos.z}) (26-adjacency check)`,
-        });
+        };
+        const inherited = isInheritedBaseDefect(finding);
+        if (inherited) {
+          const suppress = inheritedFloatDisplay >= maxInheritedFloatDisplay;
+          if (!suppress) inheritedFloatDisplay++;
+          pushFinding(finding, suppress);
+        } else {
+          const suppress = newFloatDisplay >= maxNewFloatDisplay;
+          if (!suppress) newFloatDisplay++;
+          pushFinding(finding, suppress);
+        }
       }
     }
   }
@@ -647,6 +667,40 @@ export function auditSurvival(
         }
       }
     }
+
+    // ENTITY_SURFACE_OVERLAP: check EVERY footprint voxel of hanging entities (e.g. all cells of a 2x2 painting,
+    // item_frame, glow_item_frame) against ANY newly edited non-air block (including non-occluding levers/torches/buttons!),
+    // while leaving edits on the opposite side of the backing wall unaffected!
+    if (id === "minecraft:painting" || id === "minecraft:item_frame" || id === "minecraft:glow_item_frame") {
+      const footprint = getHangingEntityFootprint(ent);
+      for (const fp of footprint) {
+        if (fp.x < 0 || fp.y < 0 || fp.z < 0 || fp.x >= size.x || fp.y >= size.y || fp.z >= size.z) continue;
+        const fIdx = voxelIndex(fp.x, fp.y, fp.z, size);
+        if (presence[fIdx] !== VoxelPresence.BLOCK) continue;
+        const blockSpec = palette[paletteIndices[fIdx]!]!;
+        if (getBlockPhysics(snapshot, blockSpec).isAir) continue;
+
+        let baseStateStr = "AIR";
+        const bx = fp.x - ox, by = fp.y - oy, bz = fp.z - oz;
+        if (bx >= 0 && by >= 0 && bz >= 0 && bx < baseIr.size.x && by < baseIr.size.y && bz < baseIr.size.z) {
+          const bIdx = voxelIndex(bx, by, bz, baseIr.size);
+          if (baseIr.presence[bIdx] === VoxelPresence.BLOCK) {
+            baseStateStr = baseIr.palette[baseIr.paletteIndices[bIdx]!]!.stateStr;
+          }
+        }
+        const isEditedHere = editedIndices.size === 0 || editedIndices.has(fIdx) || baseStateStr !== blockSpec.stateStr;
+        if (!isEditedHere) continue;
+
+        pushFinding({
+          ruleId: "ENTITY_SURFACE_OVERLAP",
+          severity: "ERROR",
+          pos: fp,
+          causeSignature: `${id}:${blockSpec.blockId}`,
+          fingerprint: makeFingerprint("ENTITY_SURFACE_OVERLAP", fp, `${id}:${blockSpec.blockId}`),
+          message: `Newly placed ${blockSpec.blockId} at (${fp.x},${fp.y},${fp.z}) overlaps hanging ${id} footprint`,
+        });
+      }
+    }
   }
 
   // --- CHECK 3b: Strict Vertical Attachment Support for Lanterns, Standing Torches & Rails ---
@@ -750,8 +804,9 @@ export function auditSurvival(
   const palPhys = palette.map((spec) => getBlockPhysics(snapshot, spec));
   const spawnThreshold = editedIr.dataVersion >= 2860 ? 1 : 8; // >=1.18 uses 1, <=1.17 uses 8
   const maxSpawn = opts.maxSpawnFindings ?? 64;
-  let spawnFindingCount = 0;
-  for (let i = 0; i < vol && spawnFindingCount < maxSpawn; i++) {
+  let newSpawnDisplay = 0;
+  let inheritedSpawnDisplay = 0;
+  for (let i = 0; i < vol && (newSpawnDisplay < maxSpawn || inheritedSpawnDisplay < maxSpawn); i++) {
     if (presence[i] !== VoxelPresence.BLOCK) continue;
     const pi = paletteIndices[i]!;
     if (!palPhys[pi]!.isValidSpawn) continue;
@@ -769,8 +824,7 @@ export function auditSurvival(
         editedIndices.has(up1) ||
         editedIndices.has(up2);
       if (!isNearEdit) continue;
-      spawnFindingCount++;
-      pushFinding({
+      const finding: CheckFinding = {
         ruleId: "SPAWN_DARK_SPOT",
         severity: profile === "survival_base" ? "WARNING" : "INFO",
         pos,
@@ -778,7 +832,17 @@ export function auditSurvival(
         fingerprint: makeFingerprint("SPAWN_DARK_SPOT", pos, spec.blockId),
         message: `Dark spawnable air at (${pos.x},${pos.y},${pos.z}) above floor ${spec.blockId} at (${x - ox},${y - oy},${z - oz}) (blockLight=${blockLight[up1]!})`,
         advisoryOnly: profile === "creative_landmark",
-      });
+      };
+      const inherited = !finding.advisoryOnly && isInheritedBaseDefect(finding);
+      if (inherited) {
+        if (inheritedSpawnDisplay < maxSpawn) {
+          inheritedSpawnDisplay++;
+          pushFinding(finding);
+        }
+      } else if (newSpawnDisplay < maxSpawn) {
+        newSpawnDisplay++;
+        pushFinding(finding);
+      }
     }
   }
 
@@ -803,6 +867,96 @@ export function auditSurvival(
               : `Advisory (Creative Landmark): functional block at (${pos.x},${pos.y},${pos.z}) is no longer on a 2-tall walkable route (safe to ignore if decorative)`,
           advisoryOnly: profile === "creative_landmark",
         });
+      }
+    }
+
+    // --- CHECK 5b: Single-Door 2-Tall Headroom Clearance (`DOOR_HEADROOM_BLOCKED`, ERROR in BOTH survival & creative!) ---
+    const isDoorApproachCellClear = (irObj: CanonicalVoxelIR, x: number, y: number, z: number, dyOffset: 0 | 1): boolean => {
+      const idx = voxelIndex(x, y, z, irObj.size);
+      if (irObj.presence[idx] !== VoxelPresence.BLOCK) return true;
+      const cellSpec = irObj.palette[irObj.paletteIndices[idx]!]!;
+      if (cellSpec.blockId.endsWith("_trapdoor")) {
+        if (cellSpec.properties.open === "true") return true;
+        if (dyOffset === 1) return false; // closed trapdoor at head height blocks passage
+      }
+      return isPassableAirOrDoor(irObj, idx, snapshot);
+    };
+
+    const inBase = (x: number, y: number, z: number) =>
+      x >= 0 && y >= 0 && z >= 0 && x < baseIr.size.x && y < baseIr.size.y && z < baseIr.size.z;
+    const inEdited = (x: number, y: number, z: number) =>
+      x >= 0 && y >= 0 && z >= 0 && x < size.x && y < size.y && z < size.z;
+
+    const baseVol = baseIr.size.x * baseIr.size.y * baseIr.size.z;
+    for (let bi = 0; bi < baseVol; bi++) {
+      if (baseIr.presence[bi] !== VoxelPresence.BLOCK) continue;
+      const baseSpec = baseIr.palette[baseIr.paletteIndices[bi]!]!;
+      if (!baseSpec.blockId.endsWith("_door") || baseSpec.properties.half === "upper") continue;
+      const { x: bx, y: by, z: bz } = coordsFromIndex(bi, baseIr.size);
+      const ex = bx + ox, ey = by + oy, ez = bz + oz;
+      if (!inEdited(ex, ey, ez)) continue;
+      const ei = voxelIndex(ex, ey, ez, size);
+      if (presence[ei] !== VoxelPresence.BLOCK) continue;
+      const editedSpec = palette[paletteIndices[ei]!]!;
+      if (!editedSpec.blockId.endsWith("_door") || editedSpec.properties.half === "upper") continue;
+
+      const facing = (editedSpec.properties.facing ?? baseSpec.properties.facing) as HorizontalDir | undefined;
+      let approachDirs: readonly (readonly [number, number])[];
+      if (facing === "north" || facing === "south") {
+        approachDirs = [[0, -1], [0, 1]];
+      } else if (facing === "east" || facing === "west") {
+        approachDirs = [[1, 0], [-1, 0]];
+      } else {
+        approachDirs = [[0, -1], [0, 1], [1, 0], [-1, 0]];
+      }
+
+      const isBaseSideClear = (dx: number, dz: number): boolean => {
+        if (inBase(bx + dx, by, bz + dz) && inBase(bx + dx, by + 1, bz + dz)) {
+          return (
+            isDoorApproachCellClear(baseIr, bx + dx, by, bz + dz, 0) &&
+            isDoorApproachCellClear(baseIr, bx + dx, by + 1, bz + dz, 1)
+          );
+        }
+        // Edge-flush door: outside baseIr horizontally counts as clear only when expanded & explicitly edited in candidate
+        if (!inBase(bx + dx, by, bz + dz) && inEdited(ex + dx, ey, ez + dz) && inEdited(ex + dx, ey + 1, ez + dz)) {
+          return (
+            editedIndices.has(voxelIndex(ex + dx, ey, ez + dz, size)) ||
+            editedIndices.has(voxelIndex(ex + dx, ey + 1, ez + dz, size))
+          );
+        }
+        return false;
+      };
+
+      // Fallback for sideways-placed open doors whose passage runs perpendicular to `facing`
+      if (
+        (facing === "north" || facing === "south" || facing === "east" || facing === "west") &&
+        baseSpec.properties.open === "true" &&
+        !approachDirs.some(([dx, dz]) => isBaseSideClear(dx, dz))
+      ) {
+        approachDirs = facing === "north" || facing === "south" ? [[1, 0], [-1, 0]] : [[0, -1], [0, 1]];
+      }
+
+      for (const [dx, dz] of approachDirs) {
+        if (!isBaseSideClear(dx, dz)) continue;
+        for (const dy of [0, 1] as const) {
+          const ax = ex + dx, ay = ey + dy, az = ez + dz;
+          if (!inEdited(ax, ay, az)) continue;
+          if (isDoorApproachCellClear(editedIr, ax, ay, az, dy)) continue;
+          const aIdx = voxelIndex(ax, ay, az, size);
+          const blockerId = presence[aIdx] === VoxelPresence.BLOCK
+            ? palette[paletteIndices[aIdx]!]!.blockId
+            : "minecraft:unknown";
+          const pos = { x: ax, y: ay, z: az };
+          const causeSig = `${editedSpec.blockId}:${blockerId}:dy${dy}`;
+          pushFinding({
+            ruleId: "DOOR_HEADROOM_BLOCKED",
+            severity: "ERROR",
+            pos,
+            causeSignature: causeSig,
+            fingerprint: makeFingerprint("DOOR_HEADROOM_BLOCKED", pos, causeSig),
+            message: `Blocked ${dy === 1 ? "upper headroom" : "lower passage"} at (${ax},${ay},${az}) by ${blockerId} for doorway (${bx},${by},${bz}) (${editedSpec.blockId})`,
+          });
+        }
       }
     }
   }
@@ -967,13 +1121,15 @@ export function auditSurvival(
   // Faithful to vanilla MC `LavaFluid.randomTick` ignition box: air at dy=1 (3x3), dy=2 (5x5), or direct side touching flammable blocks.
   {
     const seenFlam = new Set<number>();
-    let hazardCount = 0;
-    const maxHazards = 24;
+    const maxInheritedHazardDisplay = opts.scanAllFloating ? Number.POSITIVE_INFINITY : 24;
+    const maxNewHazardDisplay = opts.scanAllFloating ? Number.POSITIVE_INFINITY : 64;
+    let inheritedHazardDisplay = 0;
+    let newHazardDisplay = 0;
     const inVol = (x: number, y: number, z: number) =>
       x >= 0 && y >= 0 && z >= 0 && x < size.x && y < size.y && z < size.z;
 
     const checkAirIgnitesFlammable = (ax: number, ay: number, az: number, srcIdx: number, srcPos: Vec3, srcId: string): void => {
-      if (hazardCount >= maxHazards || !inVol(ax, ay, az)) return;
+      if (!inVol(ax, ay, az)) return;
       const airIdx = voxelIndex(ax, ay, az, size);
       if (presence[airIdx] !== VoxelPresence.AIR) return;
       for (const [dx, dy, dz] of DIRS6) {
@@ -988,9 +1144,8 @@ export function auditSurvival(
           continue;
         }
         seenFlam.add(fIdx);
-        hazardCount++;
         const pos = { x: fx, y: fy, z: fz };
-        pushFinding({
+        const finding: CheckFinding = {
           ruleId: "LAVA_FIRE_HAZARD",
           severity: profile === "survival_base" ? "ERROR" : "WARNING",
           pos,
@@ -998,12 +1153,21 @@ export function auditSurvival(
           fingerprint: makeFingerprint("LAVA_FIRE_HAZARD", pos, `${srcId}:${fSpec.blockId}`),
           message: `Fire hazard: flammable ${fSpec.blockId} at (${fx},${fy},${fz}) can ignite from ${srcId} at (${srcPos.x - ox},${srcPos.y - oy},${srcPos.z - oz}) via air cell (${ax - ox},${ay - oy},${az - oz})`,
           advisoryOnly: profile === "creative_landmark",
-        });
-        if (hazardCount >= maxHazards) return;
+        };
+        const inherited = !finding.advisoryOnly && isInheritedBaseDefect(finding);
+        if (inherited) {
+          const suppress = inheritedHazardDisplay >= maxInheritedHazardDisplay;
+          if (!suppress) inheritedHazardDisplay++;
+          pushFinding(finding, suppress);
+        } else {
+          const suppress = newHazardDisplay >= maxNewHazardDisplay;
+          if (!suppress) newHazardDisplay++;
+          pushFinding(finding, suppress);
+        }
       }
     };
 
-    for (let i = 0; i < vol && hazardCount < maxHazards; i++) {
+    for (let i = 0; i < vol; i++) {
       if (presence[i] !== VoxelPresence.BLOCK) continue;
       const srcId = palette[paletteIndices[i]!]!.blockId;
       if (srcId !== "minecraft:lava" && srcId !== "minecraft:fire") continue;
@@ -1150,10 +1314,11 @@ export function auditSurvival(
         return clean.includes(":") ? clean : `minecraft:${clean}`;
       }),
     );
-    let bannedCount = 0;
-    for (let ey = 0; ey < size.y && bannedCount < 24; ey++) {
-      for (let ez = 0; ez < size.z && bannedCount < 24; ez++) {
-        for (let ex = 0; ex < size.x && bannedCount < 24; ex++) {
+    const maxBannedDisplay = opts.scanAllFloating ? Number.POSITIVE_INFINITY : 64;
+    let bannedDisplayCount = 0;
+    for (let ey = 0; ey < size.y; ey++) {
+      for (let ez = 0; ez < size.z; ez++) {
+        for (let ex = 0; ex < size.x; ex++) {
           const ei = voxelIndex(ex, ey, ez, size);
           if (presence[ei] !== VoxelPresence.BLOCK) continue;
           const newSpec = palette[paletteIndices[ei]!]!;
@@ -1174,6 +1339,8 @@ export function auditSurvival(
           if (exemptedByExistingCount) continue;
           // Pass editedIr coords to pushFinding (normalizeToBaseFinding subtracts baseOffset exactly once!)
           const editedPos = { x: ex, y: ey, z: ez };
+          const suppress = bannedDisplayCount >= maxBannedDisplay;
+          if (!suppress) bannedDisplayCount++;
           pushFinding({
             ruleId: "USER_BANNED_BLOCK",
             severity: "ERROR",
@@ -1181,8 +1348,7 @@ export function auditSurvival(
             causeSignature: `banned:${newId}`,
             fingerprint: makeFingerprint("USER_BANNED_BLOCK", { x: bx, y: by, z: bz }, `banned:${newId}`),
             message: `Placed user-banned block ${newId} at (${bx},${by},${bz})`,
-          });
-          bannedCount++;
+          }, suppress);
         }
       }
     }
@@ -1191,7 +1357,7 @@ export function auditSurvival(
   return {
     buildProfile: profile,
     offline_checks: {
-      passed: newRegressions.length === 0,
+      passed: totalNewRegressionsCount === 0,
       new_regressions: newRegressions,
       inherited_warnings: inheritedWarnings,
       advisories,
