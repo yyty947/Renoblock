@@ -178,3 +178,8 @@
   - **经典跑酷 / RPG / 小游戏规则与关卡翻新归 `Post-v1.0`**：社区实证碰撞箱与命令/数据包改坏风险极高、主城抹除彩蛋易招骂；v1.0 仅按 ID 将命令方块系列、结构方块、屏障、光源方块纳入硬红锁，保障纯视觉翻新安全。
   - **统一写入货币与防静默误绿**：冻结 `VersionContext`（单接 `4671`）、`DimensionId`、`CoverageState`（严格分离数据状态与边界来源，未知绝不当空气或自动豁免）、`SiteIdentityDigest`（纳入实体/容器摘要）、唯一写入货币 `GroupedPatchArtifact`、`PatchMaterializationImpact`（原稿可诊断，截剩残稿绝不可冒充原稿通过）、`GroupToggleState`（临时隐藏与永久否决彻底分离）与 `PlayerApprovalBinding`（MCP 禁改玩家保护与审批开关）；同步清零 12-29 实测抓出的 6 项 P0 误绿漏洞（64 条旧伤截断吞新错、虚构方块放行、65536/空数组解包截断、BE 哈希缺失、`update-shape` 漏排 `READONLY`、`trialRevertGroup` 漏查保留组承诺）。
 - **唯一 30 天开拍冲刺与长期 D/E 边界**：将瘦身后的里程碑 C 对齐为 **2026/12/30 → 2027/01/29–30 开拍首发视频**（4 个开发周 + 1 个冻结试录周，预留 11–18 小时人工集中验收；补齐 12/30 实机性能基线并优先修复 `mesher.ts` 局部框全图重扫 3.0s 瓶颈）；**坚决将 `16³` 全图分页、Java `1.18+` 多版本全矩阵、`.mca` 写回、Mod M2 静态渲染、Tauri v2 薄壳与常驻 RCON 真机池移出当月窗口**，待开拍与真房主闭环后按真实阻塞逐项解锁 D1–D4 与 E。详见统一后的[主实施蓝图](IMPLEMENTATION_PLAN.md)。
+
+### D-30 · Wave 1–2 中期复盘止血、蓝图文字读取开关与命令方块分级（2026-12-30）
+- **产品本位**：一切功能取舍与验收以真实玩家使用时的可靠性与顺手度为唯一标准，宣传视频仅作成果展示，绝不为录屏凑伪闭环。
+- **蓝图游戏文字全局可选读取（`GlobalWorkbenchSettings.allowAiBlueprintTextRead`）**：默认关闭（防陌生第三方地图间接提示词注入），玩家可在全局设置中一键开启（适用于自己建造的老存档）；开启后 AI 仅能通过 `inspect_space(mode="point"|"query", includeText: true)` 按需截断只读获取告示牌/书本/物品自定义名/命令方块文本，结果强制附不可信数据声明；脚本沙盒始终只接收脱敏底座（封死 P0-09 日志泄原文），服务端红锁、权限护栏与 `PlayerApprovalBinding` 始终由代码层强制兜底。
+- **命令方块与技术方块智能分级**：含非空 `Command`、`auto: 1` 或紧邻红石/活跃命令链的命令方块（以及含 `name`/`target`/`pool` 的结构/拼图块）始终默认 `RED` 硬锁；**孤立空指令装饰块**（如创造模式的服务器机架）在 `creative_landmark` 下默认 `GREEN` 可编辑并在分析摘要明示，在 `survival_base` 下保守保持 `RED`；`barrier` / `light` 默认 `RED`。GameTest 真机只拦截真正活跃的命令/控制块，空装饰块剥离 BE 后允许正常进入仿真，同时严格白名单校验挂画 `variant` 封死 `.mcfunction` 命令注入。
