@@ -83,6 +83,13 @@ export interface BuildSceneMeshOptions {
   readonly cutYMin?: number;
   readonly cutYMax?: number;
   readonly clipBounds?: Bounds3;
+  /**
+   * Optional inclusive voxel bounding box restricting meshing & local buffer allocation
+   * to `meshBounds` while reading a 1-voxel padded neighborhood (`clamp(meshBounds ± 1)`)
+   * so neighbor face culling, AO, smooth lighting, and fluid corners stay 1:1 identical
+   * to a full-volume mesh clipped on the GPU. Vertices stay in original world/IR coords.
+   */
+  readonly meshBounds?: Bounds3;
   /** Strips natural terrain, persistent=false leaves, tree trunks, and sky-exposed grass torches (keeps building & underground torches!). */
   readonly stripNatural?: boolean;
   /** Hides water/lava/bubble_column voxels while keeping underwater terrain & glass intact (D-23). */
@@ -362,6 +369,71 @@ export class MeshAccumulator {
     } else {
       this.idx[iOff] = base + 0; this.idx[iOff + 1] = base + 1; this.idx[iOff + 2] = base + 2;
       this.idx[iOff + 3] = base + 0; this.idx[iOff + 4] = base + 2; this.idx[iOff + 5] = base + 3;
+    }
+    this.vertCount += 4;
+    this.idxCount += 6;
+  }
+
+  /**
+   * Zero-allocation fast quad emitter for pre-baked block model templates (writes directly into TypedArrays).
+   */
+  pushQuadFast(
+    p0x: number, p0y: number, p0z: number,
+    p1x: number, p1y: number, p1z: number,
+    p2x: number, p2y: number, p2z: number,
+    p3x: number, p3y: number, p3z: number,
+    nx: number, ny: number, nz: number,
+    u0: number, v0: number, u1: number, v1: number, u2: number, v2: number, u3: number, v3: number,
+    r0: number, g0: number, b0: number, a0: number,
+    r1: number, g1: number, b1: number, a1: number,
+    r2: number, g2: number, b2: number, a2: number,
+    r3: number, g3: number, b3: number, a3: number,
+    bl0: number, sl0: number, bl1: number, sl1: number, bl2: number, sl2: number, bl3: number, sl3: number,
+    flipDiagonal: boolean,
+  ): void {
+    this.ensureCapacity(4, 6);
+    const base = this.vertCount;
+    const pOff = base * 3;
+    const pos = this.pos;
+    pos[pOff] = p0x; pos[pOff + 1] = p0y; pos[pOff + 2] = p0z;
+    pos[pOff + 3] = p1x; pos[pOff + 4] = p1y; pos[pOff + 5] = p1z;
+    pos[pOff + 6] = p2x; pos[pOff + 7] = p2y; pos[pOff + 8] = p2z;
+    pos[pOff + 9] = p3x; pos[pOff + 10] = p3y; pos[pOff + 11] = p3z;
+
+    const norm = this.norm;
+    norm[pOff] = nx; norm[pOff + 1] = ny; norm[pOff + 2] = nz;
+    norm[pOff + 3] = nx; norm[pOff + 4] = ny; norm[pOff + 5] = nz;
+    norm[pOff + 6] = nx; norm[pOff + 7] = ny; norm[pOff + 8] = nz;
+    norm[pOff + 9] = nx; norm[pOff + 10] = ny; norm[pOff + 11] = nz;
+
+    const uOff = base * 2;
+    const uv = this.uv;
+    uv[uOff] = u0; uv[uOff + 1] = v0;
+    uv[uOff + 2] = u1; uv[uOff + 3] = v1;
+    uv[uOff + 4] = u2; uv[uOff + 5] = v2;
+    uv[uOff + 6] = u3; uv[uOff + 7] = v3;
+
+    const light = this.light;
+    light[uOff] = bl0; light[uOff + 1] = sl0;
+    light[uOff + 2] = bl1; light[uOff + 3] = sl1;
+    light[uOff + 4] = bl2; light[uOff + 5] = sl2;
+    light[uOff + 6] = bl3; light[uOff + 7] = sl3;
+
+    const cOff = base * 4;
+    const col = this.col;
+    col[cOff] = r0; col[cOff + 1] = g0; col[cOff + 2] = b0; col[cOff + 3] = a0;
+    col[cOff + 4] = r1; col[cOff + 5] = g1; col[cOff + 6] = b1; col[cOff + 7] = a1;
+    col[cOff + 8] = r2; col[cOff + 9] = g2; col[cOff + 10] = b2; col[cOff + 11] = a2;
+    col[cOff + 12] = r3; col[cOff + 13] = g3; col[cOff + 14] = b3; col[cOff + 15] = a3;
+
+    const iOff = this.idxCount;
+    const idx = this.idx;
+    if (flipDiagonal) {
+      idx[iOff] = base + 1; idx[iOff + 1] = base + 2; idx[iOff + 2] = base + 3;
+      idx[iOff + 3] = base + 1; idx[iOff + 4] = base + 3; idx[iOff + 5] = base + 0;
+    } else {
+      idx[iOff] = base + 0; idx[iOff + 1] = base + 1; idx[iOff + 2] = base + 2;
+      idx[iOff + 3] = base + 0; idx[iOff + 4] = base + 2; idx[iOff + 5] = base + 3;
     }
     this.vertCount += 4;
     this.idxCount += 6;
@@ -795,7 +867,400 @@ function resolveFacingOffsets(facing: CardinalDir | undefined): { dx: number; dz
   return { dx: 0, dz: 1 };
 }
 
+type DecodedTileCacheEntry = {
+  readonly img: RgbaImage;
+  readonly translucent: boolean;
+} | null;
+
 const atlasByStackCache = new WeakMap<ResolvedResourceStack, Map<string, DynamicCpuAtlas>>();
+const decodedTileByStackCache = new WeakMap<ResolvedResourceStack, Map<string, DecodedTileCacheEntry>>();
+
+interface BakedQuadTemplate {
+  readonly nx: number;
+  readonly ny: number;
+  readonly nz: number;
+  // Face-normal integer step (pxOff, pyOff, pzOff)
+  readonly pnx: number;
+  readonly pny: number;
+  readonly pnz: number;
+  // Local vertex coords [0..1] (with Z-fighting nudge pre-applied)
+  readonly x0: number; readonly y0: number; readonly z0: number;
+  readonly x1: number; readonly y1: number; readonly z1: number;
+  readonly x2: number; readonly y2: number; readonly z2: number;
+  readonly x3: number; readonly y3: number; readonly z3: number;
+  // Precomputed UVs
+  readonly u0: number; readonly v0: number;
+  readonly u1: number; readonly v1: number;
+  readonly u2: number; readonly v2: number;
+  readonly u3: number; readonly v3: number;
+  // Precomputed shaded RGB + A (multiply RGB by vertex AO at emit time)
+  readonly r0: number; readonly g0: number; readonly b0: number; readonly a0: number;
+  readonly r1: number; readonly g1: number; readonly b1: number; readonly a1: number;
+  readonly r2: number; readonly g2: number; readonly b2: number; readonly a2: number;
+  readonly r3: number; readonly g3: number; readonly b3: number; readonly a3: number;
+  // Precomputed AO & smooth-light neighbor offsets for each vertex (s1, s2, c relative to voxel (bx,by,bz))
+  readonly s1x0: number; readonly s1y0: number; readonly s1z0: number;
+  readonly s2x0: number; readonly s2y0: number; readonly s2z0: number;
+  readonly cx0: number; readonly cy0: number; readonly cz0: number;
+
+  readonly s1x1: number; readonly s1y1: number; readonly s1z1: number;
+  readonly s2x1: number; readonly s2y1: number; readonly s2z1: number;
+  readonly cx1: number; readonly cy1: number; readonly cz1: number;
+
+  readonly s1x2: number; readonly s1y2: number; readonly s1z2: number;
+  readonly s2x2: number; readonly s2y2: number; readonly s2z2: number;
+  readonly cx2: number; readonly cy2: number; readonly cz2: number;
+
+  readonly s1x3: number; readonly s1y3: number; readonly s1z3: number;
+  readonly s2x3: number; readonly s2y3: number; readonly s2z3: number;
+  readonly cx3: number; readonly cy3: number; readonly cz3: number;
+}
+
+const AO_LEVEL_TABLE = [0.52, 0.70, 0.85, 1.0] as const;
+
+function bakeDeepslateMeshTemplates(
+  mesh: Mesh,
+  whiteMidU: number,
+  whiteMidV: number,
+  overrideColor?: readonly [number, number, number, number],
+): BakedQuadTemplate[] {
+  const quads = mesh.quads;
+  const qCount = quads.length;
+  const centroidsX = new Float32Array(qCount);
+  const centroidsY = new Float32Array(qCount);
+  const centroidsZ = new Float32Array(qCount);
+  const normalsX = new Float32Array(qCount);
+  const normalsY = new Float32Array(qCount);
+  const normalsZ = new Float32Array(qCount);
+  const needsNudge = new Uint8Array(qCount);
+
+  if (qCount >= 2) {
+    for (let qi = 0; qi < qCount; qi++) {
+      const q = quads[qi]!;
+      const vs = q.vertices();
+      const nv = q.normal();
+      centroidsX[qi] = (vs[0]!.pos.x + vs[1]!.pos.x + vs[2]!.pos.x + vs[3]!.pos.x) * 0.25;
+      centroidsY[qi] = (vs[0]!.pos.y + vs[1]!.pos.y + vs[2]!.pos.y + vs[3]!.pos.y) * 0.25;
+      centroidsZ[qi] = (vs[0]!.pos.z + vs[1]!.pos.z + vs[2]!.pos.z + vs[3]!.pos.z) * 0.25;
+      normalsX[qi] = nv.x;
+      normalsY[qi] = nv.y;
+      normalsZ[qi] = nv.z;
+    }
+    for (let a = 0; a < qCount; a++) {
+      for (let b = a + 1; b < qCount; b++) {
+        const dot = normalsX[a]! * normalsX[b]! + normalsY[a]! * normalsY[b]! + normalsZ[a]! * normalsZ[b]!;
+        if (dot > -0.95) continue;
+        if (
+          Math.abs(centroidsX[a]! - centroidsX[b]!) < 0.004 &&
+          Math.abs(centroidsY[a]! - centroidsY[b]!) < 0.004 &&
+          Math.abs(centroidsZ[a]! - centroidsZ[b]!) < 0.004
+        ) {
+          needsNudge[a] = 1;
+          needsNudge[b] = 1;
+        }
+      }
+    }
+  }
+
+  const out: BakedQuadTemplate[] = new Array(qCount);
+  for (let qi = 0; qi < qCount; qi++) {
+    const q = quads[qi]!;
+    const verts = q.vertices();
+    const nv = q.normal();
+    const nx = nv.x, ny = nv.y, nz = nv.z;
+    const nudge = needsNudge[qi] === 1 ? 0.0012 : 0;
+    const shade = directionalShade({ x: nx, y: ny, z: nz });
+    const ax = Math.abs(nx), ay = Math.abs(ny), az = Math.abs(nz);
+    let pnx = 0, pny = 0, pnz = 0;
+    let axis = 2; // 0=Y, 1=X, 2=Z
+    if (ay >= ax && ay >= az) {
+      axis = 0;
+      pny = ny > 0 ? 1 : -1;
+    } else if (ax >= ay && ax >= az) {
+      axis = 1;
+      pnx = nx > 0 ? 1 : -1;
+    } else {
+      axis = 2;
+      pnz = nz > 0 ? 1 : -1;
+    }
+
+    const xs = [0, 0, 0, 0];
+    const ys = [0, 0, 0, 0];
+    const zs = [0, 0, 0, 0];
+    const us = [0, 0, 0, 0];
+    const vsArr = [0, 0, 0, 0];
+    const rs = [0, 0, 0, 0];
+    const gs = [0, 0, 0, 0];
+    const bs = [0, 0, 0, 0];
+    const as = [1, 1, 1, 1];
+    const s1x = [0, 0, 0, 0], s1y = [0, 0, 0, 0], s1z = [0, 0, 0, 0];
+    const s2x = [0, 0, 0, 0], s2y = [0, 0, 0, 0], s2z = [0, 0, 0, 0];
+    const cx = [0, 0, 0, 0], cy = [0, 0, 0, 0], cz = [0, 0, 0, 0];
+
+    for (let vi = 0; vi < 4; vi++) {
+      const v = verts[vi]!;
+      const lx = v.pos.x + nx * nudge;
+      const ly = v.pos.y + ny * nudge;
+      const lz = v.pos.z + nz * nudge;
+      xs[vi] = lx; ys[vi] = ly; zs[vi] = lz;
+
+      let u1x = 0, u1y = 0, u1z = 0;
+      let u2x = 0, u2y = 0, u2z = 0;
+      if (axis === 0) {
+        u1x = lx >= 0.5 ? 1 : -1;
+        u2z = lz >= 0.5 ? 1 : -1;
+      } else if (axis === 1) {
+        u1y = ly >= 0.5 ? 1 : -1;
+        u2z = lz >= 0.5 ? 1 : -1;
+      } else {
+        u1x = lx >= 0.5 ? 1 : -1;
+        u2y = ly >= 0.5 ? 1 : -1;
+      }
+      s1x[vi] = pnx + u1x; s1y[vi] = pny + u1y; s1z[vi] = pnz + u1z;
+      s2x[vi] = pnx + u2x; s2y[vi] = pny + u2y; s2z[vi] = pnz + u2z;
+      cx[vi] = pnx + u1x + u2x; cy[vi] = pny + u1y + u2y; cz[vi] = pnz + u1z + u2z;
+
+      if (overrideColor) {
+        us[vi] = whiteMidU; vsArr[vi] = whiteMidV;
+        rs[vi] = overrideColor[0] * shade;
+        gs[vi] = overrideColor[1] * shade;
+        bs[vi] = overrideColor[2] * shade;
+        as[vi] = overrideColor[3];
+      } else {
+        const tc = v.color ?? [1, 1, 1];
+        us[vi] = v.texture ? v.texture[0] : 0;
+        vsArr[vi] = v.texture ? v.texture[1] : 0;
+        rs[vi] = tc[0] * shade;
+        gs[vi] = tc[1] * shade;
+        bs[vi] = tc[2] * shade;
+        as[vi] = 1;
+      }
+    }
+
+    out[qi] = {
+      nx, ny, nz, pnx, pny, pnz,
+      x0: xs[0]!, y0: ys[0]!, z0: zs[0]!,
+      x1: xs[1]!, y1: ys[1]!, z1: zs[1]!,
+      x2: xs[2]!, y2: ys[2]!, z2: zs[2]!,
+      x3: xs[3]!, y3: ys[3]!, z3: zs[3]!,
+      u0: us[0]!, v0: vsArr[0]!,
+      u1: us[1]!, v1: vsArr[1]!,
+      u2: us[2]!, v2: vsArr[2]!,
+      u3: us[3]!, v3: vsArr[3]!,
+      r0: rs[0]!, g0: gs[0]!, b0: bs[0]!, a0: as[0]!,
+      r1: rs[1]!, g1: gs[1]!, b1: bs[1]!, a1: as[1]!,
+      r2: rs[2]!, g2: gs[2]!, b2: bs[2]!, a2: as[2]!,
+      r3: rs[3]!, g3: gs[3]!, b3: bs[3]!, a3: as[3]!,
+      s1x0: s1x[0]!, s1y0: s1y[0]!, s1z0: s1z[0]!,
+      s2x0: s2x[0]!, s2y0: s2y[0]!, s2z0: s2z[0]!,
+      cx0: cx[0]!, cy0: cy[0]!, cz0: cz[0]!,
+      s1x1: s1x[1]!, s1y1: s1y[1]!, s1z1: s1z[1]!,
+      s2x1: s2x[1]!, s2y1: s2y[1]!, s2z1: s2z[1]!,
+      cx1: cx[1]!, cy1: cy[1]!, cz1: cz[1]!,
+      s1x2: s1x[2]!, s1y2: s1y[2]!, s1z2: s1z[2]!,
+      s2x2: s2x[2]!, s2y2: s2y[2]!, s2z2: s2z[2]!,
+      cx2: cx[2]!, cy2: cy[2]!, cz2: cz[2]!,
+      s1x3: s1x[3]!, s1y3: s1y[3]!, s1z3: s1z[3]!,
+      s2x3: s2x[3]!, s2y3: s2y[3]!, s2z3: s2z[3]!,
+      cx3: cx[3]!, cy3: cy[3]!, cz3: cz[3]!,
+    };
+  }
+  return out;
+}
+
+/**
+ * Exact bounded 3D blockLight BFS covering `[lMin..lMax]` (expanded by ±15 halo from `padBounds`).
+ * Because MC max lightEmission is 15 and every step attenuates by >= 1, no emitter outside the ±15 halo
+ * can ever contribute > 0 light inside `padBounds`. Uses 15..2 decreasing buckets so every cell expands <= 1 time.
+ */
+function computeBlockLight3DBounded(
+  ir: CanonicalVoxelIR,
+  palLightBlock: Uint8Array,
+  palLightEmit: Uint8Array,
+  lMinX: number, lMaxX: number,
+  lMinY: number, lMaxY: number,
+  lMinZ: number, lMaxZ: number,
+): Uint8Array {
+  const { size, presence, paletteIndices } = ir;
+  const sx = size.x, sz = size.z;
+  const layer = sx * sz;
+  const lsx = lMaxX - lMinX + 1;
+  const lsy = lMaxY - lMinY + 1;
+  const lsz = lMaxZ - lMinZ + 1;
+  const lLayer = lsx * lsz;
+  const lVol = lsx * lsy * lsz;
+
+  const light = new Uint8Array(lVol);
+  const lightBlock = new Uint8Array(lVol);
+  const buckets: number[][] = Array.from({ length: 16 }, () => []);
+
+  for (let y = lMinY; y <= lMaxY; y++) {
+    const gY = y * layer;
+    const lY = (y - lMinY) * lLayer;
+    for (let z = lMinZ; z <= lMaxZ; z++) {
+      const gYZ = gY + z * sx;
+      const lYZ = lY + (z - lMinZ) * lsx;
+      for (let x = lMinX; x <= lMaxX; x++) {
+        const gi = gYZ + x;
+        if (presence[gi] !== VoxelPresence.BLOCK) continue;
+        const pi = paletteIndices[gi]!;
+        const li = lYZ + (x - lMinX);
+        lightBlock[li] = palLightBlock[pi]!;
+        const emit = palLightEmit[pi]!;
+        if (emit > 0) {
+          light[li] = emit;
+          if (emit > 1) buckets[emit]!.push(li);
+        }
+      }
+    }
+  }
+
+  for (let curL = 15; curL >= 2; curL--) {
+    const b = buckets[curL]!;
+    for (let bi = 0; bi < b.length; bi++) {
+      const cur = b[bi]!;
+      if (light[cur]! !== curL) continue;
+      const ly = Math.floor(cur / lLayer);
+      const rem = cur - ly * lLayer;
+      const lz = Math.floor(rem / lsx);
+      const lx = rem - lz * lsx;
+
+      if (lx + 1 < lsx) {
+        const ni = cur + 1;
+        const lb = lightBlock[ni]!;
+        if (lb < 15) {
+          const nextL = curL - (lb > 1 ? lb : 1);
+          if (nextL > light[ni]!) { light[ni] = nextL; if (nextL > 1) buckets[nextL]!.push(ni); }
+        }
+      }
+      if (lx > 0) {
+        const ni = cur - 1;
+        const lb = lightBlock[ni]!;
+        if (lb < 15) {
+          const nextL = curL - (lb > 1 ? lb : 1);
+          if (nextL > light[ni]!) { light[ni] = nextL; if (nextL > 1) buckets[nextL]!.push(ni); }
+        }
+      }
+      if (ly + 1 < lsy) {
+        const ni = cur + lLayer;
+        const lb = lightBlock[ni]!;
+        if (lb < 15) {
+          const nextL = curL - (lb > 1 ? lb : 1);
+          if (nextL > light[ni]!) { light[ni] = nextL; if (nextL > 1) buckets[nextL]!.push(ni); }
+        }
+      }
+      if (ly > 0) {
+        const ni = cur - lLayer;
+        const lb = lightBlock[ni]!;
+        if (lb < 15) {
+          const nextL = curL - (lb > 1 ? lb : 1);
+          if (nextL > light[ni]!) { light[ni] = nextL; if (nextL > 1) buckets[nextL]!.push(ni); }
+        }
+      }
+      if (lz + 1 < lsz) {
+        const ni = cur + lsx;
+        const lb = lightBlock[ni]!;
+        if (lb < 15) {
+          const nextL = curL - (lb > 1 ? lb : 1);
+          if (nextL > light[ni]!) { light[ni] = nextL; if (nextL > 1) buckets[nextL]!.push(ni); }
+        }
+      }
+      if (lz > 0) {
+        const ni = cur - lsx;
+        const lb = lightBlock[ni]!;
+        if (lb < 15) {
+          const nextL = curL - (lb > 1 ? lb : 1);
+          if (nextL > light[ni]!) { light[ni] = nextL; if (nextL > 1) buckets[nextL]!.push(ni); }
+        }
+      }
+    }
+  }
+  return light;
+}
+
+/**
+ * Exact bounded column skylight pass covering `[padMin..padMax]` (scans downward from `size.y - 1`
+ * only for columns inside `[padMinX..padMaxX] × [padMinZ..padMaxZ]`).
+ */
+function computeSkyColumnLightBounded(
+  ir: CanonicalVoxelIR,
+  palLightBlock: Uint8Array,
+  padMinX: number, padMaxX: number,
+  padMinY: number, padMaxY: number,
+  padMinZ: number, padMaxZ: number,
+): Uint8Array {
+  const { size, presence, paletteIndices } = ir;
+  const sx = size.x, sy = size.y, sz = size.z;
+  const layer = sx * sz;
+  const psx = padMaxX - padMinX + 1;
+  const psy = padMaxY - padMinY + 1;
+  const psz = padMaxZ - padMinZ + 1;
+  const pLayer = psx * psz;
+  const localSky = new Uint8Array(psx * psy * psz);
+
+  for (let z = padMinZ; z <= padMaxZ; z++) {
+    const zOff = z * sx;
+    const lzOff = (z - padMinZ) * psx;
+    for (let x = padMinX; x <= padMaxX; x++) {
+      let sky = 15;
+      const lx = x - padMinX;
+      for (let y = sy - 1; y >= padMinY; y--) {
+        const idx = y * layer + zOff + x;
+        if (presence[idx] === VoxelPresence.BLOCK) {
+          const atten = palLightBlock[paletteIndices[idx]!]!;
+          if (atten >= 15) sky = 0;
+          else if (atten > 0) sky = sky > atten ? sky - atten : 0;
+        }
+        if (y <= padMaxY) {
+          localSky[(y - padMinY) * pLayer + lzOff + lx] = sky;
+        }
+      }
+    }
+  }
+  return localSky;
+}
+
+function buildBoundedOccupancyBitmap(
+  ir: CanonicalVoxelIR,
+  minX: number, maxX: number,
+  minY: number, maxY: number,
+  minZ: number, maxZ: number,
+  opts?: { readonly hideFluids?: boolean },
+): OccupancyBitmap {
+  const { size, presence, palette, paletteIndices } = ir;
+  const sx = size.x, sz = size.z;
+  const layer = sx * sz;
+  const vol = sx * size.y * sz;
+  const bits = new Uint8Array((vol + 7) >>> 3);
+  const hideFluids = Boolean(opts?.hideFluids);
+  const palSkip = new Uint8Array(palette.length);
+  for (let p = 0; p < palette.length; p++) {
+    const id = palette[p]!.blockId;
+    if (
+      id === "minecraft:air" ||
+      id === "minecraft:cave_air" ||
+      id === "minecraft:void_air" ||
+      (hideFluids && (id === "minecraft:water" || id === "minecraft:lava" || id === "minecraft:bubble_column"))
+    ) {
+      palSkip[p] = 1;
+    }
+  }
+  let occupiedCount = 0;
+  for (let y = minY; y <= maxY; y++) {
+    const yOff = y * layer;
+    for (let z = minZ; z <= maxZ; z++) {
+      const yzOff = yOff + z * sx;
+      for (let x = minX; x <= maxX; x++) {
+        const i = yzOff + x;
+        if (presence[i] !== VoxelPresence.BLOCK) continue;
+        if (palSkip[paletteIndices[i]!] === 1) continue;
+        bits[i >>> 3] = bits[i >>> 3]! | (1 << (i & 7));
+        occupiedCount++;
+      }
+    }
+  }
+  return { size, bits, occupiedCount };
+}
 
 /**
  * Computes exact per-voxel change mask comparing `baseIr` vs `curIr` (anchored via `baseOffset`).
@@ -1144,13 +1609,39 @@ export function buildSceneMeshes(
 ): BuiltSceneMeshes {
   const snapshot = options.snapshot ?? loadMc12111Snapshot();
   const { size, presence, palette, paletteIndices } = ir;
+  const sx = size.x, sy = size.y, sz = size.z;
+  const layer = sx * sz;
+  const vol = sx * sy * sz;
+
   const clip = options.clipBounds;
-  const minXClip = clip ? Math.max(0, clip.min.x) : 0;
-  const maxXClip = clip ? Math.min(size.x - 1, clip.max.x) : size.x - 1;
-  const minZClip = clip ? Math.max(0, clip.min.z) : 0;
-  const maxZClip = clip ? Math.min(size.z - 1, clip.max.z) : size.z - 1;
-  const minYClip = Math.max(0, options.cutYMin ?? 0, clip ? clip.min.y : 0);
-  const maxY = Math.min(size.y - 1, options.cutYMax ?? size.y - 1, clip ? clip.max.y : size.y - 1);
+  const mb = options.meshBounds;
+  const minXClip = Math.max(0, clip ? Math.floor(clip.min.x) : 0, mb ? Math.floor(mb.min.x) : 0);
+  const maxXClip = Math.min(sx - 1, clip ? Math.floor(clip.max.x) : sx - 1, mb ? Math.floor(mb.max.x) : sx - 1);
+  const minZClip = Math.max(0, clip ? Math.floor(clip.min.z) : 0, mb ? Math.floor(mb.min.z) : 0);
+  const maxZClip = Math.min(sz - 1, clip ? Math.floor(clip.max.z) : sz - 1, mb ? Math.floor(mb.max.z) : sz - 1);
+  const minYClip = Math.max(0, options.cutYMin ?? 0, clip ? Math.floor(clip.min.y) : 0, mb ? Math.floor(mb.min.y) : 0);
+  const maxY = Math.min(sy - 1, options.cutYMax ?? sy - 1, clip ? Math.floor(clip.max.y) : sy - 1, mb ? Math.floor(mb.max.y) : sy - 1);
+  const isEmptyRange = minXClip > maxXClip || minYClip > maxY || minZClip > maxZClip;
+  const isBounded =
+    !isEmptyRange &&
+    (minXClip > 0 || maxXClip < sx - 1 || minYClip > 0 || maxY < sy - 1 || minZClip > 0 || maxZClip < sz - 1);
+  const effectiveClipBounds: Bounds3 | undefined = isBounded
+    ? { min: { x: minXClip, y: minYClip, z: minZClip }, max: { x: maxXClip, y: maxY, z: maxZClip } }
+    : clip;
+
+  // 1-voxel padded neighborhood around emit bounds for 1:1 neighbor culling, AO, smooth lighting & fluid corners
+  const padMinX = isEmptyRange ? 0 : Math.max(0, minXClip - 1);
+  const padMaxX = isEmptyRange ? -1 : Math.min(sx - 1, maxXClip + 1);
+  const padMinY = isEmptyRange ? 0 : Math.max(0, minYClip - 1);
+  const padMaxY = isEmptyRange ? -1 : Math.min(sy - 1, maxY + 1);
+  const padMinZ = isEmptyRange ? 0 : Math.max(0, minZClip - 1);
+  const padMaxZ = isEmptyRange ? -1 : Math.min(sz - 1, maxZClip + 1);
+  const psx = isEmptyRange ? 0 : padMaxX - padMinX + 1;
+  const psy = isEmptyRange ? 0 : padMaxY - padMinY + 1;
+  const psz = isEmptyRange ? 0 : padMaxZ - padMinZ + 1;
+  const pLayer = psx * psz;
+  const pVol = psx * psy * psz;
+
   const natMasks = options.stripNatural ? computeNaturalMasks(ir) : null;
   const isSkippedNatural = (idx: number): boolean =>
     natMasks !== null &&
@@ -1162,10 +1653,14 @@ export function buildSceneMeshes(
   const { definitions, modelProvider, collectTextureIds } = createResourceProviders(stack);
 
   // Precompute per-palette physics, deepslate definitions, merged props, and clay colors ONCE (50-300 entries vs 1M voxels!)
-  const palCache = palette.map((spec) => {
+  const palLightBlock = new Uint8Array(palette.length);
+  const palLightEmit = new Uint8Array(palette.length);
+  const palCache = palette.map((spec, pi) => {
     const blockId = spec.blockId;
     const isAir = blockId === "minecraft:air" || blockId === "minecraft:cave_air" || blockId === "minecraft:void_air";
     const phys = getBlockPhysics(snapshot, spec);
+    palLightBlock[pi] = phys.lightBlock;
+    palLightEmit[pi] = phys.lightEmission;
     const isSemi = isSemiTransparentBlock(blockId);
     const isFullCubeOpaque =
       !isAir &&
@@ -1187,7 +1682,8 @@ export function buildSceneMeshes(
       claySw[0] / 255, claySw[1] / 255, claySw[2] / 255, claySw[3] / 255,
     ];
     const texIds: string[] = [];
-    return { spec, blockId, isAir, phys, isSemi, isFullCubeOpaque, def, mergedProps, identifier, clayColor, texIds };
+    const bakedByCull: Array<BakedQuadTemplate[] | null | undefined> = new Array(63);
+    return { spec, blockId, isAir, phys, isSemi, isFullCubeOpaque, def, mergedProps, identifier, clayColor, texIds, bakedByCull };
   });
 
   // Collect ONLY textures actually needed for this build (keeps single potpack atlas tiny & crisp!)
@@ -1240,7 +1736,11 @@ export function buildSceneMeshes(
   }
   const atlasCacheKey = `${options.mode}|${[...neededTextures].sort().join(",")}`;
   let atlas = stackAtlasCache.get(atlasCacheKey);
-  if (!atlas) {
+  if (atlas) {
+    // LRU touch
+    stackAtlasCache.delete(atlasCacheKey);
+    stackAtlasCache.set(atlasCacheKey, atlas);
+  } else {
     const tiles = new Map<string, RgbaImage>();
     const translucentKeys = new Set<string>();
     tiles.set("__missing__", makeMissingTile(16));
@@ -1250,27 +1750,65 @@ export function buildSceneMeshes(
     }
 
     if (options.mode === "textured") {
+      let tileCache = decodedTileByStackCache.get(stack);
+      if (!tileCache) {
+        tileCache = new Map<string, DecodedTileCacheEntry>();
+        decodedTileByStackCache.set(stack, tileCache);
+      }
       for (const texKey of neededTextures) {
-        const relPath = `assets/minecraft/textures/${stripNs(texKey)}.png`;
-        const raw = stack.mergedFiles.get(relPath);
-        if (!raw) continue;
-        try {
-          const decoded = decodeTextureRgbaFrame0(raw, stack.mergedFiles.get(`${relPath}.mcmeta`) ?? false);
-          if (hasPartialAlpha(decoded)) {
-            translucentKeys.add(texKey);
+        let cachedTile = tileCache.get(texKey);
+        if (cachedTile === undefined) {
+          const relPath = `assets/minecraft/textures/${stripNs(texKey)}.png`;
+          const raw = stack.mergedFiles.get(relPath);
+          if (!raw) {
+            cachedTile = null;
+          } else {
+            try {
+              const decoded = decodeTextureRgbaFrame0(raw, stack.mergedFiles.get(`${relPath}.mcmeta`) ?? false);
+              cachedTile = { img: alphaBleed(decoded), translucent: hasPartialAlpha(decoded) };
+            } catch {
+              cachedTile = null;
+            }
           }
-          tiles.set(texKey, alphaBleed(decoded));
-        } catch {
-          // Fall back to missing tile
+          tileCache.set(texKey, cachedTile);
+        }
+        if (cachedTile) {
+          if (cachedTile.translucent) translucentKeys.add(texKey);
+          tiles.set(texKey, cachedTile.img);
         }
       }
     }
     atlas = new DynamicCpuAtlas(tiles, translucentKeys);
-    if (stackAtlasCache.size >= 16) {
+    if (stackAtlasCache.size >= 32) {
       const oldest = stackAtlasCache.keys().next().value;
       if (oldest !== undefined) stackAtlasCache.delete(oldest);
     }
     stackAtlasCache.set(atlasCacheKey, atlas);
+  }
+
+  const whiteUv = atlas.getUvByKey("__white__");
+  const whiteMidU = (whiteUv[0] + whiteUv[2]) * 0.5;
+  const whiteMidV = (whiteUv[1] + whiteUv[3]) * 0.5;
+
+  if (isEmptyRange) {
+    const empty = emptyPackedMesh();
+    const emptyOcc: OccupancyBitmap = { size, bits: new Uint8Array((vol + 7) >>> 3), occupiedCount: 0 };
+    return {
+      atlasPng: atlas.pngBytes,
+      atlasWidth: atlas.width,
+      atlasHeight: atlas.height,
+      whiteUv,
+      opaque: empty,
+      transparent: empty,
+      opaqueUnchangedIdxCount: 0,
+      transparentUnchangedIdxCount: 0,
+      overlay: empty,
+      locksOverlay: empty,
+      entitiesOverlay: empty,
+      occupancyBits: emptyOcc,
+      boundsMin: { x: 0, y: 0, z: 0 },
+      boundsMax: { x: size.x, y: size.y, z: size.z },
+    };
   }
 
   // Auto-promote any custom resource pack block with partial-alpha textures (e.g. tech_pack glass.png & glass_pane!)
@@ -1285,57 +1823,149 @@ export function buildSceneMeshes(
     }
   }
 
+  // Bounded vs full lighting: when meshBounds/clipBounds narrows the scene and caller did not supply
+  // precomputed full-volume light arrays, compute mathematically bit-exact bounded lights (±15 BFS halo)!
   const bakeLights = options.includeLights !== false;
-  const blockLight = bakeLights ? (options.blockLight ?? computeBlockLight3D(ir, snapshot)) : null;
-  const skyLight = bakeLights ? (options.skyLight ?? computeSkyColumnLight(ir, snapshot)) : null;
-  const occupancyBits = buildOccupancyBitmap(ir, {
-    ...(natMasks ? { naturalMasks: natMasks } : {}),
-    ...(options.hideFluids ? { hideFluids: true } : {}),
-  });
+  let fullBlockLight: Uint8Array | null = null;
+  let localBlockLight: Uint8Array | null = null;
+  let lMinX = 0, lMaxX = sx - 1, lMinY = 0, lMaxY = sy - 1, lMinZ = 0, lMaxZ = sz - 1;
+  let lsx = sx, lLayer = layer;
+
+  let fullSkyLight: Uint8Array | null = null;
+  let localSkyLight: Uint8Array | null = null;
+
+  if (bakeLights) {
+    if (options.blockLight) {
+      fullBlockLight = options.blockLight;
+    } else if (isBounded) {
+      lMinX = Math.max(0, padMinX - 15);
+      lMaxX = Math.min(sx - 1, padMaxX + 15);
+      lMinY = Math.max(0, padMinY - 15);
+      lMaxY = Math.min(sy - 1, padMaxY + 15);
+      lMinZ = Math.max(0, padMinZ - 15);
+      lMaxZ = Math.min(sz - 1, padMaxZ + 15);
+      lsx = lMaxX - lMinX + 1;
+      const lsz = lMaxZ - lMinZ + 1;
+      lLayer = lsx * lsz;
+      const lVol = lsx * (lMaxY - lMinY + 1) * lsz;
+      if (lVol < vol * 0.75) {
+        localBlockLight = computeBlockLight3DBounded(
+          ir, palLightBlock, palLightEmit, lMinX, lMaxX, lMinY, lMaxY, lMinZ, lMaxZ,
+        );
+      } else {
+        fullBlockLight = computeBlockLight3D(ir, snapshot);
+      }
+    } else {
+      fullBlockLight = computeBlockLight3D(ir, snapshot);
+    }
+
+    if (options.skyLight) {
+      fullSkyLight = options.skyLight;
+    } else if (isBounded && pVol < vol * 0.75) {
+      localSkyLight = computeSkyColumnLightBounded(
+        ir, palLightBlock, padMinX, padMaxX, padMinY, padMaxY, padMinZ, padMaxZ,
+      );
+    } else {
+      fullSkyLight = computeSkyColumnLight(ir, snapshot);
+    }
+  }
+
+  const hasLight = bakeLights && (fullBlockLight !== null || localBlockLight !== null) && (fullSkyLight !== null || localSkyLight !== null);
+  const getBlockLightAt = (x: number, y: number, z: number): number => {
+    if (fullBlockLight) return fullBlockLight[y * layer + z * sx + x]!;
+    if (localBlockLight) {
+      if (x < lMinX || x > lMaxX || y < lMinY || y > lMaxY || z < lMinZ || z > lMaxZ) return 0;
+      return localBlockLight[(y - lMinY) * lLayer + (z - lMinZ) * lsx + (x - lMinX)]!;
+    }
+    return 0;
+  };
+  const getSkyLightAt = (x: number, y: number, z: number): number => {
+    if (fullSkyLight) return fullSkyLight[y * layer + z * sx + x]!;
+    if (localSkyLight) {
+      if (x < padMinX || x > padMaxX || y < padMinY || y > padMaxY || z < padMinZ || z > padMaxZ) return 15;
+      return localSkyLight[(y - padMinY) * pLayer + (z - padMinZ) * psx + (x - padMinX)]!;
+    }
+    return 15;
+  };
+
+  const occupancyBits = isBounded && !natMasks
+    ? buildBoundedOccupancyBitmap(ir, minXClip, maxXClip, minYClip, maxY, minZClip, maxZClip, {
+        ...(options.hideFluids ? { hideFluids: true } : {}),
+      })
+    : buildOccupancyBitmap(ir, {
+        ...(natMasks ? { naturalMasks: natMasks } : {}),
+        ...(options.hideFluids ? { hideFluids: true } : {}),
+      });
 
   const changedMask = options.changedMask;
-  const opaqueAcc = new MeshAccumulator(2048);
+  const emitVol = (maxXClip - minXClip + 1) * (maxY - minYClip + 1) * (maxZClip - minZClip + 1);
+  const opaqueAcc = new MeshAccumulator(Math.min(2048, Math.max(256, emitVol >> 3)));
   const transWaterAcc = new MeshAccumulator(192);
   const transGlassAcc = new MeshAccumulator(192);
   const opaqueChangedAcc = changedMask ? new MeshAccumulator(512) : undefined;
   const transWaterChangedAcc = changedMask ? new MeshAccumulator(96) : undefined;
   const transGlassChangedAcc = changedMask ? new MeshAccumulator(96) : undefined;
 
-  // Fast FULL-CUBE opaque lookup array + column roof height for smooth lighting & perimeter light continuity
-  const sx = size.x, sy = size.y, sz = size.z;
-  const layer = sx * sz;
-  const opaqueGrid = new Uint8Array(sx * sy * sz);
-  const colOpaqueTopY = new Int16Array(sx * sz).fill(-1);
-  for (let y = minYClip; y <= maxY; y++) {
+  // Bounded local padded FULL-CUBE opaque lookup array (`padBounds = clamp(emitBounds ± 1)`)
+  // + local column roof height for smooth lighting & perimeter light continuity!
+  const opaqueGrid = new Uint8Array(pVol);
+  const colOpaqueTopY = new Int16Array(psx * psz).fill(-1);
+  for (let y = padMinY; y <= padMaxY; y++) {
     const yOff = y * layer;
-    for (let z = minZClip; z <= maxZClip; z++) {
+    const pyOff = (y - padMinY) * pLayer;
+    for (let z = padMinZ; z <= padMaxZ; z++) {
       const yzOff = yOff + z * sx;
-      const xzOff = z * sx;
-      for (let x = minXClip; x <= maxXClip; x++) {
+      const pyzOff = pyOff + (z - padMinZ) * psx;
+      const pxzOff = (z - padMinZ) * psx;
+      for (let x = padMinX; x <= padMaxX; x++) {
         const i = yzOff + x;
         if (presence[i] !== VoxelPresence.BLOCK || isSkippedNatural(i)) continue;
         if (palCache[paletteIndices[i]!]!.isFullCubeOpaque) {
-          opaqueGrid[i] = 1;
-          colOpaqueTopY[xzOff + x] = y;
+          const lx = x - padMinX;
+          opaqueGrid[pyzOff + lx] = 1;
+          colOpaqueTopY[pxzOff + lx] = y;
         }
       }
     }
   }
+  // If vertically bounded below `sy - 1` AND touching any horizontal world perimeter, resolve true roof top Y
+  // on perimeter columns so cut-open roofed cavities vs exterior walls preserve exact skyLight parity!
+  const touchesHorizPerimeter = minXClip === 0 || maxXClip === sx - 1 || minZClip === 0 || maxZClip === sz - 1;
+  if (touchesHorizPerimeter && padMaxY < sy - 1) {
+    for (let z = padMinZ; z <= padMaxZ; z++) {
+      const zPerim = z === 0 || z === sz - 1;
+      const pxzOff = (z - padMinZ) * psx;
+      for (let x = padMinX; x <= padMaxX; x++) {
+        if (!zPerim && x !== 0 && x !== sx - 1) continue;
+        for (let y = sy - 1; y > padMaxY; y--) {
+          const i = y * layer + z * sx + x;
+          if (presence[i] === VoxelPresence.BLOCK && !isSkippedNatural(i) && palCache[paletteIndices[i]!]!.isFullCubeOpaque) {
+            colOpaqueTopY[pxzOff + (x - padMinX)] = y;
+            break;
+          }
+        }
+      }
+    }
+  }
+
   const isOpaqueAt = (x: number, y: number, z: number): boolean => {
-    if (x < minXClip || y < minYClip || z < minZClip || x > maxXClip || y > maxY || z > maxZClip) return false;
-    return opaqueGrid[y * layer + z * sx + x] === 1;
+    if (x < padMinX || y < padMinY || z < padMinZ || x > padMaxX || y > padMaxY || z > padMaxZ) return false;
+    return opaqueGrid[(y - padMinY) * pLayer + (z - padMinZ) * psx + (x - padMinX)] === 1;
   };
   const sameSelfCull = (x: number, y: number, z: number, blockId: string): boolean => {
-    if (x < minXClip || y < minYClip || z < minZClip || x > maxXClip || y > maxY || z > maxZClip) return false;
+    if (x < padMinX || y < padMinY || z < padMinZ || x > padMaxX || y > padMaxY || z > padMaxZ) return false;
     const i = y * layer + z * sx + x;
     if (isSkippedNatural(i)) return false;
     return presence[i] === VoxelPresence.BLOCK && palette[paletteIndices[i]!]!.blockId === blockId;
   };
 
-  // Precompute a 1-voxel-thick virtual exterior air shell around the 4 horizontal perimeter faces & corners
-  // via exact 2D separable Manhattan propagation (`O(sy * (sx + sz))`, <0.2ms on 100^3!).
-  // Ensures outer schematic facades receive the exact same warm window/lantern blockLight spill as inner courtyards!
+  // Precompute a 1-voxel-thick virtual exterior air shell ONLY when emit bounds touch the schematic horizontal perimeter!
+  // Ensures outer schematic facades receive the exact same warm window/lantern blockLight spill as inner courtyards,
+  // while skipping allocation completely for interior local bboxes!
   const ringPerim = 2 * sx + 2 * sz + 4;
+  const ringMinY = touchesHorizPerimeter ? Math.max(0, padMinY - 15) : 0;
+  const ringMaxY = touchesHorizPerimeter ? Math.min(sy - 1, padMaxY + 15) : -1;
+  const ringRows = ringMaxY >= ringMinY ? ringMaxY - ringMinY + 1 : 0;
   let exteriorBlRing: Uint8Array | null = null;
   const ringIndexOf = (ax: number, az: number): number => {
     if (az === -1 && ax >= -1 && ax <= sx) return ax + 1;
@@ -1344,33 +1974,31 @@ export function buildSceneMeshes(
     if (ax === -1 && az >= 0 && az <= sz - 1) return 2 * sx + sz + 4 + (sz - 1 - az);
     return -1;
   };
-  if (blockLight && sx > 0 && sy > 0 && sz > 0) {
-    const ring = new Uint8Array(sy * ringPerim);
-    for (let y = 0; y < sy; y++) {
-      const yLayer = y * layer;
-      const row = y * ringPerim;
+  if (hasLight && touchesHorizPerimeter && sx > 0 && sy > 0 && sz > 0 && ringRows > 0) {
+    const ring = new Uint8Array(ringRows * ringPerim);
+    for (let y = ringMinY; y <= ringMaxY; y++) {
+      const row = (y - ringMinY) * ringPerim;
       // North exterior (z = -1, x = 0..sx-1) seeded from (x, y, 0)
       for (let x = 0; x < sx; x++) {
-        const bl = blockLight[yLayer + x]!;
+        const bl = getBlockLightAt(x, y, 0);
         if (bl > 1) ring[row + x + 1] = bl - 1;
       }
       // East exterior (x = sx, z = 0..sz-1) seeded from (sx-1, y, z)
       const eastBase = row + sx + 2;
       for (let z = 0; z < sz; z++) {
-        const bl = blockLight[yLayer + z * sx + (sx - 1)]!;
+        const bl = getBlockLightAt(sx - 1, y, z);
         if (bl > 1) ring[eastBase + z] = bl - 1;
       }
       // South exterior (z = sz, x = sx-1..0) seeded from (x, y, sz-1)
       const southBase = row + sx + sz + 3;
-      const southZOff = (sz - 1) * sx;
       for (let x = 0; x < sx; x++) {
-        const bl = blockLight[yLayer + southZOff + x]!;
+        const bl = getBlockLightAt(x, y, sz - 1);
         if (bl > 1) ring[southBase + (sx - 1 - x)] = bl - 1;
       }
       // West exterior (x = -1, z = sz-1..0) seeded from (0, y, z)
       const westBase = row + 2 * sx + sz + 4;
       for (let z = 0; z < sz; z++) {
-        const bl = blockLight[yLayer + z * sx]!;
+        const bl = getBlockLightAt(0, y, z);
         if (bl > 1) ring[westBase + (sz - 1 - z)] = bl - 1;
       }
 
@@ -1398,17 +2026,17 @@ export function buildSceneMeshes(
       }
     }
     // Vertical separable pass (exact 2D Manhattan light spill along exterior air!)
-    for (let y = 1; y < sy; y++) {
-      const prevRow = (y - 1) * ringPerim;
-      const curRow = y * ringPerim;
+    for (let ry = 1; ry < ringRows; ry++) {
+      const prevRow = (ry - 1) * ringPerim;
+      const curRow = ry * ringPerim;
       for (let p = 0; p < ringPerim; p++) {
         const v = ring[prevRow + p]! - 1;
         if (v > ring[curRow + p]!) ring[curRow + p] = v;
       }
     }
-    for (let y = sy - 2; y >= 0; y--) {
-      const nextRow = (y + 1) * ringPerim;
-      const curRow = y * ringPerim;
+    for (let ry = ringRows - 2; ry >= 0; ry--) {
+      const nextRow = (ry + 1) * ringPerim;
+      const curRow = ry * ringPerim;
       for (let p = 0; p < ringPerim; p++) {
         const v = ring[nextRow + p]! - 1;
         if (v > ring[curRow + p]!) ring[curRow + p] = v;
@@ -1417,51 +2045,171 @@ export function buildSceneMeshes(
     exteriorBlRing = ring;
   }
 
-  // Perimeter-aware light sampler: eliminates harsh night-mode "yin-yang cut" and cold-blue outer facade pillars!
-  const sampleLightCell = (ax: number, ay: number, az: number, fallbackBl: number, fallbackSl: number): readonly [number, number] => {
-    if (!blockLight || !skyLight) return [0, 15];
+  // Zero-allocation perimeter-aware light sampler writing into closure scalars (sBl, sSl)
+  let sBl = 0;
+  let sSl = 15;
+  const sampleLightCellInto = (ax: number, ay: number, az: number, fallbackBl: number, fallbackSl: number): void => {
+    if (!hasLight) { sBl = 0; sSl = 15; return; }
     if (ax >= 0 && ay >= 0 && az >= 0 && ax < sx && ay < sy && az < sz) {
-      const nIdx = ay * layer + az * sx + ax;
-      return [blockLight[nIdx]!, skyLight[nIdx]!];
+      sBl = getBlockLightAt(ax, ay, az);
+      sSl = getSkyLightAt(ax, ay, az);
+      return;
     }
     if (ay >= sy) {
-      let topBl = Math.max(0, fallbackBl - 1);
-      if (exteriorBlRing && sy > 0) {
+      let topBl = fallbackBl > 1 ? fallbackBl - 1 : 0;
+      if (exteriorBlRing && sy > 0 && sy - 1 >= ringMinY && sy - 1 <= ringMaxY) {
         const rp = ringIndexOf(ax, az);
-        if (rp >= 0) topBl = Math.max(topBl, exteriorBlRing[(sy - 1) * ringPerim + rp]! - 1);
+        if (rp >= 0) {
+          const v = exteriorBlRing[(sy - 1 - ringMinY) * ringPerim + rp]! - 1;
+          if (v > topBl) topBl = v;
+        }
       }
-      return [topBl, 15];
+      sBl = topBl;
+      sSl = 15;
+      return;
     }
     if (ay < 0) {
-      let botBl = Math.max(0, fallbackBl - 1);
-      if (exteriorBlRing && sy > 0) {
+      let botBl = fallbackBl > 1 ? fallbackBl - 1 : 0;
+      if (exteriorBlRing && sy > 0 && ringMinY === 0) {
         const rp = ringIndexOf(ax, az);
-        if (rp >= 0) botBl = Math.max(botBl, exteriorBlRing[rp]! - 1);
+        if (rp >= 0) {
+          const v = exteriorBlRing[rp]! - 1;
+          if (v > botBl) botBl = v;
+        }
       }
-      return [botBl, fallbackSl];
+      sBl = botBl;
+      sSl = fallbackSl;
+      return;
     }
     // Horizontal boundary: only suppress sky on true cut-open roofed/underground air cavities
     // (where clamped boundary cell is non-solid AIR strictly beneath an opaque roof), NOT on exposed solid exterior walls!
     const cx = ax < 0 ? 0 : ax >= sx ? sx - 1 : ax;
     const cz = az < 0 ? 0 : az >= sz ? sz - 1 : az;
     const clampedIdx = ay * layer + cz * sx + cx;
+    const colTop =
+      cx >= padMinX && cx <= padMaxX && cz >= padMinZ && cz <= padMaxZ
+        ? colOpaqueTopY[(cz - padMinZ) * psx + (cx - padMinX)]!
+        : -1;
     const isCutCavityUnderRoof =
-      presence[clampedIdx] !== VoxelPresence.BLOCK && colOpaqueTopY[cz * sx + cx]! > ay;
+      presence[clampedIdx] !== VoxelPresence.BLOCK && colTop > ay;
     const slFallback = isCutCavityUnderRoof ? fallbackSl : 15;
-    let blFallback = Math.max(0, fallbackBl - 1);
-    if (exteriorBlRing) {
+    let blFallback = fallbackBl > 1 ? fallbackBl - 1 : 0;
+    if (exteriorBlRing && ay >= ringMinY && ay <= ringMaxY) {
       const rp = ringIndexOf(ax, az);
       if (rp >= 0) {
-        const extBl = exteriorBlRing[ay * ringPerim + rp]!;
+        const extBl = exteriorBlRing[(ay - ringMinY) * ringPerim + rp]!;
         if (extBl > blFallback) blFallback = extBl;
       }
     }
-    return [blFallback, slFallback];
+    sBl = blFallback;
+    sSl = slFallback;
   };
 
-  const sampleCellLight = (sIdx: number): readonly [number, number] => {
-    if (!blockLight || !skyLight) return [0, 255];
-    return [blockLight[sIdx]! * 17, skyLight[sIdx]! * 17];
+  const sampleLightCell = (ax: number, ay: number, az: number, fallbackBl: number, fallbackSl: number): readonly [number, number] => {
+    sampleLightCellInto(ax, ay, az, fallbackBl, fallbackSl);
+    return [sBl, sSl];
+  };
+
+  const sampleCellLight = (x: number, y: number, z: number): readonly [number, number] => {
+    if (!hasLight) return [0, 255];
+    return [getBlockLightAt(x, y, z) * 17, getSkyLightAt(x, y, z) * 17];
+  };
+
+  // Zero-allocation emitter for pre-baked quad templates (100% bit-identical AO & smooth lighting!)
+  const emitBakedTemplates = (
+    templates: readonly BakedQuadTemplate[],
+    bx: number, by: number, bz: number,
+    target: MeshAccumulator,
+  ): void => {
+    const selfBl = hasLight ? getBlockLightAt(bx, by, bz) : 0;
+    const selfSl = hasLight ? getSkyLightAt(bx, by, bz) : 15;
+    for (let qi = 0; qi < templates.length; qi++) {
+      const t = templates[qi]!;
+      const px = bx + t.pnx;
+      const py = by + t.pny;
+      const pz = bz + t.pnz;
+      // Face neighbor cell light is shared by all 4 vertices of this quad!
+      sampleLightCellInto(px, py, pz, selfBl, selfSl);
+      const baseBl = selfBl > sBl ? selfBl : sBl;
+      const baseSl = selfSl > sSl ? selfSl : sSl;
+
+      // Vertex 0
+      let s1 = isOpaqueAt(bx + t.s1x0, by + t.s1y0, bz + t.s1z0) ? 1 : 0;
+      let s2 = isOpaqueAt(bx + t.s2x0, by + t.s2y0, bz + t.s2z0) ? 1 : 0;
+      let c = isOpaqueAt(bx + t.cx0, by + t.cy0, bz + t.cz0) ? 1 : 0;
+      const ao0 = AO_LEVEL_TABLE[(s1 & s2) ? 0 : 3 - (s1 + s2 + c)]!;
+      let sumBl = baseBl, sumSl = baseSl, cnt = 1;
+      if (!s1) { sampleLightCellInto(bx + t.s1x0, by + t.s1y0, bz + t.s1z0, sumBl, sumSl); sumBl += sBl; sumSl += sSl; cnt++; }
+      if (!s2) { sampleLightCellInto(bx + t.s2x0, by + t.s2y0, bz + t.s2z0, sumBl / cnt, sumSl / cnt); sumBl += sBl; sumSl += sSl; cnt++; }
+      if (!(s1 & s2) && !c) { sampleLightCellInto(bx + t.cx0, by + t.cy0, bz + t.cz0, sumBl / cnt, sumSl / cnt); sumBl += sBl; sumSl += sSl; cnt++; }
+      let avgBl = sumBl / cnt;
+      let fBl = selfBl > avgBl ? selfBl : avgBl;
+      const bl0 = Math.max(0, Math.min(255, Math.round(fBl * 17)));
+      const sl0 = Math.max(0, Math.min(255, Math.round((sumSl / cnt) * 17)));
+
+      // Vertex 1
+      s1 = isOpaqueAt(bx + t.s1x1, by + t.s1y1, bz + t.s1z1) ? 1 : 0;
+      s2 = isOpaqueAt(bx + t.s2x1, by + t.s2y1, bz + t.s2z1) ? 1 : 0;
+      c = isOpaqueAt(bx + t.cx1, by + t.cy1, bz + t.cz1) ? 1 : 0;
+      const ao1 = AO_LEVEL_TABLE[(s1 & s2) ? 0 : 3 - (s1 + s2 + c)]!;
+      sumBl = baseBl; sumSl = baseSl; cnt = 1;
+      if (!s1) { sampleLightCellInto(bx + t.s1x1, by + t.s1y1, bz + t.s1z1, sumBl, sumSl); sumBl += sBl; sumSl += sSl; cnt++; }
+      if (!s2) { sampleLightCellInto(bx + t.s2x1, by + t.s2y1, bz + t.s2z1, sumBl / cnt, sumSl / cnt); sumBl += sBl; sumSl += sSl; cnt++; }
+      if (!(s1 & s2) && !c) { sampleLightCellInto(bx + t.cx1, by + t.cy1, bz + t.cz1, sumBl / cnt, sumSl / cnt); sumBl += sBl; sumSl += sSl; cnt++; }
+      avgBl = sumBl / cnt;
+      fBl = selfBl > avgBl ? selfBl : avgBl;
+      const bl1 = Math.max(0, Math.min(255, Math.round(fBl * 17)));
+      const sl1 = Math.max(0, Math.min(255, Math.round((sumSl / cnt) * 17)));
+
+      // Vertex 2
+      s1 = isOpaqueAt(bx + t.s1x2, by + t.s1y2, bz + t.s1z2) ? 1 : 0;
+      s2 = isOpaqueAt(bx + t.s2x2, by + t.s2y2, bz + t.s2z2) ? 1 : 0;
+      c = isOpaqueAt(bx + t.cx2, by + t.cy2, bz + t.cz2) ? 1 : 0;
+      const ao2 = AO_LEVEL_TABLE[(s1 & s2) ? 0 : 3 - (s1 + s2 + c)]!;
+      sumBl = baseBl; sumSl = baseSl; cnt = 1;
+      if (!s1) { sampleLightCellInto(bx + t.s1x2, by + t.s1y2, bz + t.s1z2, sumBl, sumSl); sumBl += sBl; sumSl += sSl; cnt++; }
+      if (!s2) { sampleLightCellInto(bx + t.s2x2, by + t.s2y2, bz + t.s2z2, sumBl / cnt, sumSl / cnt); sumBl += sBl; sumSl += sSl; cnt++; }
+      if (!(s1 & s2) && !c) { sampleLightCellInto(bx + t.cx2, by + t.cy2, bz + t.cz2, sumBl / cnt, sumSl / cnt); sumBl += sBl; sumSl += sSl; cnt++; }
+      avgBl = sumBl / cnt;
+      fBl = selfBl > avgBl ? selfBl : avgBl;
+      const bl2 = Math.max(0, Math.min(255, Math.round(fBl * 17)));
+      const sl2 = Math.max(0, Math.min(255, Math.round((sumSl / cnt) * 17)));
+
+      // Vertex 3
+      s1 = isOpaqueAt(bx + t.s1x3, by + t.s1y3, bz + t.s1z3) ? 1 : 0;
+      s2 = isOpaqueAt(bx + t.s2x3, by + t.s2y3, bz + t.s2z3) ? 1 : 0;
+      c = isOpaqueAt(bx + t.cx3, by + t.cy3, bz + t.cz3) ? 1 : 0;
+      const ao3 = AO_LEVEL_TABLE[(s1 & s2) ? 0 : 3 - (s1 + s2 + c)]!;
+      sumBl = baseBl; sumSl = baseSl; cnt = 1;
+      if (!s1) { sampleLightCellInto(bx + t.s1x3, by + t.s1y3, bz + t.s1z3, sumBl, sumSl); sumBl += sBl; sumSl += sSl; cnt++; }
+      if (!s2) { sampleLightCellInto(bx + t.s2x3, by + t.s2y3, bz + t.s2z3, sumBl / cnt, sumSl / cnt); sumBl += sBl; sumSl += sSl; cnt++; }
+      if (!(s1 & s2) && !c) { sampleLightCellInto(bx + t.cx3, by + t.cy3, bz + t.cz3, sumBl / cnt, sumSl / cnt); sumBl += sBl; sumSl += sSl; cnt++; }
+      avgBl = sumBl / cnt;
+      fBl = selfBl > avgBl ? selfBl : avgBl;
+      const bl3 = Math.max(0, Math.min(255, Math.round(fBl * 17)));
+      const sl3 = Math.max(0, Math.min(255, Math.round((sumSl / cnt) * 17)));
+
+      const lScore0 = ao0 + bl0 * 0.0005 + sl0 * 0.0003;
+      const lScore1 = ao1 + bl1 * 0.0005 + sl1 * 0.0003;
+      const lScore2 = ao2 + bl2 * 0.0005 + sl2 * 0.0003;
+      const lScore3 = ao3 + bl3 * 0.0005 + sl3 * 0.0003;
+      const flip = lScore0 + lScore2 < lScore1 + lScore3;
+
+      target.pushQuadFast(
+        bx + t.x0, by + t.y0, bz + t.z0,
+        bx + t.x1, by + t.y1, bz + t.z1,
+        bx + t.x2, by + t.y2, bz + t.z2,
+        bx + t.x3, by + t.y3, bz + t.z3,
+        t.nx, t.ny, t.nz,
+        t.u0, t.v0, t.u1, t.v1, t.u2, t.v2, t.u3, t.v3,
+        t.r0 * ao0, t.g0 * ao0, t.b0 * ao0, t.a0,
+        t.r1 * ao1, t.g1 * ao1, t.b1 * ao1, t.a1,
+        t.r2 * ao2, t.g2 * ao2, t.b2 * ao2, t.a2,
+        t.r3 * ao3, t.g3 * ao3, t.b3 * ao3, t.a3,
+        bl0, sl0, bl1, sl1, bl2, sl2, bl3, sl3,
+        flip,
+      );
+    }
   };
 
   let minX = 1e9, minY = 1e9, minZ = 1e9, maxX = -1e9, maxYSeen = -1e9, maxZ = -1e9;
@@ -1469,10 +2217,6 @@ export function buildSceneMeshes(
     if (x < minX) minX = x; if (y < minY) minY = y; if (z < minZ) minZ = z;
     if (x + 1 > maxX) maxX = x + 1; if (y + 1 > maxYSeen) maxYSeen = y + 1; if (z + 1 > maxZ) maxZ = z + 1;
   };
-
-  const whiteUv = atlas.getUvByKey("__white__");
-  const whiteMidU = (whiteUv[0] + whiteUv[2]) * 0.5;
-  const whiteMidV = (whiteUv[1] + whiteUv[3]) * 0.5;
 
   // Reusable scratch arrays for coplanar opposite-normal Z-fighting detection (zero per-block allocation GC!)
   let scratchCap = 32;
@@ -1542,8 +2286,8 @@ export function buildSceneMeshes(
       const n: Vec3 = { x: nVec.x, y: nVec.y, z: nVec.z };
       const nudge = needsNudge[qi] === 1 ? 0.0012 : 0;
       const shade = directionalShade(n);
-      const selfBl = blockLight ? blockLight[sIdx]! : 0;
-      const selfSl = skyLight ? skyLight[sIdx]! : 15;
+      const selfBl = hasLight ? getBlockLightAt(bx, by, bz) : 0;
+      const selfSl = hasLight ? getSkyLightAt(bx, by, bz) : 15;
       const pts: Vec3[] = [];
       const uvs: Array<[number, number]> = [];
       const aos: number[] = [];
@@ -1609,7 +2353,7 @@ export function buildSceneMeshes(
   const isFluidId = (bid: string): boolean =>
     bid === "minecraft:water" || bid === "minecraft:lava" || bid === "minecraft:bubble_column";
   const sameFluidAt = (x: number, y: number, z: number, blockId: string): boolean => {
-    if (x < minXClip || y < minYClip || z < minZClip || x > maxXClip || y > maxY || z > maxZClip) return false;
+    if (x < padMinX || y < padMinY || z < padMinZ || x > padMaxX || y > padMaxY || z > padMaxZ) return false;
     const ni = y * layer + z * sx + x;
     if (presence[ni] !== VoxelPresence.BLOCK || isSkippedNatural(ni)) return false;
     const nSpec = palette[paletteIndices[ni]!]!;
@@ -1620,7 +2364,7 @@ export function buildSceneMeshes(
     return nb === blockId;
   };
   const fluidOwnHeight = (x: number, y: number, z: number, blockId: string): number => {
-    if (x < minXClip || y < minYClip || z < minZClip || x > maxXClip || y > maxY || z > maxZClip) return -1;
+    if (x < padMinX || y < padMinY || z < padMinZ || x > padMaxX || y > padMaxY || z > padMaxZ) return -1;
     const ni = y * layer + z * sx + x;
     if (presence[ni] !== VoxelPresence.BLOCK || isSkippedNatural(ni)) return -1;
     const nSpec = palette[paletteIndices[ni]!]!;
@@ -1685,14 +2429,14 @@ export function buildSceneMeshes(
 
         // Mod block placeholder (D-13)
         if (!blockId.startsWith("minecraft:")) {
-          oAcc.pushBox(x, y, z, x + 1, y + 1, z + 1, whiteUv, [0.69, 0.33, 0.88, 1.0], sampleCellLight(i));
+          oAcc.pushBox(x, y, z, x + 1, y + 1, z + 1, whiteUv, [0.69, 0.33, 0.88, 1.0], sampleCellLight(x, y, z));
           continue;
         }
 
         // High-frequency proxy #1: Real entity-textured Single & Double Chests (normal, trapped, ender, 1.21.11 copper*)
         const chestBase = resolveChestTextureBase(blockId);
         if (chestBase) {
-          const lp = sampleCellLight(i);
+          const lp = sampleCellLight(x, y, z);
           const rawType = spec.properties.type;
           const chestType: "single" | "left" | "right" =
             chestBase !== "ender" && (rawType === "left" || rawType === "right") ? rawType : "single";
@@ -1726,7 +2470,7 @@ export function buildSceneMeshes(
           const uv = options.mode === "semantic_clay"
             ? atlas.getUvByKey("__clay_functional__")
             : atlas.getUvByKey(isHead ? "minecraft:block/white_wool" : "minecraft:block/red_wool");
-          const lp = sampleCellLight(i);
+          const lp = sampleCellLight(x, y, z);
           oAcc.pushBox(x, y + 0.1875, z, x + 1, y + 0.5625, z + 1, uv, [1, 1, 1, 1], lp);
           oAcc.pushBox(x + 0.05, y, z + 0.05, x + 0.25, y + 0.1875, z + 0.25, atlas.getUvByKey("minecraft:block/oak_planks"), [0.8, 0.7, 0.55, 1], lp);
           oAcc.pushBox(x + 0.75, y, z + 0.75, x + 0.95, y + 0.1875, z + 0.95, atlas.getUvByKey("minecraft:block/oak_planks"), [0.8, 0.7, 0.55, 1], lp);
@@ -1737,7 +2481,7 @@ export function buildSceneMeshes(
         if (blockId.endsWith("_sign")) {
           const isWall = blockId.includes("_wall_");
           const uv = options.mode === "semantic_clay" ? atlas.getUvByKey("__clay_functional__") : atlas.getUvByKey("minecraft:block/oak_planks");
-          const lp = sampleCellLight(i);
+          const lp = sampleCellLight(x, y, z);
           if (isWall) {
             const f = spec.properties.facing;
             if (f === "north") oAcc.pushBox(x + 0.05, y + 0.25, z + 0.88, x + 0.95, y + 0.78, z + 1.0, uv, [0.95, 0.88, 0.72, 1], lp);
@@ -1767,7 +2511,7 @@ export function buildSceneMeshes(
           const clothTint = options.mode === "semantic_clay" ? ([1, 1, 1, 1] as const) : (BANNER_RGB[colorKey] ?? ([0.85, 0.85, 0.85, 1] as const));
           const clothUv = options.mode === "semantic_clay" ? atlas.getUvByKey("__clay_functional__") : atlas.getUvByKey("minecraft:block/white_wool");
           const barUv = atlas.getUvByKey("minecraft:block/oak_planks");
-          const lp = sampleCellLight(i);
+          const lp = sampleCellLight(x, y, z);
           if (isWall) {
             const f = spec.properties.facing;
             if (f === "north") {
@@ -1792,7 +2536,7 @@ export function buildSceneMeshes(
 
         // Shulker box solid body (translucent open-clearance proxy lives in detached entitiesOverlay!)
         if (blockId.endsWith("shulker_box")) {
-          oAcc.pushBox(x, y, z, x + 1, y + 1, z + 1, whiteUv, [0.62, 0.42, 0.78, 1], sampleCellLight(i));
+          oAcc.pushBox(x, y, z, x + 1, y + 1, z + 1, whiteUv, [0.62, 0.42, 0.78, 1], sampleCellLight(x, y, z));
           continue;
         }
 
@@ -1801,42 +2545,71 @@ export function buildSceneMeshes(
         const effBlockId = resolvedMoving?.blockId ?? blockId;
         const def = resolvedMoving ? definitions.get(effBlockId) : pEntry.def;
         const selfCull = isSemi || effBlockId === "minecraft:glass";
-        const cull: Cull = {
-          up: isOpaqueAt(x, y + 1, z) || (selfCull && sameSelfCull(x, y + 1, z, effBlockId)),
-          down: isOpaqueAt(x, y - 1, z) || (selfCull && sameSelfCull(x, y - 1, z, effBlockId)),
-          north: isOpaqueAt(x, y, z - 1) || (selfCull && sameSelfCull(x, y, z - 1, effBlockId)),
-          south: isOpaqueAt(x, y, z + 1) || (selfCull && sameSelfCull(x, y, z + 1, effBlockId)),
-          west: isOpaqueAt(x - 1, y, z) || (selfCull && sameSelfCull(x - 1, y, z, effBlockId)),
-          east: isOpaqueAt(x + 1, y, z) || (selfCull && sameSelfCull(x + 1, y, z, effBlockId)),
-        };
+        const cUp = isOpaqueAt(x, y + 1, z) || (selfCull && sameSelfCull(x, y + 1, z, effBlockId));
+        const cDown = isOpaqueAt(x, y - 1, z) || (selfCull && sameSelfCull(x, y - 1, z, effBlockId));
+        const cNorth = isOpaqueAt(x, y, z - 1) || (selfCull && sameSelfCull(x, y, z - 1, effBlockId));
+        const cSouth = isOpaqueAt(x, y, z + 1) || (selfCull && sameSelfCull(x, y, z + 1, effBlockId));
+        const cWest = isOpaqueAt(x - 1, y, z) || (selfCull && sameSelfCull(x - 1, y, z, effBlockId));
+        const cEast = isOpaqueAt(x + 1, y, z) || (selfCull && sameSelfCull(x + 1, y, z, effBlockId));
+        const cullMask =
+          (cUp ? 1 : 0) | (cDown ? 2 : 0) | (cNorth ? 4 : 0) |
+          (cSouth ? 8 : 0) | (cWest ? 16 : 0) | (cEast ? 32 : 0);
 
-        if (cull.up && cull.down && cull.north && cull.south && cull.west && cull.east) continue;
+        if (cullMask === 63) continue;
 
         if (def) {
-          try {
-            const effIdObj = resolvedMoving ? Identifier.parse(effBlockId) : pEntry.identifier;
-            const mergedProps = resolvedMoving
-              ? { ...(snapshot.blocks[effBlockId]?.defaultProperties ?? {}), ...resolvedMoving.properties }
-              : pEntry.mergedProps;
-            if (effIdObj) {
-              const blockMesh = def.getMesh(effIdObj, mergedProps, atlas, modelProvider, cull);
-              if (!blockMesh.isEmpty()) {
-                if (options.mode === "semantic_clay") {
-                  const clayCol = resolvedMoving
-                    ? (() => {
-                        const sw = CLAY_SWATCHES[classifyClayColorKey(effBlockId)]!;
-                        return [sw[0] / 255, sw[1] / 255, sw[2] / 255, sw[3] / 255] as const;
-                      })()
-                    : pEntry.clayColor;
-                  emitDeepslateQuads(blockMesh, x, y, z, i, target, clayCol);
+          if (!resolvedMoving && pEntry.identifier) {
+            let baked = pEntry.bakedByCull[cullMask];
+            if (baked === undefined) {
+              try {
+                const cull: Cull = { up: cUp, down: cDown, north: cNorth, south: cSouth, west: cWest, east: cEast };
+                const blockMesh = def.getMesh(pEntry.identifier, pEntry.mergedProps, atlas, modelProvider, cull);
+                if (!blockMesh.isEmpty()) {
+                  baked = bakeDeepslateMeshTemplates(
+                    blockMesh,
+                    whiteMidU,
+                    whiteMidV,
+                    options.mode === "semantic_clay" ? pEntry.clayColor : undefined,
+                  );
                 } else {
-                  emitDeepslateQuads(blockMesh, x, y, z, i, target);
+                  baked = null;
                 }
-                continue;
+              } catch {
+                baked = null;
               }
+              pEntry.bakedByCull[cullMask] = baked;
             }
-          } catch {
-            // Fall through to simple box fallback if model missing
+            if (baked !== null) {
+              emitBakedTemplates(baked, x, y, z, target);
+              continue;
+            }
+          } else {
+            try {
+              const cull: Cull = { up: cUp, down: cDown, north: cNorth, south: cSouth, west: cWest, east: cEast };
+              const effIdObj = resolvedMoving ? Identifier.parse(effBlockId) : pEntry.identifier;
+              const mergedProps = resolvedMoving
+                ? { ...(snapshot.blocks[effBlockId]?.defaultProperties ?? {}), ...resolvedMoving.properties }
+                : pEntry.mergedProps;
+              if (effIdObj) {
+                const blockMesh = def.getMesh(effIdObj, mergedProps, atlas, modelProvider, cull);
+                if (!blockMesh.isEmpty()) {
+                  if (options.mode === "semantic_clay") {
+                    const clayCol = resolvedMoving
+                      ? (() => {
+                          const sw = CLAY_SWATCHES[classifyClayColorKey(effBlockId)]!;
+                          return [sw[0] / 255, sw[1] / 255, sw[2] / 255, sw[3] / 255] as const;
+                        })()
+                      : pEntry.clayColor;
+                    emitDeepslateQuads(blockMesh, x, y, z, i, target, clayCol);
+                  } else {
+                    emitDeepslateQuads(blockMesh, x, y, z, i, target);
+                  }
+                  continue;
+                }
+              }
+            } catch {
+              // Fall through to simple box fallback if model missing
+            }
           }
         }
 
@@ -1862,7 +2635,7 @@ export function buildSceneMeshes(
             const baseCol: readonly [number, number, number, number] =
               blockId === "minecraft:lava" ? [0.96, 0.44, 0.12, 1.0] : [0.22, 0.48, 0.86, 0.52];
             const lp: readonly [number, number] =
-              blockId === "minecraft:lava" ? [255, 255] : sampleCellLight(i);
+              blockId === "minecraft:lava" ? [255, 255] : sampleCellLight(x, y, z);
             const [u0, v0, u1, v1] = whiteUv;
             const uvQ: readonly [readonly [number, number], readonly [number, number], readonly [number, number], readonly [number, number]] = [
               [u0, v1], [u1, v1], [u1, v0], [u0, v0],
@@ -1940,7 +2713,7 @@ export function buildSceneMeshes(
       const ex = Math.max(0, Math.min(sx - 1, Math.floor(p.x)));
       const ey = Math.max(0, Math.min(sy - 1, Math.floor(p.y)));
       const ez = Math.max(0, Math.min(sz - 1, Math.floor(p.z)));
-      const lp = sampleCellLight(ey * layer + ez * sx + ex);
+      const lp = sampleCellLight(ex, ey, ez);
 
       if (id === "minecraft:painting") {
         const variant = stripNs(String((ent.rawNbt as Record<string, unknown>).variant ?? "kebab"));
@@ -1977,13 +2750,13 @@ export function buildSceneMeshes(
     ? buildLocksOverlayMesh(ir, options.permissionMask, whiteUv, {
         cutYMin: minYClip,
         cutYMax: maxY,
-        clipBounds: clip,
+        clipBounds: effectiveClipBounds,
         isSkippedNatural,
       })
     : emptyPackedMesh();
 
   const entitiesOverlay = showEnts
-    ? buildEntitiesOverlayMesh(ir, whiteUv, { cutYMin: minYClip, cutYMax: maxY, clipBounds: clip })
+    ? buildEntitiesOverlayMesh(ir, whiteUv, { cutYMin: minYClip, cutYMax: maxY, clipBounds: effectiveClipBounds })
     : emptyPackedMesh();
 
   const darkSpotsOverlay = options.darkSpots
@@ -1995,7 +2768,10 @@ export function buildSceneMeshes(
     : mergePackedMeshes(locksOverlay, entitiesOverlay);
 
   if (minX > maxX) {
-    minX = 0; minY = 0; minZ = 0; maxX = size.x; maxYSeen = size.y; maxZ = size.z;
+    minX = minXClip; minY = minYClip; minZ = minZClip;
+    maxX = Math.max(minXClip + 1, maxXClip + 1);
+    maxYSeen = Math.max(minYClip + 1, maxY + 1);
+    maxZ = Math.max(minZClip + 1, maxZClip + 1);
   }
 
   const opaqueUnchanged = opaqueAcc.toBuffers();

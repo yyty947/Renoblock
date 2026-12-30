@@ -16,7 +16,14 @@ import {
   selectBlocksForPackComparison,
   type PackComparisonSheetResult,
 } from "./pack-compare-sheet.js";
-import { inspectBlockVisualDrift, type ResolvedResourceStack } from "./resource-pack.js";
+import { analyzeTextureOklab } from "./oklab.js";
+import {
+  applyDefaultBiomeTint,
+  decodeTextureRgbaFrame0,
+  inspectBlockVisualDrift,
+  resolvePrimaryBlockTexturePath,
+  type ResolvedResourceStack,
+} from "./resource-pack.js";
 import { DEFAULT_DAY_BG, DEFAULT_NIGHT_BG } from "./shaders.js";
 import {
   BrowserUnavailableError,
@@ -936,12 +943,126 @@ const ANGLE_AZIMUTH: Readonly<Record<SemanticViewAngle, number>> = {
   S: 0, SE: 40, E: 90, NE: 135, N: 180, NW: 225, W: 270, SW: 315, top: 90,
 };
 
+export interface PackOklabLookupResult {
+  readonly lookup: (blockId: string) => readonly [number, number, number] | undefined;
+  readonly overriddenRatio: number;
+}
+
+const packOklabCacheByStack = new WeakMap<
+  ResolvedResourceStack,
+  Map<string, readonly [number, number, number] | undefined>
+>();
+
+function isBlockTexturePngPath(relPath: string): boolean {
+  return relPath.startsWith("assets/minecraft/textures/block/") && relPath.endsWith(".png");
+}
+
+/**
+ * Builds a cached real-texture OKLab color lookup for a `ResolvedResourceStack`
+ * plus the share (0..1) of block textures overridden by custom resource packs.
+ * Intended to feed `extractHardFactSkeleton(..., { packOklabLookup, packOverriddenRatio })`
+ * with real custom-pack colors instead of vanilla approximations.
+ */
+export function buildPackOklabLookup(stack: ResolvedResourceStack): PackOklabLookupResult {
+  let cache = packOklabCacheByStack.get(stack);
+  if (!cache) {
+    cache = new Map<string, readonly [number, number, number] | undefined>();
+    packOklabCacheByStack.set(stack, cache);
+  }
+
+  let totalBlockTex = 0;
+  for (const relPath of stack.mergedFiles.keys()) {
+    if (isBlockTexturePngPath(relPath)) totalBlockTex++;
+  }
+  let overriddenBlockTex = 0;
+  for (const relPath of stack.overriddenPaths) {
+    if (isBlockTexturePngPath(relPath)) overriddenBlockTex++;
+  }
+  const overriddenRatio =
+    totalBlockTex > 0 ? Math.max(0, Math.min(1, overriddenBlockTex / totalBlockTex)) : 0;
+
+  const lookup = (blockId: string): readonly [number, number, number] | undefined => {
+    const fullId = blockId.includes(":") ? blockId : `minecraft:${blockId}`;
+    if (cache!.has(fullId)) return cache!.get(fullId);
+
+    const texPath = resolvePrimaryBlockTexturePath(stack.mergedFiles, fullId);
+    if (!texPath) {
+      cache!.set(fullId, undefined);
+      return undefined;
+    }
+    const raw = stack.mergedFiles.get(texPath);
+    if (!raw) {
+      cache!.set(fullId, undefined);
+      return undefined;
+    }
+    try {
+      const decoded = decodeTextureRgbaFrame0(raw, stack.mergedFiles.get(`${texPath}.mcmeta`) ?? false);
+      const tinted = applyDefaultBiomeTint(fullId, texPath, decoded, stack.mergedFiles);
+      const stats = analyzeTextureOklab(tinted.data, tinted.width, tinted.height);
+      const val: readonly [number, number, number] | undefined =
+        stats.meanRgba[3] > 0 ? stats.oklab : undefined;
+      cache!.set(fullId, val);
+      return val;
+    } catch {
+      cache!.set(fullId, undefined);
+      return undefined;
+    }
+  };
+
+  return { lookup, overriddenRatio };
+}
+
+function resolveRequestClipBounds(ir: CanonicalVoxelIR, req: CustomViewRequest): Bounds3 | undefined {
+  const hasTarget = Boolean(req.target && req.target !== "full");
+  const cutMin = req.cutY?.min;
+  const cutMax = req.cutY?.max;
+  if (!hasTarget && cutMin === undefined && cutMax === undefined) return undefined;
+  const t = hasTarget ? (req.target as Bounds3) : null;
+  return {
+    min: {
+      x: t ? Math.max(0, Math.floor(t.min.x)) : 0,
+      y: Math.max(0, Math.floor(cutMin ?? (t ? t.min.y : 0))),
+      z: t ? Math.max(0, Math.floor(t.min.z)) : 0,
+    },
+    max: {
+      x: t ? Math.min(ir.size.x - 1, Math.floor(t.max.x)) : ir.size.x - 1,
+      y: Math.min(ir.size.y - 1, Math.floor(cutMax ?? (t ? t.max.y : ir.size.y - 1))),
+      z: t ? Math.min(ir.size.z - 1, Math.floor(t.max.z)) : ir.size.z - 1,
+    },
+  };
+}
+
+function computeUnionMeshBounds(ir: CanonicalVoxelIR, reqs: readonly CustomViewRequest[]): Bounds3 | undefined {
+  let minX = ir.size.x, minY = ir.size.y, minZ = ir.size.z;
+  let maxX = -1, maxY = -1, maxZ = -1;
+  for (const req of reqs) {
+    const b = resolveRequestClipBounds(ir, req);
+    if (!b) return undefined; // At least one view needs the full volume
+    if (b.min.x < minX) minX = b.min.x;
+    if (b.min.y < minY) minY = b.min.y;
+    if (b.min.z < minZ) minZ = b.min.z;
+    if (b.max.x > maxX) maxX = b.max.x;
+    if (b.max.y > maxY) maxY = b.max.y;
+    if (b.max.z > maxZ) maxZ = b.max.z;
+  }
+  if (minX > maxX || minY > maxY || minZ > maxZ) return undefined;
+  if (
+    minX <= 0 && maxX >= ir.size.x - 1 &&
+    minY <= 0 && maxY >= ir.size.y - 1 &&
+    minZ <= 0 && maxZ >= ir.size.z - 1
+  ) {
+    return undefined;
+  }
+  return { min: { x: minX, y: minY, z: minZ }, max: { x: maxX, y: maxY, z: maxZ } };
+}
+
 export interface RenderCustomViewsOptions {
   readonly buildName: string;
   readonly permissionMask?: Uint8Array;
   readonly blockLight?: Uint8Array;
   readonly skyLight?: Uint8Array;
   readonly darkSpots?: SpawnableDarkSpotSet;
+  readonly skeleton?: TopologySkeletonJSON;
   readonly renderer?: PersistentWebGLRenderer;
   readonly layout?: "grid" | "separate";
   readonly format?: "png" | "jpeg";
@@ -979,13 +1100,26 @@ export async function renderCustomViewBatch(
   }
   const capped = requests.slice(0, 4);
   if (capped.length === 0) throw new Error("renderCustomViewBatch requires 1..4 view requests");
-  const skel = extractHardFactSkeleton(ir);
-  const fullBounds: Bounds3 = {
-    min: skel.activeBuiltBounds.min,
-    max: { x: skel.activeBuiltBounds.max.x + 1, y: skel.activeBuiltBounds.max.y + 1, z: skel.activeBuiltBounds.max.z + 1 },
+
+  let cachedSkel: TopologySkeletonJSON | undefined = options.skeleton;
+  const getSkel = (): TopologySkeletonJSON => {
+    if (!cachedSkel) cachedSkel = extractHardFactSkeleton(ir);
+    return cachedSkel;
   };
+  let cachedFullBounds: Bounds3 | undefined;
+  const getFullBounds = (): Bounds3 => {
+    if (!cachedFullBounds) {
+      const skel = getSkel();
+      cachedFullBounds = {
+        min: skel.activeBuiltBounds.min,
+        max: { x: skel.activeBuiltBounds.max.x + 1, y: skel.activeBuiltBounds.max.y + 1, z: skel.activeBuiltBounds.max.z + 1 },
+      };
+    }
+    return cachedFullBounds;
+  };
+
   if (options.forceCpuFallback) {
-    const fb = renderCpu2dFallbackCard(ir, stack, { buildName: options.buildName, skeleton: skel });
+    const fb = renderCpu2dFallbackCard(ir, stack, { buildName: options.buildName, skeleton: getSkel() });
     return {
       images: [{ label: `${options.buildName} (2D Fallback)`, bytes: fb.pngBytes, mimeType: "image/png", width: fb.width, height: fb.height }],
       totalBytes: fb.pngBytes.byteLength,
@@ -1008,24 +1142,10 @@ export async function renderCustomViewBatch(
               min: { x: Math.max(0, req.target.min.x), y: Math.max(0, req.target.min.y), z: Math.max(0, req.target.min.z) },
               max: { x: Math.min(ir.size.x, req.target.max.x + 1), y: Math.min(ir.size.y, req.target.max.y + 1), z: Math.min(ir.size.z, req.target.max.z + 1) },
             }
-          : fullBounds;
+          : getFullBounds();
       const cutMin = req.cutY?.min;
       const cutMax = req.cutY?.max;
-      const hasClip = (req.target && req.target !== "full") || cutMin !== undefined || cutMax !== undefined;
-      const clipBounds: Bounds3 | undefined = hasClip
-        ? {
-            min: {
-              x: req.target && req.target !== "full" ? Math.max(0, req.target.min.x) : 0,
-              y: Math.max(0, cutMin ?? (req.target && req.target !== "full" ? req.target.min.y : 0)),
-              z: req.target && req.target !== "full" ? Math.max(0, req.target.min.z) : 0,
-            },
-            max: {
-              x: req.target && req.target !== "full" ? Math.min(ir.size.x - 1, req.target.max.x) : ir.size.x - 1,
-              y: Math.min(ir.size.y - 1, cutMax ?? (req.target && req.target !== "full" ? req.target.max.y : ir.size.y - 1)),
-              z: req.target && req.target !== "full" ? Math.min(ir.size.z - 1, req.target.max.z) : ir.size.z - 1,
-            },
-          }
-        : undefined;
+      const clipBounds = resolveRequestClipBounds(ir, req);
       const frameBounds: Bounds3 = {
         min: { x: targetBounds.min.x, y: cutMin !== undefined ? Math.max(targetBounds.min.y, cutMin) : targetBounds.min.y, z: targetBounds.min.z },
         max: { x: targetBounds.max.x, y: cutMax !== undefined ? Math.min(targetBounds.max.y, cutMax + 1) : targetBounds.max.y, z: targetBounds.max.z },
@@ -1069,9 +1189,11 @@ export async function renderCustomViewBatch(
       const [onlyBase, fluidTag] = [...uniqueBaseModes][0]!.split("|") as [string, string];
       const anyLocks = capped.some((r) => (r.mode ?? "textured") === "locks");
       const anyHideFluids = fluidTag === "nf";
+      const batchMeshBounds = computeUnionMeshBounds(ir, capped);
       const scene = buildSceneMeshes(ir, stack, {
         mode: onlyBase === "clay" ? "semantic_clay" : "textured",
         stripNatural: onlyBase === "manmade",
+        ...(batchMeshBounds ? { meshBounds: batchMeshBounds } : {}),
         ...(anyHideFluids ? { hideFluids: true } : {}),
         ...(anyLocks && options.permissionMask ? { permissionMask: options.permissionMask } : {}),
         ...(options.blockLight ? { blockLight: options.blockLight } : {}),
@@ -1105,9 +1227,11 @@ export async function renderCustomViewBatch(
     for (let i = 0; i < capped.length; i++) {
       const req = capped[i]!;
       const mode = req.mode ?? "textured";
+      const reqMeshBounds = resolveRequestClipBounds(ir, req);
       const scene = buildSceneMeshes(ir, stack, {
         mode: mode === "clay" ? "semantic_clay" : "textured",
         stripNatural: mode === "manmade",
+        ...(reqMeshBounds ? { meshBounds: reqMeshBounds } : {}),
         ...(options.hideFluids || req.hideFluids ? { hideFluids: true } : {}),
         ...(mode === "locks" && options.permissionMask ? { permissionMask: options.permissionMask } : {}),
         ...(options.blockLight ? { blockLight: options.blockLight } : {}),
@@ -1145,7 +1269,7 @@ export async function renderCustomViewBatch(
     };
   } catch (err) {
     if (err instanceof BrowserUnavailableError) {
-      const fb = renderCpu2dFallbackCard(ir, stack, { buildName: options.buildName, skeleton: skel });
+      const fb = renderCpu2dFallbackCard(ir, stack, { buildName: options.buildName, skeleton: getSkel() });
       return {
         images: [{ label: `${options.buildName} (2D Fallback)`, bytes: fb.pngBytes, mimeType: "image/png", width: fb.width, height: fb.height }],
         totalBytes: fb.pngBytes.byteLength,
@@ -1170,13 +1294,26 @@ export async function renderCustomViews(
 ): Promise<Uint8Array> {
   const capped = requests.slice(0, 4);
   if (capped.length === 0) throw new Error("renderCustomViews requires 1..4 view requests");
-  const skel = extractHardFactSkeleton(ir);
-  const fullBounds: Bounds3 = {
-    min: skel.activeBuiltBounds.min,
-    max: { x: skel.activeBuiltBounds.max.x + 1, y: skel.activeBuiltBounds.max.y + 1, z: skel.activeBuiltBounds.max.z + 1 },
+
+  let cachedSkel: TopologySkeletonJSON | undefined = options.skeleton;
+  const getSkel = (): TopologySkeletonJSON => {
+    if (!cachedSkel) cachedSkel = extractHardFactSkeleton(ir);
+    return cachedSkel;
   };
+  let cachedFullBounds: Bounds3 | undefined;
+  const getFullBounds = (): Bounds3 => {
+    if (!cachedFullBounds) {
+      const skel = getSkel();
+      cachedFullBounds = {
+        min: skel.activeBuiltBounds.min,
+        max: { x: skel.activeBuiltBounds.max.x + 1, y: skel.activeBuiltBounds.max.y + 1, z: skel.activeBuiltBounds.max.z + 1 },
+      };
+    }
+    return cachedFullBounds;
+  };
+
   if (options.forceCpuFallback) {
-    return renderCpu2dFallbackCard(ir, stack, { buildName: options.buildName, skeleton: skel }).pngBytes;
+    return renderCpu2dFallbackCard(ir, stack, { buildName: options.buildName, skeleton: getSkel() }).pngBytes;
   }
   const ownedRenderer = !options.renderer;
   const renderer = options.renderer ?? new PersistentWebGLRenderer();
@@ -1192,9 +1329,11 @@ export async function renderCustomViews(
       const [onlyBase, fluidTag] = [...uniqueBaseModes][0]!.split("|") as [string, string];
       const anyLocks = capped.some((r) => (r.mode ?? "textured") === "locks");
       const anyHideFluids = fluidTag === "nf";
+      const batchMeshBounds = computeUnionMeshBounds(ir, capped);
       const scene = buildSceneMeshes(ir, stack, {
         mode: onlyBase === "clay" ? "semantic_clay" : "textured",
         stripNatural: onlyBase === "manmade",
+        ...(batchMeshBounds ? { meshBounds: batchMeshBounds } : {}),
         ...(anyHideFluids ? { hideFluids: true } : {}),
         ...(anyLocks && options.permissionMask ? { permissionMask: options.permissionMask } : {}),
         ...(options.blockLight ? { blockLight: options.blockLight } : {}),
@@ -1215,24 +1354,10 @@ export async function renderCustomViews(
                 min: { x: Math.max(0, req.target.min.x), y: Math.max(0, req.target.min.y), z: Math.max(0, req.target.min.z) },
                 max: { x: Math.min(ir.size.x, req.target.max.x + 1), y: Math.min(ir.size.y, req.target.max.y + 1), z: Math.min(ir.size.z, req.target.max.z + 1) },
               }
-            : fullBounds;
+            : getFullBounds();
         const cutMin = req.cutY?.min;
         const cutMax = req.cutY?.max;
-        const hasClip = (req.target && req.target !== "full") || cutMin !== undefined || cutMax !== undefined;
-        const clipBounds: Bounds3 | undefined = hasClip
-          ? {
-              min: {
-                x: req.target && req.target !== "full" ? Math.max(0, req.target.min.x) : 0,
-                y: Math.max(0, cutMin ?? (req.target && req.target !== "full" ? req.target.min.y : 0)),
-                z: req.target && req.target !== "full" ? Math.max(0, req.target.min.z) : 0,
-              },
-              max: {
-                x: req.target && req.target !== "full" ? Math.min(ir.size.x - 1, req.target.max.x) : ir.size.x - 1,
-                y: Math.min(ir.size.y - 1, cutMax ?? (req.target && req.target !== "full" ? req.target.max.y : ir.size.y - 1)),
-                z: req.target && req.target !== "full" ? Math.min(ir.size.z - 1, req.target.max.z) : ir.size.z - 1,
-              },
-            }
-          : undefined;
+        const clipBounds = resolveRequestClipBounds(ir, req);
         const frameBounds: Bounds3 = {
           min: { x: targetBounds.min.x, y: cutMin !== undefined ? Math.max(targetBounds.min.y, cutMin) : targetBounds.min.y, z: targetBounds.min.z },
           max: { x: targetBounds.max.x, y: cutMax !== undefined ? Math.min(targetBounds.max.y, cutMax + 1) : targetBounds.max.y, z: targetBounds.max.z },
@@ -1301,18 +1426,16 @@ export async function renderCustomViews(
               min: { x: Math.max(0, req.target.min.x), y: Math.max(0, req.target.min.y), z: Math.max(0, req.target.min.z) },
               max: { x: Math.min(ir.size.x, req.target.max.x + 1), y: Math.min(ir.size.y, req.target.max.y + 1), z: Math.min(ir.size.z, req.target.max.z + 1) },
             }
-          : fullBounds;
+          : getFullBounds();
 
-      const clipB: Bounds3 | undefined = req.target && req.target !== "full" ? req.target : undefined;
+      const reqMeshBounds = resolveRequestClipBounds(ir, req);
       const cutMin = req.cutY?.min;
       const cutMax = req.cutY?.max;
       const scene = buildSceneMeshes(ir, stack, {
         mode: mode === "clay" ? "semantic_clay" : "textured",
         stripNatural: mode === "manmade",
         ...(options.hideFluids || req.hideFluids ? { hideFluids: true } : {}),
-        ...(cutMin !== undefined ? { cutYMin: cutMin } : {}),
-        ...(cutMax !== undefined ? { cutYMax: cutMax } : {}),
-        ...(clipB ? { clipBounds: clipB } : {}),
+        ...(reqMeshBounds ? { meshBounds: reqMeshBounds } : {}),
         ...(mode === "locks" && options.permissionMask ? { permissionMask: options.permissionMask } : {}),
         ...(options.blockLight ? { blockLight: options.blockLight } : {}),
         ...(options.skyLight ? { skyLight: options.skyLight } : {}),
@@ -1336,9 +1459,9 @@ export async function renderCustomViews(
             ? 80
             : pitch === "eye"
               ? 7
-              : pitch === "high"
-                ? 50
-                : 28;
+                : pitch === "high"
+                  ? 50
+                  : 28;
       const label =
         req.label ??
         `${i + 1}. ${angle} ${typeof pitch === "number" ? `${pitch}deg` : pitch} [${mode}]${cutMin !== undefined || cutMax !== undefined ? ` Y=${cutMin ?? 0}..${cutMax ?? ir.size.y - 1}` : ""}`;
@@ -1380,7 +1503,7 @@ export async function renderCustomViews(
     );
   } catch (err) {
     if (err instanceof BrowserUnavailableError) {
-      return renderCpu2dFallbackCard(ir, stack, { buildName: options.buildName, skeleton: skel }).pngBytes;
+      return renderCpu2dFallbackCard(ir, stack, { buildName: options.buildName, skeleton: getSkel() }).pngBytes;
     }
     throw err;
   } finally {
