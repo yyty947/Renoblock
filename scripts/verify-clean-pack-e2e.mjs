@@ -23,6 +23,8 @@ const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const PACK_SCRIPT = path.join(REPO_ROOT, "scripts", "pack-single-pkg.mjs");
 const DEFAULT_DEV_PORT = 19417;
 const SIGN_SECRET = "E2E_SIGN_SECRET_DO_NOT_LEAK_9917";
+const STRICT_WAVE35 =
+  process.argv.includes("--strict-p0") || process.env.RENOBLOCK_E2E_STRICT_WAVE35 === "1";
 
 const VoxelPresence = Object.freeze({
   UNSET: 0,
@@ -80,6 +82,7 @@ const FORBIDDEN_TAR_RULES = [
   { label: "vanilla or stray .png texture", re: /\.png$/i },
   { label: "api-key file", re: /api[-_]?key/i },
   { label: "schematic / world / jar binary", re: /\.(litematic|schem|mca|jar)$/i },
+  { label: "pack stage ownership marker", re: /(^|\/)\.renoblock_pack_stage$/i },
 ];
 
 function logCheck(checkNum, title, detail) {
@@ -233,6 +236,26 @@ async function rmDirWithRetry(dirPath, retries = 8) {
   }
 }
 
+function runPackExpectFailure(args, cwd, extraEnv = {}) {
+  const env = { ...process.env, ...extraEnv };
+  if (!("RENOBLOCK_PACK_STAGE_DIR" in extraEnv)) {
+    delete env.RENOBLOCK_PACK_STAGE_DIR;
+  }
+  try {
+    execFileSync(process.execPath, [PACK_SCRIPT, ...args], {
+      cwd,
+      env,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (err) {
+    const stdout = err?.stdout ? String(err.stdout) : "";
+    const stderr = err?.stderr ? String(err.stderr) : "";
+    return { status: err?.status ?? 1, output: `${stdout}\n${stderr}` };
+  }
+  throw new Error(`Expected pack-single-pkg.mjs to fail for args=${JSON.stringify(args)}, but it succeeded!`);
+}
+
 function packLitematicaBlockStates(paletteIndices, paletteSize) {
   const bitsPerEntry = Math.max(2, Math.ceil(Math.log2(Math.max(1, paletteSize))));
   const mask64 = (1n << 64n) - 1n;
@@ -257,11 +280,37 @@ function packLitematicaBlockStates(paletteIndices, paletteSize) {
   return signed;
 }
 
+function unpackLitematicaBlockNameAt(region, x, y, z) {
+  const sx = Math.abs(Number(region.Size.x));
+  const sy = Math.abs(Number(region.Size.y));
+  const sz = Math.abs(Number(region.Size.z));
+  assert.ok(
+    x >= 0 && y >= 0 && z >= 0 && x < sx && y < sy && z < sz,
+    `Coord (${x},${y},${z}) out of exported region bounds ${sx}x${sy}x${sz}`,
+  );
+  const palette = region.BlockStatePalette ?? [];
+  if (palette.length <= 1) return palette[0]?.Name ?? "minecraft:air";
+  const bitsPerEntry = Math.max(2, Math.ceil(Math.log2(palette.length)));
+  const mask = (1n << BigInt(bitsPerEntry)) - 1n;
+  const idx = (y * sz + z) * sx + x;
+  const startBit = idx * bitsPerEntry;
+  const startLong = Math.floor(startBit / 64);
+  const bitOffset = startBit - startLong * 64;
+  const blockStates = region.BlockStates;
+  const lo = BigInt.asUintN(64, BigInt(blockStates[startLong]));
+  let val = (lo >> BigInt(bitOffset)) & mask;
+  if (bitOffset + bitsPerEntry > 64) {
+    const hi = BigInt.asUintN(64, BigInt(blockStates[startLong + 1]));
+    val = (val | (hi << BigInt(64 - bitOffset))) & mask;
+  }
+  return palette[Number(val)]?.Name ?? "minecraft:air";
+}
+
 /**
  * Synthesizes a valid Java 1.21.11 (DataVersion 4671) `.litematic` file using `nbtify`
  * loaded strictly from the out-of-tree installed `node_modules` (zero repo `packages/*` imports).
  */
-async function createSyntheticLitematic(NBT, { addCandidateBlock = false } = {}) {
+async function createSyntheticLitematic(NBT, { addCandidateBlock = false, extraBlocks = [] } = {}) {
   const size = { x: 8, y: 5, z: 8 };
   const volume = size.x * size.y * size.z;
   const presence = new Uint8Array(volume).fill(VoxelPresence.AIR);
@@ -307,6 +356,9 @@ async function createSyntheticLitematic(NBT, { addCandidateBlock = false } = {})
 
   if (addCandidateBlock) {
     setVoxel(1, 1, 5, "minecraft:stone_bricks");
+  }
+  for (const extra of extraBlocks) {
+    setVoxel(extra.x, extra.y, extra.z, extra.blockId, extra.props);
   }
 
   let totalBlocks = 0;
@@ -380,25 +432,172 @@ async function createSyntheticLitematic(NBT, { addCandidateBlock = false } = {})
   return zlib.gzipSync(Buffer.from(rawNbt));
 }
 
-async function createMinimalWorldDir(NBT, worldDir) {
+function packMcaNonSpanningBlockStates(indices, paletteLength) {
+  assert.equal(indices.length, 4096);
+  const bitsPerEntry = Math.max(4, Math.ceil(Math.log2(Math.max(2, paletteLength))));
+  const entriesPerLong = Math.floor(64 / bitsPerEntry);
+  const longCount = Math.ceil(4096 / entriesPerLong);
+  const out = new BigInt64Array(longCount);
+  let idx = 0;
+  for (let li = 0; li < longCount; li++) {
+    let word = 0n;
+    for (let j = 0; j < entriesPerLong && idx < 4096; j++, idx++) {
+      word |= BigInt(indices[idx]) << BigInt(j * bitsPerEntry);
+    }
+    out[li] = BigInt.asIntN(64, word);
+  }
+  return out;
+}
+
+function makeMcaSection(NBT, sy, blocks, fillBlock = { Name: "minecraft:air" }) {
+  const palette = [fillBlock];
+  const paletteMap = new Map();
+  const keyOf = (b) =>
+    b.Properties
+      ? `${b.Name}[${Object.keys(b.Properties)
+          .sort()
+          .map((k) => `${k}=${b.Properties[k]}`)
+          .join(",")}]`
+      : b.Name;
+  paletteMap.set(keyOf(fillBlock), 0);
+
+  const indices = new Array(4096).fill(0);
+  for (const b of blocks) {
+    const entry = b.Properties ? { Name: b.Name, Properties: b.Properties } : { Name: b.Name };
+    const k = keyOf(entry);
+    let pIdx = paletteMap.get(k);
+    if (pIdx === undefined) {
+      pIdx = palette.length;
+      palette.push(entry);
+      paletteMap.set(k, pIdx);
+    }
+    indices[b.ly * 256 + b.lz * 16 + b.lx] = pIdx;
+  }
+
+  const blockStates = { palette };
+  if (palette.length > 1) {
+    blockStates.data = packMcaNonSpanningBlockStates(indices, palette.length);
+  }
+  return {
+    Y: new NBT.Int8(sy),
+    block_states: blockStates,
+  };
+}
+
+async function buildSyntheticMcaBuffer(NBT, slots) {
+  const header = Buffer.alloc(8192);
+  const sectorChunks = [];
+  let nextSector = 2;
+
+  for (const slot of slots) {
+    const slotIdx = slot.lx + slot.lz * 32;
+    const rawNbt = await NBT.write(slot.nbt, {
+      endian: "big",
+      compression: null,
+      bedrockLevel: false,
+      rootName: "",
+    });
+    const compressed = zlib.deflateSync(Buffer.from(rawNbt));
+    const bodyBuf = Buffer.alloc(5 + compressed.byteLength);
+    bodyBuf.writeUInt32BE(compressed.byteLength + 1, 0);
+    bodyBuf[4] = 2; // zlib
+    compressed.copy(bodyBuf, 5);
+
+    const sectors = Math.max(1, Math.ceil(bodyBuf.length / 4096));
+    const padded = Buffer.alloc(sectors * 4096);
+    bodyBuf.copy(padded, 0);
+
+    const loc = ((nextSector & 0xffffff) << 8) | (sectors & 0xff);
+    header.writeUInt32BE(loc >>> 0, slotIdx * 4);
+    header.writeUInt32BE(1700000000 >>> 0, 4096 + slotIdx * 4);
+    sectorChunks.push(padded);
+    nextSector += sectors;
+  }
+
+  return Buffer.concat([header, ...sectorChunks]);
+}
+
+/**
+ * Synthesizes a valid Java 1.21.11 Anvil `.mca` world (level.dat + region/r.0.0.mca)
+ * with chunk (0,0) populated — including a 4-block cropped wall stub at Y=64..67 above
+ * a deep underground wall column + observer at (4,56,5) — and chunk (1,0) intentionally
+ * missing so UNSET rejection is also exercised end-to-end.
+ */
+async function createSyntheticMcaWorld(NBT, worldDir) {
   fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
   const levelNbt = {
     Data: {
       DataVersion: new NBT.Int32(4671),
-      LevelName: "CleanPackE2ESmokeWorld",
+      LevelName: "CleanPackE2ESyntheticWorld",
       Version: {
         Id: new NBT.Int32(4671),
         Name: "1.21.11",
+        Series: "main",
+        Snapshot: new NBT.Int8(0),
       },
     },
   };
-  const rawNbt = await NBT.write(levelNbt, {
+  const rawLevel = await NBT.write(levelNbt, {
     endian: "big",
     compression: null,
     bedrockLevel: false,
     rootName: "",
   });
-  fs.writeFileSync(path.join(worldDir, "level.dat"), zlib.gzipSync(Buffer.from(rawNbt)));
+  fs.writeFileSync(path.join(worldDir, "level.dat"), zlib.gzipSync(Buffer.from(rawLevel)));
+
+  // Section Y=3 (world Y=48..63): wall column at (5,55..63,5) + observer at (4,56,5) watching (5,56,5)
+  const sec3Blocks = [];
+  for (let wy = 55; wy <= 63; wy++) {
+    sec3Blocks.push({
+      lx: 5,
+      ly: wy - 48,
+      lz: 5,
+      Name: "minecraft:cobblestone_wall",
+      Properties: { east: "none", north: "none", south: "none", up: "true", waterlogged: "false", west: "none" },
+    });
+  }
+  sec3Blocks.push({
+    lx: 4,
+    ly: 56 - 48,
+    lz: 5,
+    Name: "minecraft:observer",
+    Properties: { facing: "west", powered: "false" },
+  });
+
+  // Section Y=4 (world Y=64..79): stone floor at Y=64, 4-block wall stub at (5,64..67,5), oak_planks at (8..9,65,8)
+  const sec4Blocks = [];
+  for (let z = 0; z < 16; z++) {
+    for (let x = 0; x < 16; x++) {
+      if (x === 5 && z === 5) continue;
+      sec4Blocks.push({ lx: x, ly: 0, lz: z, Name: "minecraft:stone" });
+    }
+  }
+  for (let wy = 64; wy <= 67; wy++) {
+    sec4Blocks.push({
+      lx: 5,
+      ly: wy - 64,
+      lz: 5,
+      Name: "minecraft:cobblestone_wall",
+      Properties: { east: "none", north: "none", south: "none", up: "true", waterlogged: "false", west: "none" },
+    });
+  }
+  sec4Blocks.push({ lx: 8, ly: 1, lz: 8, Name: "minecraft:oak_planks" });
+  sec4Blocks.push({ lx: 9, ly: 1, lz: 8, Name: "minecraft:oak_planks" });
+
+  const chunk00 = {
+    DataVersion: new NBT.Int32(4671),
+    Status: "minecraft:full",
+    xPos: new NBT.Int32(0),
+    zPos: new NBT.Int32(0),
+    yPos: new NBT.Int32(-4),
+    sections: [makeMcaSection(NBT, 3, sec3Blocks), makeMcaSection(NBT, 4, sec4Blocks)],
+    block_entities: [],
+  };
+
+  const mcaBuf = await buildSyntheticMcaBuffer(NBT, [{ lx: 0, lz: 0, nbt: chunk00 }]);
+  const mcaPath = path.join(worldDir, "region", "r.0.0.mca");
+  fs.writeFileSync(mcaPath, mcaBuf);
+  return { mcaPath };
 }
 
 let rpcSeq = 1;
@@ -554,13 +753,94 @@ async function main() {
   let daemonChild = null;
   let freePort = 0;
   let tmpHome = null;
+  const extraCleanupDirs = [];
 
   try {
     // =========================================================================
-    // CHECK 1: Build & Pack into isolated temp stage + Tarball Hygiene Audit
+    // CHECK 1: P0-05 Safe Owned Stage Isolation + Build & Pack + Tarball Hygiene
     // =========================================================================
     ensureBuildArtifactsPresent();
-    tmpStageDir = fs.mkdtempSync(path.join(os.tmpdir(), "rb_pack_stage_"));
+    tmpStageDir = fs.mkdtempSync(path.join(os.tmpdir(), "rb_pack_parent_"));
+
+    // P0-05 Regression (a): Reject empty / whitespace / repo-root / symlink stage args WITHOUT touching CWD!
+    const p05ScratchDir = fs.mkdtempSync(path.join(os.tmpdir(), "rb_pack_p05_guard_"));
+    extraCleanupDirs.push(p05ScratchDir);
+    const cwdSentinel = path.join(p05ScratchDir, "cwd_must_survive.txt");
+    fs.writeFileSync(cwdSentinel, "CWD_SENTINEL_INTACT_9917\n", "utf8");
+
+    const emptyArgFail = runPackExpectFailure(["--stage-dir", ""], p05ScratchDir);
+    assert.match(emptyArgFail.output, /INVALID_STAGE_DIR_ARG/, `Expected INVALID_STAGE_DIR_ARG for --stage-dir "", got: ${emptyArgFail.output}`);
+    assert.equal(fs.readFileSync(cwdSentinel, "utf8"), "CWD_SENTINEL_INTACT_9917\n", "--stage-dir \"\" touched CWD!");
+
+    const emptyEqFail = runPackExpectFailure(["--stage-dir="], p05ScratchDir);
+    assert.match(emptyEqFail.output, /INVALID_STAGE_DIR_ARG/, `Expected INVALID_STAGE_DIR_ARG for --stage-dir=, got: ${emptyEqFail.output}`);
+    assert.equal(fs.readFileSync(cwdSentinel, "utf8"), "CWD_SENTINEL_INTACT_9917\n", "--stage-dir= touched CWD!");
+
+    const emptyEnvFail = runPackExpectFailure([], p05ScratchDir, { RENOBLOCK_PACK_STAGE_DIR: "   " });
+    assert.match(emptyEnvFail.output, /INVALID_STAGE_DIR_ARG/, `Expected INVALID_STAGE_DIR_ARG for empty env, got: ${emptyEnvFail.output}`);
+    assert.equal(fs.readFileSync(cwdSentinel, "utf8"), "CWD_SENTINEL_INTACT_9917\n", "Empty RENOBLOCK_PACK_STAGE_DIR touched CWD!");
+
+    const repoRootFail = runPackExpectFailure(["--stage-dir", REPO_ROOT], p05ScratchDir);
+    assert.match(repoRootFail.output, /INVALID_STAGE_DIR_ARG/, `Expected INVALID_STAGE_DIR_ARG for repo root, got: ${repoRootFail.output}`);
+
+    const symlinkTargetDir = path.join(p05ScratchDir, "real_target");
+    const symlinkTargetSubDir = path.join(symlinkTargetDir, "nested_sub");
+    fs.mkdirSync(symlinkTargetSubDir, { recursive: true });
+    const symlinkTargetSentinel = path.join(symlinkTargetDir, "target_sentinel.txt");
+    fs.writeFileSync(symlinkTargetSentinel, "SYMLINK_TARGET_INTACT\n", "utf8");
+    const junctionLink = path.join(p05ScratchDir, "stage_junction");
+    fs.symlinkSync(symlinkTargetDir, junctionLink, process.platform === "win32" ? "junction" : "dir");
+    const junctionFail = runPackExpectFailure(["--stage-dir", junctionLink], p05ScratchDir);
+    assert.match(junctionFail.output, /INVALID_STAGE_DIR_ARG/, `Expected INVALID_STAGE_DIR_ARG for symlink/junction, got: ${junctionFail.output}`);
+    const junctionNestedFail = runPackExpectFailure(["--stage-dir", path.join(junctionLink, "nested_sub")], p05ScratchDir);
+    assert.match(junctionNestedFail.output, /INVALID_STAGE_DIR_ARG/, `Expected INVALID_STAGE_DIR_ARG for nested path under symlink/junction, got: ${junctionNestedFail.output}`);
+    assert.equal(fs.readFileSync(symlinkTargetSentinel, "utf8"), "SYMLINK_TARGET_INTACT\n", "Symlink rejection touched target dir!");
+
+    // P0-05 Regression (b): Failure cleanup must remove ONLY owned rb_pack_stage_* and preserve sibling sentinel!
+    const failCleanupParent = path.join(p05ScratchDir, "fail_cleanup_parent");
+    fs.mkdirSync(failCleanupParent, { recursive: true });
+    const failSentinel = path.join(failCleanupParent, "keep_me_sentinel.txt");
+    fs.writeFileSync(failSentinel, "SURVIVE_FAILURE_CLEANUP\n", "utf8");
+    // Place a directory colliding with the tarball destination name to force a real late-stage failure
+    const collidingDir = path.join(failCleanupParent, "renoblock-0.1.0-alpha.1.tgz");
+    fs.mkdirSync(collidingDir, { recursive: true });
+    const failPackRes = runPackExpectFailure(["--stage-dir", failCleanupParent], REPO_ROOT);
+    assert.match(failPackRes.output, /INVALID_STAGE_DIR_ARG/, `Expected refusal on colliding dir target, got: ${failPackRes.output}`);
+    assert.equal(fs.readFileSync(failSentinel, "utf8"), "SURVIVE_FAILURE_CLEANUP\n", "Failure cleanup deleted sibling sentinel!");
+    assert.ok(fs.lstatSync(collidingDir).isDirectory(), "Failure cleanup touched colliding directory!");
+    const leftoverFailStages = fs.readdirSync(failCleanupParent).filter((n) => n.startsWith("rb_pack_stage_"));
+    assert.equal(leftoverFailStages.length, 0, `Failure cleanup leaked owned stage subdir(s): ${leftoverFailStages.join(", ")}`);
+
+    // P0-05 Regression (c): --keep-stage writes owned rb_pack_stage_* + .renoblock_pack_stage marker & preserves sibling sentinel!
+    const keepStageParent = path.join(p05ScratchDir, "keep_stage_parent");
+    fs.mkdirSync(keepStageParent, { recursive: true });
+    const keepStageSentinel = path.join(keepStageParent, "keep_me_sentinel.txt");
+    fs.writeFileSync(keepStageSentinel, "KEEP_STAGE_SENTINEL_INTACT\n", "utf8");
+    const keepPackOut = execFileSync(
+      process.execPath,
+      [PACK_SCRIPT, "--stage-dir", keepStageParent, "--keep-stage", "--json"],
+      { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    ).trim();
+    const keepPackMeta = JSON.parse(keepPackOut.split(/\r?\n/).pop());
+    assert.equal(keepPackMeta.stageCleaned, false);
+    assert.ok(path.basename(keepPackMeta.stageDir).startsWith("rb_pack_stage_"));
+    assert.equal(fs.readFileSync(keepStageSentinel, "utf8"), "KEEP_STAGE_SENTINEL_INTACT\n");
+    const markerPath = path.join(keepPackMeta.stageDir, ".renoblock_pack_stage");
+    assert.ok(fs.existsSync(markerPath), `Missing ownership marker at ${markerPath}`);
+    const markerJson = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+    assert.equal(markerJson.owner, "renoblock-pack-single-pkg");
+    assert.equal(typeof markerJson.pid, "number");
+    assert.equal(typeof markerJson.createdAtIso, "string");
+    assert.ok(fs.existsSync(keepPackMeta.tgzPath));
+
+    // P0-05 Regression (d): Main clean pack (default cleanup ON) preserves sibling sentinel & unowned sibling dir!
+    const mainSentinelPath = path.join(tmpStageDir, "keep_me_sentinel.txt");
+    fs.writeFileSync(mainSentinelPath, "MAIN_PACK_SENTINEL_DO_NOT_DELETE\n", "utf8");
+    const unownedSiblingDir = path.join(tmpStageDir, "rb_pack_stage_unowned_sibling");
+    fs.mkdirSync(unownedSiblingDir, { recursive: true });
+    const unownedSiblingFile = path.join(unownedSiblingDir, "sibling.txt");
+    fs.writeFileSync(unownedSiblingFile, "UNOWNED_SIBLING_INTACT\n", "utf8");
+
     const packOut = execFileSync(process.execPath, [PACK_SCRIPT, "--stage-dir", tmpStageDir, "--json"], {
       cwd: REPO_ROOT,
       encoding: "utf8",
@@ -569,6 +849,18 @@ async function main() {
     const packMeta = JSON.parse(packOut.split(/\r?\n/).pop());
     const tgzPath = packMeta.tgzPath;
     assert.ok(fs.existsSync(tgzPath), `Packed tarball missing: ${tgzPath}`);
+    assert.equal(packMeta.stageCleaned, true, "Default pack run must clean up its owned batch stage subdir");
+    assert.equal(fs.existsSync(packMeta.stageDir), false, `Owned batch stage subdir was not cleaned: ${packMeta.stageDir}`);
+    assert.equal(
+      fs.readFileSync(mainSentinelPath, "utf8"),
+      "MAIN_PACK_SENTINEL_DO_NOT_DELETE\n",
+      "P0-05 VIOLATION: pack-single-pkg.mjs modified or deleted sibling keep_me_sentinel.txt!",
+    );
+    assert.equal(
+      fs.readFileSync(unownedSiblingFile, "utf8"),
+      "UNOWNED_SIBLING_INTACT\n",
+      "P0-05 VIOLATION: pack-single-pkg.mjs deleted unowned sibling directory!",
+    );
 
     const tarEntries = readTarballEntries(tgzPath);
     const tarPaths = [...tarEntries.keys()].sort();
@@ -611,8 +903,8 @@ async function main() {
     }
     logCheck(
       1,
-      "Build & Pack + Tarball Hygiene",
-      `${path.basename(tgzPath)} (${(packMeta.sizeBytes / 1024).toFixed(1)} KB, ${tarPaths.length} files, ${webJsBundles.length} web JS bundles, 0 forbidden files)`,
+      "P0-05 Safe Owned Staging + Build & Pack + Tarball Hygiene",
+      `${path.basename(tgzPath)} (${(packMeta.sizeBytes / 1024).toFixed(1)} KB, ${tarPaths.length} files, ${webJsBundles.length} web JS bundles, 0 forbidden files, sibling sentinels & empty-arg/junction/failure-cleanup guards PASS)`,
     );
 
     // =========================================================================
@@ -854,9 +1146,11 @@ console.log(JSON.stringify({ ok: true, guideSourcePath: guide.sourcePath }));
     const inspectTool = toolsList.tools.find((t) => t.name === "inspect_space");
     const projectActions = projectsTool?.inputSchema?.properties?.action?.enum ?? [];
     const inspectModes = inspectTool?.inputSchema?.properties?.mode?.enum ?? [];
-    const hasScanWorld = projectActions.includes("scan_world");
-    const hasExemplarPreview = inspectModes.includes("exemplar_preview");
-    const hasReconcileLive = inspectModes.includes("reconcile_live");
+    // P1-2: Wave 3 modes are strictly MANDATORY (zero silent skipping!)
+    assert.ok(projectActions.includes("scan_world"), `Missing mandatory Wave 3 projects action "scan_world" (got: ${projectActions.join(", ")})`);
+    assert.ok(projectActions.includes("create_from_world"), `Missing mandatory Wave 3 projects action "create_from_world" (got: ${projectActions.join(", ")})`);
+    assert.ok(inspectModes.includes("exemplar_preview"), `Missing mandatory Wave 3 inspect_space mode "exemplar_preview" (got: ${inspectModes.join(", ")})`);
+    assert.ok(inspectModes.includes("reconcile_live"), `Missing mandatory Wave 3 inspect_space mode "reconcile_live" (got: ${inspectModes.join(", ")})`);
 
     // Load `nbtify` strictly from the out-of-tree installed `node_modules` (zero repo imports!)
     const installedNbtifyEntry = path.join(tmpInstallDir, "node_modules", "nbtify", "dist", "index.js");
@@ -865,8 +1159,16 @@ console.log(JSON.stringify({ ok: true, guideSourcePath: guide.sourcePath }));
 
     const syntheticBasePath = path.join(tmpEmptyCwd, "synthetic_build.litematic");
     const syntheticCandidatePath = path.join(tmpEmptyCwd, "candidate_ro.litematic");
+    const syntheticLiveSitePath = path.join(tmpEmptyCwd, "live_site_hand_edit.litematic");
     fs.writeFileSync(syntheticBasePath, await createSyntheticLitematic(NBT, { addCandidateBlock: false }));
     fs.writeFileSync(syntheticCandidatePath, await createSyntheticLitematic(NBT, { addCandidateBlock: true }));
+    fs.writeFileSync(
+      syntheticLiveSitePath,
+      await createSyntheticLitematic(NBT, {
+        addCandidateBlock: false,
+        extraBlocks: [{ x: 4, y: 1, z: 5, blockId: "minecraft:gold_block" }],
+      }),
+    );
 
     // 6.1 projects(list)
     const list0 = await callMcpTool(mcpUrl, "projects", { action: "list" });
@@ -1075,46 +1377,266 @@ console.log(JSON.stringify({ ok: true, guideSourcePath: guide.sourcePath }));
     assert.equal(patchApply.json.iteration?.producer, "external_patch");
     rev = patchApply.json.syncHeader.currentRevision;
 
-    // 6.8b Optional Wave 3 mode smoke tests on aligned 8x5x8 iteration (compatible before & after w3-daemon-wiring merges!)
-    const w3Notes = [];
-    if (hasScanWorld) {
-      const smokeWorldDir = path.join(tmpEmptyCwd, "smoke_world");
-      await createMinimalWorldDir(NBT, smokeWorldDir);
-      const sw = await callMcpTool(mcpUrl, "projects", {
-        action: "scan_world",
-        worldDir: smokeWorldDir,
+    // 6.8b MANDATORY Wave 3 World Scan & Create From World (synthetic valid .mca, zero silent skipping!)
+    const testWorldDir = path.join(tmpRoot, "test_world");
+    const { mcaPath } = await createSyntheticMcaWorld(NBT, testWorldDir);
+    const mcaBytesBefore = fs.readFileSync(mcaPath);
+    const mcaShaBefore = crypto.createHash("sha256").update(mcaBytesBefore).digest("hex");
+
+    const sw = await callMcpTool(mcpUrl, "projects", {
+      action: "scan_world",
+      worldDir: testWorldDir,
+      sampleRegions: 1,
+    });
+    assert.equal(sw.isError, false, `Mandatory projects(scan_world) failed: ${sw.rawText}`);
+    assert.equal(sw.json.readOnly, true);
+    assert.equal(sw.json.candidateHintsOnly, true);
+    assert.equal(sw.json.regionCount, 1);
+    assert.equal(sw.json.populatedChunkSlots, 1);
+
+    // Negative guard on create_from_world: crossing missing chunk (1,0) MUST fail WORLD_WINDOW_CONTAINS_UNSET_CHUNKS
+    const unsetWorldRes = await callMcpTool(mcpUrl, "projects", {
+      action: "create_from_world",
+      worldDir: testWorldDir,
+      bounds: { min: { x: 0, y: 64, z: 0 }, max: { x: 20, y: 68, z: 10 } },
+      skipRender: true,
+    });
+    assert.equal(unsetWorldRes.isError, true, "create_from_world crossing missing chunk MUST fail");
+    assert.match(unsetWorldRes.rawText, /WORLD_WINDOW_CONTAINS_UNSET_CHUNKS/);
+
+    // Positive mandatory create_from_world on clean chunk (0,0) window containing cropped 4-block wall stub above underground observer
+    const cfw = await callMcpTool(mcpUrl, "projects", {
+      action: "create_from_world",
+      worldDir: testWorldDir,
+      bounds: { min: { x: 2, y: 64, z: 2 }, max: { x: 12, y: 69, z: 12 } },
+      displayName: "CleanE2EWorldWindow",
+      skipRender: true,
+    });
+    assert.equal(cfw.isError, false, `Mandatory projects(create_from_world) failed: ${cfw.rawText}`);
+    const worldProjectId = cfw.json.projectId;
+    assert.ok(typeof worldProjectId === "string" && worldProjectId.startsWith("proj_"));
+    assert.deepEqual(cfw.json.origin, { x: 2, y: 64, z: 2 });
+    assert.ok((cfw.json.injectedBoundaryLockCount ?? 0) >= 1, `Expected >=1 injected out-of-box boundary lock: ${cfw.rawText}`);
+    assert.ok(fs.existsSync(cfw.json.sourceLitematicPath), "create_from_world source.litematic missing");
+
+    // Verify local (3,1,3) == world (5,65,5) wall stub is RED locked and clearing it is blocked
+    const worldWallPt = await callMcpTool(mcpUrl, "inspect_space", {
+      projectId: worldProjectId,
+      mode: "point",
+      target: "base",
+      points: [[3, 1, 3]],
+    });
+    assert.equal(worldWallPt.isError, false, worldWallPt.rawText);
+    assert.equal(worldWallPt.json.points?.[0]?.lock?.level, "RED", `Expected RED lock on out-of-box wall stub: ${worldWallPt.rawText}`);
+
+    const breakWallRes = await callMcpTool(mcpUrl, "script_apply", {
+      projectId: worldProjectId,
+      expectedRevision: cfw.json.syncHeader.currentRevision,
+      skipRender: true,
+      scriptSource: `export function renovate(ctx) { ctx.inGroup("break_stub", () => { ctx.clear(3, 1, 3); }); }`,
+    });
+    assert.equal(breakWallRes.isError, false, breakWallRes.rawText);
+    assert.equal(breakWallRes.json.ok, false, "Clearing RED-locked out-of-box wall stub MUST fail");
+
+    // Strict Wave 3.5 P0-03 check: short maxTraceDepth=4 MUST still conservatively RED-lock the wall stub!
+    if (STRICT_WAVE35) {
+      const cfwShort = await callMcpTool(mcpUrl, "projects", {
+        action: "create_from_world",
+        worldDir: testWorldDir,
+        bounds: { min: { x: 2, y: 64, z: 2 }, max: { x: 12, y: 69, z: 12 } },
+        maxTraceDepth: 4,
+        displayName: "CleanE2EWorldShortTrace",
+        skipRender: true,
       });
-      assert.equal(sw.isError, false, `Optional Wave 3 projects(scan_world) failed: ${sw.rawText}`);
-      w3Notes.push("scan_world=PASS");
+      assert.equal(cfwShort.isError, false, `Strict P0-03 create_from_world(maxTraceDepth=4) failed: ${cfwShort.rawText}`);
+      assert.ok(
+        (cfwShort.json.injectedBoundaryLockCount ?? 0) >= 1,
+        `P0-03 VIOLATION: short maxTraceDepth=4 dropped boundary locks: ${cfwShort.rawText}`,
+      );
+      const shortPt = await callMcpTool(mcpUrl, "inspect_space", {
+        projectId: cfwShort.json.projectId,
+        mode: "point",
+        target: "base",
+        points: [[3, 1, 3]],
+      });
+      assert.equal(shortPt.isError, false, shortPt.rawText);
+      assert.equal(shortPt.json.points?.[0]?.lock?.level, "RED", `P0-03 VIOLATION: wall stub turned non-RED under maxTraceDepth=4: ${shortPt.rawText}`);
+      const shortBreak = await callMcpTool(mcpUrl, "script_apply", {
+        projectId: cfwShort.json.projectId,
+        expectedRevision: cfwShort.json.syncHeader.currentRevision,
+        skipRender: true,
+        scriptSource: `export function renovate(ctx) { ctx.inGroup("break_short", () => { ctx.clear(3, 1, 3); }); }`,
+      });
+      assert.equal(shortBreak.json.ok, false, "P0-03 VIOLATION: short maxTraceDepth=4 allowed clearing wall stub!");
     }
-    if (hasReconcileLive) {
-      const rl = await callMcpTool(mcpUrl, "inspect_space", {
+
+    // Confirm test_world .mca remained 100% read-only
+    const mcaShaAfter = crypto.createHash("sha256").update(fs.readFileSync(mcaPath)).digest("hex");
+    assert.equal(mcaShaAfter, mcaShaBefore, "World scan / create_from_world mutated read-only .mca file!");
+
+    // 6.8c MANDATORY Wave 3 inspect_space(mode="exemplar_preview") + adopting returned patchPath + read-back!
+    const ex = await callMcpTool(mcpUrl, "inspect_space", {
+      projectId,
+      mode: "exemplar_preview",
+      exemplarBounds: { min: { x: 2, y: 1, z: 0 }, max: { x: 2, y: 1, z: 0 } },
+      targetAnchor: { x: 5, y: 1, z: 0 },
+      groupId: "exemplar/bay2",
+    });
+    assert.equal(ex.isError, false, `Mandatory inspect_space(exemplar_preview) failed: ${ex.rawText}`);
+    assert.equal(ex.json.readOnly, true);
+    assert.equal(ex.json.projectId, projectId);
+    assert.equal(ex.json.expectedRevision, rev);
+    assert.equal(ex.json.syncHeader?.currentRevision, rev, "exemplar_preview MUST be strictly read-only");
+    assert.equal(ex.json.appliedOpCount, 1, `Expected 1 transferable op, got ${ex.rawText}`);
+    assert.ok(fs.existsSync(ex.json.patchPath), `exemplar_preview patchPath missing: ${ex.json.patchPath}`);
+
+    const exApply = await callMcpTool(mcpUrl, "script_apply", {
+      projectId,
+      expectedRevision: rev,
+      patchPath: ex.json.patchPath,
+      skipRender: true,
+      summary: "Adopt exemplar_preview patch onto bay2",
+    });
+    assert.equal(exApply.isError, false, `Adopting exemplar_preview patch failed: ${exApply.rawText}`);
+    assert.equal(exApply.json.ok, true, `Exemplar patch apply returned ok=false: ${exApply.rawText}`);
+    assert.equal(exApply.json.auditSummary?.passed, true);
+    rev = exApply.json.syncHeader.currentRevision;
+
+    const exPoints = await callMcpTool(mcpUrl, "inspect_space", {
+      projectId,
+      mode: "point",
+      target: "current",
+      points: [
+        [2, 1, 0],
+        [5, 1, 0],
+      ],
+    });
+    assert.equal(exPoints.isError, false, exPoints.rawText);
+    assert.equal(exPoints.json.points?.[1]?.blockId, "minecraft:stone_bricks", `Expected bay2 (5,1,0) stone_bricks: ${exPoints.rawText}`);
+
+    // Strict Wave 3.5 P0-02 check: adopting bay2 MUST preserve bay1 (2,1,0) AND allow reverting bay2 while keeping bay1!
+    if (STRICT_WAVE35) {
+      assert.equal(
+        exPoints.json.points?.[0]?.blockId,
+        "minecraft:stone_bricks",
+        `P0-02 VIOLATION: adopting bay2 erased pilot bay1 (2,1,0): ${exPoints.rawText}`,
+      );
+      const exGroups = await callMcpTool(mcpUrl, "manage_groups", { projectId, action: "list" });
+      assert.equal(exGroups.isError, false, exGroups.rawText);
+      const exGroupIds = (exGroups.json.groups ?? []).map((g) => g.groupId);
+      assert.ok(exGroupIds.includes("patch/trim"), `P0-02 VIOLATION: missing pilot group patch/trim: ${exGroups.rawText}`);
+      assert.ok(exGroupIds.includes("exemplar/bay2"), `P0-02 VIOLATION: missing exemplar/bay2 group: ${exGroups.rawText}`);
+
+      const disableBay2 = await callMcpTool(mcpUrl, "manage_groups", {
         projectId,
-        mode: "reconcile_live",
-        liveSchematicPath: syntheticCandidatePath,
+        action: "toggle",
+        groupId: "exemplar/bay2",
+        enabled: false,
+        expectedRevision: rev,
       });
-      assert.equal(rl.isError, false, `Optional Wave 3 inspect_space(reconcile_live) failed: ${rl.rawText}`);
-      w3Notes.push("reconcile_live=PASS");
+      assert.equal(disableBay2.isError, false, disableBay2.rawText);
+      rev = disableBay2.json.syncHeader.currentRevision;
+      const afterRevertPts = await callMcpTool(mcpUrl, "inspect_space", {
+        projectId,
+        mode: "point",
+        target: "current",
+        points: [
+          [2, 1, 0],
+          [5, 1, 0],
+        ],
+      });
+      assert.equal(afterRevertPts.isError, false, afterRevertPts.rawText);
+      assert.equal(afterRevertPts.json.points?.[0]?.blockId, "minecraft:stone_bricks", "P0-02: reverting bay2 must keep bay1");
+      assert.equal(afterRevertPts.json.points?.[1]?.blockId, "minecraft:cobblestone", "P0-02: reverting bay2 must restore bay2");
     }
-    if (hasExemplarPreview) {
-      const exProps = inspectTool?.inputSchema?.properties ?? {};
-      const exArgs = { projectId, mode: "exemplar_preview" };
-      const srcBox = { min: { x: 2, y: 1, z: 0 }, max: { x: 2, y: 1, z: 0 } };
-      if ("sourceBounds" in exProps) exArgs.sourceBounds = srcBox;
-      else if ("exemplarBounds" in exProps) exArgs.exemplarBounds = srcBox;
-      else if ("targetSelectionBounds" in exProps) exArgs.targetSelectionBounds = srcBox;
-      else if ("bbox" in exProps) exArgs.bbox = srcBox;
 
-      if ("targetAnchor" in exProps) exArgs.targetAnchor = { x: 5, y: 1, z: 0 };
-      else if ("targetAnchors" in exProps) exArgs.targetAnchors = [{ x: 5, y: 1, z: 0 }];
-      else if ("targetOrigin" in exProps) exArgs.targetOrigin = { x: 5, y: 1, z: 0 };
-      else if ("targetBounds" in exProps) exArgs.targetBounds = { min: { x: 5, y: 1, z: 0 }, max: { x: 5, y: 1, z: 0 } };
+    // 6.8d MANDATORY Wave 3 inspect_space(mode="reconcile_live") + player hand-edit lock!
+    const rl = await callMcpTool(mcpUrl, "inspect_space", {
+      projectId,
+      mode: "reconcile_live",
+      liveSchematicPath: syntheticLiveSitePath,
+    });
+    assert.equal(rl.isError, false, `Mandatory inspect_space(reconcile_live) failed: ${rl.rawText}`);
+    assert.equal(rl.json.readOnly, true);
+    assert.equal(rl.json.frameAligned, true);
+    assert.equal(rl.json.canAutoContinue, true);
+    assert.equal(rl.json.syncHeader?.currentRevision, rev, "reconcile_live MUST be strictly read-only");
+    assert.ok(
+      (rl.json.protectedHandEditPositions ?? []).some((p) => p.x === 4 && p.y === 1 && p.z === 5),
+      `reconcile_live missed hand-edit gold_block at (4,1,5): ${rl.rawText}`,
+    );
 
-      const ex = await callMcpTool(mcpUrl, "inspect_space", exArgs);
-      assert.equal(ex.isError, false, `Optional Wave 3 inspect_space(exemplar_preview) failed: ${ex.rawText}`);
-      assert.equal(ex.json.syncHeader?.currentRevision, rev, "exemplar_preview MUST be strictly read-only");
-      w3Notes.push("exemplar_preview=PASS");
+    const cliLockHandEditsOut = execFileSync(
+      process.execPath,
+      [
+        installedCliJs,
+        "ledger",
+        "reconcile",
+        "--project",
+        projectId,
+        "--live",
+        syntheticLiveSitePath,
+        "--lock-hand-edits",
+        "--home",
+        tmpHome,
+        "--port",
+        String(freePort),
+      ],
+      { cwd: tmpEmptyCwd, env: isolatedEnv, encoding: "utf8" },
+    );
+    const cliLockHandEdits = JSON.parse(cliLockHandEditsOut);
+    const lockInfo = cliLockHandEdits.handEditLocks ?? {};
+    if (lockInfo.protectMode === "advisory") {
+      assert.ok(
+        (lockInfo.rebasedVoxelCount ?? lockInfo.rebasedCount ?? lockInfo.acceptedCount ?? lockInfo.lockedPositions?.length ?? 0) >= 1,
+        `Expected advisory live hand-edit rebase to absorb >=1 edit: ${cliLockHandEditsOut}`,
+      );
+    } else {
+      assert.ok(
+        (lockInfo.addedRuleCount ?? 0) >= 1,
+        `Expected hand-edit lock to add >=1 rule: ${cliLockHandEditsOut}`,
+      );
     }
+    const ovAfterHandLock = await callMcpTool(mcpUrl, "projects", {
+      action: "overview",
+      projectId,
+      skipRender: true,
+    });
+    assert.equal(ovAfterHandLock.isError, false, ovAfterHandLock.rawText);
+    rev = ovAfterHandLock.json.syncHeader.currentRevision;
+
+    const handLockPt = await callMcpTool(mcpUrl, "inspect_space", {
+      projectId,
+      mode: "point",
+      target: "base",
+      points: [[4, 1, 5]],
+    });
+    assert.equal(handLockPt.isError, false, handLockPt.rawText);
+    if (lockInfo.protectMode === "advisory") {
+      assert.equal(
+        handLockPt.json.points?.[0]?.blockId,
+        "minecraft:gold_block",
+        `Expected advisory rebased base (4,1,5) to be gold_block: ${handLockPt.rawText}`,
+      );
+      assert.equal(
+        handLockPt.json.points?.[0]?.lock?.level,
+        "GREEN",
+        `Advisory hand-edit mode must keep (4,1,5) GREEN (not RED-locked): ${handLockPt.rawText}`,
+      );
+    } else {
+      assert.equal(
+        handLockPt.json.points?.[0]?.lock?.level,
+        "RED",
+        `Expected locked hand-edit (4,1,5) to be RED: ${handLockPt.rawText}`,
+      );
+    }
+
+    const w3Notes = [
+      "scan_world=PASS",
+      "create_from_world=PASS",
+      "exemplar_preview+apply=PASS",
+      "reconcile_live+lock=PASS",
+    ];
 
     // 6.9 script_apply(scriptPath) with expandBounds (proves Windows script-worker realpath works from node_modules/renoblock!)
     const goodScriptPath = path.join(tmpEmptyCwd, "renoblock_clean.mjs");
@@ -1208,6 +1730,26 @@ console.log(JSON.stringify({ ok: true, guideSourcePath: guide.sourcePath }));
     assert.ok(tileEntitiesText.includes("minecraft:diamond"), "Exported TileEntities lost chest diamond item!");
     assert.ok(tileEntitiesText.includes(SIGN_SECRET), "Exported TileEntities lost oak_sign text!");
 
+    // Strict Wave 3.5 P0-01 check: confirmed player hand-edit gold_block at base (4,1,5) MUST be present in exported .litematic and NOT double-billed in BOM!
+    if (STRICT_WAVE35) {
+      assert.ok(
+        expPaletteNames.has("minecraft:gold_block"),
+        `P0-01 VIOLATION: exported .litematic lost confirmed player hand-edit gold_block (palette: ${[...expPaletteNames].join(", ")})`,
+      );
+      const regPosX = Number(expRegion.Position?.x ?? 0);
+      const regPosY = Number(expRegion.Position?.y ?? 0);
+      const regPosZ = Number(expRegion.Position?.z ?? 0);
+      const handEditExportBlock = unpackLitematicaBlockNameAt(expRegion, 4 - regPosX, 1 - regPosY, 5 - regPosZ);
+      assert.equal(
+        handEditExportBlock,
+        "minecraft:gold_block",
+        `P0-01 VIOLATION: exported voxel at base (4,1,5) -> region (${4 - regPosX},${1 - regPosY},${5 - regPosZ}) was ${handEditExportBlock}, expected minecraft:gold_block`,
+      );
+      const bomDoc = JSON.parse(fs.readFileSync(exported.json.bomJsonPath, "utf8"));
+      const goldBilled = (bomDoc.netPlace ?? []).some((e) => e.blockId === "minecraft:gold_block" && e.count > 0);
+      assert.equal(goldBilled, false, `P0-01 VIOLATION: BOM double-billed already-placed player hand-edit gold_block: ${JSON.stringify(bomDoc.netPlace)}`);
+    }
+
     // Re-import exported `.litematic` through the installed daemon to confirm lossless round-trip
     const reimport = await callMcpTool(mcpUrl, "projects", {
       action: "create",
@@ -1216,6 +1758,111 @@ console.log(JSON.stringify({ ok: true, guideSourcePath: guide.sourcePath }));
       skipRender: true,
     });
     assert.equal(reimport.isError, false, `Re-importing exported .litematic failed: ${reimport.rawText}`);
+
+    // 6.13 MANDATORY Approval Gate (requireWebUiApproval=true) + P0-04 Diagnostic Draft Check
+    const enableApprovalOut = execFileSync(
+      process.execPath,
+      [
+        installedCliJs,
+        "player",
+        "configure",
+        "--home",
+        tmpHome,
+        "--port",
+        String(freePort),
+        "--project",
+        projectId,
+        "--require-approval",
+        "true",
+        "--expected-revision",
+        String(rev),
+      ],
+      { cwd: tmpEmptyCwd, env: isolatedEnv, encoding: "utf8" },
+    );
+    const enableApprovalJson = JSON.parse(enableApprovalOut);
+    assert.equal(enableApprovalJson.state?.record?.requireWebUiApproval, true);
+    rev = enableApprovalJson.state.record.revision;
+
+    // Unapproved export_delivery MUST fail with APPROVAL_BINDING_INVALID
+    const unapprovedExport = await callMcpTool(mcpUrl, "export_delivery", {
+      projectId,
+      expectedRevision: rev,
+    });
+    assert.equal(unapprovedExport.isError, true, "Unapproved export under requireWebUiApproval=true MUST fail");
+    assert.match(unapprovedExport.rawText, /APPROVAL_BINDING_INVALID/);
+
+    // Diagnostic draft under unapproved state: strict P0-04 asserts diagnostic_draft + _DRAFT + isolated exports/ only!
+    const unapprovedDraftExport = await callMcpTool(mcpUrl, "export_delivery", {
+      projectId,
+      expectedRevision: rev,
+      allowDiagnosticDraft: true,
+    });
+    assert.equal(unapprovedDraftExport.isError, false, `allowDiagnosticDraft=true failed: ${unapprovedDraftExport.rawText}`);
+    assert.ok(fs.existsSync(unapprovedDraftExport.json.litematicPath), "Diagnostic draft .litematic missing");
+
+    if (STRICT_WAVE35) {
+      assert.equal(
+        unapprovedDraftExport.json.deliveryKind,
+        "diagnostic_draft",
+        `P0-04 VIOLATION: unapproved allowDiagnosticDraft=true returned ${unapprovedDraftExport.json.deliveryKind} instead of diagnostic_draft!`,
+      );
+      assert.ok(
+        path.basename(unapprovedDraftExport.json.litematicPath).includes("_DRAFT"),
+        `P0-04 VIOLATION: diagnostic draft filename missing _DRAFT: ${unapprovedDraftExport.json.litematicPath}`,
+      );
+      const expectedExportsDir = path.resolve(tmpHome, "projects", projectId, "exports").toLowerCase();
+      assert.ok(
+        path.resolve(unapprovedDraftExport.json.litematicPath).toLowerCase().startsWith(expectedExportsDir + path.sep),
+        `P0-04 VIOLATION: diagnostic draft escaped project exports/: ${unapprovedDraftExport.json.litematicPath}`,
+      );
+      const escapedDraftPath = path.join(tmpEmptyCwd, "escaped_unapproved_draft.litematic");
+      const escapedDraftRes = await callMcpTool(mcpUrl, "export_delivery", {
+        projectId,
+        expectedRevision: rev,
+        allowDiagnosticDraft: true,
+        outputPath: escapedDraftPath,
+      });
+      assert.equal(escapedDraftRes.isError, true, "P0-04 VIOLATION: unapproved diagnostic draft escaped exports/ via outputPath!");
+      assert.match(escapedDraftRes.rawText, /EXPORT_DIAGNOSTIC_PATH_ISOLATED/);
+      assert.equal(fs.existsSync(escapedDraftPath), false, "Escaped draft path must not be written");
+      w3Notes.push("strict_p0_01_02_03_04=PASS");
+    } else {
+      w3Notes.push(`approval_gate=PASS(draftKind=${unapprovedDraftExport.json.deliveryKind})`);
+    }
+
+    // Player approves deliverable via installed CLI -> formal verified_delivery MUST succeed!
+    const approveOut = execFileSync(
+      process.execPath,
+      [
+        installedCliJs,
+        "player",
+        "approve",
+        "--home",
+        tmpHome,
+        "--port",
+        String(freePort),
+        "--project",
+        projectId,
+        "--expected-revision",
+        String(rev),
+        "--note",
+        "CleanPackE2E approved",
+      ],
+      { cwd: tmpEmptyCwd, env: isolatedEnv, encoding: "utf8" },
+    );
+    const approveJson = JSON.parse(approveOut);
+    assert.equal(approveJson.approvalBindingStatus?.valid, true);
+    rev = approveJson.syncHeader.currentRevision;
+
+    const approvedExport = await callMcpTool(mcpUrl, "export_delivery", {
+      projectId,
+      expectedRevision: rev,
+      recycleFirst: true,
+    });
+    assert.equal(approvedExport.isError, false, `Approved export_delivery failed: ${approvedExport.rawText}`);
+    assert.equal(approvedExport.json.deliveryKind, "verified_delivery");
+    assert.equal(path.basename(approvedExport.json.litematicPath).includes("_DRAFT"), false);
+    assert.ok(fs.existsSync(approvedExport.json.litematicPath));
 
     // Verify CLI MCP escape hatch (`renoblock call projects --json '{"action":"list"}'`) from empty CWD
     const cliCallOut = execFileSync(
@@ -1232,8 +1879,8 @@ console.log(JSON.stringify({ ok: true, guideSourcePath: guide.sourcePath }));
 
     logCheck(
       6,
-      "Full 9-Tool MCP + Script + Patch + Read-Back + Negative Guards",
-      `9/9 tools + 3 negative guards + lossless read-back + CLI call verified${w3Notes.length > 0 ? ` (Wave 3: ${w3Notes.join(", ")})` : " (Wave 3 optional modes not present on baseline)"}`,
+      "Full 9-Tool MCP + Mandatory Wave 3 Modes + Approval Gate + Read-Back",
+      `9/9 tools + 4 negative guards + lossless read-back + CLI call verified (Wave 3: ${w3Notes.join(", ")})`,
     );
   } finally {
     // =========================================================================
@@ -1254,10 +1901,18 @@ console.log(JSON.stringify({ ok: true, guideSourcePath: guide.sourcePath }));
     if (tmpStageDir && fs.existsSync(tmpStageDir)) {
       await rmDirWithRetry(tmpStageDir);
     }
+    for (const dir of extraCleanupDirs) {
+      if (dir && fs.existsSync(dir)) {
+        await rmDirWithRetry(dir);
+      }
+    }
   }
 
   assert.equal(tmpRoot && fs.existsSync(tmpRoot), false, `Temp dir was not cleaned up: ${tmpRoot}`);
   assert.equal(tmpStageDir && fs.existsSync(tmpStageDir), false, `Temp stage dir was not cleaned up: ${tmpStageDir}`);
+  for (const dir of extraCleanupDirs) {
+    assert.equal(fs.existsSync(dir), false, `Extra temp dir was not cleaned up: ${dir}`);
+  }
   if (!distPkgExistedBefore) {
     assert.equal(
       fs.existsSync(path.join(REPO_ROOT, "dist-pkg")),
@@ -1267,7 +1922,7 @@ console.log(JSON.stringify({ ok: true, guideSourcePath: guide.sourcePath }));
   }
   const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(1);
   logCheck(7, "Guaranteed Teardown & Cleanup", `daemon stopped, port ${freePort} closed, temp dirs deleted (${elapsedSec}s total)`);
-  console.log(`\nALL 7 CLEAN-PACK E2E CHECKS PASSED in ${elapsedSec}s.`);
+  console.log(`\nALL 7 CLEAN-PACK E2E CHECKS PASSED in ${elapsedSec}s.${STRICT_WAVE35 ? " [STRICT WAVE 3.5 P0 MODE]" : ""}`);
 }
 
 main().catch((err) => {
