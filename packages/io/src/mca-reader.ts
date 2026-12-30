@@ -1,0 +1,2795 @@
+import fs from "node:fs";
+import path from "node:path";
+import { performance } from "node:perf_hooks";
+import { Unzlib } from "fflate";
+import * as NBT from "nbtify";
+import {
+  makeBlockState,
+  normalizeDimensionId,
+  VoxelPresence,
+  type BlockStateSpec,
+  type Bounds3,
+  type CanonicalVoxelIR,
+  type CardinalDir,
+  type ChunkDataState,
+  type CoverageRegionSpec,
+  type DesensitizedBlockEntityMeta,
+  type DesensitizedEntityMeta,
+  type DimensionId,
+  type EntityPosAnchor,
+  type ItemCategoryBucket,
+  type OriginalSchematicFrame,
+  type RawNbtSidecar,
+  type Size3,
+  type Vec3,
+} from "@renoblock/contracts";
+import {
+  DEFAULT_MAX_DECOMPRESSED_BYTES,
+  DecompressionLimitError,
+  gunzipConcatSafe,
+} from "./gzip.js";
+import {
+  DEFAULT_MAX_VOXELS,
+  HARD_MAX_VOXELS,
+  MAX_LITEMATIC_PALETTE_LENGTH,
+} from "./litematic.js";
+import {
+  classifyItem,
+  loadMc12111Snapshot,
+  SUPPORTED_RENOVATION_DATA_VERSION,
+  SUPPORTED_RENOVATION_VERSION_ID,
+  type McVersionSnapshot,
+} from "./snapshot.js";
+
+const MCA_HEADER_BYTES = 8192;
+const MCA_SECTOR_BYTES = 4096;
+const MCA_CHUNKS_PER_REGION = 1024;
+const DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES = 64 * 1024 * 1024; // 64 MiB anti-zip-bomb breaker per chunk
+const DEFAULT_MAX_CHUNKS_PER_REGION_SAMPLE = 64;
+const DEFAULT_MAX_TRACE_DEPTH = 64;
+const AUTO_HEADER_CHECK_SMALL_FILE_BYTES = 64 * 1024;
+const AUTO_HEADER_CHECK_SMALL_WORLD_MAX_FILES = 8;
+const AUTO_HEADER_CHECK_SMALL_WORLD_MAX_BYTES = 16 * 1024 * 1024;
+const SURFACE_SECTION_MIN_Y = 3; // sy >= 3 => Y >= 48
+
+const MCA_FILENAME_RE = /^r\.(-?\d+)\.(-?\d+)\.mca$/;
+const MCC_FILENAME_RE = /^c\.(-?\d+)\.(-?\d+)\.mcc$/;
+
+const BYTE_FACING_3D: readonly CardinalDir[] = ["down", "up", "north", "south", "west", "east"];
+const BYTE_FACING_2D: readonly CardinalDir[] = ["south", "west", "north", "east"];
+
+const REDSTONE_COMPONENT_IDS: ReadonlySet<string> = new Set([
+  "minecraft:redstone_wire",
+  "minecraft:repeater",
+  "minecraft:comparator",
+  "minecraft:observer",
+  "minecraft:piston",
+  "minecraft:sticky_piston",
+  "minecraft:redstone_torch",
+  "minecraft:redstone_wall_torch",
+  "minecraft:target",
+  "minecraft:lever",
+  "minecraft:hopper",
+  "minecraft:redstone_block",
+]);
+
+const WALL_SIGNAL_RECEIVER_IDS: ReadonlySet<string> = new Set([
+  ...REDSTONE_COMPONENT_IDS,
+  "minecraft:redstone_lamp",
+  "minecraft:dropper",
+  "minecraft:dispenser",
+  "minecraft:note_block",
+  "minecraft:copper_bulb",
+  "minecraft:waxed_copper_bulb",
+  "minecraft:exposed_copper_bulb",
+  "minecraft:waxed_exposed_copper_bulb",
+  "minecraft:weathered_copper_bulb",
+  "minecraft:waxed_weathered_copper_bulb",
+  "minecraft:oxidized_copper_bulb",
+  "minecraft:waxed_oxidized_copper_bulb",
+]);
+
+export interface DimensionSubdirs {
+  readonly dimensionId: DimensionId;
+  readonly regionDir: string;
+  readonly entitiesDir: string;
+}
+
+export interface WorldLevelMetadata {
+  readonly levelName?: string;
+  readonly dataVersion?: number;
+  readonly versionName?: string;
+}
+
+export interface RegionCoord {
+  readonly rx: number;
+  readonly rz: number;
+}
+
+export interface ScanWorldProgressEvent {
+  readonly phase: "headers" | "sampling" | "done";
+  readonly processedRegions: number;
+  readonly totalRegions: number;
+  readonly currentRegion?: string;
+  readonly populatedChunkSlots: number;
+  readonly corruptRegionCount: number;
+  readonly elapsedMs: number;
+}
+
+export interface ScanWorldRegionsOptions {
+  readonly dimensionId?: DimensionId | string;
+  readonly sampleRegionCoords?: readonly RegionCoord[];
+  readonly maxRegionsToSample?: number;
+  readonly maxChunksPerRegion?: number;
+  readonly inspectChunkHeaders?: boolean;
+  readonly maxChunkDecompressedBytes?: number;
+  readonly onProgress?: (event: ScanWorldProgressEvent) => void;
+}
+
+export type CorruptRegionReason =
+  | "truncated_region_file"
+  | "invalid_chunk_offset"
+  | "external_mcc_chunk"
+  | "unsupported_compression"
+  | "corrupt_chunk_payload";
+
+export interface CorruptRegionEntry {
+  readonly fileName: string;
+  readonly rx: number;
+  readonly rz: number;
+  readonly fileSizeBytes: number;
+  readonly reason: CorruptRegionReason;
+  readonly corruptChunkCount: number;
+  readonly detail: string;
+}
+
+export interface RegionYBandSummary {
+  readonly yRange: readonly [number, number];
+  readonly nonAirSectionCount: number;
+  readonly candidateBlockCounts: Readonly<Record<string, number>>;
+}
+
+export interface RegionPaletteSample {
+  /** Palette matches are candidate hints only; never assert palette match == player base. */
+  readonly candidateHintsOnly: true;
+  readonly sampledChunkCount: number;
+  readonly corruptChunkCount: number;
+  readonly incompleteChunkCount: number;
+  readonly dataVersions: Readonly<Record<string, number>>;
+  readonly chunkStatusHistogram: Readonly<Record<string, number>>;
+  readonly minNonAirY?: number;
+  readonly maxNonAirY?: number;
+  readonly surfaceYBand: RegionYBandSummary;
+  readonly undergroundYBand: RegionYBandSummary;
+  readonly candidateBlockCounts: Readonly<Record<string, number>>;
+}
+
+export interface RegionScanSummary {
+  readonly fileName: string;
+  readonly rx: number;
+  readonly rz: number;
+  readonly fileSizeBytes: number;
+  readonly worldBoundsXZ: {
+    readonly minX: number;
+    readonly maxX: number;
+    readonly minZ: number;
+    readonly maxZ: number;
+  };
+  readonly populatedChunkSlots: number;
+  readonly emptyChunkSlots: number;
+  readonly corruptChunkSlots: number;
+  readonly minTimestampSec: number | null;
+  readonly maxTimestampSec: number | null;
+  readonly isTruncatedFile: boolean;
+  readonly sample?: RegionPaletteSample;
+}
+
+export interface ScanWorldRegionsResult {
+  readonly worldDir: string;
+  readonly dimensionId: DimensionId;
+  readonly regionDir: string;
+  readonly entitiesDir: string;
+  readonly levelName?: string;
+  readonly dataVersion?: number;
+  readonly versionName?: string;
+  readonly regionCount: number;
+  readonly validRegionCount: number;
+  readonly populatedChunkSlots: number;
+  readonly emptyChunkSlots: number;
+  readonly corruptRegions: readonly CorruptRegionEntry[];
+  readonly regionSummaries: readonly RegionScanSummary[];
+  readonly coverage: readonly CoverageRegionSpec[];
+  readonly elapsedMs: number;
+  readonly warnings: readonly string[];
+}
+
+export interface ExtractWorldWindowOptions {
+  readonly dimensionId?: DimensionId | string;
+  readonly maxVoxels?: number;
+  readonly includeEntities?: boolean;
+  readonly regionName?: string;
+  readonly snapshot?: McVersionSnapshot;
+  readonly maxChunkDecompressedBytes?: number;
+}
+
+export interface ExtractWorldWindowResult {
+  readonly ir: CanonicalVoxelIR;
+  readonly origin: Vec3;
+  readonly dimensionId: DimensionId;
+  readonly coverage: readonly CoverageRegionSpec[];
+  readonly chunkStatusCounts: Readonly<Record<string, number>>;
+  readonly incompleteChunkCount: number;
+  readonly missingChunkSlotCount: number;
+  readonly corruptChunkCount: number;
+  readonly preservedEntityCount: number;
+  readonly preservedBlockEntityCount: number;
+  readonly preservedBlockTickCount: number;
+  readonly preservedFluidTickCount: number;
+  readonly warnings: readonly string[];
+}
+
+export type BoundaryDependencyKind =
+  | "vertical_wall_signal_column"
+  | "rail_corridor"
+  | "redstone_circuit";
+
+export interface BoundaryDependency {
+  readonly kind: BoundaryDependencyKind;
+  readonly face: CardinalDir;
+  readonly entryPosWorld: Vec3;
+  readonly entryPosLocal: Vec3;
+  readonly entryBlockId: string;
+  readonly outsideLength: number;
+  readonly terminalBlockId: string;
+  readonly terminalPosWorld: Vec3;
+  readonly hasObserverOrRedstoneReceiver: boolean;
+  readonly truncatedByMissingChunk: boolean;
+  readonly note: string;
+}
+
+export interface TraceOutOfBoxBoundaryDepsOptions {
+  readonly dimensionId?: DimensionId | string;
+  readonly maxTraceDepth?: number;
+  readonly maxChunkDecompressedBytes?: number;
+}
+
+export interface TraceOutOfBoxBoundaryDepsResult {
+  readonly dependencies: readonly BoundaryDependency[];
+  readonly inspectedBoundaryBlocks: number;
+  readonly outsideChunksLoaded: number;
+  readonly truncatedByMissingChunkCount: number;
+}
+
+// ---------------------------------------------------------------------------
+// Dimension resolution & shared low-level helpers
+// ---------------------------------------------------------------------------
+
+function dimensionYLimits(dimensionId: DimensionId): readonly [number, number] {
+  if (dimensionId === "minecraft:the_nether") return [0, 127];
+  if (dimensionId === "minecraft:the_end") return [0, 255];
+  return [-64, 319];
+}
+
+/**
+ * Resolves read-only `region/` and `entities/` subdirectories for any standard or custom dimension.
+ */
+export function resolveDimensionSubdirs(
+  worldDir: string,
+  dimensionId?: DimensionId | string,
+): DimensionSubdirs {
+  const normalized = normalizeDimensionId(dimensionId ?? "minecraft:overworld");
+  if (normalized === "minecraft:overworld") {
+    return {
+      dimensionId: normalized,
+      regionDir: path.join(worldDir, "region"),
+      entitiesDir: path.join(worldDir, "entities"),
+    };
+  }
+  if (normalized === "minecraft:the_nether") {
+    return {
+      dimensionId: normalized,
+      regionDir: path.join(worldDir, "DIM-1", "region"),
+      entitiesDir: path.join(worldDir, "DIM-1", "entities"),
+    };
+  }
+  if (normalized === "minecraft:the_end") {
+    return {
+      dimensionId: normalized,
+      regionDir: path.join(worldDir, "DIM1", "region"),
+      entitiesDir: path.join(worldDir, "DIM1", "entities"),
+    };
+  }
+
+  const colonIdx = normalized.indexOf(":");
+  const ns = normalized.slice(0, colonIdx);
+  const dimPath = normalized.slice(colonIdx + 1);
+  const pathSegments = dimPath.split("/");
+  if (
+    !ns ||
+    ns === "." ||
+    ns === ".." ||
+    pathSegments.some((seg) => !seg || seg === "." || seg === "..")
+  ) {
+    throw new RangeError(`Unsafe custom DimensionId "${normalized}": invalid path segment`);
+  }
+  const baseDimDir = path.join(worldDir, "dimensions", ns, ...pathSegments);
+  return {
+    dimensionId: normalized,
+    regionDir: path.join(baseDimDir, "region"),
+    entitiesDir: path.join(baseDimDir, "entities"),
+  };
+}
+
+function floorDiv(n: number, d: number): number {
+  return Math.floor(n / d);
+}
+
+function floorMod(n: number, d: number): number {
+  return ((n % d) + d) % d;
+}
+
+function toNum(v: unknown, fallback = 0): number {
+  if (typeof v === "number") return v;
+  if (typeof v === "bigint") return Number(v);
+  if (v && typeof v === "object" && "valueOf" in v) {
+    const prim = (v as { valueOf(): unknown }).valueOf();
+    if (typeof prim === "number") return prim;
+    if (typeof prim === "bigint") return Number(prim);
+  }
+  return fallback;
+}
+
+function isAirBlockId(blockId: string): boolean {
+  return (
+    blockId === "minecraft:air" ||
+    blockId === "minecraft:cave_air" ||
+    blockId === "minecraft:void_air"
+  );
+}
+
+function isChunkStatusFull(status: string): boolean {
+  return status === "minecraft:full" || status === "full";
+}
+
+function isWallBlockId(blockId: string): boolean {
+  return blockId.endsWith("_wall");
+}
+
+function isRailBlockId(blockId: string): boolean {
+  return blockId === "minecraft:rail" || blockId.endsWith("_rail");
+}
+
+function validateBounds(bounds: Bounds3): Size3 {
+  const coords = [
+    bounds.min.x,
+    bounds.min.y,
+    bounds.min.z,
+    bounds.max.x,
+    bounds.max.y,
+    bounds.max.z,
+  ];
+  for (const c of coords) {
+    if (!Number.isSafeInteger(c)) {
+      throw new RangeError(`Invalid bounds coordinate ${String(c)}: expected finite safe integer`);
+    }
+  }
+  if (
+    bounds.min.x > bounds.max.x ||
+    bounds.min.y > bounds.max.y ||
+    bounds.min.z > bounds.max.z
+  ) {
+    throw new RangeError(
+      `Invalid inverted bounds: min=[${bounds.min.x},${bounds.min.y},${bounds.min.z}] > max=[${bounds.max.x},${bounds.max.y},${bounds.max.z}]`,
+    );
+  }
+  return {
+    x: bounds.max.x - bounds.min.x + 1,
+    y: bounds.max.y - bounds.min.y + 1,
+    z: bounds.max.z - bounds.min.z + 1,
+  };
+}
+
+function unzlibSafe(input: Uint8Array, maxBytes: number): Uint8Array {
+  const chunks: Uint8Array[] = [];
+  let totalOut = 0;
+  let limitErr: Error | null = null;
+  let done = false;
+
+  const inflater = new Unzlib();
+  inflater.ondata = (chunk: Uint8Array, final: boolean) => {
+    totalOut += chunk.length;
+    if (totalOut > maxBytes) {
+      limitErr = new DecompressionLimitError(maxBytes);
+      return;
+    }
+    if (chunk.length > 0) chunks.push(chunk);
+    if (final) done = true;
+  };
+
+  const CHUNK_STEP = 16 * 1024;
+  for (let pos = 0; pos < input.length && !done && !limitErr; pos += CHUNK_STEP) {
+    const end = Math.min(pos + CHUNK_STEP, input.length);
+    const isLast = end === input.length;
+    try {
+      inflater.push(input.subarray(pos, end), isLast);
+    } catch (err) {
+      if (limitErr) throw limitErr;
+      throw err;
+    }
+  }
+
+  if (limitErr) throw limitErr;
+  if (!done) throw new Error("Truncated Zlib stream in MCA chunk");
+  if (chunks.length === 1) return chunks[0]!;
+  const out = new Uint8Array(totalOut);
+  let cursor = 0;
+  for (const c of chunks) {
+    out.set(c, cursor);
+    cursor += c.length;
+  }
+  return out;
+}
+
+async function readWorldLevelDat(
+  worldDir: string,
+  warnings: string[],
+): Promise<WorldLevelMetadata> {
+  const levelDatPath = path.join(worldDir, "level.dat");
+  if (!fs.existsSync(levelDatPath)) return {};
+  try {
+    const rawBytes = new Uint8Array(fs.readFileSync(levelDatPath));
+    const inflated =
+      rawBytes.length >= 2 && rawBytes[0] === 0x1f && rawBytes[1] === 0x8b
+        ? gunzipConcatSafe(rawBytes, DEFAULT_MAX_DECOMPRESSED_BYTES)
+        : rawBytes;
+    const parsed = await NBT.read(inflated, {
+      endian: "big",
+      compression: null,
+      bedrockLevel: false,
+    });
+    const root = parsed.data as Record<string, unknown>;
+    const data =
+      root.Data && typeof root.Data === "object"
+        ? (root.Data as Record<string, unknown>)
+        : root;
+    const versionObj =
+      data.Version && typeof data.Version === "object"
+        ? (data.Version as Record<string, unknown>)
+        : undefined;
+    const levelName = typeof data.LevelName === "string" ? data.LevelName : undefined;
+    const dvPrimary = toNum(data.DataVersion, 0);
+    const dvFallback = toNum(versionObj?.Id, 0);
+    const dataVersion = dvPrimary > 0 ? dvPrimary : dvFallback > 0 ? dvFallback : undefined;
+    const versionName =
+      typeof versionObj?.Name === "string" ? versionObj.Name : undefined;
+    return {
+      ...(levelName !== undefined ? { levelName } : {}),
+      ...(dataVersion !== undefined ? { dataVersion } : {}),
+      ...(versionName !== undefined ? { versionName } : {}),
+    };
+  } catch (err) {
+    warnings.push(`Failed to parse level.dat: ${err instanceof Error ? err.message : String(err)}`);
+    return {};
+  }
+}
+
+type ChunkPayloadInspectResult =
+  | { readonly ok: true; readonly compressionType: number; readonly payload: Uint8Array }
+  | {
+      readonly ok: false;
+      readonly state: "missing_slot" | "corrupt_or_unsupported";
+      readonly reason: CorruptRegionReason | "missing_slot";
+      readonly detail: string;
+    };
+
+function inspectChunkHeaderInRegionBuffer(
+  buf: Buffer,
+  lx: number,
+  lz: number,
+): ChunkPayloadInspectResult {
+  if (buf.length < MCA_HEADER_BYTES) {
+    return {
+      ok: false,
+      state: "corrupt_or_unsupported",
+      reason: "truncated_region_file",
+      detail: `truncated_region_file:${buf.length}B`,
+    };
+  }
+  const slotIdx = lx + lz * 32;
+  const loc = buf.readUInt32BE(slotIdx * 4);
+  if (loc === 0) {
+    return {
+      ok: false,
+      state: "missing_slot",
+      reason: "missing_slot",
+      detail: "missing_chunk_slot",
+    };
+  }
+  const sectorOffset = loc >>> 8;
+  const byteOffset = sectorOffset * MCA_SECTOR_BYTES;
+  if (sectorOffset < 2 || byteOffset + 5 > buf.length) {
+    return {
+      ok: false,
+      state: "corrupt_or_unsupported",
+      reason: "invalid_chunk_offset",
+      detail: `invalid_chunk_offset:sector=${sectorOffset},fileBytes=${buf.length}`,
+    };
+  }
+  const length = buf.readUInt32BE(byteOffset);
+  const compressionType = buf[byteOffset + 4]!;
+  if ((compressionType & 0x80) !== 0) {
+    return {
+      ok: false,
+      state: "corrupt_or_unsupported",
+      reason: "external_mcc_chunk",
+      detail: `external_mcc_chunk:compression=0x${compressionType.toString(16)}`,
+    };
+  }
+  if (compressionType !== 1 && compressionType !== 2 && compressionType !== 3) {
+    return {
+      ok: false,
+      state: "corrupt_or_unsupported",
+      reason: "unsupported_compression",
+      detail: `unsupported_compression:${compressionType}`,
+    };
+  }
+  if (length <= 1 || byteOffset + 4 + length > buf.length) {
+    return {
+      ok: false,
+      state: "corrupt_or_unsupported",
+      reason: "corrupt_chunk_payload",
+      detail: `truncated_chunk_payload:len=${length},offset=${byteOffset},fileBytes=${buf.length}`,
+    };
+  }
+  return {
+    ok: true,
+    compressionType,
+    payload: buf.subarray(byteOffset + 5, byteOffset + 4 + length),
+  };
+}
+
+type DecodedChunkNbtResult =
+  | { readonly ok: true; readonly nbt: Record<string, unknown> }
+  | {
+      readonly ok: false;
+      readonly state: "missing_slot" | "corrupt_or_unsupported";
+      readonly reason: CorruptRegionReason | "missing_slot";
+      readonly detail: string;
+    };
+
+async function decodeChunkNbtFromRegionBuffer(
+  buf: Buffer,
+  lx: number,
+  lz: number,
+  maxChunkDecompressedBytes: number,
+): Promise<DecodedChunkNbtResult> {
+  const inspected = inspectChunkHeaderInRegionBuffer(buf, lx, lz);
+  if (!inspected.ok) return inspected;
+
+  let raw: Uint8Array;
+  try {
+    if (inspected.compressionType === 2) {
+      raw = unzlibSafe(inspected.payload, maxChunkDecompressedBytes);
+    } else if (inspected.compressionType === 1) {
+      raw = gunzipConcatSafe(inspected.payload, maxChunkDecompressedBytes);
+    } else {
+      if (inspected.payload.byteLength > maxChunkDecompressedBytes) {
+        throw new DecompressionLimitError(maxChunkDecompressedBytes);
+      }
+      raw = inspected.payload;
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      state: "corrupt_or_unsupported",
+      reason: "corrupt_chunk_payload",
+      detail: `decompress_error:${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  try {
+    const parsed = await NBT.read(raw, {
+      endian: "big",
+      compression: null,
+      bedrockLevel: false,
+    });
+    if (!parsed.data || typeof parsed.data !== "object") {
+      return {
+        ok: false,
+        state: "corrupt_or_unsupported",
+        reason: "corrupt_chunk_payload",
+        detail: "nbt_root_not_compound",
+      };
+    }
+    return { ok: true, nbt: parsed.data as Record<string, unknown> };
+  } catch (err) {
+    return {
+      ok: false,
+      state: "corrupt_or_unsupported",
+      reason: "corrupt_chunk_payload",
+      detail: `nbt_parse_error:${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+/**
+ * Unpacks MC Java 1.16+ non-spanning 64-bit `block_states.data` for a 16x16x16 section (4096 entries).
+ * Single-entry palettes omit `data` and fill all 4096 entries with index 0.
+ */
+function unpackMcaSectionBlockStates(
+  data: unknown,
+  paletteLength: number,
+): Uint16Array {
+  if (!Number.isSafeInteger(paletteLength) || paletteLength < 1) {
+    throw new RangeError(`Invalid MCA section palette length ${paletteLength}`);
+  }
+  const out = new Uint16Array(4096);
+  if (paletteLength === 1) {
+    return out;
+  }
+  if (!(data instanceof BigInt64Array)) {
+    throw new RangeError(
+      `Missing or invalid MCA block_states.data for paletteLength=${paletteLength}`,
+    );
+  }
+  const bitsPerEntry = Math.max(4, Math.ceil(Math.log2(paletteLength)));
+  const entriesPerLong = Math.floor(64 / bitsPerEntry);
+  const requiredLongs = Math.ceil(4096 / entriesPerLong);
+  if (data.length < requiredLongs) {
+    throw new RangeError(
+      `Truncated MCA block_states.data: got ${data.length} longs, expected >= ${requiredLongs} (paletteLength=${paletteLength}, bits=${bitsPerEntry})`,
+    );
+  }
+
+  const mask = (1n << BigInt(bitsPerEntry)) - 1n;
+  const shift = BigInt(bitsPerEntry);
+  let idx = 0;
+  for (let li = 0; li < requiredLongs && idx < 4096; li++) {
+    let word = BigInt.asUintN(64, data[li]!);
+    for (let j = 0; j < entriesPerLong && idx < 4096; j++, idx++) {
+      const pIdx = Number(word & mask);
+      if (pIdx >= paletteLength) {
+        throw new RangeError(
+          `Corrupt MCA block_states: palette index ${pIdx} >= paletteLength ${paletteLength} at section voxel ${idx}`,
+        );
+      }
+      out[idx] = pIdx;
+      word >>= shift;
+    }
+  }
+  return out;
+}
+
+function extractChunkSections(nbt: Record<string, unknown>): readonly Record<string, unknown>[] {
+  if (Array.isArray(nbt.sections)) {
+    return nbt.sections as readonly Record<string, unknown>[];
+  }
+  if (Array.isArray(nbt.Sections)) {
+    return nbt.Sections as readonly Record<string, unknown>[];
+  }
+  const level = nbt.Level;
+  if (level && typeof level === "object") {
+    const levelObj = level as Record<string, unknown>;
+    if (Array.isArray(levelObj.Sections)) {
+      return levelObj.Sections as readonly Record<string, unknown>[];
+    }
+  }
+  return [];
+}
+
+function extractChunkStatus(nbt: Record<string, unknown>): string {
+  if (typeof nbt.Status === "string" && nbt.Status.length > 0) return nbt.Status;
+  const level = nbt.Level;
+  if (level && typeof level === "object") {
+    const st = (level as Record<string, unknown>).Status;
+    if (typeof st === "string" && st.length > 0) return st;
+  }
+  return "unknown";
+}
+
+function parsePaletteEntryToSpec(entry: Record<string, unknown>): BlockStateSpec {
+  const blockId = String(entry.Name ?? "minecraft:air");
+  const rawProps = entry.Properties;
+  if (rawProps && typeof rawProps === "object") {
+    const strProps: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawProps as Record<string, unknown>)) {
+      strProps[k] = String(v);
+    }
+    return makeBlockState(blockId, strProps);
+  }
+  return makeBlockState(blockId);
+}
+
+// ---------------------------------------------------------------------------
+// Deep NBT clone, sidecar translation & desensitization (matches litematic.ts)
+// ---------------------------------------------------------------------------
+
+function deepCloneNbt<T>(val: T): T {
+  if (val === null || typeof val !== "object") return val;
+  if (val instanceof NBT.Int8) return new NBT.Int8(val.valueOf()) as unknown as T;
+  if (val instanceof NBT.Int16) return new NBT.Int16(val.valueOf()) as unknown as T;
+  if (val instanceof NBT.Int32) return new NBT.Int32(val.valueOf()) as unknown as T;
+  if (val instanceof NBT.Float32) return new NBT.Float32(val.valueOf()) as unknown as T;
+  if (val instanceof Int8Array) return new Int8Array(val) as unknown as T;
+  if (val instanceof Int32Array) return new Int32Array(val) as unknown as T;
+  if (val instanceof BigInt64Array) return new BigInt64Array(val) as unknown as T;
+  if (Array.isArray(val)) return val.map((item) => deepCloneNbt(item)) as unknown as T;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    out[k] = deepCloneNbt(v);
+  }
+  return out as T;
+}
+
+function hasNonEmptySignLines(textCompound: unknown): boolean {
+  if (!textCompound || typeof textCompound !== "object") return false;
+  const messages = (textCompound as Record<string, unknown>).messages;
+  if (!Array.isArray(messages)) return false;
+  for (const m of messages) {
+    if (typeof m === "string") {
+      const trimmed = m.trim();
+      if (trimmed !== "" && trimmed !== '""' && trimmed !== '{"text":""}') return true;
+    } else if (m && typeof m === "object") {
+      const txt = (m as Record<string, unknown>).text;
+      if (typeof txt === "string" && txt.trim().length > 0) return true;
+    }
+  }
+  return false;
+}
+
+function desensitizeBlockEntity(
+  rawTe: Record<string, unknown>,
+  localPos: Vec3,
+  snapshot: McVersionSnapshot,
+): DesensitizedBlockEntityMeta {
+  const id = String(rawTe.id ?? "minecraft:unknown");
+  const items = Array.isArray(rawTe.Items) ? (rawTe.Items as Record<string, unknown>[]) : [];
+  const buckets: Partial<Record<ItemCategoryBucket, number>> = {};
+  let filledSlots = 0;
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const itemId = typeof item.id === "string" ? item.id : null;
+    if (!itemId) continue;
+    filledSlots++;
+    const count = Math.max(1, toNum(item.count ?? item.Count, 1));
+    const bucket = classifyItem(snapshot, itemId);
+    buckets[bucket] = (buckets[bucket] ?? 0) + count;
+  }
+  const hasSingleItem = Boolean(rawTe.RecordItem || rawTe.Book || rawTe.item);
+  const isNonEmpty = filledSlots > 0 || hasSingleItem;
+  const hasSignText =
+    hasNonEmptySignLines(rawTe.front_text) ||
+    hasNonEmptySignLines(rawTe.back_text) ||
+    Boolean(rawTe.Text1 || rawTe.Text2 || rawTe.Text3 || rawTe.Text4);
+
+  return {
+    id,
+    pos: localPos,
+    isNonEmpty,
+    ...(filledSlots > 0 ? { filledSlots } : {}),
+    hasSignText,
+    ...(Object.keys(buckets).length > 0 ? { itemCategoryBuckets: buckets } : {}),
+  };
+}
+
+function parseIntArrayPos(val: unknown): Vec3 | null {
+  if (val instanceof Int32Array && val.length >= 3) {
+    return { x: val[0]!, y: val[1]!, z: val[2]! };
+  }
+  if (Array.isArray(val) && val.length >= 3) {
+    return { x: toNum(val[0]), y: toNum(val[1]), z: toNum(val[2]) };
+  }
+  return null;
+}
+
+function isEntityInsideBounds(rawEnt: Record<string, unknown>, bounds: Bounds3): boolean {
+  const blockPos = parseIntArrayPos(rawEnt.block_pos);
+  if (blockPos) {
+    return (
+      blockPos.x >= bounds.min.x &&
+      blockPos.x <= bounds.max.x &&
+      blockPos.y >= bounds.min.y &&
+      blockPos.y <= bounds.max.y &&
+      blockPos.z >= bounds.min.z &&
+      blockPos.z <= bounds.max.z
+    );
+  }
+  if (rawEnt.TileX !== undefined && rawEnt.TileY !== undefined && rawEnt.TileZ !== undefined) {
+    const tx = toNum(rawEnt.TileX);
+    const ty = toNum(rawEnt.TileY);
+    const tz = toNum(rawEnt.TileZ);
+    return (
+      tx >= bounds.min.x &&
+      tx <= bounds.max.x &&
+      ty >= bounds.min.y &&
+      ty <= bounds.max.y &&
+      tz >= bounds.min.z &&
+      tz <= bounds.max.z
+    );
+  }
+  if (Array.isArray(rawEnt.Pos) && rawEnt.Pos.length >= 3) {
+    const px = toNum(rawEnt.Pos[0]);
+    const py = toNum(rawEnt.Pos[1]);
+    const pz = toNum(rawEnt.Pos[2]);
+    return (
+      px >= bounds.min.x &&
+      px < bounds.max.x + 1 &&
+      py >= bounds.min.y &&
+      py < bounds.max.y + 1 &&
+      pz >= bounds.min.z &&
+      pz < bounds.max.z + 1
+    );
+  }
+  return false;
+}
+
+function translateWorldEntityToLocal(
+  clonedEnt: Record<string, unknown>,
+  origin: Vec3,
+): DesensitizedEntityMeta {
+  const id = String(clonedEnt.id ?? "minecraft:unknown");
+  const dx = -origin.x;
+  const dy = -origin.y;
+  const dz = -origin.z;
+
+  const rawPosList = Array.isArray(clonedEnt.Pos) ? clonedEnt.Pos : [origin.x, origin.y, origin.z];
+  const pos: Vec3 = {
+    x: toNum(rawPosList[0]) + dx,
+    y: toNum(rawPosList[1]) + dy,
+    z: toNum(rawPosList[2]) + dz,
+  };
+  if (Array.isArray(clonedEnt.Pos)) {
+    clonedEnt.Pos = [pos.x, pos.y, pos.z];
+  }
+
+  const extraBlockPositions: Record<string, Vec3> = {};
+  for (const key of ["sleeping_pos", "home_pos", "bound_pos"] as const) {
+    const parsed = parseIntArrayPos(clonedEnt[key]);
+    if (parsed) {
+      const shifted = { x: parsed.x + dx, y: parsed.y + dy, z: parsed.z + dz };
+      extraBlockPositions[key] = shifted;
+      clonedEnt[key] = new Int32Array([shifted.x, shifted.y, shifted.z]);
+    }
+  }
+
+  let anchor: EntityPosAnchor;
+  const rawBlockPos = parseIntArrayPos(clonedEnt.block_pos);
+  const hasLegacyTile =
+    clonedEnt.TileX !== undefined &&
+    clonedEnt.TileY !== undefined &&
+    clonedEnt.TileZ !== undefined;
+
+  if (rawBlockPos) {
+    const shifted = { x: rawBlockPos.x + dx, y: rawBlockPos.y + dy, z: rawBlockPos.z + dz };
+    clonedEnt.block_pos = new Int32Array([shifted.x, shifted.y, shifted.z]);
+    const legacyTileSynced =
+      hasLegacyTile &&
+      toNum(clonedEnt.TileX) === rawBlockPos.x &&
+      toNum(clonedEnt.TileY) === rawBlockPos.y &&
+      toNum(clonedEnt.TileZ) === rawBlockPos.z;
+    if (legacyTileSynced) {
+      clonedEnt.TileX = new NBT.Int32(shifted.x);
+      clonedEnt.TileY = new NBT.Int32(shifted.y);
+      clonedEnt.TileZ = new NBT.Int32(shifted.z);
+    }
+    anchor = {
+      kind: "block_pos",
+      pos: shifted,
+      ...(hasLegacyTile ? { legacyTileSynced } : {}),
+      ...(Object.keys(extraBlockPositions).length > 0 ? { extraBlockPositions } : {}),
+    };
+  } else if (hasLegacyTile) {
+    const shifted = {
+      x: toNum(clonedEnt.TileX) + dx,
+      y: toNum(clonedEnt.TileY) + dy,
+      z: toNum(clonedEnt.TileZ) + dz,
+    };
+    clonedEnt.TileX = new NBT.Int32(shifted.x);
+    clonedEnt.TileY = new NBT.Int32(shifted.y);
+    clonedEnt.TileZ = new NBT.Int32(shifted.z);
+    anchor = {
+      kind: "legacy_tile",
+      pos: shifted,
+      ...(Object.keys(extraBlockPositions).length > 0 ? { extraBlockPositions } : {}),
+    };
+  } else {
+    anchor = {
+      kind: "double_pos",
+      pos: { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) },
+      ...(Object.keys(extraBlockPositions).length > 0 ? { extraBlockPositions } : {}),
+    };
+  }
+
+  // Recursively translate any nested Passengers (e.g. riders in boats/minecarts)
+  if (Array.isArray(clonedEnt.Passengers)) {
+    for (const passenger of clonedEnt.Passengers) {
+      if (passenger && typeof passenger === "object") {
+        translateWorldEntityToLocal(passenger as Record<string, unknown>, origin);
+      }
+    }
+  }
+
+  let facing: CardinalDir | undefined;
+  const rawFacing = clonedEnt.facing ?? clonedEnt.Facing;
+  if (rawFacing !== undefined) {
+    const fNum = toNum(rawFacing, -1);
+    const table = id === "minecraft:painting" ? BYTE_FACING_2D : BYTE_FACING_3D;
+    if (fNum >= 0 && fNum < table.length) facing = table[fNum];
+  }
+
+  return { id, pos, anchor, ...(facing ? { facing } : {}) };
+}
+
+function getEntityUuidKey(rawEnt: Record<string, unknown>): string | null {
+  const uuid = rawEnt.UUID;
+  if (uuid instanceof Int32Array && uuid.length === 4) {
+    return `${uuid[0]},${uuid[1]},${uuid[2]},${uuid[3]}`;
+  }
+  if (Array.isArray(uuid) && uuid.length === 4) {
+    return `${toNum(uuid[0])},${toNum(uuid[1])},${toNum(uuid[2])},${toNum(uuid[3])}`;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Progressive Read-Only Region Scanner
+// ---------------------------------------------------------------------------
+
+function makeRegionBounds(rx: number, rz: number, minY: number, maxY: number): Bounds3 {
+  return {
+    min: { x: rx * 512, y: minY, z: rz * 512 },
+    max: { x: rx * 512 + 511, y: maxY, z: rz * 512 + 511 },
+  };
+}
+
+function makeChunkBounds(cx: number, cz: number, minY: number, maxY: number): Bounds3 {
+  return {
+    min: { x: cx * 16, y: minY, z: cz * 16 },
+    max: { x: cx * 16 + 15, y: maxY, z: cz * 16 + 15 },
+  };
+}
+
+function selectDeterministicIndices(total: number, maxCount: number): number[] {
+  if (total <= maxCount) {
+    const all: number[] = [];
+    for (let i = 0; i < total; i++) all.push(i);
+    return all;
+  }
+  const picked: number[] = [];
+  for (let i = 0; i < maxCount; i++) {
+    picked.push(Math.floor((i * total) / maxCount));
+  }
+  return picked;
+}
+
+function sortRecordDescendingByCount(counts: Map<string, number>): Record<string, number> {
+  const entries = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const out: Record<string, number> = {};
+  for (const [k, v] of entries) out[k] = v;
+  return out;
+}
+
+/**
+ * Strictly read-only progressive scanner across Anvil `.mca` region headers + optional bounded
+ * section-palette sampling. Ignores third-party Mod directories completely.
+ */
+export async function scanWorldRegionsProgressive(
+  worldDir: string,
+  options: ScanWorldRegionsOptions = {},
+): Promise<ScanWorldRegionsResult> {
+  const t0 = performance.now();
+  const resolvedWorldDir = path.resolve(worldDir);
+  if (!fs.existsSync(resolvedWorldDir) || !fs.statSync(resolvedWorldDir).isDirectory()) {
+    throw new Error(`World directory does not exist: ${resolvedWorldDir}`);
+  }
+
+  const { dimensionId, regionDir, entitiesDir } = resolveDimensionSubdirs(
+    resolvedWorldDir,
+    options.dimensionId,
+  );
+  const [dimMinY, dimMaxY] = dimensionYLimits(dimensionId);
+  const maxChunkBytes = options.maxChunkDecompressedBytes ?? DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES;
+  const maxChunksPerRegion = Math.max(
+    1,
+    options.maxChunksPerRegion ?? DEFAULT_MAX_CHUNKS_PER_REGION_SAMPLE,
+  );
+
+  const warnings: string[] = [];
+  const levelMeta = await readWorldLevelDat(resolvedWorldDir, warnings);
+
+  if (!fs.existsSync(regionDir) || !fs.statSync(regionDir).isDirectory()) {
+    warnings.push(`Region directory not found for ${dimensionId}: ${regionDir}`);
+    const elapsedMs = Math.round((performance.now() - t0) * 100) / 100;
+    options.onProgress?.({
+      phase: "done",
+      processedRegions: 0,
+      totalRegions: 0,
+      populatedChunkSlots: 0,
+      corruptRegionCount: 0,
+      elapsedMs,
+    });
+    return {
+      worldDir: resolvedWorldDir,
+      dimensionId,
+      regionDir,
+      entitiesDir,
+      ...(levelMeta.levelName !== undefined ? { levelName: levelMeta.levelName } : {}),
+      ...(levelMeta.dataVersion !== undefined ? { dataVersion: levelMeta.dataVersion } : {}),
+      ...(levelMeta.versionName !== undefined ? { versionName: levelMeta.versionName } : {}),
+      regionCount: 0,
+      validRegionCount: 0,
+      populatedChunkSlots: 0,
+      emptyChunkSlots: 0,
+      corruptRegions: [],
+      regionSummaries: [],
+      coverage: [],
+      elapsedMs,
+      warnings,
+    };
+  }
+
+  // Strictly match r.<rx>.<rz>.mca and c.<cx>.<cz>.mcc inside regionDir only (ignore mod folders)
+  const dirEntries = fs.readdirSync(regionDir, { withFileTypes: true });
+  interface RegionFileRecord {
+    readonly fileName: string;
+    readonly fullPath: string;
+    readonly rx: number;
+    readonly rz: number;
+    readonly fileSizeBytes: number;
+  }
+  const regionFiles: RegionFileRecord[] = [];
+  const externalMccFiles: { readonly fileName: string; readonly cx: number; readonly cz: number }[] = [];
+  let totalRegionBytes = 0;
+
+  for (const ent of dirEntries) {
+    if (!ent.isFile()) continue;
+    const mcaMatch = MCA_FILENAME_RE.exec(ent.name);
+    if (mcaMatch) {
+      const fullPath = path.join(regionDir, ent.name);
+      const st = fs.statSync(fullPath);
+      totalRegionBytes += st.size;
+      regionFiles.push({
+        fileName: ent.name,
+        fullPath,
+        rx: Number(mcaMatch[1]),
+        rz: Number(mcaMatch[2]),
+        fileSizeBytes: st.size,
+      });
+      continue;
+    }
+    const mccMatch = MCC_FILENAME_RE.exec(ent.name);
+    if (mccMatch) {
+      externalMccFiles.push({
+        fileName: ent.name,
+        cx: Number(mccMatch[1]),
+        cz: Number(mccMatch[2]),
+      });
+    }
+  }
+
+  // Deterministic ordering by (rx, rz)
+  regionFiles.sort((a, b) => a.rx - b.rx || a.rz - b.rz);
+  externalMccFiles.sort((a, b) => a.cx - b.cx || a.cz - b.cz);
+
+  const isSmallWorldAutoCheck =
+    options.inspectChunkHeaders === undefined &&
+    regionFiles.length <= AUTO_HEADER_CHECK_SMALL_WORLD_MAX_FILES &&
+    totalRegionBytes <= AUTO_HEADER_CHECK_SMALL_WORLD_MAX_BYTES;
+
+  const corruptRegions: CorruptRegionEntry[] = [];
+  const coverage: CoverageRegionSpec[] = [];
+  const coveredCorruptChunkKeys = new Set<string>();
+  const regionSummariesMutable: Array<{
+    summary: RegionScanSummary;
+    file: RegionFileRecord;
+    populatedLocalSlots: number[];
+    headerChecked: boolean;
+  }> = [];
+
+  // Record any external c.<cx>.<cz>.mcc sibling files immediately
+  for (const mcc of externalMccFiles) {
+    const key = `${mcc.cx},${mcc.cz}`;
+    coveredCorruptChunkKeys.add(key);
+    coverage.push({
+      bounds: makeChunkBounds(mcc.cx, mcc.cz, dimMinY, dimMaxY),
+      dataState: "corrupt_or_unsupported",
+      boundarySource: "unknown",
+      evidenceNote: `external_mcc_file:${mcc.fileName}`,
+    });
+    const mccRx = floorDiv(mcc.cx, 32);
+    const mccRz = floorDiv(mcc.cz, 32);
+    const existingIdx = corruptRegions.findIndex((c) => c.rx === mccRx && c.rz === mccRz);
+    if (existingIdx >= 0) {
+      const prev = corruptRegions[existingIdx]!;
+      corruptRegions[existingIdx] = {
+        ...prev,
+        corruptChunkCount: prev.corruptChunkCount + 1,
+      };
+    } else {
+      corruptRegions.push({
+        fileName: `r.${mccRx}.${mccRz}.mca`,
+        rx: mccRx,
+        rz: mccRz,
+        fileSizeBytes: 0,
+        reason: "external_mcc_chunk",
+        corruptChunkCount: 1,
+        detail: `external_mcc_file:${mcc.fileName}`,
+      });
+    }
+  }
+
+  let validRegionCount = 0;
+  let totalPopulatedSlots = 0;
+  let totalEmptySlots = 0;
+  const headerBuf = Buffer.allocUnsafe(MCA_HEADER_BYTES);
+
+  // Phase 1: Fast 8KB header pass across all region files
+  for (let i = 0; i < regionFiles.length; i++) {
+    const rf = regionFiles[i]!;
+    const worldBoundsXZ = {
+      minX: rf.rx * 512,
+      maxX: rf.rx * 512 + 511,
+      minZ: rf.rz * 512,
+      maxZ: rf.rz * 512 + 511,
+    };
+
+    if (rf.fileSizeBytes < MCA_HEADER_BYTES) {
+      const detail = `truncated_region_file:${rf.fileName}:${rf.fileSizeBytes}B`;
+      corruptRegions.push({
+        fileName: rf.fileName,
+        rx: rf.rx,
+        rz: rf.rz,
+        fileSizeBytes: rf.fileSizeBytes,
+        reason: "truncated_region_file",
+        corruptChunkCount: 0,
+        detail,
+      });
+      coverage.push({
+        bounds: makeRegionBounds(rf.rx, rf.rz, dimMinY, dimMaxY),
+        dataState: "corrupt_or_unsupported",
+        boundarySource: "unknown",
+        evidenceNote: detail,
+      });
+      regionSummariesMutable.push({
+        summary: {
+          fileName: rf.fileName,
+          rx: rf.rx,
+          rz: rf.rz,
+          fileSizeBytes: rf.fileSizeBytes,
+          worldBoundsXZ,
+          populatedChunkSlots: 0,
+          emptyChunkSlots: 0,
+          corruptChunkSlots: 0,
+          minTimestampSec: null,
+          maxTimestampSec: null,
+          isTruncatedFile: true,
+        },
+        file: rf,
+        populatedLocalSlots: [],
+        headerChecked: true,
+      });
+      options.onProgress?.({
+        phase: "headers",
+        processedRegions: i + 1,
+        totalRegions: regionFiles.length,
+        currentRegion: rf.fileName,
+        populatedChunkSlots: totalPopulatedSlots,
+        corruptRegionCount: corruptRegions.length,
+        elapsedMs: Math.round((performance.now() - t0) * 100) / 100,
+      });
+      continue;
+    }
+
+    validRegionCount++;
+    const shouldCheckChunkHeadersNow =
+      options.inspectChunkHeaders === true ||
+      isSmallWorldAutoCheck ||
+      (options.inspectChunkHeaders === undefined &&
+        rf.fileSizeBytes <= AUTO_HEADER_CHECK_SMALL_FILE_BYTES);
+
+    let fullBuf: Buffer | null = null;
+    let hdrView: Buffer;
+    if (shouldCheckChunkHeadersNow) {
+      fullBuf = fs.readFileSync(rf.fullPath);
+      hdrView = fullBuf;
+    } else {
+      const fd = fs.openSync(rf.fullPath, "r");
+      try {
+        const bytesRead = fs.readSync(fd, headerBuf, 0, MCA_HEADER_BYTES, 0);
+        if (bytesRead < MCA_HEADER_BYTES) {
+          throw new Error(`Short read on ${rf.fileName}: ${bytesRead}B`);
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+      hdrView = headerBuf;
+    }
+
+    let regPopulated = 0;
+    let regEmpty = 0;
+    let regCorrupt = 0;
+    let minTs: number | null = null;
+    let maxTs: number | null = null;
+    let firstCorruptReason: CorruptRegionReason | null = null;
+    let firstCorruptDetail = "";
+    const populatedLocalSlots: number[] = [];
+
+    for (let slotIdx = 0; slotIdx < MCA_CHUNKS_PER_REGION; slotIdx++) {
+      const loc = hdrView.readUInt32BE(slotIdx * 4);
+      if (loc === 0) {
+        regEmpty++;
+        continue;
+      }
+      regPopulated++;
+      populatedLocalSlots.push(slotIdx);
+
+      const ts = hdrView.readUInt32BE(MCA_SECTOR_BYTES + slotIdx * 4);
+      if (ts > 0) {
+        if (minTs === null || ts < minTs) minTs = ts;
+        if (maxTs === null || ts > maxTs) maxTs = ts;
+      }
+
+      const lx = slotIdx & 31;
+      const lz = slotIdx >>> 5;
+      const cx = rf.rx * 32 + lx;
+      const cz = rf.rz * 32 + lz;
+
+      if (fullBuf) {
+        const chk = inspectChunkHeaderInRegionBuffer(fullBuf, lx, lz);
+        if (!chk.ok && chk.reason !== "missing_slot") {
+          regCorrupt++;
+          if (!firstCorruptReason) {
+            firstCorruptReason = chk.reason;
+            firstCorruptDetail = `${chk.detail}:chunk=${cx},${cz}`;
+          }
+          const ck = `${cx},${cz}`;
+          if (!coveredCorruptChunkKeys.has(ck)) {
+            coveredCorruptChunkKeys.add(ck);
+            coverage.push({
+              bounds: makeChunkBounds(cx, cz, dimMinY, dimMaxY),
+              dataState: "corrupt_or_unsupported",
+              boundarySource: "unknown",
+              evidenceNote: `${chk.detail}:chunk=${cx},${cz}`,
+            });
+          }
+        }
+      } else {
+        const sectorOffset = loc >>> 8;
+        const byteOffset = sectorOffset * MCA_SECTOR_BYTES;
+        if (sectorOffset < 2 || byteOffset + 5 > rf.fileSizeBytes) {
+          regCorrupt++;
+          const detail = `invalid_chunk_offset:sector=${sectorOffset},fileBytes=${rf.fileSizeBytes}:chunk=${cx},${cz}`;
+          if (!firstCorruptReason) {
+            firstCorruptReason = "invalid_chunk_offset";
+            firstCorruptDetail = detail;
+          }
+          const ck = `${cx},${cz}`;
+          if (!coveredCorruptChunkKeys.has(ck)) {
+            coveredCorruptChunkKeys.add(ck);
+            coverage.push({
+              bounds: makeChunkBounds(cx, cz, dimMinY, dimMaxY),
+              dataState: "corrupt_or_unsupported",
+              boundarySource: "unknown",
+              evidenceNote: detail,
+            });
+          }
+        }
+      }
+    }
+
+    totalPopulatedSlots += regPopulated;
+    totalEmptySlots += regEmpty;
+
+    if (regCorrupt > 0 && firstCorruptReason) {
+      corruptRegions.push({
+        fileName: rf.fileName,
+        rx: rf.rx,
+        rz: rf.rz,
+        fileSizeBytes: rf.fileSizeBytes,
+        reason: firstCorruptReason,
+        corruptChunkCount: regCorrupt,
+        detail: firstCorruptDetail,
+      });
+    }
+
+    regionSummariesMutable.push({
+      summary: {
+        fileName: rf.fileName,
+        rx: rf.rx,
+        rz: rf.rz,
+        fileSizeBytes: rf.fileSizeBytes,
+        worldBoundsXZ,
+        populatedChunkSlots: regPopulated,
+        emptyChunkSlots: regEmpty,
+        corruptChunkSlots: regCorrupt,
+        minTimestampSec: minTs,
+        maxTimestampSec: maxTs,
+        isTruncatedFile: false,
+      },
+      file: rf,
+      populatedLocalSlots,
+      headerChecked: fullBuf !== null,
+    });
+
+    options.onProgress?.({
+      phase: "headers",
+      processedRegions: i + 1,
+      totalRegions: regionFiles.length,
+      currentRegion: rf.fileName,
+      populatedChunkSlots: totalPopulatedSlots,
+      corruptRegionCount: corruptRegions.length,
+      elapsedMs: Math.round((performance.now() - t0) * 100) / 100,
+    });
+  }
+
+  // Phase 2: Optional bounded per-region section-palette sampling
+  const sampleTargets: number[] = [];
+  if (options.sampleRegionCoords && options.sampleRegionCoords.length > 0) {
+    const coordSet = new Set(options.sampleRegionCoords.map((c) => `${c.rx},${c.rz}`));
+    const cap = options.maxRegionsToSample ?? options.sampleRegionCoords.length;
+    for (let i = 0; i < regionSummariesMutable.length && sampleTargets.length < cap; i++) {
+      const item = regionSummariesMutable[i]!;
+      if (!item.summary.isTruncatedFile && coordSet.has(`${item.summary.rx},${item.summary.rz}`)) {
+        sampleTargets.push(i);
+      }
+    }
+  } else if ((options.maxRegionsToSample ?? 0) > 0) {
+    const cap = options.maxRegionsToSample!;
+    const ranked = regionSummariesMutable
+      .map((item, idx) => ({ item, idx }))
+      .filter(({ item }) => !item.summary.isTruncatedFile && item.summary.populatedChunkSlots > 0)
+      .sort(
+        (a, b) =>
+          b.item.summary.populatedChunkSlots - a.item.summary.populatedChunkSlots ||
+          a.item.summary.rx - b.item.summary.rx ||
+          a.item.summary.rz - b.item.summary.rz,
+      );
+    for (let i = 0; i < ranked.length && sampleTargets.length < cap; i++) {
+      sampleTargets.push(ranked[i]!.idx);
+    }
+  }
+
+  let inferredDataVersion = levelMeta.dataVersion;
+
+  for (let sIdx = 0; sIdx < sampleTargets.length; sIdx++) {
+    const targetIdx = sampleTargets[sIdx]!;
+    const entry = regionSummariesMutable[targetIdx]!;
+    const buf = fs.readFileSync(entry.file.fullPath);
+
+    // If 5-byte headers weren't checked in Phase 1, check all populated slots now while buffer is loaded
+    let extraCorruptSlots = 0;
+    let extraFirstReason: CorruptRegionReason | null = null;
+    let extraFirstDetail = "";
+
+    if (!entry.headerChecked) {
+      for (const slotIdx of entry.populatedLocalSlots) {
+        const lx = slotIdx & 31;
+        const lz = slotIdx >>> 5;
+        const cx = entry.summary.rx * 32 + lx;
+        const cz = entry.summary.rz * 32 + lz;
+        const chk = inspectChunkHeaderInRegionBuffer(buf, lx, lz);
+        if (!chk.ok && chk.reason !== "missing_slot") {
+          const ck = `${cx},${cz}`;
+          if (!coveredCorruptChunkKeys.has(ck)) {
+            coveredCorruptChunkKeys.add(ck);
+            extraCorruptSlots++;
+            if (!extraFirstReason) {
+              extraFirstReason = chk.reason;
+              extraFirstDetail = `${chk.detail}:chunk=${cx},${cz}`;
+            }
+            coverage.push({
+              bounds: makeChunkBounds(cx, cz, dimMinY, dimMaxY),
+              dataState: "corrupt_or_unsupported",
+              boundarySource: "unknown",
+              evidenceNote: `${chk.detail}:chunk=${cx},${cz}`,
+            });
+          }
+        }
+      }
+    }
+
+    const pickedPosIndices = selectDeterministicIndices(
+      entry.populatedLocalSlots.length,
+      maxChunksPerRegion,
+    );
+
+    const dataVersions: Record<string, number> = {};
+    const statusHistogram: Record<string, number> = {};
+    const allCandidateBlocks = new Map<string, number>();
+    const surfaceCandidateBlocks = new Map<string, number>();
+    const undergroundCandidateBlocks = new Map<string, number>();
+    let surfaceNonAirSections = 0;
+    let undergroundNonAirSections = 0;
+    let minNonAirY: number | undefined;
+    let maxNonAirY: number | undefined;
+    let sampledChunkCount = 0;
+    let sampleCorruptCount = 0;
+    let sampleIncompleteCount = 0;
+
+    for (const posIdx of pickedPosIndices) {
+      const slotIdx = entry.populatedLocalSlots[posIdx]!;
+      const lx = slotIdx & 31;
+      const lz = slotIdx >>> 5;
+      const cx = entry.summary.rx * 32 + lx;
+      const cz = entry.summary.rz * 32 + lz;
+
+      const decoded = await decodeChunkNbtFromRegionBuffer(buf, lx, lz, maxChunkBytes);
+      if (!decoded.ok) {
+        if (decoded.reason !== "missing_slot") {
+          sampleCorruptCount++;
+          const ck = `${cx},${cz}`;
+          if (!coveredCorruptChunkKeys.has(ck)) {
+            coveredCorruptChunkKeys.add(ck);
+            extraCorruptSlots++;
+            if (!extraFirstReason) {
+              extraFirstReason = decoded.reason;
+              extraFirstDetail = `${decoded.detail}:chunk=${cx},${cz}`;
+            }
+            coverage.push({
+              bounds: makeChunkBounds(cx, cz, dimMinY, dimMaxY),
+              dataState: "corrupt_or_unsupported",
+              boundarySource: "unknown",
+              evidenceNote: `${decoded.detail}:chunk=${cx},${cz}`,
+            });
+          }
+        }
+        continue;
+      }
+
+      sampledChunkCount++;
+      const nbt = decoded.nbt;
+      const dv = toNum(nbt.DataVersion, 0);
+      if (dv > 0) {
+        const dvKey = String(dv);
+        dataVersions[dvKey] = (dataVersions[dvKey] ?? 0) + 1;
+        if (inferredDataVersion === undefined) inferredDataVersion = dv;
+      }
+
+      const status = extractChunkStatus(nbt);
+      statusHistogram[status] = (statusHistogram[status] ?? 0) + 1;
+      if (!isChunkStatusFull(status)) {
+        sampleIncompleteCount++;
+        coverage.push({
+          bounds: makeChunkBounds(cx, cz, dimMinY, dimMaxY),
+          dataState: "unloaded",
+          boundarySource: "likely_ungenerated",
+          evidenceNote: `chunk_status:${status}`,
+        });
+      }
+
+      const sections = extractChunkSections(nbt);
+      for (const sec of sections) {
+        const sy = toNum(sec.Y, 0);
+        const bs = sec.block_states as Record<string, unknown> | undefined;
+        const pal = Array.isArray(bs?.palette)
+          ? (bs.palette as readonly Record<string, unknown>[])
+          : null;
+        if (!pal || pal.length === 0) continue;
+
+        const nonAirIdsInSection = new Set<string>();
+        for (const pEntry of pal) {
+          const bid = String(pEntry.Name ?? "minecraft:air");
+          if (!isAirBlockId(bid)) nonAirIdsInSection.add(bid);
+        }
+        if (nonAirIdsInSection.size === 0) continue;
+
+        const secMinY = sy * 16;
+        const secMaxY = sy * 16 + 15;
+        if (minNonAirY === undefined || secMinY < minNonAirY) minNonAirY = secMinY;
+        if (maxNonAirY === undefined || secMaxY > maxNonAirY) maxNonAirY = secMaxY;
+
+        const isSurface = sy >= SURFACE_SECTION_MIN_Y;
+        if (isSurface) surfaceNonAirSections++;
+        else undergroundNonAirSections++;
+
+        for (const bid of nonAirIdsInSection) {
+          allCandidateBlocks.set(bid, (allCandidateBlocks.get(bid) ?? 0) + 1);
+          if (isSurface) {
+            surfaceCandidateBlocks.set(bid, (surfaceCandidateBlocks.get(bid) ?? 0) + 1);
+          } else {
+            undergroundCandidateBlocks.set(bid, (undergroundCandidateBlocks.get(bid) ?? 0) + 1);
+          }
+        }
+      }
+    }
+
+    if (extraCorruptSlots > 0 && extraFirstReason) {
+      const existingIdx = corruptRegions.findIndex(
+        (c) => c.rx === entry.summary.rx && c.rz === entry.summary.rz,
+      );
+      if (existingIdx >= 0) {
+        const prev = corruptRegions[existingIdx]!;
+        corruptRegions[existingIdx] = {
+          ...prev,
+          corruptChunkCount: prev.corruptChunkCount + extraCorruptSlots,
+        };
+      } else {
+        corruptRegions.push({
+          fileName: entry.summary.fileName,
+          rx: entry.summary.rx,
+          rz: entry.summary.rz,
+          fileSizeBytes: entry.summary.fileSizeBytes,
+          reason: extraFirstReason,
+          corruptChunkCount: extraCorruptSlots,
+          detail: extraFirstDetail,
+        });
+      }
+    }
+
+    const sample: RegionPaletteSample = {
+      candidateHintsOnly: true,
+      sampledChunkCount,
+      corruptChunkCount: sampleCorruptCount,
+      incompleteChunkCount: sampleIncompleteCount,
+      dataVersions,
+      chunkStatusHistogram: statusHistogram,
+      ...(minNonAirY !== undefined ? { minNonAirY } : {}),
+      ...(maxNonAirY !== undefined ? { maxNonAirY } : {}),
+      surfaceYBand: {
+        yRange: [SURFACE_SECTION_MIN_Y * 16, dimMaxY],
+        nonAirSectionCount: surfaceNonAirSections,
+        candidateBlockCounts: sortRecordDescendingByCount(surfaceCandidateBlocks),
+      },
+      undergroundYBand: {
+        yRange: [dimMinY, SURFACE_SECTION_MIN_Y * 16 - 1],
+        nonAirSectionCount: undergroundNonAirSections,
+        candidateBlockCounts: sortRecordDescendingByCount(undergroundCandidateBlocks),
+      },
+      candidateBlockCounts: sortRecordDescendingByCount(allCandidateBlocks),
+    };
+
+    entry.summary = {
+      ...entry.summary,
+      corruptChunkSlots: entry.summary.corruptChunkSlots + extraCorruptSlots,
+      sample,
+    };
+
+    options.onProgress?.({
+      phase: "sampling",
+      processedRegions: sIdx + 1,
+      totalRegions: sampleTargets.length,
+      currentRegion: entry.summary.fileName,
+      populatedChunkSlots: totalPopulatedSlots,
+      corruptRegionCount: corruptRegions.length,
+      elapsedMs: Math.round((performance.now() - t0) * 100) / 100,
+    });
+  }
+
+  const elapsedMs = Math.round((performance.now() - t0) * 100) / 100;
+  options.onProgress?.({
+    phase: "done",
+    processedRegions: regionFiles.length,
+    totalRegions: regionFiles.length,
+    populatedChunkSlots: totalPopulatedSlots,
+    corruptRegionCount: corruptRegions.length,
+    elapsedMs,
+  });
+
+  return {
+    worldDir: resolvedWorldDir,
+    dimensionId,
+    regionDir,
+    entitiesDir,
+    ...(levelMeta.levelName !== undefined ? { levelName: levelMeta.levelName } : {}),
+    ...(inferredDataVersion !== undefined ? { dataVersion: inferredDataVersion } : {}),
+    ...(levelMeta.versionName !== undefined ? { versionName: levelMeta.versionName } : {}),
+    regionCount: regionFiles.length,
+    validRegionCount,
+    populatedChunkSlots: totalPopulatedSlots,
+    emptyChunkSlots: totalEmptySlots,
+    corruptRegions,
+    regionSummaries: regionSummariesMutable.map((r) => r.summary),
+    coverage,
+    elapsedMs,
+    warnings,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 2. Lossless Read-Only World Window Extractor
+// ---------------------------------------------------------------------------
+
+interface CachedRegionFile {
+  readonly exists: boolean;
+  readonly buf: Buffer | null;
+}
+
+function createReadOnlyRegionCache(dir: string): (rx: number, rz: number) => CachedRegionFile {
+  const cache = new Map<string, CachedRegionFile>();
+  return (rx: number, rz: number): CachedRegionFile => {
+    const key = `${rx},${rz}`;
+    const hit = cache.get(key);
+    if (hit) return hit;
+    const fullPath = path.join(dir, `r.${rx}.${rz}.mca`);
+    if (!fs.existsSync(fullPath)) {
+      const miss: CachedRegionFile = { exists: false, buf: null };
+      cache.set(key, miss);
+      return miss;
+    }
+    const buf = fs.readFileSync(fullPath);
+    const loaded: CachedRegionFile = { exists: true, buf };
+    cache.set(key, loaded);
+    return loaded;
+  };
+}
+
+/**
+ * Extracts a bounded 3D window from a Minecraft Java Anvil world strictly read-only into a
+ * `CanonicalVoxelIR` ready for in-place `writeLitematic(ir)` export.
+ *
+ * Missing chunk slots, corrupt/`.mcc` chunks, and incomplete (`Status !== minecraft:full`) empty
+ * sections are NEVER treated as safe air — they stay `VoxelPresence.UNSET` and are explicitly
+ * reported in `coverage`.
+ */
+export async function extractWorldWindowToIr(
+  worldDir: string,
+  bounds: Bounds3,
+  options: ExtractWorldWindowOptions = {},
+): Promise<ExtractWorldWindowResult> {
+  const resolvedWorldDir = path.resolve(worldDir);
+  if (!fs.existsSync(resolvedWorldDir) || !fs.statSync(resolvedWorldDir).isDirectory()) {
+    throw new Error(`World directory does not exist: ${resolvedWorldDir}`);
+  }
+
+  const size = validateBounds(bounds);
+  const volumeBig = BigInt(size.x) * BigInt(size.y) * BigInt(size.z);
+  const maxVoxels = options.maxVoxels ?? DEFAULT_MAX_VOXELS;
+  if (!Number.isSafeInteger(maxVoxels) || maxVoxels < 1) {
+    throw new RangeError(`Invalid maxVoxels ${maxVoxels}: must be a positive safe integer`);
+  }
+  if (maxVoxels > HARD_MAX_VOXELS) {
+    throw new RangeError(
+      `VOXEL_LIMIT_EXCEEDED: Requested maxVoxels ${maxVoxels} exceeds hard safety ceiling ${HARD_MAX_VOXELS}`,
+    );
+  }
+  if (volumeBig > BigInt(maxVoxels)) {
+    throw new RangeError(
+      `VOXEL_LIMIT_EXCEEDED: Requested world window volume ${volumeBig.toString()} exceeds limit ${maxVoxels} ` +
+        `(size=${size.x}x${size.y}x${size.z}, ` +
+        `bounds=[${bounds.min.x},${bounds.min.y},${bounds.min.z}]..[${bounds.max.x},${bounds.max.y},${bounds.max.z}]).`,
+    );
+  }
+  const volume = Number(volumeBig);
+
+  const { dimensionId, regionDir, entitiesDir } = resolveDimensionSubdirs(
+    resolvedWorldDir,
+    options.dimensionId,
+  );
+  const includeEntities = options.includeEntities !== false;
+  const maxChunkBytes = options.maxChunkDecompressedBytes ?? DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES;
+  const warnings: string[] = [];
+  const levelMeta = await readWorldLevelDat(resolvedWorldDir, warnings);
+
+  const loadTerrainRegion = createReadOnlyRegionCache(regionDir);
+  const loadEntitiesRegion = createReadOnlyRegionCache(entitiesDir);
+
+  // Initialize ALL voxels to VoxelPresence.UNSET (0) so unknown/missing/incomplete air is NEVER safe AIR
+  const presence = new Uint8Array(volume); // VoxelPresence.UNSET === 0
+  const paletteIndices = new Uint16Array(volume);
+  const airSpec = makeBlockState("minecraft:air");
+  const palette: BlockStateSpec[] = [airSpec];
+  const paletteMap = new Map<string, number>([[airSpec.stateStr, 0]]);
+
+  const internState = (spec: BlockStateSpec): number => {
+    const existing = paletteMap.get(spec.stateStr);
+    if (existing !== undefined) return existing;
+    const idx = palette.length;
+    if (idx >= MAX_LITEMATIC_PALETTE_LENGTH) {
+      throw new RangeError(
+        `PALETTE_LIMIT_EXCEEDED: World window palette length exceeds maximum supported Uint16 size (${MAX_LITEMATIC_PALETTE_LENGTH})`,
+      );
+    }
+    palette.push(spec);
+    paletteMap.set(spec.stateStr, idx);
+    return idx;
+  };
+
+  const coverage: CoverageRegionSpec[] = [];
+  const chunkStatusCounts: Record<string, number> = {};
+  let incompleteChunkCount = 0;
+  let missingChunkSlotCount = 0;
+  let corruptChunkCount = 0;
+  let detectedDataVersion = levelMeta.dataVersion;
+
+  const blockEntities: Array<{
+    readonly pos: Vec3;
+    readonly meta: DesensitizedBlockEntityMeta;
+    readonly rawNbt: unknown;
+  }> = [];
+  const entities: Array<{
+    readonly meta: DesensitizedEntityMeta;
+    readonly rawNbt: unknown;
+  }> = [];
+  const seenEntityUuids = new Set<string>();
+  const pendingBlockTicks: unknown[] = [];
+  const pendingFluidTicks: unknown[] = [];
+
+  let cachedSnapshot: McVersionSnapshot | null = options.snapshot ?? null;
+  const getSnapshot = (): McVersionSnapshot => {
+    if (!cachedSnapshot) cachedSnapshot = loadMc12111Snapshot();
+    return cachedSnapshot;
+  };
+
+  const cx0 = floorDiv(bounds.min.x, 16);
+  const cx1 = floorDiv(bounds.max.x, 16);
+  const cz0 = floorDiv(bounds.min.z, 16);
+  const cz1 = floorDiv(bounds.max.z, 16);
+  const sy0 = floorDiv(bounds.min.y, 16);
+  const sy1 = floorDiv(bounds.max.y, 16);
+
+  const origin: Vec3 = { x: bounds.min.x, y: bounds.min.y, z: bounds.min.z };
+
+  const collectEntitiesFromList = (rawList: unknown): void => {
+    if (!Array.isArray(rawList)) return;
+    for (const item of rawList) {
+      if (!item || typeof item !== "object") continue;
+      const ent = item as Record<string, unknown>;
+      if (!isEntityInsideBounds(ent, bounds)) continue;
+      const uuidKey = getEntityUuidKey(ent);
+      if (uuidKey) {
+        if (seenEntityUuids.has(uuidKey)) continue;
+        seenEntityUuids.add(uuidKey);
+      }
+      const cloned = deepCloneNbt(ent);
+      const meta = translateWorldEntityToLocal(cloned, origin);
+      entities.push({ meta, rawNbt: cloned });
+    }
+  };
+
+  for (let cz = cz0; cz <= cz1; cz++) {
+    const chunkMinZ = Math.max(bounds.min.z, cz * 16);
+    const chunkMaxZ = Math.min(bounds.max.z, cz * 16 + 15);
+    const rz = floorDiv(cz, 32);
+    const rlz = floorMod(cz, 32);
+
+    for (let cx = cx0; cx <= cx1; cx++) {
+      const chunkMinX = Math.max(bounds.min.x, cx * 16);
+      const chunkMaxX = Math.min(bounds.max.x, cx * 16 + 15);
+      const rx = floorDiv(cx, 32);
+      const rlx = floorMod(cx, 32);
+
+      const chunkClippedBounds: Bounds3 = {
+        min: { x: chunkMinX, y: bounds.min.y, z: chunkMinZ },
+        max: { x: chunkMaxX, y: bounds.max.y, z: chunkMaxZ },
+      };
+
+      const reg = loadTerrainRegion(rx, rz);
+      if (!reg.exists || !reg.buf) {
+        missingChunkSlotCount++;
+        coverage.push({
+          bounds: chunkClippedBounds,
+          dataState: "missing_slot",
+          boundarySource: "likely_ungenerated",
+          evidenceNote: `missing_region_file:r.${rx}.${rz}.mca`,
+        });
+        continue;
+      }
+
+      const decoded = await decodeChunkNbtFromRegionBuffer(reg.buf, rlx, rlz, maxChunkBytes);
+      if (!decoded.ok) {
+        if (decoded.state === "missing_slot") {
+          missingChunkSlotCount++;
+          coverage.push({
+            bounds: chunkClippedBounds,
+            dataState: "missing_slot",
+            boundarySource: "likely_ungenerated",
+            evidenceNote: `missing_chunk_slot:${cx},${cz}`,
+          });
+        } else {
+          corruptChunkCount++;
+          const note = `${decoded.detail}:chunk=${cx},${cz}`;
+          warnings.push(`Corrupt or unsupported chunk (${cx},${cz}): ${decoded.detail}`);
+          coverage.push({
+            bounds: chunkClippedBounds,
+            dataState: "corrupt_or_unsupported",
+            boundarySource: "unknown",
+            evidenceNote: note,
+          });
+        }
+        continue;
+      }
+
+      const nbt = decoded.nbt;
+      const chunkDv = toNum(nbt.DataVersion, 0);
+      if (detectedDataVersion === undefined && chunkDv > 0) {
+        detectedDataVersion = chunkDv;
+      }
+
+      const status = extractChunkStatus(nbt);
+      chunkStatusCounts[status] = (chunkStatusCounts[status] ?? 0) + 1;
+      const isFull = isChunkStatusFull(status);
+
+      // Decode & validate all overlapping sections BEFORE mutating presence/paletteIndices
+      const sectionByY = new Map<number, Record<string, unknown>>();
+      for (const sec of extractChunkSections(nbt)) {
+        sectionByY.set(toNum(sec.Y, 0), sec);
+      }
+
+      interface DecodedSectionWork {
+        readonly sy: number;
+        readonly indices: Uint16Array;
+        readonly globalPaletteIdx: Uint16Array;
+        readonly isAirMask: Uint8Array;
+      }
+
+      const sectionWork: Array<DecodedSectionWork | { readonly sy: number; readonly empty: true }> = [];
+      let sectionCorruptError: string | null = null;
+
+      for (let sy = sy0; sy <= sy1; sy++) {
+        const sec = sectionByY.get(sy);
+        const bs = sec?.block_states as Record<string, unknown> | undefined;
+        const pal = Array.isArray(bs?.palette)
+          ? (bs.palette as readonly Record<string, unknown>[])
+          : null;
+        if (!pal || pal.length === 0) {
+          sectionWork.push({ sy, empty: true });
+          continue;
+        }
+        try {
+          const indices = unpackMcaSectionBlockStates(bs?.data, pal.length);
+          const globalPaletteIdx = new Uint16Array(pal.length);
+          const isAirMask = new Uint8Array(pal.length);
+          for (let pi = 0; pi < pal.length; pi++) {
+            const spec = parsePaletteEntryToSpec(pal[pi]!);
+            const air = isAirBlockId(spec.blockId);
+            isAirMask[pi] = air ? 1 : 0;
+            globalPaletteIdx[pi] = air && spec.blockId === "minecraft:air" ? 0 : internState(spec);
+          }
+          sectionWork.push({ sy, indices, globalPaletteIdx, isAirMask });
+        } catch (err) {
+          sectionCorruptError = err instanceof Error ? err.message : String(err);
+          break;
+        }
+      }
+
+      if (sectionCorruptError !== null) {
+        corruptChunkCount++;
+        warnings.push(`Corrupt block_states in chunk (${cx},${cz}): ${sectionCorruptError}`);
+        coverage.push({
+          bounds: chunkClippedBounds,
+          dataState: "corrupt_or_unsupported",
+          boundarySource: "unknown",
+          evidenceNote: `corrupt_block_states:${sectionCorruptError}:chunk=${cx},${cz}`,
+        });
+        continue;
+      }
+
+      if (!isFull) {
+        incompleteChunkCount++;
+        coverage.push({
+          bounds: chunkClippedBounds,
+          dataState: "unloaded",
+          boundarySource: "likely_ungenerated",
+          evidenceNote: `chunk_status:${status}`,
+        });
+      }
+
+      // Write decoded section voxels into IR arrays
+      for (const work of sectionWork) {
+        const wy0 = Math.max(bounds.min.y, work.sy * 16);
+        const wy1 = Math.min(bounds.max.y, work.sy * 16 + 15);
+        if ("empty" in work) {
+          if (isFull) {
+            for (let wy = wy0; wy <= wy1; wy++) {
+              const lyOut = wy - bounds.min.y;
+              for (let wz = chunkMinZ; wz <= chunkMaxZ; wz++) {
+                const lzOut = wz - bounds.min.z;
+                const rowBase = (lyOut * size.z + lzOut) * size.x;
+                for (let wx = chunkMinX; wx <= chunkMaxX; wx++) {
+                  const outIdx = rowBase + (wx - bounds.min.x);
+                  presence[outIdx] = VoxelPresence.AIR;
+                  paletteIndices[outIdx] = 0;
+                }
+              }
+            }
+          }
+          // For !isFull, intentionally leave presence as VoxelPresence.UNSET!
+          continue;
+        }
+
+        const { indices, globalPaletteIdx, isAirMask } = work;
+        for (let wy = wy0; wy <= wy1; wy++) {
+          const lySec = floorMod(wy, 16);
+          const lyOut = wy - bounds.min.y;
+          const secYBase = lySec * 256;
+          for (let wz = chunkMinZ; wz <= chunkMaxZ; wz++) {
+            const lzSec = floorMod(wz, 16);
+            const lzOut = wz - bounds.min.z;
+            const secYZBase = secYBase + lzSec * 16;
+            const outRowBase = (lyOut * size.z + lzOut) * size.x;
+            for (let wx = chunkMinX; wx <= chunkMaxX; wx++) {
+              const lxSec = floorMod(wx, 16);
+              const pLocal = indices[secYZBase + lxSec]!;
+              const outIdx = outRowBase + (wx - bounds.min.x);
+              if (isAirMask[pLocal] === 1) {
+                if (isFull) {
+                  presence[outIdx] = VoxelPresence.AIR;
+                  paletteIndices[outIdx] = globalPaletteIdx[pLocal]!;
+                }
+                // For !isFull, intentionally leave presence[outIdx] === VoxelPresence.UNSET!
+              } else {
+                presence[outIdx] = VoxelPresence.BLOCK;
+                paletteIndices[outIdx] = globalPaletteIdx[pLocal]!;
+              }
+            }
+          }
+        }
+      }
+
+      // Losslessly preserve block_entities inside bounds (local coords 0..size-1)
+      const rawBlockEntities = Array.isArray(nbt.block_entities)
+        ? (nbt.block_entities as readonly Record<string, unknown>[])
+        : Array.isArray(nbt.TileEntities)
+          ? (nbt.TileEntities as readonly Record<string, unknown>[])
+          : [];
+      for (const be of rawBlockEntities) {
+        if (!be || typeof be !== "object") continue;
+        const bx = toNum(be.x, NaN);
+        const by = toNum(be.y, NaN);
+        const bz = toNum(be.z, NaN);
+        if (
+          bx >= bounds.min.x &&
+          bx <= bounds.max.x &&
+          by >= bounds.min.y &&
+          by <= bounds.max.y &&
+          bz >= bounds.min.z &&
+          bz <= bounds.max.z
+        ) {
+          const localPos: Vec3 = {
+            x: bx - bounds.min.x,
+            y: by - bounds.min.y,
+            z: bz - bounds.min.z,
+          };
+          const cloned = deepCloneNbt(be);
+          cloned.x = new NBT.Int32(localPos.x);
+          cloned.y = new NBT.Int32(localPos.y);
+          cloned.z = new NBT.Int32(localPos.z);
+          const meta = desensitizeBlockEntity(cloned, localPos, getSnapshot());
+          blockEntities.push({ pos: localPos, meta, rawNbt: cloned });
+        }
+      }
+
+      // Losslessly preserve block_ticks and fluid_ticks inside bounds
+      const rawBlockTicks = Array.isArray(nbt.block_ticks)
+        ? (nbt.block_ticks as readonly Record<string, unknown>[])
+        : Array.isArray(nbt.TileTicks)
+          ? (nbt.TileTicks as readonly Record<string, unknown>[])
+          : [];
+      for (const tick of rawBlockTicks) {
+        if (!tick || typeof tick !== "object") continue;
+        const tx = toNum(tick.x, NaN);
+        const ty = toNum(tick.y, NaN);
+        const tz = toNum(tick.z, NaN);
+        if (
+          tx >= bounds.min.x &&
+          tx <= bounds.max.x &&
+          ty >= bounds.min.y &&
+          ty <= bounds.max.y &&
+          tz >= bounds.min.z &&
+          tz <= bounds.max.z
+        ) {
+          const cloned = deepCloneNbt(tick);
+          cloned.x = new NBT.Int32(tx - bounds.min.x);
+          cloned.y = new NBT.Int32(ty - bounds.min.y);
+          cloned.z = new NBT.Int32(tz - bounds.min.z);
+          pendingBlockTicks.push(cloned);
+        }
+      }
+
+      const rawFluidTicks = Array.isArray(nbt.fluid_ticks)
+        ? (nbt.fluid_ticks as readonly Record<string, unknown>[])
+        : Array.isArray(nbt.LiquidTicks)
+          ? (nbt.LiquidTicks as readonly Record<string, unknown>[])
+          : [];
+      for (const tick of rawFluidTicks) {
+        if (!tick || typeof tick !== "object") continue;
+        const tx = toNum(tick.x, NaN);
+        const ty = toNum(tick.y, NaN);
+        const tz = toNum(tick.z, NaN);
+        if (
+          tx >= bounds.min.x &&
+          tx <= bounds.max.x &&
+          ty >= bounds.min.y &&
+          ty <= bounds.max.y &&
+          tz >= bounds.min.z &&
+          tz <= bounds.max.z
+        ) {
+          const cloned = deepCloneNbt(tick);
+          cloned.x = new NBT.Int32(tx - bounds.min.x);
+          cloned.y = new NBT.Int32(ty - bounds.min.y);
+          cloned.z = new NBT.Int32(tz - bounds.min.z);
+          pendingFluidTicks.push(cloned);
+        }
+      }
+
+      // Losslessly preserve entities from entities/r.<rx>.<rz>.mca (plus inline legacy Entities if any)
+      if (includeEntities) {
+        const entReg = loadEntitiesRegion(rx, rz);
+        if (entReg.exists && entReg.buf) {
+          const entDecoded = await decodeChunkNbtFromRegionBuffer(
+            entReg.buf,
+            rlx,
+            rlz,
+            maxChunkBytes,
+          );
+          if (entDecoded.ok) {
+            collectEntitiesFromList(entDecoded.nbt.Entities);
+          } else if (entDecoded.state === "corrupt_or_unsupported") {
+            warnings.push(
+              `Corrupt or unsupported entities chunk (${cx},${cz}): ${entDecoded.detail}`,
+            );
+          }
+        }
+        collectEntitiesFromList(nbt.Entities);
+      }
+    }
+  }
+
+  const finalDataVersion = detectedDataVersion ?? SUPPORTED_RENOVATION_DATA_VERSION;
+  const finalVersionId =
+    finalDataVersion === SUPPORTED_RENOVATION_DATA_VERSION
+      ? SUPPORTED_RENOVATION_VERSION_ID
+      : (levelMeta.versionName ?? `dv-${finalDataVersion}`);
+  const resolvedRegionName =
+    options.regionName ??
+    `${levelMeta.levelName ?? path.basename(resolvedWorldDir)}_${bounds.min.x}_${bounds.min.y}_${bounds.min.z}`;
+
+  const originalFrame: OriginalSchematicFrame = {
+    format: "litematic",
+    sourceDataVersion: finalDataVersion,
+    litematicVersion: 7,
+    litematicSubVersion: 1,
+    regionName: resolvedRegionName,
+    sourceRegionCount: 1,
+    sourceRegionNames: [resolvedRegionName],
+    originalPosition: { ...origin },
+    originalSignedSize: { ...size },
+    negativeShift: { x: 0, y: 0, z: 0 },
+    metadata: {
+      Author: "Renoblock",
+      Description: `Read-only world extract (${dimensionId})`,
+      Name: resolvedRegionName,
+    },
+  };
+
+  const sidecar: RawNbtSidecar = {
+    blockEntities,
+    entities,
+    pendingBlockTicks,
+    pendingFluidTicks,
+  };
+
+  const ir: CanonicalVoxelIR = {
+    edition: "java",
+    versionId: finalVersionId,
+    dataVersion: finalDataVersion,
+    size,
+    palette,
+    presence,
+    paletteIndices,
+    originalFrame,
+    sidecar,
+  };
+
+  return {
+    ir,
+    origin,
+    dimensionId,
+    coverage,
+    chunkStatusCounts,
+    incompleteChunkCount,
+    missingChunkSlotCount,
+    corruptChunkCount,
+    preservedEntityCount: entities.length,
+    preservedBlockEntityCount: blockEntities.length,
+    preservedBlockTickCount: pendingBlockTicks.length,
+    preservedFluidTickCount: pendingFluidTicks.length,
+    warnings,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 3. Out-of-Box Boundary Functional Dependency Tracer
+// ---------------------------------------------------------------------------
+
+interface LazySectionDecoded {
+  readonly palette: readonly BlockStateSpec[];
+  readonly indices: Uint16Array;
+}
+
+interface LazyChunkRecord {
+  readonly state: "full" | "incomplete" | "missing_slot" | "corrupt_or_unsupported";
+  readonly status?: string;
+  readonly rawSections: Map<number, Record<string, unknown>>;
+  readonly decodedSections: Map<number, LazySectionDecoded | null | "corrupt">;
+}
+
+interface WorldBlockProbe {
+  readonly state: ChunkDataState;
+  readonly blockId: string;
+  readonly properties: Readonly<Record<string, string>>;
+  readonly isUnknownOrIncomplete: boolean;
+}
+
+function isInsideBounds(x: number, y: number, z: number, b: Bounds3): boolean {
+  return (
+    x >= b.min.x &&
+    x <= b.max.x &&
+    y >= b.min.y &&
+    y <= b.max.y &&
+    z >= b.min.z &&
+    z <= b.max.z
+  );
+}
+
+function observerFacesToward(
+  obsPos: Vec3,
+  obsProps: Readonly<Record<string, string>>,
+  targetPos: Vec3,
+): boolean {
+  const facing = obsProps.facing;
+  if (!facing) return true; // If facing property absent, conservatively treat as potentially observing
+  const dx = targetPos.x - obsPos.x;
+  const dy = targetPos.y - obsPos.y;
+  const dz = targetPos.z - obsPos.z;
+  if (dx === 1 && dy === 0 && dz === 0) return facing === "east";
+  if (dx === -1 && dy === 0 && dz === 0) return facing === "west";
+  if (dx === 0 && dy === 1 && dz === 0) return facing === "up";
+  if (dx === 0 && dy === -1 && dz === 0) return facing === "down";
+  if (dx === 0 && dy === 0 && dz === 1) return facing === "south";
+  if (dx === 0 && dy === 0 && dz === -1) return facing === "north";
+  return false;
+}
+
+/**
+ * Inspects the 6 faces of `bounds` and traces continuous out-of-box functional chains
+ * (vertical `*_wall` signal columns, rail corridors, and redstone circuits) on-demand
+ * up to `maxTraceDepth` blocks outside `bounds`, strictly read-only.
+ */
+export async function traceOutOfBoxBoundaryDeps(
+  worldDir: string,
+  bounds: Bounds3,
+  options: TraceOutOfBoxBoundaryDepsOptions = {},
+): Promise<TraceOutOfBoxBoundaryDepsResult> {
+  const resolvedWorldDir = path.resolve(worldDir);
+  if (!fs.existsSync(resolvedWorldDir) || !fs.statSync(resolvedWorldDir).isDirectory()) {
+    throw new Error(`World directory does not exist: ${resolvedWorldDir}`);
+  }
+  validateBounds(bounds);
+
+  const maxTraceDepth = options.maxTraceDepth ?? DEFAULT_MAX_TRACE_DEPTH;
+  if (!Number.isSafeInteger(maxTraceDepth) || maxTraceDepth < 1) {
+    throw new RangeError(`Invalid maxTraceDepth ${maxTraceDepth}: must be an integer >= 1`);
+  }
+  const maxChunkBytes = options.maxChunkDecompressedBytes ?? DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES;
+  const { regionDir } = resolveDimensionSubdirs(resolvedWorldDir, options.dimensionId);
+
+  const loadRegion = createReadOnlyRegionCache(regionDir);
+  const chunkCache = new Map<string, LazyChunkRecord>();
+  const boxCx0 = floorDiv(bounds.min.x, 16);
+  const boxCx1 = floorDiv(bounds.max.x, 16);
+  const boxCz0 = floorDiv(bounds.min.z, 16);
+  const boxCz1 = floorDiv(bounds.max.z, 16);
+  let outsideChunksLoaded = 0;
+
+  const getChunk = async (cx: number, cz: number): Promise<LazyChunkRecord> => {
+    const key = `${cx},${cz}`;
+    const cached = chunkCache.get(key);
+    if (cached) return cached;
+
+    const isOutsideBoxXZ = cx < boxCx0 || cx > boxCx1 || cz < boxCz0 || cz > boxCz1;
+    const rx = floorDiv(cx, 32);
+    const rz = floorDiv(cz, 32);
+    const rlx = floorMod(cx, 32);
+    const rlz = floorMod(cz, 32);
+
+    const reg = loadRegion(rx, rz);
+    if (!reg.exists || !reg.buf) {
+      const rec: LazyChunkRecord = {
+        state: "missing_slot",
+        rawSections: new Map(),
+        decodedSections: new Map(),
+      };
+      chunkCache.set(key, rec);
+      return rec;
+    }
+
+    const decoded = await decodeChunkNbtFromRegionBuffer(reg.buf, rlx, rlz, maxChunkBytes);
+    if (!decoded.ok) {
+      const rec: LazyChunkRecord = {
+        state: decoded.state,
+        rawSections: new Map(),
+        decodedSections: new Map(),
+      };
+      chunkCache.set(key, rec);
+      return rec;
+    }
+
+    if (isOutsideBoxXZ) outsideChunksLoaded++;
+    const status = extractChunkStatus(decoded.nbt);
+    const rawSections = new Map<number, Record<string, unknown>>();
+    for (const sec of extractChunkSections(decoded.nbt)) {
+      rawSections.set(toNum(sec.Y, 0), sec);
+    }
+    const rec: LazyChunkRecord = {
+      state: isChunkStatusFull(status) ? "full" : "incomplete",
+      status,
+      rawSections,
+      decodedSections: new Map(),
+    };
+    chunkCache.set(key, rec);
+    return rec;
+  };
+
+  const probeWorldBlock = async (wx: number, wy: number, wz: number): Promise<WorldBlockProbe> => {
+    const cx = floorDiv(wx, 16);
+    const cz = floorDiv(wz, 16);
+    const chunk = await getChunk(cx, cz);
+    if (chunk.state === "missing_slot") {
+      return {
+        state: "missing_slot",
+        blockId: "minecraft:air",
+        properties: {},
+        isUnknownOrIncomplete: true,
+      };
+    }
+    if (chunk.state === "corrupt_or_unsupported") {
+      return {
+        state: "corrupt_or_unsupported",
+        blockId: "minecraft:air",
+        properties: {},
+        isUnknownOrIncomplete: true,
+      };
+    }
+
+    const sy = floorDiv(wy, 16);
+    let secDec = chunk.decodedSections.get(sy);
+    if (secDec === undefined) {
+      const rawSec = chunk.rawSections.get(sy);
+      const bs = rawSec?.block_states as Record<string, unknown> | undefined;
+      const pal = Array.isArray(bs?.palette)
+        ? (bs.palette as readonly Record<string, unknown>[])
+        : null;
+      if (!pal || pal.length === 0) {
+        secDec = null;
+      } else {
+        try {
+          const indices = unpackMcaSectionBlockStates(bs?.data, pal.length);
+          const palette = pal.map((p) => parsePaletteEntryToSpec(p));
+          secDec = { palette, indices };
+        } catch {
+          secDec = "corrupt";
+        }
+      }
+      chunk.decodedSections.set(sy, secDec);
+    }
+
+    if (secDec === "corrupt") {
+      return {
+        state: "corrupt_or_unsupported",
+        blockId: "minecraft:air",
+        properties: {},
+        isUnknownOrIncomplete: true,
+      };
+    }
+    if (secDec === null) {
+      return chunk.state === "full"
+        ? {
+            state: "known_air",
+            blockId: "minecraft:air",
+            properties: {},
+            isUnknownOrIncomplete: false,
+          }
+        : {
+            state: "unloaded",
+            blockId: "minecraft:air",
+            properties: {},
+            isUnknownOrIncomplete: true,
+          };
+    }
+
+    const lx = floorMod(wx, 16);
+    const ly = floorMod(wy, 16);
+    const lz = floorMod(wz, 16);
+    const spec = secDec.palette[secDec.indices[ly * 256 + lz * 16 + lx]!]!;
+    const air = isAirBlockId(spec.blockId);
+    if (air) {
+      return chunk.state === "full"
+        ? {
+            state: "known_air",
+            blockId: spec.blockId,
+            properties: spec.properties,
+            isUnknownOrIncomplete: false,
+          }
+        : {
+            state: "unloaded",
+            blockId: spec.blockId,
+            properties: spec.properties,
+            isUnknownOrIncomplete: true,
+          };
+    }
+    return {
+      state: "known_block",
+      blockId: spec.blockId,
+      properties: spec.properties,
+      isUnknownOrIncomplete: false,
+    };
+  };
+
+  const dependencies: BoundaryDependency[] = [];
+  let inspectedBoundaryBlocks = 0;
+
+  const toLocal = (wx: number, wy: number, wz: number): Vec3 => ({
+    x: wx - bounds.min.x,
+    y: wy - bounds.min.y,
+    z: wz - bounds.min.z,
+  });
+
+  // Helper: trace vertical *_wall column extending below bounds.min.y or above bounds.max.y
+  const traceVerticalWall = async (
+    face: "down" | "up",
+    entryPosWorld: Vec3,
+    entryBlockId: string,
+  ): Promise<BoundaryDependency | null> => {
+    const dy = face === "down" ? -1 : 1;
+    let outsideLength = 0;
+    let lastWallPos: Vec3 | null = null;
+    let lastWallBlockId = entryBlockId;
+    let truncatedByMissingChunk = false;
+
+    interface ReceiverHit {
+      readonly blockId: string;
+      readonly pos: Vec3;
+      readonly priority: number; // 3 = inward-facing observer, 2 = other observer, 1 = other redstone receiver
+    }
+    let inlineReceiver: ReceiverHit | null = null;
+    let sideReceiver: ReceiverHit | null = null;
+    let endBlock: { readonly blockId: string; readonly pos: Vec3 } | null = null;
+
+    const pickBetterReceiver = (
+      current: ReceiverHit | null,
+      nbPos: Vec3,
+      wallPos: Vec3,
+      nb: WorldBlockProbe,
+    ): ReceiverHit | null => {
+      if (nb.isUnknownOrIncomplete || !WALL_SIGNAL_RECEIVER_IDS.has(nb.blockId)) return current;
+      let priority = 1;
+      if (nb.blockId === "minecraft:observer") {
+        priority = observerFacesToward(nbPos, nb.properties, wallPos) ? 3 : 2;
+      }
+      // Prefer higher priority, or deeper along the shaft on equal priority
+      if (!current || priority >= current.priority) {
+        return { blockId: nb.blockId, pos: nbPos, priority };
+      }
+      return current;
+    };
+
+    for (let step = 1; step <= maxTraceDepth; step++) {
+      const wy = entryPosWorld.y + dy * step;
+      const probe = await probeWorldBlock(entryPosWorld.x, wy, entryPosWorld.z);
+      if (probe.isUnknownOrIncomplete) {
+        truncatedByMissingChunk = true;
+        break;
+      }
+      if (isWallBlockId(probe.blockId)) {
+        outsideLength++;
+        lastWallBlockId = probe.blockId;
+        lastWallPos = { x: entryPosWorld.x, y: wy, z: entryPosWorld.z };
+
+        // Check 4 horizontal neighbors around this wall block for observers/redstone receivers
+        const horizOffsets: readonly (readonly [number, number])[] = [
+          [-1, 0],
+          [1, 0],
+          [0, -1],
+          [0, 1],
+        ];
+        for (const [ox, oz] of horizOffsets) {
+          const nbPos: Vec3 = { x: entryPosWorld.x + ox, y: wy, z: entryPosWorld.z + oz };
+          const nb = await probeWorldBlock(nbPos.x, nbPos.y, nbPos.z);
+          if (nb.isUnknownOrIncomplete) {
+            truncatedByMissingChunk = true;
+          } else {
+            sideReceiver = pickBetterReceiver(sideReceiver, nbPos, lastWallPos, nb);
+          }
+        }
+      } else {
+        const curPos: Vec3 = { x: entryPosWorld.x, y: wy, z: entryPosWorld.z };
+        endBlock = { blockId: probe.blockId, pos: curPos };
+        if (WALL_SIGNAL_RECEIVER_IDS.has(probe.blockId)) {
+          const pri =
+            probe.blockId === "minecraft:observer"
+              ? observerFacesToward(curPos, probe.properties, lastWallPos ?? entryPosWorld)
+                ? 3
+                : 2
+              : 1;
+          inlineReceiver = { blockId: probe.blockId, pos: curPos, priority: pri };
+        }
+        break;
+      }
+    }
+
+    if (outsideLength === 0 && !inlineReceiver && !truncatedByMissingChunk) {
+      return null;
+    }
+
+    // Also check one axial step beyond maxTraceDepth if we hit the depth cap while still in wall
+    if (outsideLength === maxTraceDepth && !inlineReceiver && !endBlock && !truncatedByMissingChunk) {
+      const beyondY = entryPosWorld.y + dy * (maxTraceDepth + 1);
+      const beyond = await probeWorldBlock(entryPosWorld.x, beyondY, entryPosWorld.z);
+      if (beyond.isUnknownOrIncomplete) {
+        truncatedByMissingChunk = true;
+      } else if (WALL_SIGNAL_RECEIVER_IDS.has(beyond.blockId)) {
+        inlineReceiver = {
+          blockId: beyond.blockId,
+          pos: { x: entryPosWorld.x, y: beyondY, z: entryPosWorld.z },
+          priority: beyond.blockId === "minecraft:observer" ? 3 : 1,
+        };
+      }
+    }
+
+    let terminalBlockId: string;
+    let terminalPosWorld: Vec3;
+    let hasObserverOrRedstoneReceiver = false;
+
+    const chosenReceiver =
+      inlineReceiver && sideReceiver
+        ? inlineReceiver.priority >= sideReceiver.priority
+          ? inlineReceiver
+          : sideReceiver
+        : (inlineReceiver ?? sideReceiver);
+
+    if (chosenReceiver) {
+      terminalBlockId = chosenReceiver.blockId;
+      terminalPosWorld = chosenReceiver.pos;
+      hasObserverOrRedstoneReceiver = true;
+    } else if (endBlock) {
+      terminalBlockId = endBlock.blockId;
+      terminalPosWorld = endBlock.pos;
+    } else {
+      terminalBlockId = lastWallBlockId;
+      terminalPosWorld = lastWallPos ?? entryPosWorld;
+    }
+
+    const note = hasObserverOrRedstoneReceiver
+      ? `Vertical wall column extends ${outsideLength} blocks ${face} from Y=${entryPosWorld.y} and couples to ${terminalBlockId} at (${terminalPosWorld.x},${terminalPosWorld.y},${terminalPosWorld.z}).`
+      : truncatedByMissingChunk
+        ? `Vertical wall column extends ${outsideLength} blocks ${face} from Y=${entryPosWorld.y} and is truncated by missing/incomplete chunk.`
+        : `Vertical wall column extends ${outsideLength} blocks ${face} from Y=${entryPosWorld.y}, terminating at ${terminalBlockId} (${terminalPosWorld.x},${terminalPosWorld.y},${terminalPosWorld.z}).`;
+
+    return {
+      kind: "vertical_wall_signal_column",
+      face,
+      entryPosWorld,
+      entryPosLocal: toLocal(entryPosWorld.x, entryPosWorld.y, entryPosWorld.z),
+      entryBlockId,
+      outsideLength,
+      terminalBlockId,
+      terminalPosWorld,
+      hasObserverOrRedstoneReceiver,
+      truncatedByMissingChunk,
+      note,
+    };
+  };
+
+  // Helper: trace rail corridor crossing a boundary face
+  const traceRailCorridor = async (
+    face: CardinalDir,
+    outDir: readonly [number, number, number],
+    entryPosWorld: Vec3,
+    entryBlockId: string,
+  ): Promise<BoundaryDependency | null> => {
+    const [dx, dy, dz] = outDir;
+    const seeds: Array<{ readonly pos: Vec3; readonly blockId: string; readonly depth: number }> = [];
+    let truncatedByMissingChunk = false;
+
+    const candidateSteps: Vec3[] =
+      dy === 0
+        ? [
+            { x: entryPosWorld.x + dx, y: entryPosWorld.y, z: entryPosWorld.z + dz },
+            { x: entryPosWorld.x + dx, y: entryPosWorld.y + 1, z: entryPosWorld.z + dz },
+            { x: entryPosWorld.x + dx, y: entryPosWorld.y - 1, z: entryPosWorld.z + dz },
+          ]
+        : [{ x: entryPosWorld.x, y: entryPosWorld.y + dy, z: entryPosWorld.z }];
+
+    for (const cPos of candidateSteps) {
+      if (isInsideBounds(cPos.x, cPos.y, cPos.z, bounds)) continue;
+      const probe = await probeWorldBlock(cPos.x, cPos.y, cPos.z);
+      if (probe.isUnknownOrIncomplete) {
+        truncatedByMissingChunk = true;
+      } else if (isRailBlockId(probe.blockId)) {
+        seeds.push({ pos: cPos, blockId: probe.blockId, depth: 1 });
+      }
+    }
+
+    if (seeds.length === 0 && !truncatedByMissingChunk) return null;
+
+    const visited = new Set<string>();
+    const queue: Array<{ readonly pos: Vec3; readonly blockId: string; readonly depth: number }> = [];
+    for (const s of seeds) {
+      const k = `${s.pos.x},${s.pos.y},${s.pos.z}`;
+      if (!visited.has(k)) {
+        visited.add(k);
+        queue.push(s);
+      }
+    }
+
+    let maxDepthReached = seeds.length > 0 ? 1 : 0;
+    let terminalBlockId = seeds[0]?.blockId ?? entryBlockId;
+    let terminalPosWorld: Vec3 = seeds[0]?.pos ?? {
+      x: entryPosWorld.x + dx,
+      y: entryPosWorld.y + dy,
+      z: entryPosWorld.z + dz,
+    };
+    let hasObserverOrRedstoneReceiver = entryBlockId === "minecraft:detector_rail";
+
+    const maxVisited = maxTraceDepth * 4;
+    let head = 0;
+    while (head < queue.length && visited.size <= maxVisited) {
+      const cur = queue[head++]!;
+      if (cur.depth >= maxDepthReached) {
+        maxDepthReached = cur.depth;
+        terminalBlockId = cur.blockId;
+        terminalPosWorld = cur.pos;
+      }
+      if (cur.blockId === "minecraft:detector_rail") {
+        hasObserverOrRedstoneReceiver = true;
+      }
+
+      // Check immediate redstone receivers adjacent to rail (e.g., observer/torch/block powering/reading rail)
+      const adjDirs: readonly (readonly [number, number, number])[] = [
+        [1, 0, 0],
+        [-1, 0, 0],
+        [0, 1, 0],
+        [0, -1, 0],
+        [0, 0, 1],
+        [0, 0, -1],
+      ];
+      for (const [ax, ay, az] of adjDirs) {
+        const nx = cur.pos.x + ax;
+        const ny = cur.pos.y + ay;
+        const nz = cur.pos.z + az;
+        if (isInsideBounds(nx, ny, nz, bounds)) continue;
+        const nb = await probeWorldBlock(nx, ny, nz);
+        if (nb.isUnknownOrIncomplete) {
+          truncatedByMissingChunk = true;
+        } else if (REDSTONE_COMPONENT_IDS.has(nb.blockId)) {
+          hasObserverOrRedstoneReceiver = true;
+        }
+      }
+
+      if (cur.depth >= maxTraceDepth) continue;
+
+      const horizSteps: readonly (readonly [number, number])[] = [
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+      ];
+      for (const [hx, hz] of horizSteps) {
+        for (const hy of [0, 1, -1] as const) {
+          const nx = cur.pos.x + hx;
+          const ny = cur.pos.y + hy;
+          const nz = cur.pos.z + hz;
+          if (isInsideBounds(nx, ny, nz, bounds)) continue;
+          const k = `${nx},${ny},${nz}`;
+          if (visited.has(k)) continue;
+          const nb = await probeWorldBlock(nx, ny, nz);
+          if (nb.isUnknownOrIncomplete) {
+            truncatedByMissingChunk = true;
+          } else if (isRailBlockId(nb.blockId)) {
+            visited.add(k);
+            queue.push({ pos: { x: nx, y: ny, z: nz }, blockId: nb.blockId, depth: cur.depth + 1 });
+          }
+        }
+      }
+    }
+
+    return {
+      kind: "rail_corridor",
+      face,
+      entryPosWorld,
+      entryPosLocal: toLocal(entryPosWorld.x, entryPosWorld.y, entryPosWorld.z),
+      entryBlockId,
+      outsideLength: maxDepthReached,
+      terminalBlockId,
+      terminalPosWorld,
+      hasObserverOrRedstoneReceiver,
+      truncatedByMissingChunk,
+      note: truncatedByMissingChunk
+        ? `Rail corridor exits ${face} face at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), traced ${maxDepthReached} blocks outside before hitting missing/incomplete chunk.`
+        : `Rail corridor exits ${face} face at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), traced ${maxDepthReached} blocks outside to ${terminalBlockId} at (${terminalPosWorld.x},${terminalPosWorld.y},${terminalPosWorld.z}).`,
+    };
+  };
+
+  // Helper: trace redstone component circuit crossing a boundary face
+  const traceRedstoneCircuit = async (
+    face: CardinalDir,
+    outDir: readonly [number, number, number],
+    entryPosWorld: Vec3,
+    entryBlockId: string,
+  ): Promise<BoundaryDependency | null> => {
+    const [dx, dy, dz] = outDir;
+    const candidateSteps: Vec3[] =
+      entryBlockId === "minecraft:redstone_wire" && dy === 0
+        ? [
+            { x: entryPosWorld.x + dx, y: entryPosWorld.y, z: entryPosWorld.z + dz },
+            { x: entryPosWorld.x + dx, y: entryPosWorld.y + 1, z: entryPosWorld.z + dz },
+            { x: entryPosWorld.x + dx, y: entryPosWorld.y - 1, z: entryPosWorld.z + dz },
+          ]
+        : [{ x: entryPosWorld.x + dx, y: entryPosWorld.y + dy, z: entryPosWorld.z + dz }];
+
+    const seeds: Array<{ readonly pos: Vec3; readonly blockId: string; readonly depth: number }> = [];
+    let truncatedByMissingChunk = false;
+
+    for (const cPos of candidateSteps) {
+      if (isInsideBounds(cPos.x, cPos.y, cPos.z, bounds)) continue;
+      const probe = await probeWorldBlock(cPos.x, cPos.y, cPos.z);
+      if (probe.isUnknownOrIncomplete) {
+        truncatedByMissingChunk = true;
+      } else if (REDSTONE_COMPONENT_IDS.has(probe.blockId)) {
+        seeds.push({ pos: cPos, blockId: probe.blockId, depth: 1 });
+      }
+    }
+
+    if (seeds.length === 0 && !truncatedByMissingChunk) return null;
+
+    const visited = new Set<string>();
+    const queue: Array<{ readonly pos: Vec3; readonly blockId: string; readonly depth: number }> = [];
+    for (const s of seeds) {
+      const k = `${s.pos.x},${s.pos.y},${s.pos.z}`;
+      if (!visited.has(k)) {
+        visited.add(k);
+        queue.push(s);
+      }
+    }
+
+    let maxDepthReached = seeds.length > 0 ? 1 : 0;
+    let terminalBlockId = seeds[0]?.blockId ?? entryBlockId;
+    let terminalPosWorld: Vec3 = seeds[0]?.pos ?? {
+      x: entryPosWorld.x + dx,
+      y: entryPosWorld.y + dy,
+      z: entryPosWorld.z + dz,
+    };
+
+    const maxVisited = maxTraceDepth * 4;
+    let head = 0;
+    while (head < queue.length && visited.size <= maxVisited) {
+      const cur = queue[head++]!;
+      if (cur.depth >= maxDepthReached) {
+        maxDepthReached = cur.depth;
+        terminalBlockId = cur.blockId;
+        terminalPosWorld = cur.pos;
+      }
+      if (cur.depth >= maxTraceDepth) continue;
+
+      const stepDirs: Array<readonly [number, number, number]> = [
+        [1, 0, 0],
+        [-1, 0, 0],
+        [0, 1, 0],
+        [0, -1, 0],
+        [0, 0, 1],
+        [0, 0, -1],
+      ];
+      if (cur.blockId === "minecraft:redstone_wire") {
+        stepDirs.push(
+          [1, 1, 0],
+          [1, -1, 0],
+          [-1, 1, 0],
+          [-1, -1, 0],
+          [0, 1, 1],
+          [0, -1, 1],
+          [0, 1, -1],
+          [0, -1, -1],
+        );
+      }
+      for (const [sx, sy, sz] of stepDirs) {
+        const nx = cur.pos.x + sx;
+        const ny = cur.pos.y + sy;
+        const nz = cur.pos.z + sz;
+        if (isInsideBounds(nx, ny, nz, bounds)) continue;
+        const k = `${nx},${ny},${nz}`;
+        if (visited.has(k)) continue;
+        const nb = await probeWorldBlock(nx, ny, nz);
+        if (nb.isUnknownOrIncomplete) {
+          truncatedByMissingChunk = true;
+        } else if (REDSTONE_COMPONENT_IDS.has(nb.blockId)) {
+          visited.add(k);
+          queue.push({ pos: { x: nx, y: ny, z: nz }, blockId: nb.blockId, depth: cur.depth + 1 });
+        }
+      }
+    }
+
+    return {
+      kind: "redstone_circuit",
+      face,
+      entryPosWorld,
+      entryPosLocal: toLocal(entryPosWorld.x, entryPosWorld.y, entryPosWorld.z),
+      entryBlockId,
+      outsideLength: maxDepthReached,
+      terminalBlockId,
+      terminalPosWorld,
+      hasObserverOrRedstoneReceiver: true,
+      truncatedByMissingChunk,
+      note: truncatedByMissingChunk
+        ? `Redstone circuit (${entryBlockId}) exits ${face} face at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), truncated by missing/incomplete chunk after ${maxDepthReached} blocks.`
+        : `Redstone circuit (${entryBlockId}) exits ${face} face at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), traced ${maxDepthReached} blocks outside to ${terminalBlockId} at (${terminalPosWorld.x},${terminalPosWorld.y},${terminalPosWorld.z}).`,
+    };
+  };
+
+  const inspectBoundaryCell = async (
+    face: CardinalDir,
+    outDir: readonly [number, number, number],
+    wx: number,
+    wy: number,
+    wz: number,
+  ): Promise<void> => {
+    inspectedBoundaryBlocks++;
+    const probe = await probeWorldBlock(wx, wy, wz);
+    if (probe.state !== "known_block") return;
+
+    const entryPosWorld: Vec3 = { x: wx, y: wy, z: wz };
+    if ((face === "down" || face === "up") && isWallBlockId(probe.blockId)) {
+      const dep = await traceVerticalWall(face, entryPosWorld, probe.blockId);
+      if (dep) dependencies.push(dep);
+      return;
+    }
+    if (isRailBlockId(probe.blockId)) {
+      const dep = await traceRailCorridor(face, outDir, entryPosWorld, probe.blockId);
+      if (dep) dependencies.push(dep);
+      return;
+    }
+    if (REDSTONE_COMPONENT_IDS.has(probe.blockId)) {
+      const dep = await traceRedstoneCircuit(face, outDir, entryPosWorld, probe.blockId);
+      if (dep) dependencies.push(dep);
+    }
+  };
+
+  // Face 1: down (-Y, y = bounds.min.y)
+  for (let wz = bounds.min.z; wz <= bounds.max.z; wz++) {
+    for (let wx = bounds.min.x; wx <= bounds.max.x; wx++) {
+      await inspectBoundaryCell("down", [0, -1, 0], wx, bounds.min.y, wz);
+    }
+  }
+  // Face 2: up (+Y, y = bounds.max.y)
+  for (let wz = bounds.min.z; wz <= bounds.max.z; wz++) {
+    for (let wx = bounds.min.x; wx <= bounds.max.x; wx++) {
+      await inspectBoundaryCell("up", [0, 1, 0], wx, bounds.max.y, wz);
+    }
+  }
+  // Face 3: west (-X, x = bounds.min.x)
+  for (let wy = bounds.min.y; wy <= bounds.max.y; wy++) {
+    for (let wz = bounds.min.z; wz <= bounds.max.z; wz++) {
+      await inspectBoundaryCell("west", [-1, 0, 0], bounds.min.x, wy, wz);
+    }
+  }
+  // Face 4: east (+X, x = bounds.max.x)
+  for (let wy = bounds.min.y; wy <= bounds.max.y; wy++) {
+    for (let wz = bounds.min.z; wz <= bounds.max.z; wz++) {
+      await inspectBoundaryCell("east", [1, 0, 0], bounds.max.x, wy, wz);
+    }
+  }
+  // Face 5: north (-Z, z = bounds.min.z)
+  for (let wy = bounds.min.y; wy <= bounds.max.y; wy++) {
+    for (let wx = bounds.min.x; wx <= bounds.max.x; wx++) {
+      await inspectBoundaryCell("north", [0, 0, -1], wx, wy, bounds.min.z);
+    }
+  }
+  // Face 6: south (+Z, z = bounds.max.z)
+  for (let wy = bounds.min.y; wy <= bounds.max.y; wy++) {
+    for (let wx = bounds.min.x; wx <= bounds.max.x; wx++) {
+      await inspectBoundaryCell("south", [0, 0, 1], wx, wy, bounds.max.z);
+    }
+  }
+
+  let truncatedByMissingChunkCount = 0;
+  for (const dep of dependencies) {
+    if (dep.truncatedByMissingChunk) truncatedByMissingChunkCount++;
+  }
+
+  return {
+    dependencies,
+    inspectedBoundaryBlocks,
+    outsideChunksLoaded,
+    truncatedByMissingChunkCount,
+  };
+}

@@ -1,0 +1,923 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { gzipSync, zlibSync } from "fflate";
+import * as NBT from "nbtify";
+import {
+  voxelIndex,
+  VoxelPresence,
+  type Bounds3,
+} from "@renoblock/contracts";
+import {
+  DEFAULT_MAX_VOXELS,
+  extractWorldWindowToIr,
+  readLitematic,
+  resolveDimensionSubdirs,
+  scanWorldRegionsProgressive,
+  traceOutOfBoxBoundaryDeps,
+  writeLitematic,
+  type ScanWorldProgressEvent,
+} from "../index.js";
+
+// ---------------------------------------------------------------------------
+// Synthetic Anvil .mca / level.dat test builders (purely in os.tmpdir())
+// ---------------------------------------------------------------------------
+
+interface SyntheticChunkSlotInput {
+  readonly lx: number;
+  readonly lz: number;
+  readonly timestampSec?: number;
+  readonly compressionType: 1 | 2 | 3 | number;
+  readonly nbt?: Record<string, unknown>;
+  readonly rawChunkOverride?: {
+    readonly lengthField: number;
+    readonly compressionByte: number;
+    readonly payload?: Uint8Array;
+  };
+}
+
+function packMcaNonSpanningBlockStates(
+  indices: readonly number[],
+  paletteLength: number,
+): BigInt64Array {
+  assert.equal(indices.length, 4096);
+  const bitsPerEntry = Math.max(4, Math.ceil(Math.log2(Math.max(2, paletteLength))));
+  const entriesPerLong = Math.floor(64 / bitsPerEntry);
+  const longCount = Math.ceil(4096 / entriesPerLong);
+  const out = new BigInt64Array(longCount);
+  let idx = 0;
+  for (let li = 0; li < longCount; li++) {
+    let word = 0n;
+    for (let j = 0; j < entriesPerLong && idx < 4096; j++, idx++) {
+      word |= BigInt(indices[idx]!) << BigInt(j * bitsPerEntry);
+    }
+    out[li] = BigInt.asIntN(64, word);
+  }
+  return out;
+}
+
+function makeSection(
+  sy: number,
+  blocks: ReadonlyArray<{
+    readonly lx: number;
+    readonly ly: number;
+    readonly lz: number;
+    readonly Name: string;
+    readonly Properties?: Record<string, string>;
+  }>,
+  fillBlock: { readonly Name: string; readonly Properties?: Record<string, string> } = {
+    Name: "minecraft:air",
+  },
+): Record<string, unknown> {
+  const palette: Array<{ Name: string; Properties?: Record<string, string> }> = [fillBlock];
+  const paletteMap = new Map<string, number>();
+  const keyOf = (b: { Name: string; Properties?: Record<string, string> }): string =>
+    b.Properties
+      ? `${b.Name}[${Object.keys(b.Properties)
+          .sort()
+          .map((k) => `${k}=${b.Properties![k]}`)
+          .join(",")}]`
+      : b.Name;
+  paletteMap.set(keyOf(fillBlock), 0);
+
+  const indices = new Array<number>(4096).fill(0);
+  for (const b of blocks) {
+    const entry = b.Properties ? { Name: b.Name, Properties: b.Properties } : { Name: b.Name };
+    const k = keyOf(entry);
+    let pIdx = paletteMap.get(k);
+    if (pIdx === undefined) {
+      pIdx = palette.length;
+      palette.push(entry);
+      paletteMap.set(k, pIdx);
+    }
+    indices[b.ly * 256 + b.lz * 16 + b.lx] = pIdx;
+  }
+
+  const blockStates: Record<string, unknown> = { palette };
+  if (palette.length > 1) {
+    blockStates.data = packMcaNonSpanningBlockStates(indices, palette.length);
+  }
+  return {
+    Y: new NBT.Int8(sy),
+    block_states: blockStates,
+  };
+}
+
+async function buildSyntheticMcaBuffer(
+  slots: readonly SyntheticChunkSlotInput[],
+): Promise<Buffer> {
+  const header = Buffer.alloc(8192);
+  const sectorChunks: Buffer[] = [];
+  let nextSector = 2;
+
+  for (const slot of slots) {
+    const slotIdx = slot.lx + slot.lz * 32;
+    let bodyBuf: Buffer;
+
+    if (slot.rawChunkOverride) {
+      const payload = slot.rawChunkOverride.payload ?? new Uint8Array(0);
+      bodyBuf = Buffer.alloc(5 + payload.byteLength);
+      bodyBuf.writeUInt32BE(slot.rawChunkOverride.lengthField, 0);
+      bodyBuf[4] = slot.rawChunkOverride.compressionByte;
+      if (payload.byteLength > 0) {
+        Buffer.from(payload).copy(bodyBuf, 5);
+      }
+    } else {
+      assert.ok(slot.nbt, "Expected nbt payload for synthetic chunk");
+      const rawNbt = await NBT.write(slot.nbt as unknown as NBT.RootTagLike, {
+        endian: "big",
+        compression: null,
+        bedrockLevel: false,
+        rootName: "",
+      });
+      let compressed: Uint8Array;
+      if (slot.compressionType === 2) {
+        compressed = zlibSync(rawNbt);
+      } else if (slot.compressionType === 1) {
+        compressed = gzipSync(rawNbt);
+      } else {
+        compressed = rawNbt;
+      }
+      bodyBuf = Buffer.alloc(5 + compressed.byteLength);
+      bodyBuf.writeUInt32BE(compressed.byteLength + 1, 0);
+      bodyBuf[4] = slot.compressionType;
+      Buffer.from(compressed).copy(bodyBuf, 5);
+    }
+
+    const sectors = Math.max(1, Math.ceil(bodyBuf.length / 4096));
+    const padded = Buffer.alloc(sectors * 4096);
+    bodyBuf.copy(padded, 0);
+
+    const loc = ((nextSector & 0xffffff) << 8) | (sectors & 0xff);
+    header.writeUInt32BE(loc >>> 0, slotIdx * 4);
+    header.writeUInt32BE((slot.timestampSec ?? 1700000000) >>> 0, 4096 + slotIdx * 4);
+    sectorChunks.push(padded);
+    nextSector += sectors;
+  }
+
+  return Buffer.concat([header, ...sectorChunks]);
+}
+
+async function writeSyntheticLevelDat(
+  worldDir: string,
+  levelName: string,
+  dataVersion = 4671,
+  versionName = "1.21.11",
+): Promise<void> {
+  const nbt = {
+    Data: {
+      LevelName: levelName,
+      DataVersion: new NBT.Int32(dataVersion),
+      Version: {
+        Id: new NBT.Int32(dataVersion),
+        Name: versionName,
+        Series: "main",
+        Snapshot: new NBT.Int8(0),
+      },
+    },
+  };
+  const raw = await NBT.write(nbt as unknown as NBT.RootTagLike, {
+    endian: "big",
+    compression: null,
+    bedrockLevel: false,
+    rootName: "",
+  });
+  fs.writeFileSync(path.join(worldDir, "level.dat"), gzipSync(raw));
+}
+
+function makeTempWorldDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `renoblock-${prefix}-`));
+}
+
+function resolveLocalRealWorld(worldName: string): string | null {
+  const direct = path.resolve(process.cwd(), "temp/存档或建筑", worldName);
+  if (fs.existsSync(direct)) return direct;
+  const dotGit = path.resolve(process.cwd(), ".git");
+  if (fs.existsSync(dotGit) && fs.statSync(dotGit).isFile()) {
+    const text = fs.readFileSync(dotGit, "utf8").trim();
+    const match = /^gitdir:\s*(.+)$/m.exec(text);
+    if (match) {
+      const gitDir = path.resolve(process.cwd(), match[1]!.trim());
+      const mainRepo = path.resolve(gitDir, "../../..");
+      const viaMain = path.resolve(mainRepo, "temp/存档或建筑", worldName);
+      if (fs.existsSync(viaMain)) return viaMain;
+    }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic Self-Contained Unit Tests (Always Run)
+// ---------------------------------------------------------------------------
+
+test("resolveDimensionSubdirs maps overworld, nether, end, custom dimensions, and rejects unsafe paths", () => {
+  const root = path.resolve("/fake/world");
+  assert.deepEqual(resolveDimensionSubdirs(root), {
+    dimensionId: "minecraft:overworld",
+    regionDir: path.join(root, "region"),
+    entitiesDir: path.join(root, "entities"),
+  });
+  assert.deepEqual(resolveDimensionSubdirs(root, "the_nether"), {
+    dimensionId: "minecraft:the_nether",
+    regionDir: path.join(root, "DIM-1", "region"),
+    entitiesDir: path.join(root, "DIM-1", "entities"),
+  });
+  assert.deepEqual(resolveDimensionSubdirs(root, "minecraft:the_end"), {
+    dimensionId: "minecraft:the_end",
+    regionDir: path.join(root, "DIM1", "region"),
+    entitiesDir: path.join(root, "DIM1", "entities"),
+  });
+  assert.deepEqual(resolveDimensionSubdirs(root, "twilightforest:twilight_forest"), {
+    dimensionId: "twilightforest:twilight_forest",
+    regionDir: path.join(root, "dimensions", "twilightforest", "twilight_forest", "region"),
+    entitiesDir: path.join(root, "dimensions", "twilightforest", "twilight_forest", "entities"),
+  });
+  assert.throws(() => resolveDimensionSubdirs(root, "mod:../escape"), RangeError);
+});
+
+test("synthetic .mca: missing chunk slot -> missing_slot & VoxelPresence.UNSET (never AIR)", async () => {
+  const worldDir = makeTempWorldDir("missing-slot");
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    await writeSyntheticLevelDat(worldDir, "MissingSlotWorld");
+
+    // Populate ONLY chunk (0,0); chunk (1,0) slot is intentionally left empty (loc=0)
+    const fullChunk = {
+      DataVersion: new NBT.Int32(4671),
+      Status: "minecraft:full",
+      xPos: new NBT.Int32(0),
+      zPos: new NBT.Int32(0),
+      sections: [
+        makeSection(4, [{ lx: 0, ly: 0, lz: 0, Name: "minecraft:stone_bricks" }]),
+      ],
+      block_entities: [],
+      block_ticks: [],
+      fluid_ticks: [],
+    };
+    const mca = await buildSyntheticMcaBuffer([
+      { lx: 0, lz: 0, compressionType: 2, nbt: fullChunk },
+    ]);
+    fs.writeFileSync(path.join(worldDir, "region", "r.0.0.mca"), mca);
+
+    const bounds: Bounds3 = {
+      min: { x: 0, y: 64, z: 0 },
+      max: { x: 20, y: 66, z: 3 },
+    };
+    const res = await extractWorldWindowToIr(worldDir, bounds);
+
+    assert.equal(res.missingChunkSlotCount, 1);
+    assert.equal(res.corruptChunkCount, 0);
+    assert.equal(res.incompleteChunkCount, 0);
+    assert.equal(res.coverage.length, 1);
+    assert.equal(res.coverage[0]!.dataState, "missing_slot");
+    assert.equal(res.coverage[0]!.boundarySource, "likely_ungenerated");
+    assert.deepEqual(res.coverage[0]!.bounds, {
+      min: { x: 16, y: 64, z: 0 },
+      max: { x: 20, y: 66, z: 3 },
+    });
+
+    // Chunk (0,0): (0,64,0) is BLOCK, (1,64,0) is verified AIR
+    assert.equal(res.ir.presence[voxelIndex(0, 0, 0, res.ir.size)], VoxelPresence.BLOCK);
+    assert.equal(res.ir.presence[voxelIndex(1, 0, 0, res.ir.size)], VoxelPresence.AIR);
+
+    // Chunk (1,0) missing slot: EVERY voxel MUST be UNSET (0), NEVER AIR (1)!
+    for (let y = 0; y < res.ir.size.y; y++) {
+      for (let z = 0; z < res.ir.size.z; z++) {
+        for (let x = 16; x <= 20; x++) {
+          const pres = res.ir.presence[voxelIndex(x, y, z, res.ir.size)];
+          assert.equal(pres, VoxelPresence.UNSET, `Missing chunk voxel (${x},${y},${z}) must be UNSET`);
+        }
+      }
+    }
+  } finally {
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});
+
+test("synthetic .mca: incomplete chunk (Status: minecraft:structure_starts) flagged cleanly without safe AIR", async () => {
+  const worldDir = makeTempWorldDir("incomplete-chunk");
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    await writeSyntheticLevelDat(worldDir, "IncompleteWorld");
+
+    const fullChunk = {
+      DataVersion: new NBT.Int32(4671),
+      Status: "minecraft:full",
+      xPos: new NBT.Int32(0),
+      zPos: new NBT.Int32(0),
+      sections: [makeSection(4, [{ lx: 2, ly: 0, lz: 2, Name: "minecraft:oak_planks" }])],
+    };
+    const incompleteChunk = {
+      DataVersion: new NBT.Int32(4671),
+      Status: "minecraft:structure_starts",
+      xPos: new NBT.Int32(1),
+      zPos: new NBT.Int32(0),
+      sections: [
+        // Single-entry all-air section inside an ungenerated structure_starts chunk
+        makeSection(4, [], { Name: "minecraft:air" }),
+      ],
+    };
+    const mca = await buildSyntheticMcaBuffer([
+      { lx: 0, lz: 0, compressionType: 2, nbt: fullChunk },
+      { lx: 1, lz: 0, compressionType: 1, nbt: incompleteChunk }, // gzip compression
+    ]);
+    fs.writeFileSync(path.join(worldDir, "region", "r.0.0.mca"), mca);
+
+    const bounds: Bounds3 = {
+      min: { x: 0, y: 64, z: 0 },
+      max: { x: 19, y: 65, z: 3 },
+    };
+    const res = await extractWorldWindowToIr(worldDir, bounds);
+
+    assert.equal(res.incompleteChunkCount, 1);
+    assert.equal(res.chunkStatusCounts["minecraft:full"], 1);
+    assert.equal(res.chunkStatusCounts["minecraft:structure_starts"], 1);
+    const incCov = res.coverage.find((c) => c.evidenceNote === "chunk_status:minecraft:structure_starts");
+    assert.ok(incCov, "Expected CoverageRegionSpec with evidenceNote=chunk_status:minecraft:structure_starts");
+    assert.equal(incCov.dataState, "unloaded");
+    assert.equal(incCov.boundarySource, "likely_ungenerated");
+
+    // Incomplete chunk's air section MUST stay VoxelPresence.UNSET (never AIR!)
+    for (let y = 0; y < res.ir.size.y; y++) {
+      for (let z = 0; z < res.ir.size.z; z++) {
+        for (let x = 16; x <= 19; x++) {
+          assert.equal(
+            res.ir.presence[voxelIndex(x, y, z, res.ir.size)],
+            VoxelPresence.UNSET,
+            `Incomplete chunk voxel (${x},${y},${z}) must not be treated as safe AIR`,
+          );
+        }
+      }
+    }
+  } finally {
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});
+
+test("synthetic .mca: truncated <8192B file, external .mcc (0x82), unknown compression & mod dirs handled safely", async () => {
+  const worldDir = makeTempWorldDir("corrupt-mcc");
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    // Add third-party mod folder (must be strictly ignored)
+    fs.mkdirSync(path.join(worldDir, "voxy"), { recursive: true });
+    fs.writeFileSync(path.join(worldDir, "voxy", "r.99.99.mca"), Buffer.from("not-a-region"));
+    await writeSyntheticLevelDat(worldDir, "CorruptTestWorld");
+
+    // 1. Truncated < 8192 byte region file r.1.0.mca
+    fs.writeFileSync(path.join(worldDir, "region", "r.1.0.mca"), Buffer.alloc(128));
+
+    // 2. r.0.0.mca containing 1 valid chunk (0,0), 1 external .mcc chunk (1,0, comp=0x82), 1 unknown compression (2,0, comp=99)
+    const validChunk = {
+      DataVersion: new NBT.Int32(4671),
+      Status: "minecraft:full",
+      xPos: new NBT.Int32(0),
+      zPos: new NBT.Int32(0),
+      sections: [makeSection(4, [{ lx: 0, ly: 0, lz: 0, Name: "minecraft:copper_block" }])],
+    };
+    const mca = await buildSyntheticMcaBuffer([
+      { lx: 0, lz: 0, compressionType: 2, nbt: validChunk },
+      {
+        lx: 1,
+        lz: 0,
+        compressionType: 0x82,
+        rawChunkOverride: { lengthField: 1, compressionByte: 0x82 },
+      },
+      {
+        lx: 2,
+        lz: 0,
+        compressionType: 99,
+        rawChunkOverride: { lengthField: 5, compressionByte: 99, payload: new Uint8Array([1, 2, 3, 4]) },
+      },
+    ]);
+    fs.writeFileSync(path.join(worldDir, "region", "r.0.0.mca"), mca);
+
+    const progressEvents: ScanWorldProgressEvent[] = [];
+    const scan = await scanWorldRegionsProgressive(worldDir, {
+      maxRegionsToSample: 2,
+      onProgress: (ev) => progressEvents.push(ev),
+    });
+
+    assert.equal(scan.levelName, "CorruptTestWorld");
+    assert.equal(scan.dataVersion, 4671);
+    assert.equal(scan.regionCount, 2); // voxy/ ignored!
+    assert.equal(scan.validRegionCount, 1);
+    assert.equal(scan.populatedChunkSlots, 3);
+    assert.ok(progressEvents.some((e) => e.phase === "done"));
+
+    // Truncated file & .mcc / unknown compression must both surface as corrupt_or_unsupported with zero crash
+    assert.ok(
+      scan.corruptRegions.some((c) => c.fileName === "r.1.0.mca" && c.reason === "truncated_region_file"),
+      "Truncated r.1.0.mca should be reported in corruptRegions",
+    );
+    assert.ok(
+      scan.corruptRegions.some((c) => c.fileName === "r.0.0.mca" && c.corruptChunkCount === 2),
+      "External .mcc + unknown compression chunks in r.0.0.mca should be counted",
+    );
+    const corruptCov = scan.coverage.filter((c) => c.dataState === "corrupt_or_unsupported");
+    assert.ok(corruptCov.length >= 3, `Expected >= 3 corrupt_or_unsupported coverage entries, got ${corruptCov.length}`);
+    assert.ok(corruptCov.some((c) => c.evidenceNote?.includes("external_mcc_chunk")));
+    assert.ok(corruptCov.some((c) => c.evidenceNote?.includes("unsupported_compression")));
+
+    // Sampled summary carries candidateHintsOnly: true
+    const r00 = scan.regionSummaries.find((r) => r.fileName === "r.0.0.mca")!;
+    assert.ok(r00.sample, "r.0.0.mca should be sampled");
+    assert.equal(r00.sample.candidateHintsOnly, true);
+    assert.equal(r00.sample.candidateBlockCounts["minecraft:copper_block"], 1);
+    assert.equal(r00.sample.surfaceYBand.nonAirSectionCount, 1);
+
+    // Extracting across valid (0,0) + .mcc (1,0) + unknown (2,0) leaves corrupt chunks UNSET
+    const ext = await extractWorldWindowToIr(worldDir, {
+      min: { x: 0, y: 64, z: 0 },
+      max: { x: 35, y: 64, z: 1 },
+    });
+    assert.equal(ext.corruptChunkCount, 2);
+    assert.equal(ext.ir.presence[voxelIndex(0, 0, 0, ext.ir.size)], VoxelPresence.BLOCK);
+    assert.equal(ext.ir.presence[voxelIndex(16, 0, 0, ext.ir.size)], VoxelPresence.UNSET);
+    assert.equal(ext.ir.presence[voxelIndex(32, 0, 0, ext.ir.size)], VoxelPresence.UNSET);
+    assert.equal(
+      ext.coverage.filter((c) => c.dataState === "corrupt_or_unsupported").length,
+      2,
+    );
+  } finally {
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});
+
+test("synthetic .mca: lossless blocks + chest BE + 1.21.5+ painting entity + ticks round-trip through writeLitematic/readLitematic", async () => {
+  const worldDir = makeTempWorldDir("full-roundtrip");
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    fs.mkdirSync(path.join(worldDir, "entities"), { recursive: true });
+    await writeSyntheticLevelDat(worldDir, "RoundTripWorld");
+
+    // Place blocks around world (10..15, 64..67, 20..25) inside chunk (0, 1) -> lx=10..15, lz=4..9
+    const chunk01 = {
+      DataVersion: new NBT.Int32(4671),
+      Status: "minecraft:full",
+      xPos: new NBT.Int32(0),
+      zPos: new NBT.Int32(1),
+      sections: [
+        makeSection(4, [
+          { lx: 11, ly: 0, lz: 5, Name: "minecraft:stone_bricks" },
+          {
+            lx: 12,
+            ly: 1,
+            lz: 6,
+            Name: "minecraft:chest",
+            Properties: { facing: "north", type: "single", waterlogged: "false" },
+          },
+          { lx: 13, ly: 2, lz: 7, Name: "minecraft:deepslate_bricks" },
+        ]),
+      ],
+      block_entities: [
+        {
+          id: "minecraft:chest",
+          x: new NBT.Int32(12),
+          y: new NBT.Int32(65),
+          z: new NBT.Int32(22),
+          CustomName: '{"text":"DO NOT LEAK PROMPT"}',
+          Items: [
+            { Slot: new NBT.Int8(0), id: "minecraft:diamond", count: new NBT.Int32(7) },
+          ],
+        },
+        // Out-of-bounds BE must be excluded
+        {
+          id: "minecraft:chest",
+          x: new NBT.Int32(2),
+          y: new NBT.Int32(65),
+          z: new NBT.Int32(22),
+          Items: [],
+        },
+      ],
+      block_ticks: [
+        { i: "minecraft:repeater", x: new NBT.Int32(11), y: new NBT.Int32(65), z: new NBT.Int32(21), t: new NBT.Int32(2), p: new NBT.Int32(0) },
+      ],
+      fluid_ticks: [
+        { i: "minecraft:water", x: new NBT.Int32(12), y: new NBT.Int32(64), z: new NBT.Int32(21), t: new NBT.Int32(5), p: new NBT.Int32(0) },
+      ],
+    };
+
+    const entChunk01 = {
+      DataVersion: new NBT.Int32(4671),
+      Position: new Int32Array([0, 1]),
+      Entities: [
+        {
+          id: "minecraft:painting",
+          UUID: new Int32Array([1, 2, 3, 4]),
+          Pos: [13.5, 66.5, 22.03125],
+          block_pos: new Int32Array([13, 66, 22]),
+          facing: new NBT.Int8(2), // north
+          variant: "minecraft:kebab",
+        },
+        // Out-of-bounds entity must be excluded
+        {
+          id: "minecraft:sheep",
+          UUID: new Int32Array([9, 9, 9, 9]),
+          Pos: [1.5, 65.0, 22.5],
+        },
+      ],
+    };
+
+    const terrainMca = await buildSyntheticMcaBuffer([
+      { lx: 0, lz: 1, compressionType: 2, nbt: chunk01 },
+    ]);
+    const entityMca = await buildSyntheticMcaBuffer([
+      { lx: 0, lz: 1, compressionType: 2, nbt: entChunk01 },
+    ]);
+    fs.writeFileSync(path.join(worldDir, "region", "r.0.0.mca"), terrainMca);
+    fs.writeFileSync(path.join(worldDir, "entities", "r.0.0.mca"), entityMca);
+
+    const bounds: Bounds3 = {
+      min: { x: 10, y: 64, z: 20 },
+      max: { x: 15, y: 67, z: 25 },
+    };
+    const res = await extractWorldWindowToIr(worldDir, bounds);
+
+    assert.deepEqual(res.origin, bounds.min);
+    assert.deepEqual(res.ir.originalFrame.originalPosition, bounds.min);
+    assert.deepEqual(res.ir.originalFrame.negativeShift, { x: 0, y: 0, z: 0 });
+    assert.equal(res.ir.originalFrame.litematicVersion, 7);
+    assert.equal(res.ir.dataVersion, 4671);
+    assert.equal(res.preservedBlockEntityCount, 1);
+    assert.equal(res.preservedEntityCount, 1);
+    assert.equal(res.preservedBlockTickCount, 1);
+    assert.equal(res.preservedFluidTickCount, 1);
+
+    // Local coordinates check (world - bounds.min)
+    const chestBe = res.ir.sidecar.blockEntities[0]!;
+    assert.deepEqual(chestBe.pos, { x: 2, y: 1, z: 2 });
+    assert.equal(chestBe.meta.isNonEmpty, true);
+    assert.equal(chestBe.meta.itemCategoryBuckets?.valuables, 7);
+    assert.equal(JSON.stringify(chestBe.meta).includes("DO NOT LEAK"), false);
+
+    const painting = res.ir.sidecar.entities[0]!;
+    assert.equal(painting.meta.id, "minecraft:painting");
+    assert.equal(painting.meta.anchor.kind, "block_pos");
+    assert.deepEqual(painting.meta.anchor.pos, { x: 3, y: 2, z: 2 });
+    assert.equal(painting.meta.facing, "north");
+
+    // Round-trip through writeLitematic + readLitematic!
+    const litematicBytes = await writeLitematic(res.ir);
+    const reread = await readLitematic(litematicBytes);
+    assert.deepEqual(reread.originalFrame.originalPosition, bounds.min);
+    assert.deepEqual(reread.size, res.ir.size);
+    assert.equal(reread.sidecar.blockEntities.length, 1);
+    assert.deepEqual(reread.sidecar.blockEntities[0]!.pos, { x: 2, y: 1, z: 2 });
+    assert.equal(reread.sidecar.entities.length, 1);
+    assert.deepEqual(reread.sidecar.entities[0]!.meta.anchor.pos, { x: 3, y: 2, z: 2 });
+
+    // Every block matches 1:1
+    const chestIdx = voxelIndex(2, 1, 2, reread.size);
+    assert.equal(reread.presence[chestIdx], VoxelPresence.BLOCK);
+    assert.equal(reread.palette[reread.paletteIndices[chestIdx]!]!.blockId, "minecraft:chest");
+    const brickIdx = voxelIndex(3, 2, 3, reread.size);
+    assert.equal(reread.palette[reread.paletteIndices[brickIdx]!]!.blockId, "minecraft:deepslate_bricks");
+
+    // includeEntities: false omits entities while preserving blocks & BEs
+    const noEnt = await extractWorldWindowToIr(worldDir, bounds, { includeEntities: false });
+    assert.equal(noEnt.preservedEntityCount, 0);
+    assert.equal(noEnt.preservedBlockEntityCount, 1);
+
+    // VOXEL_LIMIT_EXCEEDED check
+    await assert.rejects(
+      () =>
+        extractWorldWindowToIr(worldDir, {
+          min: { x: 0, y: 0, z: 0 },
+          max: { x: 199, y: 199, z: 199 }, // 8,000,000 > DEFAULT_MAX_VOXELS (2,500,000)
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof RangeError);
+        assert.match(err.message, /VOXEL_LIMIT_EXCEEDED/);
+        assert.match(err.message, /8000000/);
+        assert.match(err.message, new RegExp(String(DEFAULT_MAX_VOXELS)));
+        assert.match(err.message, /\[0,0,0\]\.\.\[199,199,199\]/);
+        return true;
+      },
+    );
+  } finally {
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});
+
+test("synthetic .mca: 5-bit non-spanning packing (17+ palette entries), single-entry solid section (no data), and DIM-1 nether routing", async () => {
+  const worldDir = makeTempWorldDir("packing-nether");
+  try {
+    fs.mkdirSync(path.join(worldDir, "DIM-1", "region"), { recursive: true });
+    await writeSyntheticLevelDat(worldDir, "NetherPackingWorld");
+
+    // Build 18 distinct block IDs in section Y=4 (19 palette entries with air => 5 bits/entry, 12 per 64-bit long!)
+    const distinctBlocks = Array.from({ length: 18 }, (_, i) => ({
+      lx: i % 16,
+      ly: Math.floor(i / 16),
+      lz: 0,
+      Name: `minecraft:test_block_${i}`,
+    }));
+    // Section Y=3: single-entry solid palette (minecraft:netherrack) with data omitted!
+    const singleSolidSec = makeSection(3, [], { Name: "minecraft:netherrack" });
+    assert.equal((singleSolidSec.block_states as Record<string, unknown>).data, undefined);
+
+    // Place chunk at negative chunk coords (-1, -1) => region r.-1.-1.mca, local slot (31, 31)
+    const chunkNeg = {
+      DataVersion: new NBT.Int32(4671),
+      Status: "minecraft:full",
+      xPos: new NBT.Int32(-1),
+      zPos: new NBT.Int32(-1),
+      sections: [singleSolidSec, makeSection(4, distinctBlocks)],
+    };
+    const mca = await buildSyntheticMcaBuffer([
+      { lx: 31, lz: 31, compressionType: 2, nbt: chunkNeg },
+    ]);
+    fs.writeFileSync(path.join(worldDir, "DIM-1", "region", "r.-1.-1.mca"), mca);
+
+    const scan = await scanWorldRegionsProgressive(worldDir, {
+      dimensionId: "minecraft:the_nether",
+      maxRegionsToSample: 1,
+    });
+    assert.equal(scan.dimensionId, "minecraft:the_nether");
+    assert.equal(scan.regionCount, 1);
+    assert.equal(scan.populatedChunkSlots, 1);
+    assert.equal(scan.regionSummaries[0]!.sample?.candidateHintsOnly, true);
+    assert.equal(scan.regionSummaries[0]!.sample?.candidateBlockCounts["minecraft:netherrack"], 1);
+
+    // Extract across Y=63 (single-entry netherrack) and Y=64..65 (5-bit packed distinct blocks) in negative world coords [-16..-1, 63..65, -16..-16]
+    const ext = await extractWorldWindowToIr(
+      worldDir,
+      {
+        min: { x: -16, y: 63, z: -16 },
+        max: { x: -1, y: 65, z: -16 },
+      },
+      { dimensionId: "the_nether" },
+    );
+    assert.equal(ext.dimensionId, "minecraft:the_nether");
+    assert.equal(ext.missingChunkSlotCount, 0);
+    assert.equal(ext.corruptChunkCount, 0);
+
+    // Y=63 (local y=0) MUST be minecraft:netherrack across all 16 X positions (single-entry omitted data)
+    for (let x = 0; x < 16; x++) {
+      const idx = voxelIndex(x, 0, 0, ext.ir.size);
+      assert.equal(ext.ir.presence[idx], VoxelPresence.BLOCK);
+      assert.equal(ext.ir.palette[ext.ir.paletteIndices[idx]!]!.blockId, "minecraft:netherrack");
+    }
+
+    // Y=64..65 (local y=1..2) MUST match all 18 5-bit non-spanning packed blocks!
+    for (let i = 0; i < 18; i++) {
+      const lx = i % 16;
+      const ly = 1 + Math.floor(i / 16);
+      const idx = voxelIndex(lx, ly, 0, ext.ir.size);
+      assert.equal(ext.ir.presence[idx], VoxelPresence.BLOCK);
+      assert.equal(
+        ext.ir.palette[ext.ir.paletteIndices[idx]!]!.blockId,
+        `minecraft:test_block_${i}`,
+        `5-bit non-spanning entry ${i} mismatch`,
+      );
+    }
+  } finally {
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});
+
+test("synthetic .mca: traceOutOfBoxBoundaryDeps catches 20-block vertical wall column to observer, rail corridor, and redstone circuit", async () => {
+  const worldDir = makeTempWorldDir("boundary-deps");
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    await writeSyntheticLevelDat(worldDir, "BoundaryDepsWorld");
+
+    // Crop box: X[0..15], Y[60..67], Z[0..15] (chunk 0,0)
+    // 1. Vertical cobblestone_wall column at (5, Y, 5):
+    //    Y=60 (inside box on bottom face) + Y=59..40 (20 wall blocks outside!) + minecraft:observer at (5, 39, 5) facing up!
+    // 2. Rail corridor at (15, 62, 8) exiting +X into chunk (1,0) from X=16..20
+    // 3. Redstone wire at (0, 62, 10) exiting -X into missing chunk (-1,0) -> truncatedByMissingChunk=true
+    const sec2Blocks: Array<{ lx: number; ly: number; lz: number; Name: string; Properties?: Record<string, string> }> = [];
+    // Section Y=2 covers world Y=32..47: observer at Y=39 (ly=7), wall at Y=40..47 (ly=8..15)
+    sec2Blocks.push({ lx: 5, ly: 7, lz: 5, Name: "minecraft:observer", Properties: { facing: "up", powered: "false" } });
+    for (let ly = 8; ly <= 15; ly++) {
+      sec2Blocks.push({ lx: 5, ly, lz: 5, Name: "minecraft:cobblestone_wall" });
+    }
+    // Section Y=3 covers world Y=48..63: wall at Y=48..60 (ly=0..12)
+    const sec3Blocks: Array<{ lx: number; ly: number; lz: number; Name: string; Properties?: Record<string, string> }> = [];
+    for (let ly = 0; ly <= 12; ly++) {
+      sec3Blocks.push({ lx: 5, ly, lz: 5, Name: "minecraft:cobblestone_wall" });
+    }
+    // Rail at (15, 62, 8) -> ly=14
+    sec3Blocks.push({ lx: 15, ly: 14, lz: 8, Name: "minecraft:powered_rail" });
+    // Redstone wire at (0, 62, 10) -> ly=14 (adjacent to missing chunk -1,0)
+    sec3Blocks.push({ lx: 0, ly: 14, lz: 10, Name: "minecraft:redstone_wire" });
+
+    const chunk00 = {
+      DataVersion: new NBT.Int32(4671),
+      Status: "minecraft:full",
+      xPos: new NBT.Int32(0),
+      zPos: new NBT.Int32(0),
+      sections: [makeSection(2, sec2Blocks), makeSection(3, sec3Blocks), makeSection(4, [])],
+    };
+
+    // Outside neighbor chunk (1,0): 5 rails at X=16..20, Y=62, Z=8
+    const chunk10 = {
+      DataVersion: new NBT.Int32(4671),
+      Status: "minecraft:full",
+      xPos: new NBT.Int32(1),
+      zPos: new NBT.Int32(0),
+      sections: [
+        makeSection(3, [
+          { lx: 0, ly: 14, lz: 8, Name: "minecraft:rail" },
+          { lx: 1, ly: 14, lz: 8, Name: "minecraft:rail" },
+          { lx: 2, ly: 14, lz: 8, Name: "minecraft:rail" },
+          { lx: 3, ly: 14, lz: 8, Name: "minecraft:rail" },
+          { lx: 4, ly: 14, lz: 8, Name: "minecraft:detector_rail" },
+        ]),
+      ],
+    };
+
+    const mca = await buildSyntheticMcaBuffer([
+      { lx: 0, lz: 0, compressionType: 2, nbt: chunk00 },
+      { lx: 1, lz: 0, compressionType: 2, nbt: chunk10 },
+    ]);
+    fs.writeFileSync(path.join(worldDir, "region", "r.0.0.mca"), mca);
+
+    const bounds: Bounds3 = {
+      min: { x: 0, y: 60, z: 0 },
+      max: { x: 15, y: 67, z: 15 },
+    };
+    const trace = await traceOutOfBoxBoundaryDeps(worldDir, bounds);
+
+    assert.ok(trace.inspectedBoundaryBlocks > 0);
+    assert.equal(trace.outsideChunksLoaded, 1); // Only chunk (1,0) loaded outside bounds
+
+    const wallDep = trace.dependencies.find((d) => d.kind === "vertical_wall_signal_column");
+    assert.ok(wallDep, "Expected vertical_wall_signal_column dependency");
+    assert.equal(wallDep.face, "down");
+    assert.deepEqual(wallDep.entryPosWorld, { x: 5, y: 60, z: 5 });
+    assert.deepEqual(wallDep.entryPosLocal, { x: 5, y: 0, z: 5 });
+    assert.equal(wallDep.outsideLength, 20);
+    assert.equal(wallDep.terminalBlockId, "minecraft:observer");
+    assert.deepEqual(wallDep.terminalPosWorld, { x: 5, y: 39, z: 5 });
+    assert.equal(wallDep.hasObserverOrRedstoneReceiver, true);
+    assert.equal(wallDep.truncatedByMissingChunk, false);
+
+    const railDep = trace.dependencies.find((d) => d.kind === "rail_corridor");
+    assert.ok(railDep, "Expected rail_corridor dependency");
+    assert.equal(railDep.face, "east");
+    assert.deepEqual(railDep.entryPosWorld, { x: 15, y: 62, z: 8 });
+    assert.equal(railDep.outsideLength, 5);
+    assert.equal(railDep.terminalBlockId, "minecraft:detector_rail");
+    assert.deepEqual(railDep.terminalPosWorld, { x: 20, y: 62, z: 8 });
+    assert.equal(railDep.hasObserverOrRedstoneReceiver, true);
+
+    const rsDep = trace.dependencies.find((d) => d.kind === "redstone_circuit");
+    assert.ok(rsDep, "Expected truncated redstone_circuit dependency into missing chunk (-1,0)");
+    assert.equal(rsDep.face, "west");
+    assert.equal(rsDep.truncatedByMissingChunk, true);
+    assert.equal(trace.truncatedByMissingChunkCount, 1);
+  } finally {
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Real-World Read-Only Regression Tests (Guarded by fs.existsSync)
+// ---------------------------------------------------------------------------
+
+test("real-world read-only regression: City 3 compressed scan (<2s), W4 boundary wall columns, and W4 extraction", async (t) => {
+  const city3Dir = resolveLocalRealWorld("City 3 compressed");
+  if (!city3Dir) {
+    t.skip("temp/存档或建筑/City 3 compressed not present");
+    return;
+  }
+
+  const levelStatBefore = fs.statSync(path.join(city3Dir, "level.dat"));
+  const regionCountBefore = fs.readdirSync(path.join(city3Dir, "region")).length;
+
+  // 1. Progressive scan across all 181 regions must finish in < 2000ms
+  const scan = await scanWorldRegionsProgressive(city3Dir);
+  assert.ok(
+    scan.elapsedMs < 2000,
+    `City 3 scanWorldRegionsProgressive took ${scan.elapsedMs}ms (limit 2000ms)`,
+  );
+  assert.equal(scan.levelName, "City 3 compressed");
+  assert.equal(scan.dataVersion, 4671);
+  assert.equal(scan.regionCount, 181);
+  assert.ok(
+    scan.populatedChunkSlots >= 49_000,
+    `Expected >= 49,000 populated chunks in City 3, got ${scan.populatedChunkSlots}`,
+  );
+  assert.ok(
+    scan.corruptRegions.some((r) => r.reason === "truncated_region_file"),
+    "Expected truncated <8192B empty .mca files in City 3 to be recorded cleanly",
+  );
+
+  // 2. Bounded sampling records candidateHintsOnly: true & status histogram
+  const sampled = await scanWorldRegionsProgressive(city3Dir, {
+    sampleRegionCoords: [{ rx: 0, rz: -1 }],
+    maxChunksPerRegion: 16,
+  });
+  const sampledReg = sampled.regionSummaries.find((r) => r.rx === 0 && r.rz === -1);
+  assert.ok(sampledReg?.sample, "Expected r.0.-1.mca to be sampled");
+  assert.equal(sampledReg.sample.candidateHintsOnly, true);
+  assert.ok(sampledReg.sample.sampledChunkCount > 0);
+  assert.ok(Object.keys(sampledReg.sample.chunkStatusHistogram).length > 0);
+
+  // 3. W4 crop: X[160..319], Y[60..127], Z[-468..-348]
+  const w4Bounds: Bounds3 = {
+    min: { x: 160, y: 60, z: -468 },
+    max: { x: 319, y: 127, z: -348 },
+  };
+  const deps = await traceOutOfBoxBoundaryDeps(city3Dir, w4Bounds);
+  const wallDeps = deps.dependencies.filter(
+    (d) =>
+      d.kind === "vertical_wall_signal_column" &&
+      d.face === "down" &&
+      d.hasObserverOrRedstoneReceiver &&
+      d.terminalBlockId === "minecraft:observer",
+  );
+  assert.equal(
+    wallDeps.length,
+    3,
+    `Expected all 3 City 3 W4 vertical wall columns terminating at minecraft:observer below Y=60, got ${JSON.stringify(wallDeps)}`,
+  );
+  for (const wd of wallDeps) {
+    assert.ok(
+      wd.terminalPosWorld.y >= 20 && wd.terminalPosWorld.y <= 39,
+      `Expected observer Y in 20..39, got ${wd.terminalPosWorld.y}`,
+    );
+  }
+  const railDeps = deps.dependencies.filter((d) => d.kind === "rail_corridor");
+  assert.ok(railDeps.length >= 2, `Expected W4 rail corridor exits, got ${railDeps.length}`);
+
+  // 4. W4 extraction preserves real entities & flags incomplete structure_starts / initialize_light chunks as UNSET (never AIR)
+  const ext = await extractWorldWindowToIr(city3Dir, w4Bounds);
+  assert.equal(ext.ir.dataVersion, 4671);
+  assert.deepEqual(ext.origin, w4Bounds.min);
+  assert.deepEqual(ext.ir.originalFrame.originalPosition, w4Bounds.min);
+  assert.ok(ext.preservedEntityCount >= 8, `Expected >= 8 real entities in W4, got ${ext.preservedEntityCount}`);
+  assert.ok(ext.preservedBlockEntityCount >= 20, `Expected >= 20 real BEs in W4, got ${ext.preservedBlockEntityCount}`);
+  assert.equal(ext.incompleteChunkCount, 10);
+  assert.equal(ext.chunkStatusCounts["minecraft:structure_starts"], 9);
+  assert.equal(ext.chunkStatusCounts["minecraft:initialize_light"], 1);
+  assert.ok(
+    ext.coverage.some((c) => c.evidenceNote === "chunk_status:minecraft:structure_starts"),
+    "W4 coverage must flag minecraft:structure_starts chunks",
+  );
+  assert.ok(
+    ext.coverage.some((c) => c.evidenceNote === "chunk_status:minecraft:initialize_light"),
+    "W4 coverage must flag minecraft:initialize_light chunk",
+  );
+
+  // Verify ZERO voxels in any incomplete chunk are falsely marked VoxelPresence.AIR!
+  for (const cov of ext.coverage) {
+    if (!cov.evidenceNote?.startsWith("chunk_status:")) continue;
+    let unsetInChunk = 0;
+    for (let wy = cov.bounds.min.y; wy <= cov.bounds.max.y; wy++) {
+      for (let wz = cov.bounds.min.z; wz <= cov.bounds.max.z; wz++) {
+        for (let wx = cov.bounds.min.x; wx <= cov.bounds.max.x; wx++) {
+          const pres =
+            ext.ir.presence[
+              voxelIndex(
+                wx - w4Bounds.min.x,
+                wy - w4Bounds.min.y,
+                wz - w4Bounds.min.z,
+                ext.ir.size,
+              )
+            ];
+          assert.notEqual(
+            pres,
+            VoxelPresence.AIR,
+            `Incomplete chunk voxel (${wx},${wy},${wz}) in ${cov.evidenceNote} must NEVER be VoxelPresence.AIR`,
+          );
+          if (pres === VoxelPresence.UNSET) unsetInChunk++;
+        }
+      }
+    }
+    assert.ok(unsetInChunk > 0, `Expected UNSET voxels inside incomplete chunk ${cov.evidenceNote}`);
+  }
+
+  // Strictly read-only sanity check
+  const levelStatAfter = fs.statSync(path.join(city3Dir, "level.dat"));
+  const regionCountAfter = fs.readdirSync(path.join(city3Dir, "region")).length;
+  assert.equal(levelStatAfter.mtimeMs, levelStatBefore.mtimeMs);
+  assert.equal(regionCountAfter, regionCountBefore);
+});
+
+test("real-world read-only regression: 890 Jump scan finishes in <2000ms with zero errors", async (t) => {
+  const jumpDir = resolveLocalRealWorld("890 Jump");
+  if (!jumpDir) {
+    t.skip("temp/存档或建筑/890 Jump not present");
+    return;
+  }
+
+  const scan = await scanWorldRegionsProgressive(jumpDir);
+  assert.ok(
+    scan.elapsedMs < 2000,
+    `890 Jump scanWorldRegionsProgressive took ${scan.elapsedMs}ms (limit 2000ms)`,
+  );
+  assert.equal(scan.levelName, "890 Jump");
+  assert.equal(scan.dataVersion, 4671);
+  assert.ok(scan.regionCount >= 180, `Expected >= 180 regions in 890 Jump, got ${scan.regionCount}`);
+  assert.ok(
+    scan.populatedChunkSlots >= 20_000,
+    `Expected >= 20,000 populated chunk slots in 890 Jump, got ${scan.populatedChunkSlots}`,
+  );
+  assert.equal(scan.corruptRegions.length, 0);
+  assert.equal(scan.warnings.length, 0);
+});
