@@ -18,6 +18,8 @@ import {
   type DeliveryKind,
   type ExportDeliveryReceipt,
   type GlobalResourcePackEntry,
+  type GroupDecisionRecord,
+  type GroupToggleState,
   type HorizontalDir,
   type IntentPatchGroup,
   type LandmarkProtectionLevel,
@@ -28,7 +30,6 @@ import {
   type ProjectRecord,
   type SurvivalPaletteFilter,
   type SurvivalTier,
-  type TrialRevertResult,
   type Vec3,
   type VerifyAndDeliveryReport,
   type ZoneIntentRule,
@@ -70,6 +71,7 @@ import {
   type NetworkKind,
   type ScriptLintResult,
   type SpawnableDarkSpotSet,
+  type TrialRevertDetailedResult,
 } from "@renoblock/core";
 import {
   BrowserUnavailableError,
@@ -155,9 +157,14 @@ export interface PersistedProjectState {
   /** Explicitly chosen single region when source schematic had multiple regions. */
   readonly selectedRegionName?: string;
   readonly activeIteration: number | null;
+  /** Effective disabled union (`temporarilyHiddenGroupIds ∪ rejectedGroupIds`) kept 100% backwards-compatible. */
   readonly disabledGroupIds: readonly string[];
-  /** Persistent set of groupIds explicitly disabled by the user (survives intermediate iterations omitting a group & rollbacks!). */
+  /** GroupIds temporarily hidden for live preview only (never implies permanent rejection!). */
+  readonly temporarilyHiddenGroupIds?: readonly string[];
+  /** Persistent set of groupIds explicitly permanently rejected by the player (survives temporary "enable all", iterations & rollbacks!). */
   readonly rejectedGroupIds?: readonly string[];
+  /** Explicit player group decision records (D-29 GroupDecisionRecord). */
+  readonly groupDecisions?: readonly GroupDecisionRecord[];
   readonly iterations: readonly IterationRecord[];
   readonly plans: readonly PlanProposal[];
   readonly activePlanId?: string;
@@ -350,8 +357,144 @@ function resolveRealPathBestEffort(targetPath: string): string {
   }
 }
 
-function getPersistentRejectedSet(state: PersistedProjectState): Set<string> {
-  return new Set([...(state.rejectedGroupIds ?? []), ...state.disabledGroupIds]);
+const ZONE_INTENSITY_RANK: Readonly<Record<ZoneIntentRule["intensity"], number>> = {
+  deep_rebuild: 0,
+  light_remodel: 1,
+  reskin: 2,
+  locked: 3,
+};
+
+const LANDMARK_PROTECTION_RANK: Readonly<Record<LandmarkProtectionLevel, number>> = {
+  none: 0,
+  tweakable: 1,
+  strict: 2,
+};
+
+function boundsCovers(outer: Bounds3, inner: Bounds3): boolean {
+  return (
+    outer.min.x <= inner.min.x &&
+    outer.min.y <= inner.min.y &&
+    outer.min.z <= inner.min.z &&
+    outer.max.x >= inner.max.x &&
+    outer.max.y >= inner.max.y &&
+    outer.max.z >= inner.max.z
+  );
+}
+
+function normalizeBlockIdForFilter(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  return trimmed.includes(":") ? trimmed : `minecraft:${trimmed}`;
+}
+
+/** True ONLY for direct player surfaces (`"webui"` or `"cli_player"`), never for AI host actors (`"mcp:*"`, etc.). */
+export function isPlayerAuthorityActor(actor: string | undefined): boolean {
+  return actor === "webui" || actor === "cli_player";
+}
+
+function assertAiHostConfigureAuthority(
+  actor: string,
+  currentRecord: ProjectRecord,
+  patch: {
+    readonly zoneRules?: readonly ZoneIntentRule[];
+    readonly survivalFilter?: Partial<SurvivalPaletteFilter>;
+    readonly requireWebUiApproval?: boolean;
+  },
+): void {
+  if (isPlayerAuthorityActor(actor)) return;
+
+  if (patch.requireWebUiApproval !== undefined) {
+    throw new Error(
+      `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${actor}) cannot change requireWebUiApproval (attempted ${String(patch.requireWebUiApproval)}). Only the player (WebUI/CLI) can modify approval gates.`,
+    );
+  }
+
+  if (patch.zoneRules !== undefined) {
+    const nextById = new Map<string, ZoneIntentRule>();
+    for (const r of patch.zoneRules) {
+      nextById.set(r.id, r);
+    }
+    for (const prev of currentRecord.zoneRules) {
+      const next = nextById.get(prev.id);
+      if (!next) {
+        throw new Error(
+          `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${actor}) cannot delete existing zoneRule "${prev.id}" (intensity=${prev.intensity}). Only the player (WebUI/CLI) can remove or relax zone rules.`,
+        );
+      }
+      if (ZONE_INTENSITY_RANK[next.intensity] < ZONE_INTENSITY_RANK[prev.intensity]) {
+        throw new Error(
+          `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${actor}) cannot weaken zoneRule "${prev.id}" intensity (${prev.intensity} -> ${next.intensity}). Only the player (WebUI/CLI) can relax zone rules.`,
+        );
+      }
+      const prevEffLm = resolveZoneIntentRule(prev).effectiveLandmarkProtection;
+      const nextEffLm = resolveZoneIntentRule(next).effectiveLandmarkProtection;
+      if (LANDMARK_PROTECTION_RANK[nextEffLm] < LANDMARK_PROTECTION_RANK[prevEffLm]) {
+        throw new Error(
+          `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${actor}) cannot weaken zoneRule "${prev.id}" landmarkProtection (${prevEffLm} -> ${nextEffLm}). Only the player (WebUI/CLI) can relax landmark protection.`,
+        );
+      }
+      const prevRawLm = prev.landmarkProtection ?? "none";
+      const nextRawLm = next.landmarkProtection ?? "none";
+      if (LANDMARK_PROTECTION_RANK[nextRawLm] < LANDMARK_PROTECTION_RANK[prevRawLm]) {
+        throw new Error(
+          `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${actor}) cannot weaken zoneRule "${prev.id}" landmarkProtection (${prevRawLm} -> ${nextRawLm}). Only the player (WebUI/CLI) can relax landmark protection.`,
+        );
+      }
+      if (prev.bounds) {
+        if (!next.bounds || !boundsCovers(next.bounds, prev.bounds)) {
+          throw new Error(
+            `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${actor}) cannot shrink or move bounds of existing zoneRule "${prev.id}". Only the player (WebUI/CLI) can reduce protected coverage.`,
+          );
+        }
+      }
+      if (prev.clusterId && next.clusterId !== prev.clusterId) {
+        throw new Error(
+          `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${actor}) cannot remove or change clusterId "${prev.clusterId}" on existing zoneRule "${prev.id}".`,
+        );
+      }
+      if ((!prev.allowMove && next.allowMove) || (!prev.allowTerrainEdit && next.allowTerrainEdit)) {
+        throw new Error(
+          `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${actor}) cannot relax allowMove/allowTerrainEdit on existing zoneRule "${prev.id}".`,
+        );
+      }
+    }
+  }
+
+  if (patch.survivalFilter !== undefined) {
+    if (currentRecord.survivalFilter.enabled && patch.survivalFilter.enabled === false) {
+      throw new Error(
+        `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${actor}) cannot disable survivalFilter.enabled. Only the player (WebUI/CLI) can disable survival constraints.`,
+      );
+    }
+    if (patch.survivalFilter.bannedBlockIds !== undefined) {
+      const nextBanned = new Set(patch.survivalFilter.bannedBlockIds.map(normalizeBlockIdForFilter));
+      for (const prevBan of currentRecord.survivalFilter.bannedBlockIds) {
+        if (!nextBanned.has(normalizeBlockIdForFilter(prevBan))) {
+          throw new Error(
+            `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${actor}) cannot remove "${prevBan}" from survivalFilter.bannedBlockIds. Only the player (WebUI/CLI) can unban blocks.`,
+          );
+        }
+      }
+    }
+  }
+}
+
+function getRejectedGroupSet(state: PersistedProjectState): Set<string> {
+  return new Set(state.rejectedGroupIds ?? []);
+}
+
+function getTemporarilyHiddenGroupSet(state: PersistedProjectState): Set<string> {
+  if (state.temporarilyHiddenGroupIds !== undefined) {
+    return new Set(state.temporarilyHiddenGroupIds);
+  }
+  const rej = getRejectedGroupSet(state);
+  return new Set(state.disabledGroupIds.filter((id) => !rej.has(id)));
+}
+
+function computeEffectiveDisabledGroupIds(
+  tempHidden: ReadonlySet<string>,
+  rejected: ReadonlySet<string>,
+): string[] {
+  return [...new Set([...tempHidden, ...rejected])].sort();
 }
 
 function formatBomMarkdown(
@@ -1426,9 +1569,10 @@ export class ProjectStore {
   private recomputeActiveDerivedState(state: PersistedProjectState, cache: LoadedProjectCache): void {
     const groups = cache.activeGroups ?? [];
     const disabledSet = new Set(state.disabledGroupIds);
+    const hasActiveDisabled = groups.some((g) => disabledSet.has(g.groupId));
     const enabledSet = new Set(groups.map((g) => g.groupId).filter((id) => !disabledSet.has(id)));
     const mat =
-      disabledSet.size === 0 && cache.activeFullMat
+      !hasActiveDisabled && cache.activeFullMat
         ? cache.activeFullMat
         : materialize(cache.baseSnapshot, cache.baseIr, groups, enabledSet, cache.lockResult, this.mcSnapshot);
     const blockLight = computeBlockLight3D(mat.ir, this.mcSnapshot);
@@ -1748,6 +1892,9 @@ export class ProjectStore {
       ...(opts.regionName ? { selectedRegionName: opts.regionName } : {}),
       activeIteration: null,
       disabledGroupIds: [],
+      temporarilyHiddenGroupIds: [],
+      rejectedGroupIds: [],
+      groupDecisions: [],
       iterations: [],
       plans: [],
       revisionLog: [
@@ -2056,6 +2203,7 @@ export class ProjectStore {
       }
 
       const state = this.readPersistedState(opts.projectId);
+      assertAiHostConfigureAuthority(opts.actor, state.record, opts.patch);
       this.checkExpectedRevision(state, opts.expectedRevision);
 
       const changedFields: string[] = [];
@@ -2951,17 +3099,18 @@ export class ProjectStore {
       cache.activeReplayError = undefined;
       cache.activeGroups = workerRes.groups;
       cache.activeFullMat = fullMat;
-      // Preserve ALL previously rejected groupIds (even if an intermediate iteration temporarily omitted a group!)
-      const rejectedSet = getPersistentRejectedSet(state);
-      const preservedDisabled = workerRes.groups
-        .map((g) => g.groupId)
-        .filter((id) => rejectedSet.has(id))
-        .sort();
+      // Preserve BOTH temporarilyHiddenGroupIds and permanently rejectedGroupIds separately; disabledGroupIds = union.
+      const tempHiddenSet = getTemporarilyHiddenGroupSet(state);
+      const rejectedSet = getRejectedGroupSet(state);
+      const preservedDisabled = computeEffectiveDisabledGroupIds(tempHiddenSet, rejectedSet);
+      const nextTempHidden = [...tempHiddenSet].sort();
+      const nextRejected = [...rejectedSet].sort();
       const nextStateDraft: PersistedProjectState = {
         ...state,
         activeIteration: nextIterNum,
         disabledGroupIds: preservedDisabled,
-        rejectedGroupIds: [...rejectedSet].sort(),
+        temporarilyHiddenGroupIds: nextTempHidden,
+        rejectedGroupIds: nextRejected,
       };
       this.recomputeActiveDerivedState(nextStateDraft, cache);
       cache.activeIterationLoaded = nextIterNum;
@@ -3056,7 +3205,8 @@ export class ProjectStore {
         {
           activeIteration: nextIterNum,
           disabledGroupIds: preservedDisabled,
-          rejectedGroupIds: [...rejectedSet].sort(),
+          temporarilyHiddenGroupIds: nextTempHidden,
+          rejectedGroupIds: nextRejected,
           iterations: [...state.iterations, iterRec],
         },
       );
@@ -3200,11 +3350,11 @@ export class ProjectStore {
         nextActive = opts.iteration;
       }
 
-      const rejectedSet = getPersistentRejectedSet(state);
-      const targetIter = nextActive !== null ? state.iterations.find((i) => i.iteration === nextActive) : undefined;
-      const nextDisabled = targetIter
-        ? targetIter.groupIds.filter((id) => rejectedSet.has(id)).sort()
-        : [];
+      const tempHiddenSet = getTemporarilyHiddenGroupSet(state);
+      const rejectedSet = getRejectedGroupSet(state);
+      const nextTempHidden = [...tempHiddenSet].sort();
+      const nextRejected = [...rejectedSet].sort();
+      const nextDisabled = computeEffectiveDisabledGroupIds(tempHiddenSet, rejectedSet);
 
       const nextState = this.appendRevision(
         state,
@@ -3212,7 +3362,12 @@ export class ProjectStore {
         nextActive === null ? "Rolled back to unmodified base build" : `Rolled back active iteration to #${nextActive}`,
         ["activeIteration", "disabledGroupIds"],
         {},
-        { activeIteration: nextActive, disabledGroupIds: nextDisabled, rejectedGroupIds: [...rejectedSet].sort() },
+        {
+          activeIteration: nextActive,
+          disabledGroupIds: nextDisabled,
+          temporarilyHiddenGroupIds: nextTempHidden,
+          rejectedGroupIds: nextRejected,
+        },
       );
       await this.writePersistedState(nextState);
       await this.ensureProjectCache(nextState);
@@ -3234,6 +3389,10 @@ export class ProjectStore {
     readonly groupId?: string;
     readonly enabled?: boolean;
     readonly enabledGroupIds?: readonly string[];
+    readonly permanentReject?: boolean;
+    readonly restoreRejected?: boolean;
+    readonly decision?: GroupToggleState;
+    readonly reason?: string;
     readonly expectedRevision?: number;
     readonly opId?: string;
     readonly actor?: string;
@@ -3242,18 +3401,31 @@ export class ProjectStore {
       const state = this.readPersistedState(opts.projectId);
       const cache = await this.ensureProjectCache(state);
       const syncHeader = this.buildSyncHeader(state);
-      const disabled = new Set(state.disabledGroupIds);
-      const groups = (cache.activeGroups ?? []).map((g) => ({
-        groupId: g.groupId,
-        order: g.order,
-        opCount: g.ops.length,
-        enabled: !disabled.has(g.groupId),
-      }));
+      const tempHidden = getTemporarilyHiddenGroupSet(state);
+      const rejected = getRejectedGroupSet(state);
+      const disabledList = computeEffectiveDisabledGroupIds(tempHidden, rejected);
+      const disabled = new Set(disabledList);
+      const groups = (cache.activeGroups ?? []).map((g) => {
+        const toggleState: GroupToggleState = rejected.has(g.groupId)
+          ? "permanently_rejected"
+          : tempHidden.has(g.groupId)
+            ? "temporarily_hidden"
+            : "enabled";
+        return {
+          groupId: g.groupId,
+          order: g.order,
+          opCount: g.ops.length,
+          enabled: !disabled.has(g.groupId),
+          state: toggleState,
+        };
+      });
       return {
         syncHeader,
         activeIteration: state.activeIteration,
         groups,
-        disabledGroupIds: state.disabledGroupIds,
+        disabledGroupIds: disabledList,
+        temporarilyHiddenGroupIds: [...tempHidden].sort(),
+        rejectedGroupIds: [...rejected].sort(),
       };
     }
 
@@ -3267,7 +3439,7 @@ export class ProjectStore {
       const disabledSet = new Set(state.disabledGroupIds);
       const enabledSet = new Set(cache.activeGroups.map((g) => g.groupId).filter((id) => !disabledSet.has(id)));
       const t0 = performance.now();
-      const results = cache.activeGroups
+      const results: TrialRevertDetailedResult[] = cache.activeGroups
         .filter((g) => enabledSet.has(g.groupId))
         .map((g) =>
           trialRevertGroup(
@@ -3284,7 +3456,7 @@ export class ProjectStore {
             },
           ),
         );
-      const allPassed = results.every((r) => r.newRegressions.length === 0);
+      const allPassed = results.every((r) => r.newRegressions.length === 0 && r.remainingPromisesMet !== false);
       return {
         syncHeader,
         revision: state.record.revision,
@@ -3294,6 +3466,9 @@ export class ProjectStore {
         results: results.map((r) => ({
           removedGroupId: r.removedGroupId,
           impactedRemainingVoxels: r.impactedRemainingVoxels,
+          remainingPromisesMet: r.remainingPromisesMet,
+          unmetRemainingOpsCount: r.unmetRemainingOpsCount,
+          ...(r.unmetRemainingGroupIds.length > 0 ? { unmetRemainingGroupIds: r.unmetRemainingGroupIds } : {}),
           newRegressionsCount: r.newRegressions.length,
           ...(r.newRegressions.length > 0 ? { newRegressions: r.newRegressions.slice(0, 6) } : {}),
         })),
@@ -3314,7 +3489,7 @@ export class ProjectStore {
       const disabledSet = new Set(state.disabledGroupIds);
       const enabledSet = new Set(cache.activeGroups.map((g) => g.groupId).filter((id) => !disabledSet.has(id)));
       const t0 = performance.now();
-      const trial: TrialRevertResult = trialRevertGroup(
+      const trial: TrialRevertDetailedResult = trialRevertGroup(
         cache.baseSnapshot,
         cache.baseIr,
         cache.activeGroups,
@@ -3342,6 +3517,17 @@ export class ProjectStore {
         return { ...(ring.get(opts.opId) as Record<string, unknown>), replayedFromOpId: true };
       }
       const state = this.readPersistedState(opts.projectId);
+      const actor = opts.actor ?? "mcp:unknown";
+      const isPlayer = isPlayerAuthorityActor(actor);
+      const wantsPermanentReject = opts.permanentReject === true || opts.decision === "permanently_rejected";
+      const wantsRestoreRejected = opts.restoreRejected === true;
+
+      if (!isPlayer && (wantsPermanentReject || wantsRestoreRejected)) {
+        throw new Error(
+          `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${actor}) cannot permanently reject or restore permanently rejected groups. Only the player (WebUI/CLI) can perform permanent group decisions.`,
+        );
+      }
+
       if (opts.expectedRevision === undefined) {
         throw new Error('manage_groups(action="toggle") requires `expectedRevision`');
       }
@@ -3352,44 +3538,130 @@ export class ProjectStore {
         throw new Error("No active renovation groups to toggle");
       }
 
-      const disabled = new Set(state.disabledGroupIds);
-      const rejected = getPersistentRejectedSet(state);
+      const tempHidden = getTemporarilyHiddenGroupSet(state);
+      const rejected = getRejectedGroupSet(state);
+      const nextDecisions = [...(state.groupDecisions ?? [])];
+      const nowIso = new Date().toISOString();
+      const decidedBy: "webui_player" | "cli_explicit" = actor === "webui" ? "webui_player" : "cli_explicit";
+
       if (opts.enabledGroupIds !== undefined) {
         const keep = new Set(opts.enabledGroupIds);
-        disabled.clear();
+        if (!isPlayer) {
+          const attemptedRestore = [...rejected].filter((id) => keep.has(id));
+          if (attemptedRestore.length > 0) {
+            throw new Error(
+              `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${actor}) cannot restore permanently rejected group(s): ${attemptedRestore.join(", ")}. Only the player (WebUI/CLI) can restore rejected groups.`,
+            );
+          }
+        }
         for (const id of allGroupIds) {
-          if (!keep.has(id)) {
-            disabled.add(id);
-            rejected.add(id);
+          if (keep.has(id)) {
+            tempHidden.delete(id);
+            if (wantsRestoreRejected && isPlayer && rejected.has(id)) {
+              rejected.delete(id);
+              nextDecisions.push({
+                groupId: id,
+                state: "enabled",
+                decidedBy,
+                decidedAtIso: nowIso,
+                ...(opts.reason ? { reason: opts.reason } : {}),
+              });
+            }
           } else {
-            rejected.delete(id);
+            if (wantsPermanentReject && isPlayer) {
+              rejected.add(id);
+              tempHidden.delete(id);
+              nextDecisions.push({
+                groupId: id,
+                state: "permanently_rejected",
+                decidedBy,
+                decidedAtIso: nowIso,
+                ...(opts.reason ? { reason: opts.reason } : {}),
+              });
+            } else if (!rejected.has(id)) {
+              tempHidden.add(id);
+            }
           }
         }
       } else if (opts.groupId) {
-        if (!allGroupIds.includes(opts.groupId)) {
-          throw new Error(`Group not found: ${opts.groupId}`);
+        const gid = opts.groupId;
+        if (!allGroupIds.includes(gid)) {
+          throw new Error(`Group not found: ${gid}`);
         }
-        const shouldEnable = opts.enabled ?? disabled.has(opts.groupId);
-        if (shouldEnable) {
-          disabled.delete(opts.groupId);
-          rejected.delete(opts.groupId);
+        const curDisabled = tempHidden.has(gid) || rejected.has(gid);
+        const targetDecision: GroupToggleState =
+          opts.decision ??
+          (wantsPermanentReject
+            ? "permanently_rejected"
+            : (opts.enabled ?? curDisabled)
+              ? "enabled"
+              : "temporarily_hidden");
+
+        if (targetDecision === "permanently_rejected") {
+          if (!isPlayer) {
+            throw new Error(
+              `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${actor}) cannot permanently reject group "${gid}".`,
+            );
+          }
+          rejected.add(gid);
+          tempHidden.delete(gid);
+          nextDecisions.push({
+            groupId: gid,
+            state: "permanently_rejected",
+            decidedBy,
+            decidedAtIso: nowIso,
+            ...(opts.reason ? { reason: opts.reason } : {}),
+          });
+        } else if (targetDecision === "enabled") {
+          if (rejected.has(gid)) {
+            if (!isPlayer) {
+              throw new Error(
+                `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${actor}) cannot restore permanently rejected group "${gid}". Only the player (WebUI/CLI) can restore rejected groups.`,
+              );
+            }
+            if (wantsRestoreRejected) {
+              rejected.delete(gid);
+              tempHidden.delete(gid);
+              nextDecisions.push({
+                groupId: gid,
+                state: "enabled",
+                decidedBy,
+                decidedAtIso: nowIso,
+                ...(opts.reason ? { reason: opts.reason } : {}),
+              });
+            } else {
+              // Regular preview toggle NEVER clears rejectedGroupIds!
+              tempHidden.delete(gid);
+            }
+          } else {
+            tempHidden.delete(gid);
+          }
         } else {
-          disabled.add(opts.groupId);
-          rejected.add(opts.groupId);
+          // "temporarily_hidden" or "deferred" -> temporary preview hide ONLY, NEVER touches rejectedGroupIds!
+          if (!rejected.has(gid)) {
+            tempHidden.add(gid);
+          }
         }
       } else {
         throw new Error('manage_groups(action="toggle") requires `groupId` or `enabledGroupIds`');
       }
 
-      const nextDisabled = [...disabled].sort();
+      const nextTempHidden = [...tempHidden].sort();
       const nextRejected = [...rejected].sort();
+      const nextDisabled = computeEffectiveDisabledGroupIds(tempHidden, rejected);
+      const nextDisabledSet = new Set(nextDisabled);
       const nextState = this.appendRevision(
         state,
-        opts.actor ?? "mcp:unknown",
-        `Toggled groups (disabled=${nextDisabled.length}/${allGroupIds.length})`,
+        actor,
+        `Toggled groups (disabled=${nextDisabled.length}/${allGroupIds.length}, tempHidden=${nextTempHidden.length}, rejected=${nextRejected.length})`,
         ["disabledGroupIds"],
         {},
-        { disabledGroupIds: nextDisabled, rejectedGroupIds: nextRejected },
+        {
+          disabledGroupIds: nextDisabled,
+          temporarilyHiddenGroupIds: nextTempHidden,
+          rejectedGroupIds: nextRejected,
+          groupDecisions: nextDecisions,
+        },
       );
       await this.writePersistedState(nextState);
       this.recomputeActiveDerivedState(nextState, cache);
@@ -3402,14 +3674,18 @@ export class ProjectStore {
           projectId: opts.projectId,
           revision: nextState.record.revision,
           disabledGroupIds: nextDisabled,
+          temporarilyHiddenGroupIds: nextTempHidden,
+          rejectedGroupIds: nextRejected,
           auditPassed: cache.activeAudit?.offline_checks.passed ?? true,
         },
         opts.projectId,
       );
       const result = {
         syncHeader,
-        enabledGroupIds: allGroupIds.filter((id) => !disabled.has(id)),
+        enabledGroupIds: allGroupIds.filter((id) => !nextDisabledSet.has(id)),
         disabledGroupIds: nextDisabled,
+        temporarilyHiddenGroupIds: nextTempHidden,
+        rejectedGroupIds: nextRejected,
         auditPassed: cache.activeAudit?.offline_checks.passed ?? true,
         newRegressionsCount: cache.activeAudit?.offline_checks.new_regressions.length ?? 0,
         recycleSavingsCount: cache.activeBom?.recycleSavingsCount ?? 0,
@@ -3639,8 +3915,12 @@ export class ProjectStore {
     iteration: number,
   ): Promise<HistoricalPreviewEntry> {
     if (!cache.previewIterCache) cache.previewIterCache = new Map();
-    const rejectedSet = getPersistentRejectedSet(state);
-    const rejectedKey = [...rejectedSet].sort().join(",");
+    const disabledList = computeEffectiveDisabledGroupIds(
+      getTemporarilyHiddenGroupSet(state),
+      getRejectedGroupSet(state),
+    );
+    const rejectedSet = new Set(disabledList);
+    const rejectedKey = disabledList.join(",");
     const existing = cache.previewIterCache.get(iteration);
     if (existing && existing.analysisKey === cache.analysisKey && existing.rejectedKey === rejectedKey) {
       return existing;
@@ -3706,7 +3986,9 @@ export class ProjectStore {
     const syncHeader = this.buildSyncHeader(state, activePlan);
     const vanillaAssetsMissing = !this.getVanillaAssetsStatus(state.record.versionId).cached;
 
-    const disabledSet = new Set(state.disabledGroupIds);
+    const tempHiddenSet = getTemporarilyHiddenGroupSet(state);
+    const rejectedSet = getRejectedGroupSet(state);
+    const disabledSet = new Set(computeEffectiveDisabledGroupIds(tempHiddenSet, rejectedSet));
     const activeGroups = (cache.activeGroups ?? []).map((g) => {
       let minX = 1e9, minY = 1e9, minZ = 1e9;
       let maxX = -1e9, maxY = -1e9, maxZ = -1e9;
@@ -3720,11 +4002,17 @@ export class ProjectStore {
         g.ops.length > 0 && minX <= maxX
           ? { min: { x: minX, y: minY, z: minZ }, max: { x: maxX, y: maxY, z: maxZ } }
           : null;
+      const toggleState: GroupToggleState = rejectedSet.has(g.groupId)
+        ? "permanently_rejected"
+        : tempHiddenSet.has(g.groupId)
+          ? "temporarily_hidden"
+          : "enabled";
       return {
         groupId: g.groupId,
         order: g.order,
         opCount: g.ops.length,
         enabled: !disabledSet.has(g.groupId),
+        state: toggleState,
         bounds,
       };
     });

@@ -771,7 +771,14 @@ export function useWorkbench() {
       const pid = activeProjectIdRef.current;
       const curDetail = detailRef.current;
       if (!pid || !curDetail) return;
-      const res = await runMutation("切换改造分组", () =>
+      const rejectedSet = new Set(
+        (curDetail.project as { readonly rejectedGroupIds?: readonly string[] }).rejectedGroupIds ?? [],
+      );
+      if (enabled && rejectedSet.has(groupId)) {
+        pushToast("info", "该分组已被永久拒绝", "常规预览开关不会恢复永久拒绝的分组");
+        return;
+      }
+      const res = await runMutation("切换预览分组", () =>
         renoblockApi.toggleGroup(pid, {
           groupId,
           enabled,
@@ -783,17 +790,23 @@ export function useWorkbench() {
       await loadProjectDetail(pid, false);
       setSceneRevisionTick((n) => n + 1);
     },
-    [loadProjectDetail, runMutation],
+    [loadProjectDetail, pushToast, runMutation],
   );
 
   const enableAllGroups = useCallback(async () => {
     const pid = activeProjectIdRef.current;
     const curDetail = detailRef.current;
     if (!pid || !curDetail) return;
-    const allIds = curDetail.detail.activeGroups.map((g) => g.groupId);
-    const res = await runMutation("恢复全部分组", () =>
+    const rejectedSet = new Set(
+      (curDetail.project as { readonly rejectedGroupIds?: readonly string[] }).rejectedGroupIds ?? [],
+    );
+    // Regular preview "enable all" ONLY clears temporary preview hides; it NEVER clears permanently rejected groups.
+    const previewIds = curDetail.detail.activeGroups
+      .map((g) => g.groupId)
+      .filter((id) => !rejectedSet.has(id));
+    const res = await runMutation("恢复预览分组", () =>
       renoblockApi.toggleGroup(pid, {
-        enabledGroupIds: allIds,
+        enabledGroupIds: previewIds,
         expectedRevision: curDetail.project.record.revision,
       }),
     );
@@ -801,7 +814,12 @@ export function useWorkbench() {
     setPreviewIter(null);
     await loadProjectDetail(pid, false);
     setSceneRevisionTick((n) => n + 1);
-    pushToast("success", "已恢复启用全部分组");
+    pushToast(
+      "success",
+      rejectedSet.size > 0
+        ? `已恢复临时隐藏分组（保留 ${rejectedSet.size} 个永久拒绝分组）`
+        : "已恢复启用全部分组",
+    );
   }, [loadProjectDetail, pushToast, runMutation]);
 
   const rollbackToIteration = useCallback(

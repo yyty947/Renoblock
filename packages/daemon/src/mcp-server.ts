@@ -8,7 +8,7 @@ import {
   normalizeViewPitch,
   type CustomViewRequest,
 } from "@renoblock/render";
-import type { Bounds3, HorizontalDir, ZoneIntentRule } from "@renoblock/contracts";
+import type { Bounds3, GroupToggleState, HorizontalDir, ZoneIntentRule } from "@renoblock/contracts";
 import { ConflictRevisionStaleError } from "./concurrency.js";
 import { loadGuideContent, type GuideTopic } from "./guides.js";
 import type { ProjectStore, SavedImageArtifact } from "./project-store.js";
@@ -120,12 +120,9 @@ const CustomViewRequestSchema = z.object({
   fovDeg: z.number().min(20).max(110).optional().describe("Optional camera vertical FOV in degrees (default 62 for free cam)"),
 });
 
-/** Compact JSON serializer that keeps numeric coordinate tuples `[x,y,z]` on single lines (cuts ~70% token bloat!). */
+/** Compact JSON serializer (zero pretty-print whitespace bloat, lossless across all fields & string literals). */
 function compactJson(value: unknown): string {
-  return JSON.stringify(value, null, 2).replace(
-    /\[\n\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?))?\s*\]/g,
-    (_, a, b, c, d, e, f) => (d !== undefined ? `[${a},${b},${c},${d},${e},${f}]` : `[${a},${b},${c}]`),
-  );
+  return JSON.stringify(value);
 }
 
 function formatToolResponse(
@@ -173,13 +170,13 @@ function formatToolError(err: unknown): CallToolResult {
   if (err instanceof ConflictRevisionStaleError) {
     return {
       isError: true,
-      content: [{ type: "text", text: JSON.stringify(err.toPayload(), null, 2) }],
+      content: [{ type: "text", text: JSON.stringify(err.toPayload()) }],
     };
   }
   const message = err instanceof Error ? err.message : String(err);
   return {
     isError: true,
-    content: [{ type: "text", text: JSON.stringify({ error: "TOOL_ERROR", message }, null, 2) }],
+    content: [{ type: "text", text: JSON.stringify({ error: "TOOL_ERROR", message }) }],
   };
 }
 
@@ -321,6 +318,11 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         // action === "configure"
         if (args.expectedRevision === undefined) {
           throw new Error('projects(action="configure") requires `expectedRevision`');
+        }
+        if (args.requireWebUiApproval !== undefined) {
+          throw new Error(
+            `FORBIDDEN_PLAYER_ONLY_SETTING: MCP AI host (${actor}) cannot change requireWebUiApproval. Only the player (WebUI/CLI) can modify approval gates.`,
+          );
         }
         const cfg = await runWithAiBusy(args.projectId, "projects:configure", () =>
           store.configureProject({
@@ -708,6 +710,10 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         groupId: z.string().optional(),
         enabled: z.boolean().optional(),
         enabledGroupIds: z.array(z.string()).optional(),
+        permanentReject: z.boolean().optional(),
+        restoreRejected: z.boolean().optional(),
+        decision: z.enum(["enabled", "temporarily_hidden", "deferred", "permanently_rejected"]).optional(),
+        reason: z.string().optional(),
         expectedRevision: z.number().int().min(1).optional(),
         opId: z.string().optional(),
       },
@@ -722,6 +728,10 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
             groupId: args.groupId,
             enabled: args.enabled,
             enabledGroupIds: args.enabledGroupIds,
+            permanentReject: args.permanentReject,
+            restoreRejected: args.restoreRejected,
+            decision: args.decision as GroupToggleState | undefined,
+            reason: args.reason,
             expectedRevision: args.expectedRevision,
             opId: args.opId,
             actor,

@@ -23,6 +23,7 @@ import {
 import {
   expandVolumeBounds,
   getBlockPhysics,
+  isValidBlockState,
   loadMc12111Snapshot,
   normalizeTransientStates,
   transformBlockStateD4,
@@ -124,12 +125,40 @@ export interface WeightedBlockEntry {
   readonly props?: BlockProperties;
 }
 
+export interface GroupMaterializeStats {
+  readonly groupId: string;
+  readonly totalOps: number;
+  readonly appliedOps: number;
+  readonly blockedOps: number;
+  readonly blockedByLock: number;
+  readonly blockedByPolicy: number;
+  readonly invalidBlockStates: number;
+}
+
 export interface MaterializeResult {
   readonly ir: CanonicalVoxelIR;
   readonly editedIndices: ReadonlySet<number>;
   readonly blockedOpsCount: number;
+  readonly invalidBlockStateCount: number;
+  readonly blockedByLockCount: number;
+  readonly blockedByPolicyCount: number;
+  readonly groupStats: Readonly<Record<string, GroupMaterializeStats>>;
   /** Exact offset of original baseIr (0,0,0) inside returned ir (after expansion & tight-trim!). */
   readonly baseOffset: Vec3;
+}
+
+export interface TrialRevertDetailedResult extends TrialRevertResult {
+  readonly remainingPromisesMet: boolean;
+  readonly unmetRemainingOpsCount: number;
+  readonly unmetRemainingGroupIds: readonly string[];
+}
+
+export interface ScriptExecutionSummary {
+  readonly blockedOpsCount: number;
+  readonly preSkippedCount: number;
+  readonly invalidBlockStateCount: number;
+  readonly blockedByLockCount: number;
+  readonly blockedByPolicyCount: number;
 }
 
 /**
@@ -214,15 +243,54 @@ export function materialize(
 
   const editedIndices = new Set<number>();
   let blockedOpsCount = 0;
+  let invalidBlockStateCount = 0;
+  let blockedByLockCount = 0;
+  let blockedByPolicyCount = 0;
+  const groupStatsMutable = new Map<
+    string,
+    {
+      groupId: string;
+      totalOps: number;
+      appliedOps: number;
+      blockedOps: number;
+      blockedByLock: number;
+      blockedByPolicy: number;
+      invalidBlockStates: number;
+    }
+  >();
 
   for (const g of activeGroups) {
+    let gs = groupStatsMutable.get(g.groupId);
+    if (!gs) {
+      gs = {
+        groupId: g.groupId,
+        totalOps: 0,
+        appliedOps: 0,
+        blockedOps: 0,
+        blockedByLock: 0,
+        blockedByPolicy: 0,
+        invalidBlockStates: 0,
+      };
+      groupStatsMutable.set(g.groupId, gs);
+    }
     for (const op of g.ops) {
+      gs.totalOps++;
       const ex = op.pos.x + padNegX;
       const ey = op.pos.y + padNegY;
       const ez = op.pos.z + padNegZ;
       if (ex < 0 || ey < 0 || ez < 0 || ex >= size.x || ey >= size.y || ez >= size.z) {
         blockedOpsCount++;
+        gs.blockedOps++;
         continue;
+      }
+      if (op.presence === VoxelPresence.BLOCK) {
+        if (!op.state || !isValidBlockState(mcSnapshot, op.state)) {
+          invalidBlockStateCount++;
+          blockedOpsCount++;
+          gs.invalidBlockStates++;
+          gs.blockedOps++;
+          continue;
+        }
       }
       const idx = voxelIndex(ex, ey, ez, size);
       const perm = expMask[idx]! as PermissionCodeValue;
@@ -231,18 +299,35 @@ export function materialize(
 
       // 4-tier lock firewall (RED immutable; ORANGE_RESKIN & YELLOW mob enclosure checked via strict whitelist!)
       if (!canReskinLockedVoxel(perm, expReasons.get(idx), curSpec, nextSpec, mcSnapshot)) {
+        blockedByLockCount++;
         blockedOpsCount++;
+        gs.blockedByLock++;
+        gs.blockedOps++;
         continue;
       }
 
       const policy: WritePolicy = op.writePolicy ?? "green_replace";
       if (policy === "air_only" && curSpec !== null) {
+        blockedByPolicyCount++;
         blockedOpsCount++;
+        gs.blockedByPolicy++;
+        gs.blockedOps++;
         continue;
       }
-      if (policy === "replace_matching" && op.expectedBlockId) {
-        if (curSpec?.blockId !== op.expectedBlockId) {
+      if (policy === "replace_matching") {
+        if (op.expectedBlockId) {
+          if (curSpec?.blockId !== op.expectedBlockId) {
+            blockedByPolicyCount++;
+            blockedOpsCount++;
+            gs.blockedByPolicy++;
+            gs.blockedOps++;
+            continue;
+          }
+        } else if (curSpec === null) {
+          blockedByPolicyCount++;
           blockedOpsCount++;
+          gs.blockedByPolicy++;
+          gs.blockedOps++;
           continue;
         }
       }
@@ -251,12 +336,19 @@ export function materialize(
         presence[idx] = VoxelPresence.AIR;
         paletteIndices[idx] = airIdx;
         editedIndices.add(idx);
+        gs.appliedOps++;
       } else if (op.presence === VoxelPresence.BLOCK && op.state) {
         presence[idx] = VoxelPresence.BLOCK;
         paletteIndices[idx] = intern(op.state);
         editedIndices.add(idx);
+        gs.appliedOps++;
       }
     }
+  }
+
+  const groupStats: Record<string, GroupMaterializeStats> = {};
+  for (const [gid, gs] of groupStatsMutable.entries()) {
+    groupStats[gid] = { ...gs };
   }
 
   let outIr: CanonicalVoxelIR = { ...expandedBase, palette, presence, paletteIndices };
@@ -292,7 +384,16 @@ export function materialize(
     }
   }
 
-  return { ir: outIr, editedIndices: finalEdited, blockedOpsCount, baseOffset: finalOffset };
+  return {
+    ir: outIr,
+    editedIndices: finalEdited,
+    blockedOpsCount,
+    invalidBlockStateCount,
+    blockedByLockCount,
+    blockedByPolicyCount,
+    groupStats,
+    baseOffset: finalOffset,
+  };
 }
 
 /**
@@ -312,7 +413,7 @@ export function trialRevertGroup(
     readonly currentlyEnabledGroupIds?: ReadonlySet<string>;
     readonly bannedBlockIds?: readonly string[];
   },
-): TrialRevertResult {
+): TrialRevertDetailedResult {
   const beforeIds = options?.currentlyEnabledGroupIds
     ? new Set(groups.map((g) => g.groupId).filter((id) => options.currentlyEnabledGroupIds!.has(id)))
     : new Set(groups.map((g) => g.groupId));
@@ -369,6 +470,25 @@ export function trialRevertGroup(
     }
   }
 
+  let unmetRemainingOpsCount = 0;
+  const unmetRemainingGroupIds: string[] = [];
+  for (const gid of keepIds) {
+    const beforeStat = beforeMat.groupStats?.[gid];
+    const afterStat = revertedMat.groupStats?.[gid];
+    if (!afterStat) continue;
+    const beforeBlocked = beforeStat?.blockedOps ?? 0;
+    const afterBlocked = afterStat.blockedOps;
+    const beforeApplied = beforeStat?.appliedOps ?? afterStat.totalOps;
+    const afterApplied = afterStat.appliedOps;
+    const deltaUnmet = Math.max(0, afterBlocked - beforeBlocked, beforeApplied - afterApplied);
+    if (deltaUnmet > 0) {
+      unmetRemainingOpsCount += deltaUnmet;
+      unmetRemainingGroupIds.push(gid);
+    }
+  }
+  unmetRemainingGroupIds.sort();
+  const remainingPromisesMet = unmetRemainingOpsCount === 0;
+
   const audit = auditSurvival(baseIr, revertedMat.ir, baseSnapshot, revertedMat.editedIndices, mcSnapshot, {
     baseOffset: revertedMat.baseOffset,
     ...(options?.bannedBlockIds ? { bannedBlockIds: options.bannedBlockIds } : {}),
@@ -379,6 +499,9 @@ export function trialRevertGroup(
     newRegressions: audit.offline_checks.new_regressions,
     activeGroupIdsBefore: [...beforeIds],
     activeGroupIdsAfter: [...keepIds],
+    remainingPromisesMet,
+    unmetRemainingOpsCount,
+    unmetRemainingGroupIds,
   };
 }
 
@@ -421,6 +544,10 @@ export class RenoblockScriptContext {
   private boundsMin: Vec3;
   private boundsMax: Vec3;
   blockedOpsCount = 0;
+  preSkippedCount = 0;
+  invalidBlockStateCount = 0;
+  blockedByLockCount = 0;
+  blockedByPolicyCount = 0;
   readonly expandWarnings: string[] = [];
   lastLightDiag: AutoLightDiagnostics = { placed: 0, darkSpotsFound: 0, skippedReasons: {} };
 
@@ -682,7 +809,7 @@ export class RenoblockScriptContext {
 
   /**
    * Lock-aware safe write wrapper: honors `ctx.protectBlocks(...)`, routes GREEN -> `swap` (when replacing solid) or `set` (on air),
-   * ORANGE_RESKIN & reskinnable YELLOW -> `swap`, and silently skips RED/protected voxels.
+   * ORANGE_RESKIN & reskinnable YELLOW -> `swap`, and tracks every lock/policy/invalid skip in `preSkippedCount` & `blockedOpsCount`.
    */
   safeSet(
     x: number, y: number, z: number,
@@ -690,18 +817,57 @@ export class RenoblockScriptContext {
     extraProps?: BlockProperties,
     opts?: { readonly writePolicy?: WritePolicy; readonly allowReskin?: boolean; readonly scale?: number },
   ): boolean {
-    if (!this.inBounds(x, y, z) || this.isProtectedBlock(x, y, z)) return false;
+    if (!this.inBounds(x, y, z)) {
+      this.preSkippedCount++;
+      this.blockedOpsCount++;
+      return false;
+    }
+    if (this.isProtectedBlock(x, y, z)) {
+      this.preSkippedCount++;
+      this.blockedByLockCount++;
+      this.blockedOpsCount++;
+      return false;
+    }
     const writePolicy = opts?.writePolicy ?? "green_replace";
     const scale = opts?.scale ?? 0.28;
+    const { code } = this.lockAt(x, y, z);
+
     if (this.isGreen(x, y, z)) {
-      if (typeof targetOrWeighted === "string" && (this.currentAt(x, y, z) === null || extraProps !== undefined)) {
-        return this.set(x, y, z, targetOrWeighted, extraProps, writePolicy);
+      const beforeBlocked = this.blockedOpsCount;
+      const ok =
+        typeof targetOrWeighted === "string" && (this.currentAt(x, y, z) === null || extraProps !== undefined)
+          ? this.set(x, y, z, targetOrWeighted, extraProps, writePolicy)
+          : this.swap(x, y, z, targetOrWeighted, extraProps, writePolicy, scale);
+      if (!ok) {
+        this.preSkippedCount++;
+        if (this.blockedOpsCount === beforeBlocked) {
+          this.blockedOpsCount++;
+        }
       }
-      return this.swap(x, y, z, targetOrWeighted, extraProps, writePolicy, scale);
+      return ok;
     }
     if (opts?.allowReskin !== false && this.isReskinnable(x, y, z)) {
-      return this.swap(x, y, z, targetOrWeighted, extraProps, writePolicy, scale);
+      const beforeBlocked = this.blockedOpsCount;
+      const ok = this.swap(x, y, z, targetOrWeighted, extraProps, writePolicy, scale);
+      if (!ok) {
+        this.preSkippedCount++;
+        if (this.blockedOpsCount === beforeBlocked) {
+          this.blockedOpsCount++;
+        }
+      }
+      return ok;
     }
+    this.preSkippedCount++;
+    if (
+      code === PermissionCode.RED ||
+      code === PermissionCode.YELLOW ||
+      code === PermissionCode.ORANGE_RESKIN ||
+      code === PermissionCode.READONLY ||
+      code === PermissionCode.CUSTOM_STATE
+    ) {
+      this.blockedByLockCount++;
+    }
+    this.blockedOpsCount++;
     return false;
   }
 
@@ -830,22 +996,64 @@ export class RenoblockScriptContext {
     writePolicy: WritePolicy = "green_replace",
     expectedBlockId?: string,
   ): boolean {
-    if (!this.inBounds(x, y, z)) return false;
-    if (this.isProtectedBlock(x, y, z)) return false;
+    if (!this.inBounds(x, y, z)) {
+      this.blockedOpsCount++;
+      return false;
+    }
+    if (this.isProtectedBlock(x, y, z)) {
+      this.blockedByLockCount++;
+      this.blockedOpsCount++;
+      return false;
+    }
     const prevSpec = this.currentAt(x, y, z);
     const prevBlockId = prevSpec?.blockId;
-    if (writePolicy === "air_only" && prevBlockId !== undefined) return false;
+    if (writePolicy === "air_only" && prevBlockId !== undefined) {
+      this.blockedByPolicyCount++;
+      this.blockedOpsCount++;
+      return false;
+    }
     const normExp = expectedBlockId ? normId(expectedBlockId) : (writePolicy === "replace_matching" ? prevBlockId : undefined);
-    if (writePolicy === "replace_matching" && normExp && prevBlockId !== normExp) return false;
+    if (writePolicy === "replace_matching" && (normExp ? prevBlockId !== normExp : prevBlockId === undefined)) {
+      this.blockedByPolicyCount++;
+      this.blockedOpsCount++;
+      return false;
+    }
 
-    const spec = typeof specOrId === "string"
-      ? makeBlockState(normId(specOrId), normPropsForBlock(specOrId, props, null, false, this.mcSnapshot))
-      : specOrId.blockId.endsWith("_leaves") && specOrId.properties.persistent === undefined
-        ? makeBlockState(specOrId.blockId, { ...specOrId.properties, persistent: "true" })
-        : specOrId;
+    let spec: BlockStateSpec;
+    if (typeof specOrId === "string") {
+      const fullId = normId(specOrId);
+      const rawProps: Record<string, string> = {};
+      if (props) {
+        for (const [k, v] of Object.entries(props)) {
+          rawProps[k] = String(v);
+        }
+      }
+      if (
+        fullId.endsWith("_leaves") &&
+        rawProps.persistent === undefined &&
+        this.mcSnapshot.blocks[fullId]?.properties.persistent?.includes("true")
+      ) {
+        rawProps.persistent = "true";
+      }
+      spec = makeBlockState(fullId, rawProps);
+    } else {
+      spec =
+        specOrId.blockId.endsWith("_leaves") &&
+        specOrId.properties.persistent === undefined &&
+        this.mcSnapshot.blocks[specOrId.blockId]?.properties.persistent?.includes("true")
+          ? makeBlockState(specOrId.blockId, { ...specOrId.properties, persistent: "true" })
+          : specOrId;
+    }
+
+    if (!isValidBlockState(this.mcSnapshot, spec)) {
+      this.invalidBlockStateCount++;
+      this.blockedOpsCount++;
+      return false;
+    }
 
     const { code, reason } = this.lockAt(x, y, z);
     if (!canReskinLockedVoxel(code, reason, prevSpec, spec, this.mcSnapshot)) {
+      this.blockedByLockCount++;
       this.blockedOpsCount++;
       return false;
     }
@@ -915,13 +1123,23 @@ export class RenoblockScriptContext {
   }
 
   clear(x: number, y: number, z: number): boolean {
-    if (!this.inBounds(x, y, z)) return false;
-    if (this.isProtectedBlock(x, y, z)) return false;
-    if (!this.isGreen(x, y, z)) {
+    if (!this.inBounds(x, y, z)) {
       this.blockedOpsCount++;
       return false;
     }
-    if (this.currentAt(x, y, z) === null) return false;
+    if (this.isProtectedBlock(x, y, z)) {
+      this.blockedByLockCount++;
+      this.blockedOpsCount++;
+      return false;
+    }
+    const prevSpec = this.currentAt(x, y, z);
+    const { code, reason } = this.lockAt(x, y, z);
+    if (!canReskinLockedVoxel(code, reason, prevSpec, null, this.mcSnapshot)) {
+      this.blockedByLockCount++;
+      this.blockedOpsCount++;
+      return false;
+    }
+    if (prevSpec === null) return false;
     this.overlay.set(posKey(x, y, z), null);
     this.ensureGroup().ops.push({ pos: { x, y, z }, presence: VoxelPresence.AIR, writePolicy: "green_replace" });
     return true;
@@ -1011,9 +1229,24 @@ export class RenoblockScriptContext {
       props?: BlockProperties,
       policy: WritePolicy = "green_replace",
     ): number => {
-      const baseSpec = typeof specOrId === "string"
-        ? makeBlockState(normId(specOrId), normPropsForBlock(specOrId, props, null, false, this.mcSnapshot))
-        : specOrId;
+      let baseSpec: BlockStateSpec;
+      if (typeof specOrId === "string") {
+        const fullId = normId(specOrId);
+        const rawProps: Record<string, string> = {};
+        if (props) {
+          for (const [k, v] of Object.entries(props)) rawProps[k] = String(v);
+        }
+        if (
+          fullId.endsWith("_leaves") &&
+          rawProps.persistent === undefined &&
+          this.mcSnapshot.blocks[fullId]?.properties.persistent?.includes("true")
+        ) {
+          rawProps.persistent = "true";
+        }
+        baseSpec = makeBlockState(fullId, rawProps);
+      } else {
+        baseSpec = specOrId;
+      }
       let count = 0;
       for (const v of getVariants(x, y, z)) {
         const ts = v.d4.rotY === 0 && !v.d4.mirrorX ? baseSpec : transformBlockStateD4(baseSpec, v.d4);
@@ -1289,8 +1522,19 @@ export class RenoblockScriptContext {
   };
 
   readonly pat = {
-    solid: (blockId: string, props: BlockProperties = {}): BlockPattern => () =>
-      makeBlockState(normId(blockId), normPropsForBlock(blockId, props, null, false, this.mcSnapshot)),
+    solid: (blockId: string, props: BlockProperties = {}): BlockPattern => () => {
+      const fullId = normId(blockId);
+      const rawProps: Record<string, string> = {};
+      for (const [k, v] of Object.entries(props)) rawProps[k] = String(v);
+      if (
+        fullId.endsWith("_leaves") &&
+        rawProps.persistent === undefined &&
+        this.mcSnapshot.blocks[fullId]?.properties.persistent?.includes("true")
+      ) {
+        rawProps.persistent = "true";
+      }
+      return makeBlockState(fullId, rawProps);
+    },
 
     /** Preserves compatible state properties (facing/half/shape/axis/waterlogged/type) when swapping materials! */
     preserve: (targetBlockId: string, extraProps?: BlockProperties): BlockPattern => {
@@ -1698,6 +1942,16 @@ export class RenoblockScriptContext {
     }
     this.lastLightDiag = { placed, darkSpotsFound: lastDarkSpots, skippedReasons };
     return placed;
+  }
+
+  getExecutionSummary(): ScriptExecutionSummary {
+    return {
+      blockedOpsCount: this.blockedOpsCount,
+      preSkippedCount: this.preSkippedCount,
+      invalidBlockStateCount: this.invalidBlockStateCount,
+      blockedByLockCount: this.blockedByLockCount,
+      blockedByPolicyCount: this.blockedByPolicyCount,
+    };
   }
 
   getGroups(): readonly IntentPatchGroup[] {
