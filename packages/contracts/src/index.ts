@@ -417,7 +417,7 @@ export type ProjectSourceRef =
   | {
       readonly mode: "readonly_world_ref";
       readonly worldDir: string;
-      readonly dimension: "overworld" | "the_nether" | "the_end";
+      readonly dimension: "overworld" | "the_nether" | "the_end" | DimensionId;
       readonly selectionBounds: Bounds3;
       readonly regionFilesWhitelist: readonly string[]; // Strict whitelist: level.dat + hit region/entities/*.mca only
     };
@@ -473,4 +473,248 @@ export interface PlanProposal {
   readonly status: PlanProposalStatus;
   readonly userFeedback?: string;
   readonly decidedAtIso?: string;
+}
+
+// 7. D-29 Frozen Wave 0 Contracts (VersionContext, DimensionId, CoverageState, GroupedPatchArtifact, SiteIdentity, ApprovalBinding & Exemplar)
+export type DimensionId = `${string}:${string}`;
+
+const DIMENSION_ID_RE = /^[a-z0-9_.-]+:[a-z0-9_./-]+$/;
+
+const LEGACY_DIMENSION_ALIASES: Readonly<Record<string, DimensionId>> = {
+  overworld: "minecraft:overworld",
+  the_nether: "minecraft:the_nether",
+  nether: "minecraft:the_nether",
+  the_end: "minecraft:the_end",
+  end: "minecraft:the_end",
+};
+
+export function isValidDimensionId(id: string): id is DimensionId {
+  return DIMENSION_ID_RE.test(id);
+}
+
+export function normalizeDimensionId(raw: string): DimensionId {
+  const trimmed = raw.trim().toLowerCase();
+  const aliased = LEGACY_DIMENSION_ALIASES[trimmed];
+  if (aliased) return aliased;
+  if (isValidDimensionId(trimmed)) return trimmed;
+  throw new RangeError(`Invalid DimensionId "${raw}": expected namespace:path or legacy overworld/the_nether/the_end`);
+}
+
+export interface DimensionEnvProfile {
+  readonly dimensionId: DimensionId;
+  readonly minY: number;
+  readonly maxY: number;
+  readonly hasSkyLight: boolean;
+  readonly hasCeiling: boolean;
+  readonly ultrawarm: boolean;
+  readonly natural: boolean;
+}
+
+export interface VersionCapabilityMatrix {
+  readonly identify: boolean;
+  readonly readOnly: boolean;
+  readonly sameVersionEdit: boolean;
+  readonly render: boolean;
+  readonly blueprintExport: boolean;
+  readonly worldWriteBack: boolean;
+  readonly liveActionVerify: boolean;
+}
+
+export interface VersionContext {
+  readonly edition: Edition;
+  readonly versionId: string;
+  readonly dataVersion: number;
+  readonly physicsSnapshotId: string;
+  readonly rulesVersion: string;
+  readonly capabilities: VersionCapabilityMatrix;
+}
+
+export const MC_1_21_11_VERSION_CONTEXT: VersionContext = {
+  edition: "java",
+  versionId: "1.21.11",
+  dataVersion: 4671,
+  physicsSnapshotId: "mc-1.21.11-dv4671-v1",
+  rulesVersion: "d29-v1",
+  capabilities: {
+    identify: true,
+    readOnly: true,
+    sameVersionEdit: true,
+    render: true,
+    blueprintExport: true,
+    worldWriteBack: false, // Unlocked only after D1 single-file atomic verification
+    liveActionVerify: true,
+  },
+};
+
+/** Strictly separates observed data state from why a boundary stops — unknown/missing is NEVER treated as safe air. */
+export type ChunkDataState =
+  | "known_block"
+  | "known_air"
+  | "unloaded"
+  | "missing_slot"
+  | "corrupt_or_unsupported";
+
+export type BoundarySourceKind =
+  | "user_crop"
+  | "confirmed_pruned"
+  | "likely_ungenerated"
+  | "real_air"
+  | "water"
+  | "unknown";
+
+export interface CoverageRegionSpec {
+  readonly bounds: Bounds3;
+  readonly dataState: ChunkDataState;
+  readonly boundarySource?: BoundarySourceKind;
+  readonly evidenceNote?: string;
+}
+
+/** Semantic site identity binding geometry + sidecar (blockEntities/entities/ticks) + source digest. */
+export interface SiteIdentityDigest {
+  readonly geometryHash: string;
+  readonly sidecarHash: string;
+  readonly sourceFileSha256: string;
+  readonly dataVersion: number;
+  readonly dimensionId?: DimensionId;
+  readonly frameOrigin: Vec3;
+  readonly frameSignedSize: Vec3;
+  readonly compositeDigest: string;
+}
+
+export type PatchProducerKind =
+  | "script_apply"
+  | "external_patch"
+  | "external_full_litematic"
+  | "manual_import";
+
+export type GroupIntentKind =
+  | "keep_as_is"
+  | "skin_refresh"
+  | "structural_remaster"
+  | "rebuild_interior"
+  | "fix_mechanism";
+
+export interface CompactPatchOp {
+  readonly pos: Vec3;
+  readonly expectedOldPresence?: VoxelPresenceValue;
+  readonly expectedOldStateIdx?: number;
+  readonly newPresence: VoxelPresenceValue;
+  readonly newStateIdx?: number;
+  readonly writePolicy?: WritePolicy;
+}
+
+export interface GroupedPatchEntry {
+  readonly groupId: string;
+  readonly order: number;
+  readonly description: string;
+  readonly intentKind?: GroupIntentKind;
+  readonly rationale?: string;
+  readonly dependsOnGroupIds?: readonly string[];
+  readonly readDepsBounds?: Bounds3;
+  readonly ops: readonly CompactPatchOp[];
+}
+
+export interface GroupedPatchArtifact {
+  readonly schemaVersion: 1;
+  readonly artifactId: string;
+  readonly projectId: ProjectId;
+  readonly expectedRevision: number;
+  readonly opId?: string;
+  readonly producer: PatchProducerKind;
+  readonly baseSiteIdentity: SiteIdentityDigest;
+  readonly coordinateFrame: {
+    readonly origin: Vec3;
+    readonly signedSize: Vec3;
+    readonly negativeShift: Vec3;
+  };
+  readonly palette: readonly BlockStateSpec[];
+  readonly groups: readonly GroupedPatchEntry[];
+}
+
+export interface IndirectRiskBranch {
+  readonly kind: "signal_chain_suspect" | "locked_neighbor" | "boundary_truncated" | "non_convergent" | "unknown_neighbor";
+  readonly triggerPos: Vec3;
+  readonly affectedPos: Vec3;
+  readonly groupIds: readonly string[];
+  readonly reason: string;
+}
+
+export interface PatchMaterializationImpact {
+  readonly requestedOpCount: number;
+  readonly appliedDirectCount: number;
+  readonly preSkippedCount: number;
+  readonly blockedByLockCount: number;
+  readonly blockedByPolicyCount: number;
+  readonly invalidBlockStateCount: number;
+  readonly noOpSameValueCount: number;
+  readonly modifiedCandidateStateCount: number;
+  readonly derivedIndirectCount: number;
+  readonly explicitNetChangedCount: number;
+  readonly indirectNetChangedCount: number;
+  readonly pausedRiskBranches: readonly IndirectRiskBranch[];
+  readonly allRequestedPromisesMet: boolean;
+  readonly resultSiteDigest: string;
+  readonly unverifiedReasons: readonly string[];
+}
+
+/** Separates temporary WebUI preview hiding from permanent player rejection (D-29). */
+export type GroupToggleState = "enabled" | "temporarily_hidden" | "deferred" | "permanently_rejected";
+
+export interface GroupDecisionRecord {
+  readonly groupId: string;
+  readonly state: GroupToggleState;
+  readonly decidedBy: "webui_player" | "cli_explicit";
+  readonly decidedAtIso: string;
+  readonly reason?: string;
+}
+
+export interface PlayerApprovalBinding {
+  readonly approvalId: string;
+  readonly projectId: ProjectId;
+  readonly revision: number;
+  readonly approvedBy: "webui_player" | "cli_explicit";
+  readonly baseSiteDigest: string;
+  readonly enabledGroupIds: readonly string[];
+  readonly rulesDigest: string;
+  readonly resultSiteDigest: string;
+  readonly requiredEvidenceDigests: readonly string[];
+  readonly approvedAtIso: string;
+  readonly invalidatedReason?: string;
+}
+
+export function isApprovalBindingValid(
+  binding: PlayerApprovalBinding | null | undefined,
+  current: {
+    readonly projectId: ProjectId;
+    readonly baseSiteDigest: string;
+    readonly enabledGroupIds: readonly string[];
+    readonly rulesDigest: string;
+    readonly resultSiteDigest: string;
+  },
+): { readonly valid: boolean; readonly reason?: string } {
+  if (!binding) return { valid: false, reason: "NO_APPROVAL_BINDING" };
+  if (binding.invalidatedReason) return { valid: false, reason: binding.invalidatedReason };
+  if (binding.projectId !== current.projectId) return { valid: false, reason: "PROJECT_MISMATCH" };
+  if (binding.baseSiteDigest !== current.baseSiteDigest) return { valid: false, reason: "BASE_SITE_CHANGED" };
+  if (binding.rulesDigest !== current.rulesDigest) return { valid: false, reason: "RULES_CHANGED" };
+  if (binding.resultSiteDigest !== current.resultSiteDigest) return { valid: false, reason: "RESULT_SITE_CHANGED" };
+  const a = [...binding.enabledGroupIds].sort();
+  const b = [...current.enabledGroupIds].sort();
+  if (a.length !== b.length || a.some((id, i) => id !== b[i])) {
+    return { valid: false, reason: "ENABLED_GROUPS_CHANGED" };
+  }
+  return { valid: true };
+}
+
+/** Pillar C (Stage 1-2): Before / After / Do-Not-Copy exemplar triple for owner-taught transfer. */
+export interface ExemplarTransferTriple {
+  readonly exemplarId: string;
+  readonly beforeSiteDigest: string;
+  readonly afterSiteDigest: string;
+  readonly targetSelectionBounds: Bounds3;
+  readonly doNotCopyBounds?: readonly Bounds3[];
+  readonly keepNotes: readonly string[];
+  readonly changeNotes: readonly string[];
+  readonly avoidNotes: readonly string[];
+  readonly extractedGroupDiff: GroupedPatchArtifact;
 }

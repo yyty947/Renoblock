@@ -3,13 +3,21 @@ import assert from "node:assert/strict";
 import {
   coordsFromIndex,
   formatStateStr,
+  isApprovalBindingValid,
+  isValidDimensionId,
   isValidProjectId,
   makeBlockState,
+  MC_1_21_11_VERSION_CONTEXT,
+  normalizeDimensionId,
   parseStateStr,
   posKey,
   resolveZoneIntentRule,
   voxelIndex,
+  VoxelPresence,
+  type CoverageRegionSpec,
+  type GroupedPatchArtifact,
   type PlanProposal,
+  type PlayerApprovalBinding,
   type ProjectRecord,
   type SurvivalPaletteFilter,
   type ZoneIntentRule,
@@ -126,4 +134,101 @@ test("Step 5a contracts: ProjectId validation, ZoneIntentRule landmark downgrade
     status: "proposed",
   };
   assert.equal(plan.approvalMode, "chat_or_ui");
+});
+
+test("D-29 Wave 0 contracts: DimensionId normalization, VersionContext, CoverageState, ApprovalBinding & GroupedPatchArtifact", () => {
+  assert.equal(normalizeDimensionId("overworld"), "minecraft:overworld");
+  assert.equal(normalizeDimensionId("the_nether"), "minecraft:the_nether");
+  assert.equal(normalizeDimensionId("the_end"), "minecraft:the_end");
+  assert.equal(normalizeDimensionId("minecraft:the_sift"), "minecraft:the_sift");
+  assert.equal(isValidDimensionId("modid:custom/realm_1"), true);
+  assert.equal(isValidDimensionId("BAD:Upper"), false);
+  assert.throws(() => normalizeDimensionId("not_a_dim"), RangeError);
+
+  assert.equal(MC_1_21_11_VERSION_CONTEXT.dataVersion, 4671);
+  assert.equal(MC_1_21_11_VERSION_CONTEXT.capabilities.worldWriteBack, false);
+
+  const cov: CoverageRegionSpec = {
+    bounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 15, y: 63, z: 15 } },
+    dataState: "missing_slot",
+    boundarySource: "unknown",
+  };
+  assert.equal(cov.dataState, "missing_slot");
+
+  const approval: PlayerApprovalBinding = {
+    approvalId: "apr_001",
+    projectId: "proj_a1b2c3d4",
+    revision: 3,
+    approvedBy: "webui_player",
+    baseSiteDigest: "base_hash_1",
+    enabledGroupIds: ["g2", "g1"],
+    rulesDigest: "rules_hash_1",
+    resultSiteDigest: "res_hash_1",
+    requiredEvidenceDigests: ["audit_hash_1"],
+    approvedAtIso: "2026-12-30T10:00:00Z",
+  };
+  assert.equal(
+    isApprovalBindingValid(approval, {
+      projectId: "proj_a1b2c3d4",
+      baseSiteDigest: "base_hash_1",
+      enabledGroupIds: ["g1", "g2"],
+      rulesDigest: "rules_hash_1",
+      resultSiteDigest: "res_hash_1",
+    }).valid,
+    true,
+  );
+  assert.equal(
+    isApprovalBindingValid(approval, {
+      projectId: "proj_a1b2c3d4",
+      baseSiteDigest: "base_hash_1",
+      enabledGroupIds: ["g1", "g2"],
+      rulesDigest: "rules_hash_1",
+      resultSiteDigest: "res_hash_ALTERED",
+    }).reason,
+    "RESULT_SITE_CHANGED",
+  );
+  assert.equal(
+    isApprovalBindingValid(approval, {
+      projectId: "proj_a1b2c3d4",
+      baseSiteDigest: "base_hash_BE_CHANGED",
+      enabledGroupIds: ["g1", "g2"],
+      rulesDigest: "rules_hash_1",
+      resultSiteDigest: "res_hash_1",
+    }).reason,
+    "BASE_SITE_CHANGED",
+  );
+
+  const patch: GroupedPatchArtifact = {
+    schemaVersion: 1,
+    artifactId: "patch_001",
+    projectId: "proj_a1b2c3d4",
+    expectedRevision: 3,
+    producer: "external_patch",
+    baseSiteIdentity: {
+      geometryHash: "geo_1",
+      sidecarHash: "side_1",
+      sourceFileSha256: "src_1",
+      dataVersion: 4671,
+      dimensionId: "minecraft:overworld",
+      frameOrigin: { x: 0, y: 0, z: 0 },
+      frameSignedSize: { x: 16, y: 16, z: 16 },
+      compositeDigest: "comp_1",
+    },
+    coordinateFrame: {
+      origin: { x: 0, y: 0, z: 0 },
+      signedSize: { x: 16, y: 16, z: 16 },
+      negativeShift: { x: 0, y: 0, z: 0 },
+    },
+    palette: [makeBlockState("minecraft:stone_bricks")],
+    groups: [
+      {
+        groupId: "bay_01",
+        order: 0,
+        description: "Upgrade bay wall",
+        intentKind: "structural_remaster",
+        ops: [{ pos: { x: 1, y: 2, z: 3 }, newPresence: VoxelPresence.BLOCK, newStateIdx: 0 }],
+      },
+    ],
+  };
+  assert.equal(patch.groups[0]!.ops[0]!.newStateIdx, 0);
 });
