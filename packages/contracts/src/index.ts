@@ -601,6 +601,8 @@ export interface CompactPatchOp {
   readonly newPresence: VoxelPresenceValue;
   readonly newStateIdx?: number;
   readonly writePolicy?: WritePolicy;
+  /** Optional monotonic write sequence across groups to preserve exact script call order on cross-group re-entry (P0-04). */
+  readonly sequence?: number;
 }
 
 export interface GroupedPatchEntry {
@@ -639,6 +641,26 @@ export interface IndirectRiskBranch {
   readonly reason: string;
 }
 
+export interface RejectedOpDetail {
+  readonly pos: Vec3;
+  readonly groupId: string;
+  readonly reason: string;
+  readonly oldStateStr?: string;
+  readonly attemptedStateStr?: string;
+}
+
+export interface ModifiedCandidateSample {
+  readonly pos: Vec3;
+  readonly groupId: string;
+  readonly requestedStateStr: string;
+  readonly materializedStateStr: string;
+}
+
+export interface GlobalWorkbenchSettings {
+  /** Global opt-in (default false): allow AI hosts to read untrusted blueprint text (signs/books/item CustomName/command strings) on demand via inspect_space. */
+  readonly allowAiBlueprintTextRead: boolean;
+}
+
 export interface PatchMaterializationImpact {
   readonly requestedOpCount: number;
   readonly appliedDirectCount: number;
@@ -655,6 +677,8 @@ export interface PatchMaterializationImpact {
   readonly allRequestedPromisesMet: boolean;
   readonly resultSiteDigest: string;
   readonly unverifiedReasons: readonly string[];
+  readonly rejectedOpsSample?: readonly RejectedOpDetail[];
+  readonly modifiedCandidateSamples?: readonly ModifiedCandidateSample[];
 }
 
 /** Separates temporary WebUI preview hiding from permanent player rejection (D-29). */
@@ -686,15 +710,20 @@ export function isApprovalBindingValid(
   binding: PlayerApprovalBinding | null | undefined,
   current: {
     readonly projectId: ProjectId;
+    readonly revision?: number;
     readonly baseSiteDigest: string;
     readonly enabledGroupIds: readonly string[];
     readonly rulesDigest: string;
     readonly resultSiteDigest: string;
+    readonly requiredEvidenceDigests?: readonly string[];
   },
 ): { readonly valid: boolean; readonly reason?: string } {
   if (!binding) return { valid: false, reason: "NO_APPROVAL_BINDING" };
   if (binding.invalidatedReason) return { valid: false, reason: binding.invalidatedReason };
   if (binding.projectId !== current.projectId) return { valid: false, reason: "PROJECT_MISMATCH" };
+  if (current.revision !== undefined && binding.revision !== current.revision) {
+    return { valid: false, reason: "REVISION_MISMATCH" };
+  }
   if (binding.baseSiteDigest !== current.baseSiteDigest) return { valid: false, reason: "BASE_SITE_CHANGED" };
   if (binding.rulesDigest !== current.rulesDigest) return { valid: false, reason: "RULES_CHANGED" };
   if (binding.resultSiteDigest !== current.resultSiteDigest) return { valid: false, reason: "RESULT_SITE_CHANGED" };
@@ -702,6 +731,13 @@ export function isApprovalBindingValid(
   const b = [...current.enabledGroupIds].sort();
   if (a.length !== b.length || a.some((id, i) => id !== b[i])) {
     return { valid: false, reason: "ENABLED_GROUPS_CHANGED" };
+  }
+  if (current.requiredEvidenceDigests !== undefined) {
+    const ea = [...binding.requiredEvidenceDigests].sort();
+    const eb = [...current.requiredEvidenceDigests].sort();
+    if (ea.length !== eb.length || ea.some((d, i) => d !== eb[i])) {
+      return { valid: false, reason: "REQUIRED_EVIDENCE_CHANGED" };
+    }
   }
   return { valid: true };
 }

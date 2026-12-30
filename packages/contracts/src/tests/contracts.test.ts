@@ -170,12 +170,38 @@ test("D-29 Wave 0 contracts: DimensionId normalization, VersionContext, Coverage
   assert.equal(
     isApprovalBindingValid(approval, {
       projectId: "proj_a1b2c3d4",
+      revision: 3,
       baseSiteDigest: "base_hash_1",
       enabledGroupIds: ["g1", "g2"],
       rulesDigest: "rules_hash_1",
       resultSiteDigest: "res_hash_1",
+      requiredEvidenceDigests: ["audit_hash_1"],
     }).valid,
     true,
+  );
+  assert.equal(
+    isApprovalBindingValid(approval, {
+      projectId: "proj_a1b2c3d4",
+      revision: 4,
+      baseSiteDigest: "base_hash_1",
+      enabledGroupIds: ["g1", "g2"],
+      rulesDigest: "rules_hash_1",
+      resultSiteDigest: "res_hash_1",
+      requiredEvidenceDigests: ["audit_hash_1"],
+    }).reason,
+    "REVISION_MISMATCH",
+  );
+  assert.equal(
+    isApprovalBindingValid(approval, {
+      projectId: "proj_a1b2c3d4",
+      revision: 3,
+      baseSiteDigest: "base_hash_1",
+      enabledGroupIds: ["g1", "g2"],
+      rulesDigest: "rules_hash_1",
+      resultSiteDigest: "res_hash_1",
+      requiredEvidenceDigests: ["audit_hash_NEW"],
+    }).reason,
+    "REQUIRED_EVIDENCE_CHANGED",
   );
   assert.equal(
     isApprovalBindingValid(approval, {
