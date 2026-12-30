@@ -193,9 +193,18 @@ function mergeCodexToml(existingText: string | null, mcpUrl: string): string {
   return `${trimmed}\n\n${sectionBlock}`;
 }
 
+export const EXPECTED_CRAFT_GUIDES: readonly string[] = [
+  "aesthetics.md",
+  "anti_ai_slop.md",
+  "palette_and_light.md",
+  "roof_and_openings.md",
+  "survival_rules.md",
+];
+
 function copyDirectoryRecursive(srcDir: string, dstDir: string, outFiles: string[]): void {
   fs.mkdirSync(dstDir, { recursive: true });
-  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+  const entries = fs.readdirSync(srcDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
     const srcPath = path.join(srcDir, entry.name);
     const dstPath = path.join(dstDir, entry.name);
     if (entry.isDirectory()) {
@@ -209,7 +218,8 @@ function copyDirectoryRecursive(srcDir: string, dstDir: string, outFiles: string
 
 /**
  * Applies host MCP config (UTF-8 without BOM + `.bak` backup before modifying existing file)
- * and copies `skills/renoblock/` (SKILL.md + 4 craft guides) into the host's skills directory.
+ * and copies `skills/renoblock/` (SKILL.md + all 5 craft guides: aesthetics, anti_ai_slop,
+ * roof_and_openings, palette_and_light, survival_rules) into the host's skills directory.
  */
 export async function applyHostSetup(
   host: SupportedHostId,
@@ -233,9 +243,17 @@ export async function applyHostSetup(
 
   const copiedSkillFiles: string[] = [];
   const skillsSrc = resolveSkillsRootDir();
-  if (fs.existsSync(skillsSrc)) {
-    copyDirectoryRecursive(skillsSrc, plan.skillTargetDir, copiedSkillFiles);
+  if (!fs.existsSync(path.join(skillsSrc, "SKILL.md"))) {
+    throw new Error(`Skills bundle not found at ${skillsSrc} (missing SKILL.md)`);
   }
+  const refsDir = path.join(skillsSrc, "references");
+  for (const guideFile of EXPECTED_CRAFT_GUIDES) {
+    const expectedPath = path.join(refsDir, guideFile);
+    if (!fs.existsSync(expectedPath)) {
+      throw new Error(`Skills bundle at ${skillsSrc} is missing required craft guide: references/${guideFile}`);
+    }
+  }
+  copyDirectoryRecursive(skillsSrc, plan.skillTargetDir, copiedSkillFiles);
 
   return {
     host,

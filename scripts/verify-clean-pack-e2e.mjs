@@ -1,0 +1,1277 @@
+#!/usr/bin/env node
+/**
+ * Comprehensive out-of-tree clean single-package E2E verification harness (`npm pack` -> `npm install <tgz>`).
+ * Covers all 7 checks from `docs/WAVE1_2_AUDIT_CODEX_20261230.md` Section 4.2 without importing any source
+ * modules from repo `packages/*`, using:
+ *   - Isolated temp stage dir (zero repo dirt in `dist-pkg/`)
+ *   - Isolated out-of-tree system temp dir (`fs.mkdtempSync(os.tmpdir()/rb_clean_e2e_*)`)
+ *   - Isolated `RENOBLOCK_HOME` + cold `LOCALAPPDATA` / `XDG_CACHE_HOME` + empty CWD
+ *   - OS-allocated free localhost port (NEVER 19417, no PRNG)
+ *   - Guaranteed `finally` teardown & cleanup (zero orphan daemon processes or temp dirs)
+ */
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import zlib from "node:zlib";
+
+const REPO_ROOT = path.resolve(import.meta.dirname, "..");
+const PACK_SCRIPT = path.join(REPO_ROOT, "scripts", "pack-single-pkg.mjs");
+const DEFAULT_DEV_PORT = 19417;
+const SIGN_SECRET = "E2E_SIGN_SECRET_DO_NOT_LEAK_9917";
+
+const VoxelPresence = Object.freeze({
+  UNSET: 0,
+  AIR: 1,
+  BLOCK: 2,
+  SKIP: 3,
+});
+
+const REQUIRED_DATA_FILES = [
+  "data/mc-1.21.11/blocks-physics.json",
+  "data/mc-1.21.11/blocks-whitelist.json",
+  "data/mc-1.21.11/item-categories.json",
+];
+
+const REQUIRED_CRAFT_GUIDE_FILES = [
+  "aesthetics.md",
+  "anti_ai_slop.md",
+  "palette_and_light.md",
+  "roof_and_openings.md",
+  "survival_rules.md",
+];
+
+const REQUIRED_SKILL_FILES = [
+  "skills/renoblock/SKILL.md",
+  ...REQUIRED_CRAFT_GUIDE_FILES.map((f) => `skills/renoblock/references/${f}`),
+];
+
+const ALL_GUIDE_TOPICS = [
+  "aesthetics",
+  "anti_ai_slop",
+  "roof_and_openings",
+  "palette_and_light",
+  "survival_rules",
+  "api_cheatsheet",
+  "all",
+];
+
+const EXPECTED_9_MCP_TOOLS = [
+  "projects",
+  "inspect_space",
+  "render_view",
+  "propose_plan",
+  "script_apply",
+  "script_history",
+  "manage_groups",
+  "export_delivery",
+  "get_guide",
+];
+
+const FORBIDDEN_TAR_RULES = [
+  { label: "packages/runner", re: /^packages\/runner(\/|$)/i },
+  { label: "pi-ai / pi-agent", re: /pi-ai|pi-agent/i },
+  { label: "tests directory or *.test.js", re: /(^|\/)tests(\/|$)|\.test\.js$/i },
+  { label: "temp directory", re: /(^|\/)temp(\/|$)/i },
+  { label: "vanilla or stray .png texture", re: /\.png$/i },
+  { label: "api-key file", re: /api[-_]?key/i },
+  { label: "schematic / world / jar binary", re: /\.(litematic|schem|mca|jar)$/i },
+];
+
+function logCheck(checkNum, title, detail) {
+  console.log(`[PASS ${checkNum}/7] ${title}${detail ? ` — ${detail}` : ""}`);
+}
+
+function runNpmSync(args, cwd, extraEnv = {}) {
+  const env = { ...process.env, ...extraEnv };
+  if (process.platform === "win32") {
+    return execFileSync("cmd.exe", ["/c", "npm", ...args], {
+      cwd,
+      env,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  }
+  return execFileSync("npm", args, {
+    cwd,
+    env,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    maxBuffer: 16 * 1024 * 1024,
+  });
+}
+
+function readCString(buf, start, end) {
+  let stop = start;
+  while (stop < end && buf[stop] !== 0) stop++;
+  return buf.subarray(start, stop).toString("utf8");
+}
+
+function parsePaxPath(paxPayload) {
+  const text = paxPayload.toString("utf8");
+  let idx = 0;
+  while (idx < text.length) {
+    const sp = text.indexOf(" ", idx);
+    if (sp < 0) break;
+    const len = Number(text.slice(idx, sp));
+    if (!Number.isInteger(len) || len <= 0) break;
+    const record = text.slice(sp + 1, idx + len);
+    if (record.startsWith("path=")) {
+      return record.slice("path=".length).replace(/\n$/, "");
+    }
+    idx += len;
+  }
+  return null;
+}
+
+function readTarballEntries(tgzPath) {
+  const tarBuf = zlib.gunzipSync(fs.readFileSync(tgzPath));
+  const files = new Map();
+  let offset = 0;
+  let nextPaxPath = null;
+  let nextGnuLongName = null;
+
+  while (offset + 512 <= tarBuf.length) {
+    const header = tarBuf.subarray(offset, offset + 512);
+    let allZero = true;
+    for (let i = 0; i < 512; i++) {
+      if (header[i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) break;
+
+    const rawName = readCString(header, 0, 100);
+    const rawPrefix = readCString(header, 345, 500);
+    const rawSize = readCString(header, 124, 136).trim();
+    const size = rawSize ? parseInt(rawSize, 8) : 0;
+    const typeflag = String.fromCharCode(header[156] || 0);
+    offset += 512;
+
+    const data = tarBuf.subarray(offset, offset + size);
+    offset += Math.ceil(size / 512) * 512;
+
+    if (typeflag === "x") {
+      nextPaxPath = parsePaxPath(data);
+      continue;
+    }
+    if (typeflag === "L") {
+      nextGnuLongName = data.toString("utf8").replace(/\0+$/, "");
+      continue;
+    }
+
+    let fullName = nextPaxPath ?? nextGnuLongName ?? (rawPrefix ? `${rawPrefix}/${rawName}` : rawName);
+    nextPaxPath = null;
+    nextGnuLongName = null;
+
+    if (typeflag === "5" || fullName.endsWith("/")) continue;
+    fullName = fullName.replace(/^\.\//, "").replace(/^package\//, "");
+    files.set(fullName, Buffer.from(data));
+  }
+  return files;
+}
+
+/** Allocates an ephemeral free localhost port strictly != 19417 via OS socket binding. */
+async function allocateFreeLocalPort(forbiddenPort = DEFAULT_DEV_PORT) {
+  const heldServers = [];
+  try {
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const srv = net.createServer();
+      await new Promise((resolve, reject) => {
+        srv.once("error", reject);
+        srv.listen(0, "127.0.0.1", resolve);
+      });
+      const addr = srv.address();
+      assert.ok(addr && typeof addr === "object", "Failed to bind ephemeral localhost port");
+      if (addr.port !== forbiddenPort) {
+        const chosen = addr.port;
+        await new Promise((resolve) => srv.close(resolve));
+        return chosen;
+      }
+      heldServers.push(srv);
+    }
+    throw new Error(`Could not allocate a free localhost port other than ${forbiddenPort}`);
+  } finally {
+    await Promise.all(heldServers.map((s) => new Promise((resolve) => s.close(resolve))));
+  }
+}
+
+async function isPortOpen(port) {
+  return await new Promise((resolve) => {
+    const socket = net.createConnection({ host: "127.0.0.1", port });
+    socket.setTimeout(500);
+    socket.once("connect", () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once("timeout", () => {
+      socket.destroy();
+      resolve(false);
+    });
+    socket.once("error", () => {
+      socket.destroy();
+      resolve(false);
+    });
+  });
+}
+
+async function rmDirWithRetry(dirPath, retries = 8) {
+  for (let i = 0; i <= retries; i++) {
+    try {
+      fs.rmSync(dirPath, { recursive: true, force: true });
+      if (!fs.existsSync(dirPath)) return;
+    } catch (err) {
+      if (i === retries) throw err;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 120 * (i + 1)));
+  }
+}
+
+function packLitematicaBlockStates(paletteIndices, paletteSize) {
+  const bitsPerEntry = Math.max(2, Math.ceil(Math.log2(Math.max(1, paletteSize))));
+  const mask64 = (1n << 64n) - 1n;
+  const longCount = Number((BigInt(paletteIndices.length) * BigInt(bitsPerEntry) + 63n) / 64n);
+  const unsigned = new BigUint64Array(longCount);
+
+  for (let i = 0; i < paletteIndices.length; i++) {
+    const val = BigInt(paletteIndices[i]);
+    const startBit = i * bitsPerEntry;
+    const startLong = Math.floor(startBit / 64);
+    const bitOffset = startBit - startLong * 64;
+    unsigned[startLong] = (unsigned[startLong] | ((val << BigInt(bitOffset)) & mask64)) & mask64;
+    if (bitOffset + bitsPerEntry > 64) {
+      unsigned[startLong + 1] = (unsigned[startLong + 1] | (val >> BigInt(64 - bitOffset))) & mask64;
+    }
+  }
+
+  const signed = new BigInt64Array(longCount);
+  for (let i = 0; i < longCount; i++) {
+    signed[i] = BigInt.asIntN(64, unsigned[i]);
+  }
+  return signed;
+}
+
+/**
+ * Synthesizes a valid Java 1.21.11 (DataVersion 4671) `.litematic` file using `nbtify`
+ * loaded strictly from the out-of-tree installed `node_modules` (zero repo `packages/*` imports).
+ */
+async function createSyntheticLitematic(NBT, { addCandidateBlock = false } = {}) {
+  const size = { x: 8, y: 5, z: 8 };
+  const volume = size.x * size.y * size.z;
+  const presence = new Uint8Array(volume).fill(VoxelPresence.AIR);
+  const paletteIndices = new Uint16Array(volume);
+  const palette = [{ Name: "minecraft:air" }];
+  const paletteMap = new Map([["minecraft:air", 0]]);
+
+  const internBlock = (blockId, props = undefined) => {
+    const sortedKeys = props ? Object.keys(props).sort() : [];
+    const key =
+      sortedKeys.length > 0
+        ? `${blockId}[${sortedKeys.map((k) => `${k}=${props[k]}`).join(",")}]`
+        : blockId;
+    const existing = paletteMap.get(key);
+    if (existing !== undefined) return existing;
+    const idx = palette.length;
+    palette.push(sortedKeys.length > 0 ? { Name: blockId, Properties: { ...props } } : { Name: blockId });
+    paletteMap.set(key, idx);
+    return idx;
+  };
+
+  const setVoxel = (x, y, z, blockId, props) => {
+    const idx = (y * size.z + z) * size.x + x;
+    presence[idx] = blockId === "minecraft:air" ? VoxelPresence.AIR : VoxelPresence.BLOCK;
+    paletteIndices[idx] = internBlock(blockId, props);
+  };
+
+  // Solid 8x8 stone floor at y=0
+  for (let x = 0; x < size.x; x++) {
+    for (let z = 0; z < size.z; z++) {
+      setVoxel(x, 0, z, "minecraft:stone");
+    }
+  }
+  // North cobblestone wall at z=0, x=1..6, y=1..2
+  for (let x = 1; x <= 6; x++) {
+    setVoxel(x, 1, 0, "minecraft:cobblestone");
+    setVoxel(x, 2, 0, "minecraft:cobblestone");
+  }
+  // Locked non-empty chest at (6,1,4) with unobstructed lid at (6,2,4)
+  setVoxel(6, 1, 4, "minecraft:chest", { facing: "north", type: "single", waterlogged: "false" });
+  // Oak sign at (2,1,2) carrying secret text that MUST NOT leak while global text read is OFF
+  setVoxel(2, 1, 2, "minecraft:oak_sign", { rotation: "0", waterlogged: "false" });
+
+  if (addCandidateBlock) {
+    setVoxel(1, 1, 5, "minecraft:stone_bricks");
+  }
+
+  let totalBlocks = 0;
+  for (let i = 0; i < volume; i++) {
+    if (presence[i] === VoxelPresence.BLOCK) totalBlocks++;
+  }
+
+  const blockStates = packLitematicaBlockStates(paletteIndices, palette.length);
+  const nowMs = BigInt(Date.now());
+  const rootNbt = {
+    Metadata: {
+      Author: "CleanPackE2E",
+      Description: "Synthetic 1.21.11 E2E fixture",
+      EnclosingSize: { x: new NBT.Int32(size.x), y: new NBT.Int32(size.y), z: new NBT.Int32(size.z) },
+      Name: addCandidateBlock ? "CleanPackE2ECandidate" : "CleanPackE2EBase",
+      RegionCount: new NBT.Int32(1),
+      TimeCreated: nowMs,
+      TimeModified: nowMs,
+      TotalBlocks: new NBT.Int32(totalBlocks),
+      TotalVolume: new NBT.Int32(volume),
+    },
+    MinecraftDataVersion: new NBT.Int32(4671),
+    Regions: {
+      CleanE2ERegion: {
+        BlockStatePalette: palette,
+        BlockStates: blockStates,
+        Entities: [],
+        PendingBlockTicks: [],
+        PendingFluidTicks: [],
+        Position: { x: new NBT.Int32(0), y: new NBT.Int32(0), z: new NBT.Int32(0) },
+        Size: { x: new NBT.Int32(size.x), y: new NBT.Int32(size.y), z: new NBT.Int32(size.z) },
+        TileEntities: [
+          {
+            id: "minecraft:chest",
+            x: new NBT.Int32(6),
+            y: new NBT.Int32(1),
+            z: new NBT.Int32(4),
+            Items: [
+              {
+                Slot: new NBT.Int8(0),
+                id: "minecraft:diamond",
+                count: new NBT.Int32(1),
+              },
+            ],
+          },
+          {
+            id: "minecraft:oak_sign",
+            x: new NBT.Int32(2),
+            y: new NBT.Int32(1),
+            z: new NBT.Int32(2),
+            front_text: {
+              messages: [`"${SIGN_SECRET}"`, '""', '""', '""'],
+            },
+            back_text: {
+              messages: ['""', '""', '""', '""'],
+            },
+          },
+        ],
+      },
+    },
+    SubVersion: new NBT.Int32(1),
+    Version: new NBT.Int32(7),
+  };
+
+  const rawNbt = await NBT.write(rootNbt, {
+    endian: "big",
+    compression: null,
+    bedrockLevel: false,
+    rootName: "",
+  });
+  return zlib.gzipSync(Buffer.from(rawNbt));
+}
+
+async function createMinimalWorldDir(NBT, worldDir) {
+  fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+  const levelNbt = {
+    Data: {
+      DataVersion: new NBT.Int32(4671),
+      LevelName: "CleanPackE2ESmokeWorld",
+      Version: {
+        Id: new NBT.Int32(4671),
+        Name: "1.21.11",
+      },
+    },
+  };
+  const rawNbt = await NBT.write(levelNbt, {
+    endian: "big",
+    compression: null,
+    bedrockLevel: false,
+    rootName: "",
+  });
+  fs.writeFileSync(path.join(worldDir, "level.dat"), zlib.gzipSync(Buffer.from(rawNbt)));
+}
+
+let rpcSeq = 1;
+async function callMcpRpc(mcpUrl, method, params = {}) {
+  const res = await fetch(mcpUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: rpcSeq++,
+      method,
+      params,
+    }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  assert.equal(res.status, 200, `MCP HTTP ${method} expected 200, got ${res.status}`);
+  const payload = await res.json();
+  assert.ok(payload.result, `MCP ${method} missing result: ${JSON.stringify(payload)}`);
+  return payload.result;
+}
+
+async function callMcpTool(mcpUrl, name, args = {}, { parseJson = true } = {}) {
+  const result = await callMcpRpc(mcpUrl, "tools/call", { name, arguments: args });
+  const textItem = Array.isArray(result.content) ? result.content.find((c) => c.type === "text") : undefined;
+  const rawText = textItem?.text ?? "";
+  let json = null;
+  if (parseJson && rawText) {
+    try {
+      json = JSON.parse(rawText);
+    } catch {
+      json = null;
+    }
+  }
+  return {
+    isError: Boolean(result.isError),
+    rawText,
+    json,
+    content: result.content ?? [],
+  };
+}
+
+function ensureBuildArtifactsPresent() {
+  const requiredBuilt = [
+    "packages/contracts/dist/index.js",
+    "packages/io/dist/index.js",
+    "packages/core/dist/index.js",
+    "packages/render/dist/index.js",
+    "packages/daemon/dist/index.js",
+    "packages/daemon/dist/cli.js",
+    "packages/daemon/dist/gametest.js",
+    "packages/daemon/dist/script-worker.js",
+  ];
+  const missingBackend = requiredBuilt.filter((rel) => !fs.existsSync(path.join(REPO_ROOT, rel)));
+  if (missingBackend.length > 0) {
+    console.log(`[build] Missing ${missingBackend.length} backend build artifact(s); running \`npm run build\`...`);
+    runNpmSync(["run", "build"], REPO_ROOT);
+  }
+
+  const webIndex = path.join(REPO_ROOT, "packages", "web", "dist", "index.html");
+  const webAssets = path.join(REPO_ROOT, "packages", "web", "dist", "assets");
+  const hasWebJs =
+    fs.existsSync(webIndex) &&
+    fs.existsSync(webAssets) &&
+    fs.readdirSync(webAssets).some((f) => f.endsWith(".js"));
+  if (!hasWebJs) {
+    console.log("[build] Missing @renoblock/web dist artifacts; running `npm --workspace @renoblock/web run build`...");
+    runNpmSync(["--workspace", "@renoblock/web", "run", "build"], REPO_ROOT);
+  }
+}
+
+async function waitForDaemonHealth(port, child, getStderr) {
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      throw new Error(`Installed daemon exited prematurely (code=${child.exitCode}): ${getStderr()}`);
+    }
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1500) });
+      if (res.ok) {
+        return await res.json();
+      }
+    } catch {
+      // keep waiting until listening
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  throw new Error(`Timed out waiting for installed daemon on port ${port}. stderr=${getStderr()}`);
+}
+
+async function stopDaemonCleanly(child, port, homeDir) {
+  if (!child || child.exitCode !== null) return;
+  const exitPromise = new Promise((resolve) => {
+    if (child.exitCode !== null) {
+      resolve();
+      return;
+    }
+    child.once("close", () => resolve());
+    child.once("exit", () => resolve());
+  });
+
+  // 1. Prefer graceful authenticated /api/shutdown using daemon.json shutdownSecret
+  try {
+    const infoPath = path.join(homeDir, "daemon.json");
+    if (fs.existsSync(infoPath)) {
+      const info = JSON.parse(fs.readFileSync(infoPath, "utf8"));
+      if (typeof info.shutdownSecret === "string" && info.shutdownSecret.length > 0) {
+        await fetch(`http://127.0.0.1:${port}/api/shutdown`, {
+          method: "POST",
+          headers: { "X-Renoblock-Shutdown": info.shutdownSecret },
+          signal: AbortSignal.timeout(3000),
+        }).catch(() => {});
+      }
+    }
+  } catch {
+    // fall through to process signal
+  }
+
+  // 2. Wait up to 5s for graceful exit, then force terminate
+  const exitedGracefully = await Promise.race([
+    exitPromise.then(() => true),
+    new Promise((resolve) => setTimeout(() => resolve(false), 5000)),
+  ]);
+  if (!exitedGracefully && child.exitCode === null) {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    const exitedTerm = await Promise.race([
+      exitPromise.then(() => true),
+      new Promise((resolve) => setTimeout(() => resolve(false), 2500)),
+    ]);
+    if (!exitedTerm && child.exitCode === null) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      await Promise.race([exitPromise, new Promise((resolve) => setTimeout(resolve, 2000))]);
+    }
+  }
+}
+
+async function main() {
+  const tStart = performance.now();
+  const distPkgExistedBefore = fs.existsSync(path.join(REPO_ROOT, "dist-pkg"));
+
+  let tmpStageDir = null;
+  let tmpRoot = null;
+  let daemonChild = null;
+  let freePort = 0;
+  let tmpHome = null;
+
+  try {
+    // =========================================================================
+    // CHECK 1: Build & Pack into isolated temp stage + Tarball Hygiene Audit
+    // =========================================================================
+    ensureBuildArtifactsPresent();
+    tmpStageDir = fs.mkdtempSync(path.join(os.tmpdir(), "rb_pack_stage_"));
+    const packOut = execFileSync(process.execPath, [PACK_SCRIPT, "--stage-dir", tmpStageDir, "--json"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    const packMeta = JSON.parse(packOut.split(/\r?\n/).pop());
+    const tgzPath = packMeta.tgzPath;
+    assert.ok(fs.existsSync(tgzPath), `Packed tarball missing: ${tgzPath}`);
+
+    const tarEntries = readTarballEntries(tgzPath);
+    const tarPaths = [...tarEntries.keys()].sort();
+
+    for (const reqFile of [
+      "package.json",
+      "packages/web/dist/index.html",
+      "packages/daemon/dist/index.js",
+      "packages/daemon/dist/cli.js",
+      "packages/daemon/dist/gametest.js",
+      "packages/daemon/dist/script-worker.js",
+      ...REQUIRED_DATA_FILES,
+      ...REQUIRED_SKILL_FILES,
+      "LICENSE",
+      "README.md",
+      "THIRD_PARTY_NOTICES.md",
+    ]) {
+      assert.ok(tarEntries.has(reqFile), `Tarball missing required file: ${reqFile}`);
+    }
+    const webJsBundles = tarPaths.filter((p) => p.startsWith("packages/web/dist/assets/") && p.endsWith(".js"));
+    assert.ok(webJsBundles.length >= 1, "Tarball must contain bundled WebUI JS under packages/web/dist/assets/");
+
+    const packedPkg = JSON.parse(tarEntries.get("package.json").toString("utf8"));
+    assert.equal(packedPkg.exports?.["."], "./packages/daemon/dist/index.js");
+    assert.equal(packedPkg.exports?.["./gametest"], "./packages/daemon/dist/gametest.js");
+    assert.equal(packedPkg.bin?.renoblock, "./packages/daemon/dist/cli.js");
+
+    for (const rel of tarPaths) {
+      for (const rule of FORBIDDEN_TAR_RULES) {
+        assert.equal(rule.re.test(rel), false, `Tarball leaked forbidden entry "${rel}" (${rule.label})`);
+      }
+      if (rel.endsWith(".js") && !rel.startsWith("packages/web/dist/")) {
+        const jsText = tarEntries.get(rel).toString("utf8");
+        assert.equal(
+          /(?:from\s+|import\s+|import\s*\(\s*)["']@renoblock\//.test(jsText),
+          false,
+          `Unresolved @renoblock/* specifier in tarball JS: ${rel}`,
+        );
+      }
+    }
+    logCheck(
+      1,
+      "Build & Pack + Tarball Hygiene",
+      `${path.basename(tgzPath)} (${(packMeta.sizeBytes / 1024).toFixed(1)} KB, ${tarPaths.length} files, ${webJsBundles.length} web JS bundles, 0 forbidden files)`,
+    );
+
+    // =========================================================================
+    // CHECK 2: Clean Out-of-Tree Install in Completely Empty System Temp Dir
+    // =========================================================================
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "rb_clean_e2e_"));
+    const normRoot = path.resolve(tmpRoot).toLowerCase();
+    const normRepo = path.resolve(REPO_ROOT).toLowerCase();
+    assert.equal(normRoot.startsWith(normRepo), false, `Temp dir must be strictly outside repo: ${tmpRoot}`);
+
+    const tmpInstallDir = path.join(tmpRoot, "install");
+    tmpHome = path.join(tmpRoot, "renoblock_home");
+    const tmpColdCache = path.join(tmpRoot, "cold_cache");
+    const tmpConfigRoot = path.join(tmpRoot, "host_config");
+    const tmpEmptyCwd = path.join(tmpRoot, "empty_cwd");
+    for (const d of [tmpInstallDir, tmpHome, tmpColdCache, tmpConfigRoot, tmpEmptyCwd]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+
+    fs.writeFileSync(
+      path.join(tmpInstallDir, "package.json"),
+      JSON.stringify({ name: "rb-clean-pack-e2e-consumer", private: true, type: "module" }, null, 2) + "\n",
+      "utf8",
+    );
+
+    runNpmSync(["install", "--no-audit", "--no-fund", "--prefer-offline", tgzPath], tmpInstallDir);
+
+    const installedPkgDir = path.join(tmpInstallDir, "node_modules", "renoblock");
+    const installedCliJs = path.join(installedPkgDir, "packages", "daemon", "dist", "cli.js");
+    const binShim = path.join(
+      tmpInstallDir,
+      "node_modules",
+      ".bin",
+      process.platform === "win32" ? "renoblock.cmd" : "renoblock",
+    );
+    assert.ok(fs.existsSync(installedCliJs), `Installed CLI missing: ${installedCliJs}`);
+    assert.ok(fs.existsSync(binShim), `Installed npm bin shim missing: ${binShim}`);
+
+    // Verify clean ESM exports (`.`, `./gametest`, blocked internal runner subpath) & skill sourcePath from empty CWD
+    const probeScript = path.join(tmpInstallDir, "probe_exports.mjs");
+    fs.writeFileSync(
+      probeScript,
+      `import assert from "node:assert/strict";
+import path from "node:path";
+import * as mainMod from "renoblock";
+import * as gtMod from "renoblock/gametest";
+
+assert.equal(typeof mainMod.RenoblockDaemonServer, "function");
+assert.equal(typeof mainMod.ProjectStore, "function");
+assert.equal(typeof mainMod.applyHostSetup, "function");
+assert.equal(typeof mainMod.loadGuideContent, "function");
+assert.equal(typeof gtMod.runHeadlessGameTests, "function");
+
+let blockedCode = null;
+try {
+  await import("renoblock/packages/runner/dist/index.js");
+} catch (err) {
+  blockedCode = err?.code ?? String(err);
+}
+assert.equal(blockedCode, "ERR_PACKAGE_PATH_NOT_EXPORTED");
+
+const guide = mainMod.loadGuideContent("anti_ai_slop");
+assert.ok(guide.sourcePath && path.resolve(guide.sourcePath).toLowerCase().includes("node_modules"));
+console.log(JSON.stringify({ ok: true, guideSourcePath: guide.sourcePath }));
+`,
+      "utf8",
+    );
+    const probeOut = execFileSync(process.execPath, [probeScript], {
+      cwd: tmpEmptyCwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    const probeJson = JSON.parse(probeOut.split(/\r?\n/).pop());
+    assert.equal(probeJson.ok, true);
+    fs.rmSync(probeScript, { force: true });
+
+    logCheck(2, "Clean Out-of-Tree Install", `installed in ${tmpInstallDir}, exports "." & "./gametest" verified`);
+
+    // =========================================================================
+    // CHECK 3: Isolated Daemon Launch (Random Free Port != 19417, PID Match)
+    // =========================================================================
+    freePort = await allocateFreeLocalPort(DEFAULT_DEV_PORT);
+    assert.notEqual(freePort, DEFAULT_DEV_PORT, "Port MUST NEVER collide with default dev port 19417");
+
+    const isolatedEnv = {
+      ...process.env,
+      RENOBLOCK_HOME: tmpHome,
+      LOCALAPPDATA: tmpColdCache,
+      XDG_CACHE_HOME: tmpColdCache,
+      XDG_DATA_HOME: tmpHome,
+      NODE_OPTIONS: "",
+    };
+
+    let daemonStderr = "";
+    daemonChild = spawn(process.execPath, [installedCliJs, "start", "--home", tmpHome, "--port", String(freePort)], {
+      cwd: tmpEmptyCwd,
+      env: isolatedEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    daemonChild.stderr.on("data", (chunk) => {
+      if (daemonStderr.length < 8000) daemonStderr += chunk.toString("utf8");
+    });
+
+    const health = await waitForDaemonHealth(freePort, daemonChild, () => daemonStderr);
+    assert.equal(health.ok, true);
+    assert.equal(health.name, "renoblock-daemon");
+    assert.equal(health.port, freePort);
+    assert.equal(
+      health.pid,
+      daemonChild.pid,
+      `Health PID (${health.pid}) MUST match spawned installed child PID (${daemonChild.pid}) — dev-server collision detected!`,
+    );
+    assert.equal(health.vanillaAssetsCached, false, "Cold isolated cache must report vanillaAssetsCached=false");
+
+    // Also verify installed `.bin/renoblock` shim executes `status --json` cleanly from empty CWD
+    const binStatusOut =
+      process.platform === "win32"
+        ? execFileSync("cmd.exe", ["/c", binShim, "status", "--home", tmpHome, "--port", String(freePort), "--json"], {
+            cwd: tmpEmptyCwd,
+            env: isolatedEnv,
+            encoding: "utf8",
+          })
+        : execFileSync(binShim, ["status", "--home", tmpHome, "--port", String(freePort), "--json"], {
+            cwd: tmpEmptyCwd,
+            env: isolatedEnv,
+            encoding: "utf8",
+          });
+    const binStatus = JSON.parse(binStatusOut);
+    assert.equal(binStatus.running, true);
+    assert.equal(binStatus.health?.pid, daemonChild.pid);
+
+    logCheck(3, "Isolated Daemon Launch", `port=${freePort} (!=19417), health.pid=${health.pid} === child.pid`);
+
+    // =========================================================================
+    // CHECK 4: True WebUI HTML + Bootstrap Secret Isolation + Global Settings
+    // =========================================================================
+    const baseUrl = `http://127.0.0.1:${freePort}`;
+    const indexRes = await fetch(`${baseUrl}/`, { signal: AbortSignal.timeout(5000) });
+    assert.equal(indexRes.status, 200);
+    assert.match(indexRes.headers.get("content-type") ?? "", /text\/html/i);
+    const indexHtml = await indexRes.text();
+    assert.ok(indexHtml.includes('<div id="root">'), "GET / must serve real React root HTML");
+    assert.ok(indexHtml.includes("/assets/"), "GET / must reference bundled /assets/ Vite output");
+    assert.equal(indexHtml.includes("in Slice 3"), false, "GET / must NOT serve legacy fallback HTML");
+    assert.equal(indexHtml.includes("Renoblock Local Daemon"), false, "GET / must NOT serve fallback status page");
+
+    const assetMatch = /\/assets\/[^"'\s>]+\.js/.exec(indexHtml);
+    assert.ok(assetMatch, `Could not find /assets/*.js script tag in GET / HTML`);
+    const assetRes = await fetch(`${baseUrl}${assetMatch[0]}`, { signal: AbortSignal.timeout(5000) });
+    assert.equal(assetRes.status, 200, `Bundled WebUI asset ${assetMatch[0]} must return HTTP 200`);
+    assert.match(assetRes.headers.get("content-type") ?? "", /javascript/i);
+    const assetJs = await assetRes.text();
+    assert.ok(assetJs.length > 1000, `Bundled WebUI asset ${assetMatch[0]} unexpectedly small`);
+
+    const daemonJsonPath = path.join(tmpHome, "daemon.json");
+    assert.ok(fs.existsSync(daemonJsonPath), `daemon.json missing at ${daemonJsonPath}`);
+    const daemonJson = JSON.parse(fs.readFileSync(daemonJsonPath, "utf8"));
+    assert.equal(daemonJson.pid, daemonChild.pid);
+    assert.equal(daemonJson.port, freePort);
+    assert.ok(
+      typeof daemonJson.cliPlayerSecret === "string" && daemonJson.cliPlayerSecret.length >= 32,
+      "daemon.json must contain cliPlayerSecret",
+    );
+    assert.ok(
+      typeof daemonJson.shutdownSecret === "string" && daemonJson.shutdownSecret.length >= 32,
+      "daemon.json must contain shutdownSecret",
+    );
+
+    const bootRes = await fetch(`${baseUrl}/api/bootstrap`, { signal: AbortSignal.timeout(5000) });
+    assert.equal(bootRes.status, 200);
+    const bootRawText = await bootRes.text();
+    const bootJson = JSON.parse(bootRawText);
+    assert.ok(typeof bootJson.csrfToken === "string" && bootJson.csrfToken.length >= 32);
+    assert.equal("cliPlayerSecret" in bootJson, false, "/api/bootstrap must NEVER expose cliPlayerSecret key");
+    assert.equal("shutdownSecret" in bootJson, false, "/api/bootstrap must NEVER expose shutdownSecret key");
+    assert.equal(bootRawText.includes(daemonJson.cliPlayerSecret), false, "/api/bootstrap leaked cliPlayerSecret value");
+    assert.equal(bootRawText.includes(daemonJson.shutdownSecret), false, "/api/bootstrap leaked shutdownSecret value");
+    assert.deepEqual(bootJson.globalSettings, { allowAiBlueprintTextRead: false });
+
+    const globalSettingsRes = await fetch(`${baseUrl}/api/settings/global`, { signal: AbortSignal.timeout(5000) });
+    assert.equal(globalSettingsRes.status, 200);
+    assert.deepEqual(await globalSettingsRes.json(), { allowAiBlueprintTextRead: false });
+
+    logCheck(4, "True WebUI HTML & Global Settings", `served ${assetMatch[0]}, secrets isolated, allowAiBlueprintTextRead=false`);
+
+    // =========================================================================
+    // CHECK 5: `renoblock setup` & All 7 `get_guide` Topics (From Empty CWD!)
+    // =========================================================================
+    const setupOut = execFileSync(
+      process.execPath,
+      [installedCliJs, "setup", "--host", "codex", "--apply", "--port", String(freePort), "--config-root", tmpConfigRoot],
+      { cwd: tmpEmptyCwd, env: isolatedEnv, encoding: "utf8" },
+    );
+    assert.ok(setupOut.includes("[APPLIED] codex"), `Unexpected setup output: ${setupOut}`);
+
+    const codexTomlPath = path.join(tmpConfigRoot, ".codex", "config.toml");
+    assert.ok(fs.existsSync(codexTomlPath), `Expected Codex config at ${codexTomlPath}`);
+    const codexBytes = fs.readFileSync(codexTomlPath);
+    assert.equal(
+      codexBytes[0] === 0xef && codexBytes[1] === 0xbb && codexBytes[2] === 0xbf,
+      false,
+      "Codex config.toml must be UTF-8 without BOM",
+    );
+    const codexText = codexBytes.toString("utf8");
+    assert.ok(codexText.includes("[mcp_servers.renoblock]"));
+    assert.ok(codexText.includes(`http://127.0.0.1:${freePort}/mcp?client=codex`));
+
+    const copiedSkillRoot = path.join(tmpConfigRoot, ".codex", "skills", "renoblock");
+    assert.ok(fs.existsSync(path.join(copiedSkillRoot, "SKILL.md")), "setup did not copy SKILL.md");
+    for (const guideFile of REQUIRED_CRAFT_GUIDE_FILES) {
+      const dstGuide = path.join(copiedSkillRoot, "references", guideFile);
+      assert.ok(fs.existsSync(dstGuide), `setup did not copy references/${guideFile}`);
+      const content = fs.readFileSync(dstGuide, "utf8");
+      assert.ok(content.length > 100 && /[\u4e00-\u9fff]/.test(content), `Copied guide ${guideFile} is empty or non-Chinese`);
+    }
+
+    const mcpUrl = `${baseUrl}/mcp?client=codex&images=path`;
+    for (const topic of ALL_GUIDE_TOPICS) {
+      const g = await callMcpTool(mcpUrl, "get_guide", { topic }, { parseJson: false });
+      assert.equal(g.isError, false, `get_guide(${topic}) returned error: ${g.rawText}`);
+      assert.ok(g.rawText.length > 200, `get_guide(${topic}) returned unexpectedly short content`);
+      assert.ok(/[\u4e00-\u9fff]/.test(g.rawText), `get_guide(${topic}) missing Chinese content`);
+      assert.equal(g.rawText.includes("未找到技法卡文件"), false, `get_guide(${topic}) emitted missing-guide placeholder!`);
+    }
+    logCheck(5, "Setup & All 7 get_guide Topics (Empty CWD)", `copied SKILL.md + 5 guides, all 7 MCP topics clean`);
+
+    // =========================================================================
+    // CHECK 6: Full 9-Tool MCP + Script + Patch + Read-Back + Negative Guards
+    // =========================================================================
+    const toolsList = await callMcpRpc(mcpUrl, "tools/list", {});
+    const toolNames = (toolsList.tools ?? []).map((t) => t.name);
+    assert.equal(toolNames.length, 9, `Expected strictly 9 MCP tools (<10), got ${toolNames.length}: ${toolNames.join(", ")}`);
+    for (const expectedName of EXPECTED_9_MCP_TOOLS) {
+      assert.ok(toolNames.includes(expectedName), `Missing MCP tool "${expectedName}"`);
+    }
+
+    const projectsTool = toolsList.tools.find((t) => t.name === "projects");
+    const inspectTool = toolsList.tools.find((t) => t.name === "inspect_space");
+    const projectActions = projectsTool?.inputSchema?.properties?.action?.enum ?? [];
+    const inspectModes = inspectTool?.inputSchema?.properties?.mode?.enum ?? [];
+    const hasScanWorld = projectActions.includes("scan_world");
+    const hasExemplarPreview = inspectModes.includes("exemplar_preview");
+    const hasReconcileLive = inspectModes.includes("reconcile_live");
+
+    // Load `nbtify` strictly from the out-of-tree installed `node_modules` (zero repo imports!)
+    const installedNbtifyEntry = path.join(tmpInstallDir, "node_modules", "nbtify", "dist", "index.js");
+    assert.ok(fs.existsSync(installedNbtifyEntry), `Expected nbtify in clean install at ${installedNbtifyEntry}`);
+    const NBT = await import(pathToFileURL(installedNbtifyEntry).href);
+
+    const syntheticBasePath = path.join(tmpEmptyCwd, "synthetic_build.litematic");
+    const syntheticCandidatePath = path.join(tmpEmptyCwd, "candidate_ro.litematic");
+    fs.writeFileSync(syntheticBasePath, await createSyntheticLitematic(NBT, { addCandidateBlock: false }));
+    fs.writeFileSync(syntheticCandidatePath, await createSyntheticLitematic(NBT, { addCandidateBlock: true }));
+
+    // 6.1 projects(list)
+    const list0 = await callMcpTool(mcpUrl, "projects", { action: "list" });
+    assert.equal(list0.isError, false, list0.rawText);
+    assert.equal(Array.isArray(list0.json.projects) && list0.json.projects.length, 0);
+
+    // 6.2 projects(create) — verify cold-machine vanillaAssetsMissing: true degrades cleanly
+    const created = await callMcpTool(mcpUrl, "projects", {
+      action: "create",
+      schematicPath: syntheticBasePath,
+      displayName: "CleanPackE2EBuild",
+      buildProfile: "survival_base",
+    });
+    assert.equal(created.isError, false, created.rawText);
+    assert.equal(created.json.vanillaAssetsMissing, true, "Cold machine MUST report vanillaAssetsMissing=true");
+    const projectId = created.json.projectId;
+    assert.ok(typeof projectId === "string" && projectId.startsWith("proj_"));
+    let rev = created.json.syncHeader.currentRevision;
+
+    // 6.3 projects(overview)
+    const overview = await callMcpTool(mcpUrl, "projects", {
+      action: "overview",
+      projectId,
+      skipRender: true,
+    });
+    assert.equal(overview.isError, false, overview.rawText);
+    assert.equal(overview.json.vanillaAssetsMissing, true);
+    assert.equal(overview.json.buildProfile, "survival_base");
+
+    // 6.4 render_view (Tool #3 — verify cold-machine graceful render/fallback without crash)
+    const rv = await callMcpTool(mcpUrl, "render_view", {
+      projectId,
+      target: "base",
+      layout: "grid",
+      views: [{ angle: "SE", pitch: "iso", mode: "textured" }],
+    });
+    assert.equal(rv.isError, false, rv.rawText);
+    assert.equal(rv.json.vanillaAssetsMissing, true);
+
+    // 6.5 inspect_space(locks, query, point, export_workspace, compare_candidate)
+    const locksRes = await callMcpTool(mcpUrl, "inspect_space", { projectId, mode: "locks" });
+    assert.equal(locksRes.isError, false, locksRes.rawText);
+    assert.ok((locksRes.json.counts?.RED ?? 0) >= 1, `Expected locked chest RED lock, got ${locksRes.rawText}`);
+
+    const queryRes = await callMcpTool(mcpUrl, "inspect_space", {
+      projectId,
+      mode: "query",
+      blockIds: ["minecraft:chest", "minecraft:oak_sign", "minecraft:cobblestone"],
+    });
+    assert.equal(queryRes.isError, false, queryRes.rawText);
+    assert.equal(queryRes.rawText.includes(SIGN_SECRET), false, "inspect_space(query) leaked sign secret!");
+
+    const pointRes = await callMcpTool(mcpUrl, "inspect_space", {
+      projectId,
+      mode: "point",
+      points: [
+        [2, 1, 2],
+        [6, 1, 4],
+      ],
+    });
+    assert.equal(pointRes.isError, false, pointRes.rawText);
+    assert.equal(pointRes.rawText.includes(SIGN_SECRET), false, "inspect_space(point) leaked sign secret!");
+
+    // Negative Guard (a): includeText: true MUST fail with BLUEPRINT_TEXT_READ_DISABLED_BY_PLAYER
+    const blockedTextRes = await callMcpTool(mcpUrl, "inspect_space", {
+      projectId,
+      mode: "point",
+      points: [[2, 1, 2]],
+      includeText: true,
+    });
+    assert.equal(blockedTextRes.isError, true, "includeText: true MUST fail when global setting is OFF");
+    assert.match(blockedTextRes.rawText, /BLUEPRINT_TEXT_READ_DISABLED_BY_PLAYER/);
+
+    const wsRes = await callMcpTool(mcpUrl, "inspect_space", {
+      projectId,
+      mode: "export_workspace",
+      target: "base",
+    });
+    assert.equal(wsRes.isError, false, wsRes.rawText);
+    assert.equal(wsRes.json.submittableForPatch, true);
+    assert.ok(fs.existsSync(wsRes.json.workspaceExportPath));
+    assert.ok(fs.existsSync(wsRes.json.workspaceBinaryPath));
+    const wsJsonRaw = fs.readFileSync(wsRes.json.workspaceExportPath, "utf8");
+    assert.equal(wsJsonRaw.includes(SIGN_SECRET), false, "Desensitized workspace.json leaked sign secret!");
+    const wsDoc = JSON.parse(wsJsonRaw);
+    const actualBinSha = crypto.createHash("sha256").update(fs.readFileSync(wsRes.json.workspaceBinaryPath)).digest("hex");
+    assert.equal(wsDoc.binaryPayload?.sha256, actualBinSha, "workspace.json binaryPayload.sha256 mismatch");
+
+    const cmpRes = await callMcpTool(mcpUrl, "inspect_space", {
+      projectId,
+      mode: "compare_candidate",
+      candidateLitematicPath: syntheticCandidatePath,
+    });
+    assert.equal(cmpRes.isError, false, cmpRes.rawText);
+    assert.equal(cmpRes.json.readOnly, true);
+    assert.equal(cmpRes.json.passed, true);
+    assert.equal(cmpRes.json.syncHeader.currentRevision, rev, "compare_candidate MUST be strictly read-only (no rev bump)");
+
+    // Negative Guard (b): MCP projects(configure, requireWebUiApproval: true) MUST fail with FORBIDDEN_PLAYER_ONLY_SETTING
+    const forbiddenCfg = await callMcpTool(mcpUrl, "projects", {
+      action: "configure",
+      projectId,
+      expectedRevision: rev,
+      requireWebUiApproval: true,
+    });
+    assert.equal(forbiddenCfg.isError, true, "MCP must NOT be allowed to change requireWebUiApproval");
+    assert.match(forbiddenCfg.rawText, /FORBIDDEN_PLAYER_ONLY_SETTING/);
+
+    // Verify player CLI channel (`renoblock player global-settings`) authenticates via daemon.json `cliPlayerSecret`
+    const playerGsOut = execFileSync(
+      process.execPath,
+      [installedCliJs, "player", "global-settings", "--home", tmpHome, "--port", String(freePort)],
+      { cwd: tmpEmptyCwd, env: isolatedEnv, encoding: "utf8" },
+    );
+    assert.deepEqual(JSON.parse(playerGsOut), { allowAiBlueprintTextRead: false });
+
+    // 6.6 propose_plan
+    const planRes = await callMcpTool(mcpUrl, "propose_plan", {
+      projectId,
+      expectedRevision: rev,
+      summary: "Upgrade north wall trim and add grounded courtyard plinth with negative-X expansion",
+      preserveLineage: true,
+      recycledAnchors: ["minecraft:cobblestone"],
+      contrastTrimBlocks: ["minecraft:stone_bricks"],
+      plannedGroups: [
+        { groupId: "walls/trim", description: "Refine north wall trim with stone bricks" },
+        { groupId: "courtyard/accent", description: "Add grounded stone brick accent and negative-X plinth" },
+      ],
+    });
+    assert.equal(planRes.isError, false, planRes.rawText);
+    rev = planRes.json.syncHeader.currentRevision;
+
+    // 6.7 Negative Guard (c): script trying to touch locked chest MUST fail ok=false & block export_delivery!
+    const badScriptPath = path.join(tmpEmptyCwd, "bad_locked_chest.mjs");
+    fs.writeFileSync(
+      badScriptPath,
+      `export function renovate(ctx) {
+  ctx.inGroup("bad/touch_chest", () => {
+    ctx.set(1, 1, 5, "minecraft:stone_bricks");
+    ctx.safeSet(6, 1, 4, "minecraft:stone_bricks");
+  });
+}
+`,
+      "utf8",
+    );
+    const badApply = await callMcpTool(mcpUrl, "script_apply", {
+      projectId,
+      expectedRevision: rev,
+      scriptPath: badScriptPath,
+      skipRender: true,
+      summary: "Negative guard: attempt to modify locked chest",
+    });
+    assert.equal(badApply.isError, false, badApply.rawText);
+    assert.equal(badApply.json.ok, false, "Script touching locked chest MUST return ok=false");
+    assert.equal(badApply.json.auditSummary?.passed, false, "Locked-chest attempt MUST fail audit");
+    assert.ok(
+      (badApply.json.impact?.rejectedOpsSample ?? []).some(
+        (r) => r.pos?.x === 6 && r.pos?.y === 1 && r.pos?.z === 4,
+      ),
+      `Expected locked chest coord (6,1,4) in rejectedOpsSample: ${badApply.rawText}`,
+    );
+    rev = badApply.json.syncHeader.currentRevision;
+
+    const blockedExport = await callMcpTool(mcpUrl, "export_delivery", {
+      projectId,
+      expectedRevision: rev,
+    });
+    assert.equal(blockedExport.isError, true, "Failed locked-chest script MUST NOT pass export_delivery");
+    assert.match(blockedExport.rawText, /EXPORT_BLOCKED_AUDIT_FAILED/);
+
+    // 6.8 External patch channel (`script_apply(patchPath)`) using desensitized workspace identity
+    const extPatchPath = path.join(tmpEmptyCwd, "external_clean.patch.json");
+    const extPatch = {
+      schemaVersion: 1,
+      artifactId: "clean_e2e_patch_1",
+      projectId,
+      expectedRevision: rev,
+      producer: "external_patch",
+      baseSiteIdentity: wsRes.json.baseSiteIdentity,
+      coordinateFrame: {
+        origin: wsDoc.origin,
+        signedSize: wsRes.json.baseSiteIdentity.frameSignedSize ?? wsDoc.size,
+        negativeShift: wsDoc.negativeShift,
+      },
+      palette: [{ blockId: "minecraft:stone_bricks", properties: {}, stateStr: "minecraft:stone_bricks" }],
+      groups: [
+        {
+          groupId: "patch/trim",
+          order: 0,
+          description: "External patch trim on north wall",
+          ops: [{ pos: { x: 2, y: 1, z: 0 }, newPresence: VoxelPresence.BLOCK, newStateIdx: 0 }],
+        },
+      ],
+    };
+    fs.writeFileSync(extPatchPath, JSON.stringify(extPatch, null, 2), "utf8");
+    const patchApply = await callMcpTool(mcpUrl, "script_apply", {
+      projectId,
+      expectedRevision: rev,
+      patchPath: extPatchPath,
+      skipRender: true,
+      summary: "Clean external GroupedPatchArtifact iteration",
+    });
+    assert.equal(patchApply.isError, false, patchApply.rawText);
+    assert.equal(patchApply.json.ok, true, `External patch apply failed: ${patchApply.rawText}`);
+    assert.equal(patchApply.json.auditSummary?.passed, true);
+    assert.equal(patchApply.json.iteration?.producer, "external_patch");
+    rev = patchApply.json.syncHeader.currentRevision;
+
+    // 6.8b Optional Wave 3 mode smoke tests on aligned 8x5x8 iteration (compatible before & after w3-daemon-wiring merges!)
+    const w3Notes = [];
+    if (hasScanWorld) {
+      const smokeWorldDir = path.join(tmpEmptyCwd, "smoke_world");
+      await createMinimalWorldDir(NBT, smokeWorldDir);
+      const sw = await callMcpTool(mcpUrl, "projects", {
+        action: "scan_world",
+        worldDir: smokeWorldDir,
+      });
+      assert.equal(sw.isError, false, `Optional Wave 3 projects(scan_world) failed: ${sw.rawText}`);
+      w3Notes.push("scan_world=PASS");
+    }
+    if (hasReconcileLive) {
+      const rl = await callMcpTool(mcpUrl, "inspect_space", {
+        projectId,
+        mode: "reconcile_live",
+        liveSchematicPath: syntheticCandidatePath,
+      });
+      assert.equal(rl.isError, false, `Optional Wave 3 inspect_space(reconcile_live) failed: ${rl.rawText}`);
+      w3Notes.push("reconcile_live=PASS");
+    }
+    if (hasExemplarPreview) {
+      const exProps = inspectTool?.inputSchema?.properties ?? {};
+      const exArgs = { projectId, mode: "exemplar_preview" };
+      const srcBox = { min: { x: 2, y: 1, z: 0 }, max: { x: 2, y: 1, z: 0 } };
+      if ("sourceBounds" in exProps) exArgs.sourceBounds = srcBox;
+      else if ("exemplarBounds" in exProps) exArgs.exemplarBounds = srcBox;
+      else if ("targetSelectionBounds" in exProps) exArgs.targetSelectionBounds = srcBox;
+      else if ("bbox" in exProps) exArgs.bbox = srcBox;
+
+      if ("targetAnchor" in exProps) exArgs.targetAnchor = { x: 5, y: 1, z: 0 };
+      else if ("targetAnchors" in exProps) exArgs.targetAnchors = [{ x: 5, y: 1, z: 0 }];
+      else if ("targetOrigin" in exProps) exArgs.targetOrigin = { x: 5, y: 1, z: 0 };
+      else if ("targetBounds" in exProps) exArgs.targetBounds = { min: { x: 5, y: 1, z: 0 }, max: { x: 5, y: 1, z: 0 } };
+
+      const ex = await callMcpTool(mcpUrl, "inspect_space", exArgs);
+      assert.equal(ex.isError, false, `Optional Wave 3 inspect_space(exemplar_preview) failed: ${ex.rawText}`);
+      assert.equal(ex.json.syncHeader?.currentRevision, rev, "exemplar_preview MUST be strictly read-only");
+      w3Notes.push("exemplar_preview=PASS");
+    }
+
+    // 6.9 script_apply(scriptPath) with expandBounds (proves Windows script-worker realpath works from node_modules/renoblock!)
+    const goodScriptPath = path.join(tmpEmptyCwd, "renoblock_clean.mjs");
+    fs.writeFileSync(
+      goodScriptPath,
+      `export function renovate(ctx) {
+  ctx.expandBounds({ negX: 1 });
+  ctx.inGroup("walls/trim", () => {
+    ctx.safeSet(2, 1, 0, "minecraft:stone_bricks");
+    ctx.safeSet(3, 1, 0, "minecraft:stone_bricks");
+    ctx.safeSet(4, 1, 0, "minecraft:stone_bricks");
+  });
+  ctx.inGroup("courtyard/accent", () => {
+    ctx.set(-1, 0, 2, "minecraft:stone");
+    ctx.set(1, 1, 5, "minecraft:stone_bricks");
+  });
+}
+`,
+      "utf8",
+    );
+    const scriptApply = await callMcpTool(mcpUrl, "script_apply", {
+      projectId,
+      expectedRevision: rev,
+      scriptPath: goodScriptPath,
+      skipRender: true,
+      summary: "Clean script iteration with expandBounds and two independent groups",
+    });
+    assert.equal(scriptApply.isError, false, scriptApply.rawText);
+    assert.equal(scriptApply.json.ok, true, `Clean script_apply failed: ${scriptApply.rawText}`);
+    assert.equal(scriptApply.json.auditSummary?.passed, true);
+    assert.equal(scriptApply.json.impact?.allRequestedPromisesMet, true);
+    assert.equal(scriptApply.json.diff?.totalChangedVoxels, 5);
+    rev = scriptApply.json.syncHeader.currentRevision;
+    const activeIterNum = scriptApply.json.iteration?.iteration;
+
+    // 6.10 script_history(list, get)
+    const histList = await callMcpTool(mcpUrl, "script_history", { projectId, action: "list" });
+    assert.equal(histList.isError, false, histList.rawText);
+    assert.ok((histList.json.iterations?.length ?? 0) >= 3, `Expected >=3 iterations, got ${histList.rawText}`);
+    if (typeof activeIterNum === "number") {
+      const histGet = await callMcpTool(mcpUrl, "script_history", {
+        projectId,
+        action: "get",
+        iteration: activeIterNum,
+      });
+      assert.equal(histGet.isError, false, histGet.rawText);
+    }
+
+    // 6.11 manage_groups(list, trial_revert_all)
+    const grpList = await callMcpTool(mcpUrl, "manage_groups", { projectId, action: "list" });
+    assert.equal(grpList.isError, false, grpList.rawText);
+    assert.equal(grpList.json.groups?.length, 2);
+
+    const trialAll = await callMcpTool(mcpUrl, "manage_groups", { projectId, action: "trial_revert_all" });
+    assert.equal(trialAll.isError, false, trialAll.rawText);
+    assert.equal(trialAll.json.allPassed, true, `trial_revert_all failed: ${trialAll.rawText}`);
+    assert.equal(trialAll.json.results?.length, 2);
+
+    // 6.12 export_delivery + binary `.litematic` read-back + installed daemon re-import read-back
+    const exported = await callMcpTool(mcpUrl, "export_delivery", {
+      projectId,
+      expectedRevision: rev,
+      recycleFirst: true,
+    });
+    assert.equal(exported.isError, false, exported.rawText);
+    assert.equal(exported.json.deliveryKind, "verified_delivery");
+    assert.equal(exported.json.auditPassed, true);
+    assert.ok(fs.existsSync(exported.json.litematicPath), "Exported .litematic missing");
+    assert.ok(fs.existsSync(exported.json.bomJsonPath), "Exported BOM JSON missing");
+    assert.ok(fs.existsSync(exported.json.bomMarkdownPath), "Exported BOM Markdown missing");
+
+    // Read back exported `.litematic` via out-of-tree installed `nbtify` to verify blocks + lossless sidecars
+    const exportedRawNbt = zlib.gunzipSync(fs.readFileSync(exported.json.litematicPath));
+    const parsedExport = await NBT.read(new Uint8Array(exportedRawNbt), {
+      endian: "big",
+      compression: null,
+      bedrockLevel: false,
+    });
+    const expRoot = parsedExport.data;
+    assert.equal(Number(expRoot.MinecraftDataVersion), 4671, "Exported .litematic DataVersion mismatch");
+    const regionValues = Object.values(expRoot.Regions ?? {});
+    assert.equal(regionValues.length, 1, "Expected single exported region");
+    const expRegion = regionValues[0];
+    const expPaletteNames = new Set((expRegion.BlockStatePalette ?? []).map((p) => p.Name));
+    assert.ok(expPaletteNames.has("minecraft:stone_bricks"), "Exported palette missing renovated stone_bricks");
+    assert.ok(expPaletteNames.has("minecraft:chest"), "Exported palette missing preserved chest");
+    assert.ok(expPaletteNames.has("minecraft:oak_sign"), "Exported palette missing preserved oak_sign");
+    const tileEntitiesText = JSON.stringify(expRegion.TileEntities ?? [], (_k, v) =>
+      typeof v === "bigint" ? v.toString() : v,
+    );
+    assert.ok(tileEntitiesText.includes("minecraft:diamond"), "Exported TileEntities lost chest diamond item!");
+    assert.ok(tileEntitiesText.includes(SIGN_SECRET), "Exported TileEntities lost oak_sign text!");
+
+    // Re-import exported `.litematic` through the installed daemon to confirm lossless round-trip
+    const reimport = await callMcpTool(mcpUrl, "projects", {
+      action: "create",
+      schematicPath: exported.json.litematicPath,
+      displayName: "CleanPackE2EReadBack",
+      skipRender: true,
+    });
+    assert.equal(reimport.isError, false, `Re-importing exported .litematic failed: ${reimport.rawText}`);
+
+    // Verify CLI MCP escape hatch (`renoblock call projects --json '{"action":"list"}'`) from empty CWD
+    const cliCallOut = execFileSync(
+      process.execPath,
+      [installedCliJs, "call", "projects", "--json", '{"action":"list"}', "--home", tmpHome, "--port", String(freePort)],
+      { cwd: tmpEmptyCwd, env: isolatedEnv, encoding: "utf8" },
+    );
+    const cliCallJson = JSON.parse(cliCallOut);
+    assert.equal(Boolean(cliCallJson.isError), false, `renoblock call failed: ${cliCallOut}`);
+    assert.ok(
+      String(cliCallJson.content?.[0]?.text ?? "").includes(projectId),
+      `renoblock call projects(list) missing projectId ${projectId}`,
+    );
+
+    logCheck(
+      6,
+      "Full 9-Tool MCP + Script + Patch + Read-Back + Negative Guards",
+      `9/9 tools + 3 negative guards + lossless read-back + CLI call verified${w3Notes.length > 0 ? ` (Wave 3: ${w3Notes.join(", ")})` : " (Wave 3 optional modes not present on baseline)"}`,
+    );
+  } finally {
+    // =========================================================================
+    // CHECK 7: Guaranteed Teardown & Cleanup (Zero Orphans, Zero Repo Dirt)
+    // =========================================================================
+    if (daemonChild && tmpHome) {
+      await stopDaemonCleanly(daemonChild, freePort, tmpHome);
+    }
+    if (freePort > 0) {
+      const stillOpen = await isPortOpen(freePort);
+      if (stillOpen) {
+        throw new Error(`Teardown failed: port ${freePort} is still accepting connections!`);
+      }
+    }
+    if (tmpRoot && fs.existsSync(tmpRoot)) {
+      await rmDirWithRetry(tmpRoot);
+    }
+    if (tmpStageDir && fs.existsSync(tmpStageDir)) {
+      await rmDirWithRetry(tmpStageDir);
+    }
+  }
+
+  assert.equal(tmpRoot && fs.existsSync(tmpRoot), false, `Temp dir was not cleaned up: ${tmpRoot}`);
+  assert.equal(tmpStageDir && fs.existsSync(tmpStageDir), false, `Temp stage dir was not cleaned up: ${tmpStageDir}`);
+  if (!distPkgExistedBefore) {
+    assert.equal(
+      fs.existsSync(path.join(REPO_ROOT, "dist-pkg")),
+      false,
+      "Clean pack E2E must NOT create dist-pkg/ in repo root",
+    );
+  }
+  const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(1);
+  logCheck(7, "Guaranteed Teardown & Cleanup", `daemon stopped, port ${freePort} closed, temp dirs deleted (${elapsedSec}s total)`);
+  console.log(`\nALL 7 CLEAN-PACK E2E CHECKS PASSED in ${elapsedSec}s.`);
+}
+
+main().catch((err) => {
+  console.error("\nCLEAN-PACK E2E FAILED:");
+  console.error(err instanceof Error ? err.stack ?? err.message : String(err));
+  process.exit(1);
+});
