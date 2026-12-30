@@ -24,7 +24,7 @@ import {
 import { computeTopologicalPermissionMask, settleIndirectConnections } from "@renoblock/core";
 import { loadMc12111Snapshot, readLitematic, writeLitematic } from "@renoblock/io";
 import { RenoblockDaemonServer } from "../http-server.js";
-import { checkWorldWindowBudget } from "../project-store.js";
+import { checkWorldWindowBudget, ProjectStore } from "../project-store.js";
 
 const execFileAsync = promisify(execFile);
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -873,40 +873,86 @@ test("P1-13: reconcile_live detects hand-edit, recognizes auto-connected fence, 
       `Auto-connected fence (3,1,3) must NOT be misclassified as hand-edit!`,
     );
 
+    // CLI `renoblock ledger reconcile` smoke BEFORE rebase detects (7,1,7)
+    const cliRecBefore = await execFileAsync(process.execPath, [
+      CLI_DIST_PATH,
+      "ledger",
+      "reconcile",
+      "--project",
+      projectId,
+      "--live",
+      liveLitPath,
+      "--home",
+      homeDir,
+    ]);
+    const cliRecBeforeJson = JSON.parse(cliRecBefore.stdout) as {
+      frameAligned: boolean;
+      protectedHandEditPositions: Vec3[];
+      liveSiteDigest: string;
+    };
+    assert.equal(cliRecBeforeJson.frameAligned, true);
+    assert.ok(cliRecBeforeJson.protectedHandEditPositions.some((p) => p.x === 7 && p.y === 1 && p.z === 7));
+
     // Unauthenticated POST /api/projects/:id/ledger/lock-hand-edits MUST fail 403!
     const unauthLock = await fetch(`${daemon.baseUrl}/api/projects/${projectId}/ledger/lock-hand-edits`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ positions: rec.protectedHandEditPositions }),
+      body: JSON.stringify({ liveSchematicPath: liveLitPath, positions: rec.protectedHandEditPositions }),
     });
     assert.equal(unauthLock.status, 403);
 
-    // Authenticated player lock via X-Renoblock-Player-Secret succeeds and adds locked ZoneIntentRule!
+    // Calling lock-hand-edits WITHOUT liveSchematicPath MUST fail 400 (never silently lock base air!)
+    const missingLiveLock = await fetch(`${daemon.baseUrl}/api/projects/${projectId}/ledger/lock-hand-edits`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Renoblock-Player-Secret": daemon.cliPlayerSecret,
+      },
+      body: JSON.stringify({ positions: rec.protectedHandEditPositions, protectMode: "lock" }),
+    });
+    assert.equal(missingLiveLock.status, 400);
+    assert.match(await missingLiveLock.text(), /HAND_EDIT_REBASE_REQUIRES_LIVE_SCHEMATIC/);
+
+    // Authenticated player rebase + explicit RED lock via X-Renoblock-Player-Secret succeeds!
     const authLock = await fetch(`${daemon.baseUrl}/api/projects/${projectId}/ledger/lock-hand-edits`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "X-Renoblock-Player-Secret": daemon.cliPlayerSecret,
       },
-      body: JSON.stringify({ positions: rec.protectedHandEditPositions }),
+      body: JSON.stringify({
+        liveSchematicPath: liveLitPath,
+        expectedRevision: revAfterApply,
+        expectedLiveSiteDigest: cliRecBeforeJson.liveSiteDigest,
+        positions: rec.protectedHandEditPositions,
+        protectMode: "lock",
+      }),
     });
     assert.equal(authLock.status, 200);
     const lockJson = (await authLock.json()) as {
+      rebased: boolean;
+      protectMode: string;
       addedRuleCount: number;
       lockedPositions: Vec3[];
+      absorbedPositions: Vec3[];
       syncHeader: { currentRevision: number };
     };
+    assert.equal(lockJson.rebased, true);
+    assert.equal(lockJson.protectMode, "lock");
     assert.equal(lockJson.addedRuleCount, 1);
+    assert.equal(lockJson.absorbedPositions.length, 1);
     assert.equal(lockJson.syncHeader.currentRevision, revAfterApply + 1);
 
-    // Confirm (7,1,7) is now RED locked!
+    // Confirm (7,1,7) is now BOTH rebased to minecraft:gold_block in base AND RED-locked!
     const ptCheck = parseMcpJson(
       await mcp.callTool({
         name: "inspect_space",
         arguments: { projectId, mode: "point", target: "base", points: [{ x: 7, y: 1, z: 7 }] },
       }),
-    ) as { points: Array<{ lock: { code: number } }> };
+    ) as { points: Array<{ blockId: string; lock: { code: number; reason: string | null } }> };
+    assert.equal(ptCheck.points[0]!.blockId, "minecraft:gold_block");
     assert.equal(ptCheck.points[0]!.lock.code, PermissionCode.RED);
+    assert.match(String(ptCheck.points[0]!.lock.reason), /confirmed_player_hand_edit/);
 
     // Player-only POST /api/projects/:id/gametest: requires auth (403 without) and requires explicit acceptMojangEula=true (400 without)
     const unauthGt = await fetch(`${daemon.baseUrl}/api/projects/${projectId}/gametest`, {
@@ -928,8 +974,8 @@ test("P1-13: reconcile_live detects hand-edit, recognizes auto-connected fence, 
     const noEulaPayload = (await noEulaGt.json()) as { message: string };
     assert.match(noEulaPayload.message, /GAMETEST_EULA_REQUIRED/);
 
-    // CLI `renoblock ledger reconcile` smoke
-    const cliRec = await execFileAsync(process.execPath, [
+    // Re-running CLI `renoblock ledger reconcile` AFTER rebase sees 0 remaining unabsorbed hand-edits!
+    const cliRecAfter = await execFileAsync(process.execPath, [
       CLI_DIST_PATH,
       "ledger",
       "reconcile",
@@ -940,12 +986,12 @@ test("P1-13: reconcile_live detects hand-edit, recognizes auto-connected fence, 
       "--home",
       homeDir,
     ]);
-    const cliRecJson = JSON.parse(cliRec.stdout) as {
+    const cliRecAfterJson = JSON.parse(cliRecAfter.stdout) as {
       frameAligned: boolean;
       protectedHandEditPositions: Vec3[];
     };
-    assert.equal(cliRecJson.frameAligned, true);
-    assert.ok(cliRecJson.protectedHandEditPositions.some((p) => p.x === 7 && p.y === 1 && p.z === 7));
+    assert.equal(cliRecAfterJson.frameAligned, true);
+    assert.equal(cliRecAfterJson.protectedHandEditPositions.length, 0);
   } finally {
     await mcp.close();
     await daemon.stop();
@@ -1187,5 +1233,962 @@ export function renovate(ctx) {
     await mcp.close();
     await daemon.stop();
     fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// Test 7: Wave 3.5 P0-01 (#58) — Confirmed Hand-Edits Rebased Into Base IR
+//         (ADD/REMOVE/SWAP, advisory default vs explicit lock, cold restart, zero BOM double-billing!)
+// ============================================================================
+
+test("Wave 3.5 P0-01: confirmed hand-edits (add/remove/swap) rebase into working base, survive next edit + cold restart, never double-bill BOM, and respect advisory vs lock modes", async () => {
+  const homeDir = makeTempDir("rb-w35-p001-");
+  const daemon = new RenoblockDaemonServer({
+    homeDir,
+    port: 0,
+    writeDaemonInfo: true,
+    disableBrowserRender: true,
+  });
+  await daemon.start();
+  const mcp = await connectMcp(daemon.baseUrl, "w35-p001");
+
+  try {
+    // 10x5x10 stone base with:
+    //   - oak_planks at (8,1,8) -> player will REMOVE
+    //   - cobblestone at (6,1,6) -> player will SWAP to emerald_block
+    //   - (7,1,7) AIR -> player will ADD gold_block
+    const buildBase = () => {
+      const b = makeIrBuilder({ x: 10, y: 5, z: 10 });
+      for (let z = 0; z < 10; z++) {
+        for (let x = 0; x < 10; x++) b.set(x, 0, z, "minecraft:stone");
+      }
+      b.set(8, 1, 8, "minecraft:oak_planks");
+      b.set(6, 1, 6, "minecraft:cobblestone");
+      return b;
+    };
+
+    const buildLive = () => {
+      const b = makeIrBuilder({ x: 10, y: 5, z: 10 });
+      for (let z = 0; z < 10; z++) {
+        for (let x = 0; x < 10; x++) b.set(x, 0, z, "minecraft:stone");
+      }
+      // Round 1 built as planned
+      b.set(1, 1, 1, "minecraft:stone_bricks");
+      // 3 player hand-edits: ADD (7,1,7)=gold_block, REMOVE (8,1,8)->air, SWAP (6,1,6)->emerald_block
+      // Plus ADD chest with BlockEntity NBT at (5,1,5) to verify sidecar NBT absorption!
+      b.set(7, 1, 7, "minecraft:gold_block");
+      b.set(6, 1, 6, "minecraft:emerald_block");
+      b.set(5, 1, 5, "minecraft:chest", { facing: "north", type: "single", waterlogged: "false" });
+      (b.ir.sidecar.blockEntities as Array<unknown>).push({
+        pos: { x: 5, y: 1, z: 5 },
+        meta: { id: "minecraft:chest", pos: { x: 5, y: 1, z: 5 }, isNonEmpty: true, filledSlots: 1, hasSignText: false },
+        rawNbt: { id: "minecraft:chest", x: 5, y: 1, z: 5, Items: [{ Slot: 0, id: "minecraft:diamond", count: 3 }] },
+      });
+      return b;
+    };
+
+    const origBasePath = path.join(homeDir, "user_orig_base.litematic");
+    const origBaseBytes = await writeLitematic(buildBase().ir);
+    fs.writeFileSync(origBasePath, origBaseBytes);
+
+    const livePath = path.join(homeDir, "live_site_3edits.litematic");
+    fs.writeFileSync(livePath, await writeLitematic(buildLive().ir));
+
+    // ---- Case A: Default protectMode="advisory" (preserves hand-edits, reminds AI, keeps adjacent demo bay editable!) ----
+    const createdA = parseMcpJson(
+      await mcp.callTool({
+        name: "projects",
+        arguments: { action: "create", schematicPath: origBasePath, displayName: "P001Advisory", skipRender: true },
+      }),
+    );
+    const pidA = String(createdA.projectId);
+    let revA = (createdA.syncHeader as { currentRevision: number }).currentRevision;
+
+    // Round 1 places stone_bricks at (1,1,1)
+    const r1A = parseMcpJson(
+      await mcp.callTool({
+        name: "script_apply",
+        arguments: {
+          projectId: pidA,
+          expectedRevision: revA,
+          skipRender: true,
+          scriptSource: `export function renovate(ctx) { ctx.inGroup("round1", () => { ctx.set(1, 1, 1, "minecraft:stone_bricks"); }); }`,
+        },
+      }),
+    );
+    assert.equal(r1A.ok, true);
+    revA = (r1A.syncHeader as { currentRevision: number }).currentRevision;
+
+    // Reconcile live site read-only
+    const recA = parseMcpJson(
+      await mcp.callTool({
+        name: "inspect_space",
+        arguments: { projectId: pidA, mode: "reconcile_live", liveSchematicPath: livePath },
+      }),
+    ) as {
+      frameAligned: boolean;
+      canAutoContinue: boolean;
+      liveSiteDigest: string;
+      protectedHandEditPositions: Vec3[];
+    };
+    assert.equal(recA.frameAligned, true);
+    assert.equal(recA.canAutoContinue, true);
+    assert.equal(recA.protectedHandEditPositions.length, 4);
+
+    // Blocking check 1: wrong digest MUST fail
+    const badDigestRes = await fetch(`${daemon.baseUrl}/api/projects/${pidA}/ledger/accept-live`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Renoblock-Player-Secret": daemon.cliPlayerSecret,
+      },
+      body: JSON.stringify({
+        liveSchematicPath: livePath,
+        expectedRevision: revA,
+        expectedLiveSiteDigest: "0000000000000000",
+      }),
+    });
+    assert.equal(badDigestRes.status, 400);
+    assert.match(await badDigestRes.text(), /HAND_EDIT_REBASE_DIGEST_MISMATCH/);
+
+    // Blocking check 2: mismatched frame size MUST fail
+    const wrongFramePath = path.join(homeDir, "wrong_frame.litematic");
+    fs.writeFileSync(wrongFramePath, await writeLitematic(makeIrBuilder({ x: 6, y: 5, z: 6 }).ir));
+    const badFrameRes = await fetch(`${daemon.baseUrl}/api/projects/${pidA}/ledger/accept-live`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Renoblock-Player-Secret": daemon.cliPlayerSecret,
+      },
+      body: JSON.stringify({ liveSchematicPath: wrongFramePath, expectedRevision: revA }),
+    });
+    assert.equal(badFrameRes.status, 400);
+    assert.match(await badFrameRes.text(), /HAND_EDIT_REBASE_BLOCKED_FRAME_MISMATCH/);
+
+    // Blocking check 3: out-of-frame position MUST fail
+    const oobPosRes = await fetch(`${daemon.baseUrl}/api/projects/${pidA}/ledger/accept-live`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Renoblock-Player-Secret": daemon.cliPlayerSecret,
+      },
+      body: JSON.stringify({
+        liveSchematicPath: livePath,
+        expectedRevision: revA,
+        positions: [{ x: 99, y: 1, z: 99 }],
+      }),
+    });
+    assert.equal(oobPosRes.status, 400);
+    assert.match(await oobPosRes.text(), /HAND_EDIT_REBASE_OUT_OF_FRAME/);
+
+    // Accept live hand-edits via default protectMode="advisory"
+    const acceptAdvisoryRes = await fetch(`${daemon.baseUrl}/api/projects/${pidA}/ledger/accept-live`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Renoblock-Player-Secret": daemon.cliPlayerSecret,
+      },
+      body: JSON.stringify({
+        liveSchematicPath: livePath,
+        expectedRevision: revA,
+        expectedLiveSiteDigest: recA.liveSiteDigest,
+        reason: "adjacent sample bay",
+      }),
+    });
+    assert.equal(acceptAdvisoryRes.status, 200, await acceptAdvisoryRes.clone().text());
+    const acceptAdv = (await acceptAdvisoryRes.json()) as {
+      protectMode: string;
+      rebased: boolean;
+      absorbedPositions: Vec3[];
+      lockedPositions: Vec3[];
+      addedRuleCount: number;
+      syncHeader: { currentRevision: number; handEditAdvisoryReminder?: string; confirmedHandEditNotes?: unknown[] };
+    };
+    assert.equal(acceptAdv.protectMode, "advisory");
+    assert.equal(acceptAdv.rebased, true);
+    assert.equal(acceptAdv.absorbedPositions.length, 4);
+    assert.equal(acceptAdv.lockedPositions.length, 0);
+    assert.equal(acceptAdv.addedRuleCount, 0);
+    assert.ok(acceptAdv.syncHeader.handEditAdvisoryReminder?.includes("advisory"));
+    assert.equal(acceptAdv.syncHeader.confirmedHandEditNotes?.length, 1);
+    revA = acceptAdv.syncHeader.currentRevision;
+
+    // Original user schematic outside <projectDir> MUST remain byte-for-byte untouched!
+    assert.deepEqual(new Uint8Array(fs.readFileSync(origBasePath)), origBaseBytes);
+
+    // Overview surfaces confirmedHandEditNotes & advisory reminder!
+    const ovA = parseMcpJson(
+      await mcp.callTool({
+        name: "projects",
+        arguments: { action: "overview", projectId: pidA, skipRender: true },
+      }),
+    ) as {
+      handEditAdvisoryReminder?: string;
+      confirmedHandEditNotes?: unknown[];
+      rebasedLiveSiteDigest?: string;
+    };
+    assert.equal(ovA.rebasedLiveSiteDigest, recA.liveSiteDigest);
+    assert.equal(ovA.confirmedHandEditNotes?.length, 1);
+    assert.ok(ovA.handEditAdvisoryReminder?.includes("hand-edit"));
+
+    // Round 2 keeps group 1 and builds (4,1,1)
+    const r2A = parseMcpJson(
+      await mcp.callTool({
+        name: "script_apply",
+        arguments: {
+          projectId: pidA,
+          expectedRevision: revA,
+          skipRender: true,
+          scriptSource: `export function renovate(ctx) {
+  ctx.inGroup("round1", () => { ctx.set(1, 1, 1, "minecraft:stone_bricks"); });
+  ctx.inGroup("round2", () => { ctx.set(4, 1, 1, "minecraft:stone_bricks"); });
+}`,
+        },
+      }),
+    );
+    assert.equal(r2A.ok, true, `Round 2 failed: ${JSON.stringify(r2A)}`);
+    revA = (r2A.syncHeader as { currentRevision: number }).currentRevision;
+
+    // Export & read-back: ALL 3 hand-edits + both stone_bricks preserved, ZERO BOM double-billing!
+    const expA = parseMcpJson(
+      await mcp.callTool({
+        name: "export_delivery",
+        arguments: { projectId: pidA, expectedRevision: revA },
+      }),
+    ) as {
+      deliveryKind: string;
+      litematicPath: string;
+      bom: { netPlace: Array<{ blockId: string; count: number }> };
+    };
+    assert.equal(expA.deliveryKind, "verified_delivery");
+    const assertThreeHandEditsAndBricks = async (litFile: string, bomNetPlace: Array<{ blockId: string; count: number }>) => {
+      const rt = await readLitematic(new Uint8Array(fs.readFileSync(litFile)), { requireSupportedDataVersion: true });
+      const blockAt = (x: number, y: number, z: number): string => {
+        const idx = voxelIndex(x, y, z, rt.size);
+        return rt.presence[idx] === VoxelPresence.BLOCK ? rt.palette[rt.paletteIndices[idx]!]!.blockId : "AIR";
+      };
+      assert.equal(blockAt(1, 1, 1), "minecraft:stone_bricks");
+      assert.equal(blockAt(4, 1, 1), "minecraft:stone_bricks");
+      assert.equal(blockAt(7, 1, 7), "minecraft:gold_block", "ADD hand-edit must be preserved");
+      assert.equal(blockAt(8, 1, 8), "AIR", "REMOVE hand-edit must be preserved");
+      assert.equal(blockAt(6, 1, 6), "minecraft:emerald_block", "SWAP hand-edit must be preserved");
+      assert.equal(blockAt(5, 1, 5), "minecraft:chest", "ADD chest hand-edit must be preserved");
+      assert.ok(
+        rt.sidecar.blockEntities.some((be) => be.pos.x === 5 && be.pos.y === 1 && be.pos.z === 5 && be.meta.isNonEmpty),
+        "Hand-placed chest BlockEntity NBT MUST be absorbed and preserved in exported .litematic!",
+      );
+      assert.equal(
+        bomNetPlace.some((e) => e.blockId === "minecraft:gold_block"),
+        false,
+        `BOM must NOT bill player again for hand-placed gold_block: ${JSON.stringify(bomNetPlace)}`,
+      );
+      assert.equal(
+        bomNetPlace.some((e) => e.blockId === "minecraft:emerald_block"),
+        false,
+        `BOM must NOT bill player again for hand-swapped emerald_block: ${JSON.stringify(bomNetPlace)}`,
+      );
+      assert.equal(
+        bomNetPlace.some((e) => e.blockId === "minecraft:chest"),
+        false,
+        `BOM must NOT bill player again for hand-placed chest: ${JSON.stringify(bomNetPlace)}`,
+      );
+      const bricksEntry = bomNetPlace.find((e) => e.blockId === "minecraft:stone_bricks");
+      assert.equal(bricksEntry?.count, 2);
+    };
+    await assertThreeHandEditsAndBricks(expA.litematicPath, expA.bom.netPlace);
+
+    // Cold ProjectStore restart MUST reload rebased source/base.litematic and preserve ALL 3 hand-edits + BOM!
+    const coldStoreA = new ProjectStore({ homeDir, disableBrowserRender: true });
+    try {
+      const coldExpA = await coldStoreA.exportDelivery({ projectId: pidA, expectedRevision: revA });
+      assert.equal(coldExpA.deliveryKind, "verified_delivery");
+      await assertThreeHandEditsAndBricks(
+        coldExpA.litematicPath,
+        [...coldExpA.bom.netPlace],
+      );
+    } finally {
+      await coldStoreA.close();
+    }
+
+    // Advisory mode (#58): (7,1,7) stays GREEN so an explicit player-requested cleanup/refinement IS allowed!
+    const ptAdv = parseMcpJson(
+      await mcp.callTool({
+        name: "inspect_space",
+        arguments: { projectId: pidA, mode: "point", target: "base", points: [{ x: 7, y: 1, z: 7 }] },
+      }),
+    ) as { points: Array<{ blockId: string; lock: { code: number } }> };
+    assert.equal(ptAdv.points[0]!.blockId, "minecraft:gold_block");
+    assert.equal(ptAdv.points[0]!.lock.code, PermissionCode.GREEN);
+
+    const refineDemo = parseMcpJson(
+      await mcp.callTool({
+        name: "script_apply",
+        arguments: {
+          projectId: pidA,
+          expectedRevision: revA,
+          skipRender: true,
+          scriptSource: `export function renovate(ctx) {
+  ctx.inGroup("round1", () => { ctx.set(1, 1, 1, "minecraft:stone_bricks"); });
+  ctx.inGroup("round2", () => { ctx.set(4, 1, 1, "minecraft:stone_bricks"); });
+  ctx.inGroup("refine_demo", () => { ctx.set(7, 1, 7, "minecraft:quartz_block"); });
+}`,
+        },
+      }),
+    );
+    assert.equal(refineDemo.ok, true, "Advisory mode MUST allow explicit player-requested refinement of adjacent demo bay");
+
+    // ---- Case B: Explicit protectMode="lock" via CLI `renoblock ledger accept-live --lock` ----
+    const createdB = parseMcpJson(
+      await mcp.callTool({
+        name: "projects",
+        arguments: { action: "create", schematicPath: origBasePath, displayName: "P001Locked", skipRender: true },
+      }),
+    );
+    const pidB = String(createdB.projectId);
+    let revB = (createdB.syncHeader as { currentRevision: number }).currentRevision;
+
+    const r1B = parseMcpJson(
+      await mcp.callTool({
+        name: "script_apply",
+        arguments: {
+          projectId: pidB,
+          expectedRevision: revB,
+          skipRender: true,
+          scriptSource: `export function renovate(ctx) { ctx.inGroup("round1", () => { ctx.set(1, 1, 1, "minecraft:stone_bricks"); }); }`,
+        },
+      }),
+    );
+    assert.equal(r1B.ok, true);
+    revB = (r1B.syncHeader as { currentRevision: number }).currentRevision;
+
+    const cliAcceptLock = await execFileAsync(process.execPath, [
+      CLI_DIST_PATH,
+      "ledger",
+      "accept-live",
+      "--project",
+      pidB,
+      "--live",
+      livePath,
+      "--lock",
+      "--expected-revision",
+      String(revB),
+      "--home",
+      homeDir,
+    ]);
+    const cliLockJson = JSON.parse(cliAcceptLock.stdout) as {
+      protectMode: string;
+      rebased: boolean;
+      addedRuleCount: number;
+      absorbedPositions: Vec3[];
+      syncHeader: { currentRevision: number };
+    };
+    assert.equal(cliLockJson.protectMode, "lock");
+    assert.equal(cliLockJson.rebased, true);
+    assert.equal(cliLockJson.absorbedPositions.length, 4);
+    assert.equal(cliLockJson.addedRuleCount, 4);
+    revB = cliLockJson.syncHeader.currentRevision;
+
+    // Attempting to overwrite RED-locked hand-edit (7,1,7) MUST be blocked!
+    const overwriteLocked = parseMcpJson(
+      await mcp.callTool({
+        name: "script_apply",
+        arguments: {
+          projectId: pidB,
+          expectedRevision: revB,
+          skipRender: true,
+          scriptSource: `export function renovate(ctx) { ctx.inGroup("clobber", () => { ctx.set(7, 1, 7, "minecraft:dirt"); }); }`,
+        },
+      }),
+    );
+    assert.equal(overwriteLocked.ok, false, "Explicit protectMode='lock' MUST block AI overwrites on confirmed hand-edits");
+
+    // Round 2 touching only clean coords preserves ALL 3 hand-edits and never double-bills BOM!
+    const r2B = parseMcpJson(
+      await mcp.callTool({
+        name: "script_apply",
+        arguments: {
+          projectId: pidB,
+          expectedRevision: (overwriteLocked.syncHeader as { currentRevision: number }).currentRevision,
+          skipRender: true,
+          scriptSource: `export function renovate(ctx) {
+  ctx.inGroup("round1", () => { ctx.set(1, 1, 1, "minecraft:stone_bricks"); });
+  ctx.inGroup("round2", () => { ctx.set(4, 1, 1, "minecraft:stone_bricks"); });
+}`,
+        },
+      }),
+    );
+    assert.equal(r2B.ok, true, `Round 2 locked failed: ${JSON.stringify(r2B)}`);
+    const expB = parseMcpJson(
+      await mcp.callTool({
+        name: "export_delivery",
+        arguments: { projectId: pidB, expectedRevision: (r2B.syncHeader as { currentRevision: number }).currentRevision },
+      }),
+    ) as { litematicPath: string; bom: { netPlace: Array<{ blockId: string; count: number }> } };
+    await assertThreeHandEditsAndBricks(expB.litematicPath, expB.bom.netPlace);
+  } finally {
+    await mcp.close();
+    await daemon.stop();
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// Test 8: Wave 3.5 P0-02 — Merge-Preserving exemplar_preview + Critical Exception
+//         Player Confirmation Gate (`EXEMPLAR_PLAYER_REVIEW_REQUIRED`)
+// ============================================================================
+
+test("Wave 3.5 P0-02: exemplar_preview merges Bay 2 with Bay 1 (independent revert keeps Bay 1) and blocks critical exceptions until player confirms", async () => {
+  const homeDir = makeTempDir("rb-w35-p002-");
+  const daemon = new RenoblockDaemonServer({
+    homeDir,
+    port: 0,
+    writeDaemonInfo: true,
+    disableBrowserRender: true,
+  });
+  await daemon.start();
+  const mcp = await connectMcp(daemon.baseUrl, "w35-p002");
+
+  try {
+    // ---- Part (a): Clean merge-preserving transfer Bay 1 -> Bay 2 + independent revert ----
+    const baseA = makeIrBuilder({ x: 10, y: 5, z: 10 });
+    for (let z = 0; z < 10; z++) {
+      for (let x = 0; x < 10; x++) baseA.set(x, 0, z, "minecraft:stone");
+    }
+    const baseAPath = path.join(homeDir, "p002_bay_base.litematic");
+    fs.writeFileSync(baseAPath, await writeLitematic(baseA.ir));
+
+    const createdA = parseMcpJson(
+      await mcp.callTool({
+        name: "projects",
+        arguments: { action: "create", schematicPath: baseAPath, displayName: "P002MergeBay", skipRender: true },
+      }),
+    );
+    const pidA = String(createdA.projectId);
+    let revA = (createdA.syncHeader as { currentRevision: number }).currentRevision;
+
+    // Commit pilot_bay placing stone_bricks at (1,1,1)
+    const pilotRes = parseMcpJson(
+      await mcp.callTool({
+        name: "script_apply",
+        arguments: {
+          projectId: pidA,
+          expectedRevision: revA,
+          skipRender: true,
+          scriptSource: `export function renovate(ctx) { ctx.inGroup("pilot_bay", () => { ctx.set(1, 1, 1, "minecraft:stone_bricks"); }); }`,
+        },
+      }),
+    );
+    assert.equal(pilotRes.ok, true);
+    revA = (pilotRes.syncHeader as { currentRevision: number }).currentRevision;
+
+    // Preview exemplar transfer from (1,1,1) -> (4,1,1) using current active build (no afterSchematicPath!)
+    const prevBay2 = parseMcpJson(
+      await mcp.callTool({
+        name: "inspect_space",
+        arguments: {
+          projectId: pidA,
+          mode: "exemplar_preview",
+          exemplarBounds: { min: { x: 1, y: 1, z: 1 }, max: { x: 1, y: 1, z: 1 } },
+          targetAnchor: { x: 4, y: 1, z: 1 },
+          groupId: "bay2",
+        },
+      }),
+    ) as {
+      mergePreserving: boolean;
+      groupId: string;
+      preservedGroupIds: string[];
+      patchPath: string;
+      hasCriticalExceptions: boolean;
+      requiresPlayerReview: boolean;
+      appliedOpCount: number;
+    };
+    assert.equal(prevBay2.mergePreserving, true);
+    assert.equal(prevBay2.groupId, "bay2");
+    assert.deepEqual(prevBay2.preservedGroupIds, ["pilot_bay"]);
+    assert.equal(prevBay2.appliedOpCount, 1);
+    assert.equal(prevBay2.hasCriticalExceptions, false);
+    assert.equal(prevBay2.requiresPlayerReview, false);
+
+    // Colliding groupId ("pilot_bay") auto-disambiguates to "pilot_bay_2" without mutating project revision!
+    const prevCollide = parseMcpJson(
+      await mcp.callTool({
+        name: "inspect_space",
+        arguments: {
+          projectId: pidA,
+          mode: "exemplar_preview",
+          exemplarBounds: { min: { x: 1, y: 1, z: 1 }, max: { x: 1, y: 1, z: 1 } },
+          targetAnchor: { x: 4, y: 1, z: 1 },
+          groupId: "pilot_bay",
+        },
+      }),
+    ) as { groupId: string; preservedGroupIds: string[] };
+    assert.equal(prevCollide.groupId, "pilot_bay_2");
+    assert.deepEqual(prevCollide.preservedGroupIds, ["pilot_bay"]);
+
+    // Targeting Bay 1's own (1,1,1) evaluates against CURRENT active IR (sees stone_bricks, NOT stale base air -> incompatible_host_geometry or no-op)
+    const prevOnBay1 = parseMcpJson(
+      await mcp.callTool({
+        name: "inspect_space",
+        arguments: {
+          projectId: pidA,
+          mode: "exemplar_preview",
+          exemplarBounds: { min: { x: 1, y: 1, z: 1 }, max: { x: 1, y: 1, z: 1 } },
+          targetAnchor: { x: 1, y: 1, z: 1 },
+          groupId: "bay_overlap",
+        },
+      }),
+    ) as { appliedOpCount: number; skippedByExceptionCount: number; hasCriticalExceptions: boolean };
+    assert.equal(prevOnBay1.appliedOpCount, 0, "Evaluating against active build must see Bay 1's existing stone_bricks at (1,1,1)");
+    assert.equal(prevOnBay1.skippedByExceptionCount, 1);
+
+    // Apply merge-preserving patch directly -> BOTH pilot_bay (1,1,1) AND bay2 (4,1,1) exist!
+    const applyBay2 = parseMcpJson(
+      await mcp.callTool({
+        name: "script_apply",
+        arguments: {
+          projectId: pidA,
+          expectedRevision: revA,
+          patchPath: prevBay2.patchPath,
+          skipRender: true,
+        },
+      }),
+    );
+    assert.equal(applyBay2.ok, true, `Merge-preserving exemplar script_apply failed: ${JSON.stringify(applyBay2)}`);
+    revA = (applyBay2.syncHeader as { currentRevision: number }).currentRevision;
+
+    const expBoth = parseMcpJson(
+      await mcp.callTool({
+        name: "export_delivery",
+        arguments: { projectId: pidA, expectedRevision: revA },
+      }),
+    ) as {
+      deliveryKind: string;
+      litematicPath: string;
+      activeGroupIds: string[];
+      bom: { netPlace: Array<{ blockId: string; count: number }> };
+    };
+    assert.equal(expBoth.deliveryKind, "verified_delivery");
+    assert.deepEqual(expBoth.activeGroupIds, ["pilot_bay", "bay2"]);
+    assert.equal(expBoth.bom.netPlace.find((e) => e.blockId === "minecraft:stone_bricks")?.count, 2);
+    const rtBoth = await readLitematic(new Uint8Array(fs.readFileSync(expBoth.litematicPath)), {
+      requireSupportedDataVersion: true,
+    });
+    assert.equal(
+      rtBoth.palette[rtBoth.paletteIndices[voxelIndex(1, 1, 1, rtBoth.size)]!]?.blockId,
+      "minecraft:stone_bricks",
+      "Bay 1 (1,1,1) MUST survive applying Bay 2!",
+    );
+    assert.equal(
+      rtBoth.palette[rtBoth.paletteIndices[voxelIndex(4, 1, 1, rtBoth.size)]!]?.blockId,
+      "minecraft:stone_bricks",
+      "Bay 2 (4,1,1) MUST be built!",
+    );
+
+    // trial_revert & toggle off bay2 -> Bay 1 (1,1,1) stays 100% intact!
+    const trBay2 = parseMcpJson(
+      await mcp.callTool({
+        name: "manage_groups",
+        arguments: { projectId: pidA, action: "trial_revert", groupId: "bay2" },
+      }),
+    ) as { newRegressions: unknown[]; remainingPromisesMet: boolean };
+    assert.equal(trBay2.newRegressions.length, 0);
+    assert.equal(trBay2.remainingPromisesMet, true);
+
+    const hideBay2 = parseMcpJson(
+      await mcp.callTool({
+        name: "manage_groups",
+        arguments: {
+          projectId: pidA,
+          action: "toggle",
+          groupId: "bay2",
+          enabled: false,
+          expectedRevision: revA,
+        },
+      }),
+    );
+    revA = (hideBay2.syncHeader as { currentRevision: number }).currentRevision;
+
+    const expBay1Only = parseMcpJson(
+      await mcp.callTool({
+        name: "export_delivery",
+        arguments: { projectId: pidA, expectedRevision: revA },
+      }),
+    ) as { litematicPath: string; activeGroupIds: string[] };
+    assert.deepEqual(expBay1Only.activeGroupIds, ["pilot_bay"]);
+    const rtBay1Only = await readLitematic(new Uint8Array(fs.readFileSync(expBay1Only.litematicPath)), {
+      requireSupportedDataVersion: true,
+    });
+    assert.equal(
+      rtBay1Only.palette[rtBay1Only.paletteIndices[voxelIndex(1, 1, 1, rtBay1Only.size)]!]?.blockId,
+      "minecraft:stone_bricks",
+      "Reverting bay2 MUST leave pilot_bay (1,1,1) intact!",
+    );
+    assert.equal(rtBay1Only.presence[voxelIndex(4, 1, 1, rtBay1Only.size)], VoxelPresence.AIR);
+
+    // ---- Part (b): Critical exception (2-col glass onto door wall -> 2/4 withheld) BLOCKS script_apply until player confirms! ----
+    const doorBase = makeIrBuilder({ x: 14, y: 6, z: 6 });
+    const doorAfter = makeIrBuilder({ x: 14, y: 6, z: 6 });
+    for (const b of [doorBase, doorAfter]) {
+      for (let z = 0; z < 6; z++) {
+        for (let x = 0; x < 14; x++) b.set(x, 0, z, "minecraft:stone");
+      }
+      for (let y = 1; y <= 4; y++) {
+        for (let x = 0; x < 14; x++) b.set(x, y, 2, "minecraft:light_gray_wool");
+      }
+      b.set(10, 1, 2, "minecraft:oak_door", { facing: "south", half: "lower", hinge: "left", open: "false", powered: "false" });
+      b.set(10, 2, 2, "minecraft:oak_door", { facing: "south", half: "upper", hinge: "left", open: "false", powered: "false" });
+    }
+    for (let y = 1; y <= 2; y++) {
+      for (let x = 2; x <= 3; x++) doorAfter.set(x, y, 2, "minecraft:glass");
+    }
+    const doorBasePath = path.join(homeDir, "p002_door_base.litematic");
+    const doorAfterPath = path.join(homeDir, "p002_door_after.litematic");
+    fs.writeFileSync(doorBasePath, await writeLitematic(doorBase.ir));
+    fs.writeFileSync(doorAfterPath, await writeLitematic(doorAfter.ir));
+
+    const createdB = parseMcpJson(
+      await mcp.callTool({
+        name: "projects",
+        arguments: { action: "create", schematicPath: doorBasePath, displayName: "P002DoorGate", skipRender: true },
+      }),
+    );
+    const pidB = String(createdB.projectId);
+    const revB = (createdB.syncHeader as { currentRevision: number }).currentRevision;
+
+    const critPrev = parseMcpJson(
+      await mcp.callTool({
+        name: "inspect_space",
+        arguments: {
+          projectId: pidB,
+          mode: "exemplar_preview",
+          afterSchematicPath: doorAfterPath,
+          exemplarBounds: { min: { x: 2, y: 1, z: 2 }, max: { x: 3, y: 2, z: 2 } },
+          targetAnchor: { x: 10, y: 1, z: 2 },
+          groupId: "glaze_door_wall",
+        },
+      }),
+    ) as {
+      patchPath: string;
+      patchSha256: string;
+      exceptionDigest: string;
+      hasCriticalExceptions: boolean;
+      requiresPlayerReview: boolean;
+      skippedByExceptionCount: number;
+      appliedOpCount: number;
+    };
+    assert.equal(critPrev.hasCriticalExceptions, true);
+    assert.equal(critPrev.requiresPlayerReview, true);
+    assert.equal(critPrev.skippedByExceptionCount, 2);
+    assert.equal(critPrev.appliedOpCount, 2);
+
+    // Unconfirmed script_apply MUST be BLOCKED with EXEMPLAR_PLAYER_REVIEW_REQUIRED!
+    const blockedApply = parseMcpJson(
+      await mcp.callTool({
+        name: "script_apply",
+        arguments: {
+          projectId: pidB,
+          expectedRevision: revB,
+          patchPath: critPrev.patchPath,
+          skipRender: true,
+        },
+      }),
+    );
+    assert.equal(blockedApply.ok, false);
+    assert.match(String(blockedApply.workerError), /EXEMPLAR_PLAYER_REVIEW_REQUIRED/);
+
+    // Copying the JSON to another file path MUST NOT bypass EXEMPLAR_PLAYER_REVIEW_REQUIRED!
+    const copiedPatchPath = path.join(homeDir, "copied_bypass_patch.json");
+    fs.writeFileSync(copiedPatchPath, fs.readFileSync(critPrev.patchPath));
+    const blockedCopyApply = parseMcpJson(
+      await mcp.callTool({
+        name: "script_apply",
+        arguments: {
+          projectId: pidB,
+          expectedRevision: revB,
+          patchPath: copiedPatchPath,
+          skipRender: true,
+        },
+      }),
+    );
+    assert.equal(blockedCopyApply.ok, false);
+    assert.match(String(blockedCopyApply.workerError), /EXEMPLAR_PLAYER_REVIEW_REQUIRED/);
+
+    // Unauthenticated POST /api/projects/:id/exemplar/confirm MUST fail 403!
+    const unauthConfirm = await fetch(`${daemon.baseUrl}/api/projects/${pidB}/exemplar/confirm`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ patchPath: critPrev.patchPath }),
+    });
+    assert.equal(unauthConfirm.status, 403);
+
+    // Player confirms via `renoblock player exemplar-confirm` CLI!
+    const cliConfirm = await execFileAsync(process.execPath, [
+      CLI_DIST_PATH,
+      "player",
+      "exemplar-confirm",
+      "--project",
+      pidB,
+      "--patch",
+      critPrev.patchPath,
+      "--expected-revision",
+      String(revB),
+      "--exception-digest",
+      critPrev.exceptionDigest,
+      "--note",
+      "Door withheld ok, glaze remaining column",
+      "--home",
+      homeDir,
+    ]);
+    const cliConfirmJson = JSON.parse(cliConfirm.stdout) as { review: { confirmedByPlayer: boolean } };
+    assert.equal(cliConfirmJson.review.confirmedByPlayer, true);
+
+    // Now script_apply SUCCEEDS and keeps door at x=10 intact while glazing x=11!
+    const allowedApply = parseMcpJson(
+      await mcp.callTool({
+        name: "script_apply",
+        arguments: {
+          projectId: pidB,
+          expectedRevision: revB,
+          patchPath: critPrev.patchPath,
+          skipRender: true,
+        },
+      }),
+    );
+    assert.equal(allowedApply.ok, true, `Confirmed exemplar apply failed: ${JSON.stringify(allowedApply)}`);
+    const expDoor = parseMcpJson(
+      await mcp.callTool({
+        name: "export_delivery",
+        arguments: {
+          projectId: pidB,
+          expectedRevision: (allowedApply.syncHeader as { currentRevision: number }).currentRevision,
+        },
+      }),
+    ) as { litematicPath: string };
+    const rtDoor = await readLitematic(new Uint8Array(fs.readFileSync(expDoor.litematicPath)), {
+      requireSupportedDataVersion: true,
+    });
+    assert.equal(rtDoor.palette[rtDoor.paletteIndices[voxelIndex(10, 1, 2, rtDoor.size)]!]?.blockId, "minecraft:oak_door");
+    assert.equal(rtDoor.palette[rtDoor.paletteIndices[voxelIndex(11, 1, 2, rtDoor.size)]!]?.blockId, "minecraft:glass");
+  } finally {
+    await mcp.close();
+    await daemon.stop();
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// Test 9: Wave 3.5 P0-03 — Conservative RED Protection When Out-of-Box Trace
+//         Exhausts Budget (maxTraceDepth=4 & >64 synthetic twin + City 3 W4!)
+// ============================================================================
+
+test("Wave 3.5 P0-03: lowering maxTraceDepth=4 (or >64 column) still injects RED locks on unverified wall columns and blocks clearing (2,3,2)", async () => {
+  const homeDir = makeTempDir("rb-w35-p003-home-");
+  const worldDir = makeTempDir("rb-w35-p003-world-");
+  const daemon = new RenoblockDaemonServer({
+    homeDir,
+    port: 0,
+    writeDaemonInfo: false,
+    disableBrowserRender: true,
+  });
+  await daemon.start();
+  const mcp = await connectMcp(daemon.baseUrl, "w35-p003");
+
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    await writeSyntheticLevelDat(worldDir, "BudgetExhaustedSignalWorld");
+
+    // Synthetic twin mirroring City 3 W4 cropped box (2,60,2)..(8,63,6):
+    //   - Column A at (4, z=4): wall from Y=63 down to Y=22 (38 blocks below window) + observer at (3, 22, 4) -> local (2,0..3,2)
+    //   - Column B at (6, z=4): wall from Y=63 down to Y=-10 (70 blocks below window, exceeds default 64!) -> local (4,0..3,2)
+    //   - Harmless stub C at (8, z=6): wall from Y=63 down to Y=58 (only 2 blocks below window, terminates on stone at Y=57) -> local (6,0..3,4) (outside Column B's +-1 neighbor box!)
+    const sectionBlocksBySy = new Map<
+      number,
+      Array<{ lx: number; ly: number; lz: number; Name: string; Properties?: Record<string, string> }>
+    >();
+    const addBlock = (wx: number, wy: number, wz: number, Name: string, Properties?: Record<string, string>) => {
+      const sy = Math.floor(wy / 16);
+      const ly = wy - sy * 16;
+      let list = sectionBlocksBySy.get(sy);
+      if (!list) {
+        list = [];
+        sectionBlocksBySy.set(sy, list);
+      }
+      list.push({ lx: wx, ly, lz: wz, Name, ...(Properties ? { Properties } : {}) });
+    };
+
+    const wallProps = { east: "none", north: "none", south: "none", up: "true", waterlogged: "false", west: "none" };
+    // Floor stone at Y=60 inside window except columns
+    for (let wz = 0; wz < 16; wz++) {
+      for (let wx = 0; wx < 16; wx++) {
+        if ((wx === 4 && wz === 4) || (wx === 6 && wz === 4) || (wx === 8 && wz === 6)) continue;
+        addBlock(wx, 60, wz, "minecraft:stone");
+      }
+    }
+    // Column A: Y=22..63 + observer at (3,22,4)
+    for (let wy = 22; wy <= 63; wy++) addBlock(4, wy, 4, "minecraft:cobblestone_wall", wallProps);
+    addBlock(3, 22, 4, "minecraft:observer", { facing: "west", powered: "false" });
+    // Column B: Y=-10..63 (70 blocks below Y=60!)
+    for (let wy = -10; wy <= 63; wy++) addBlock(6, wy, 4, "minecraft:cobblestone_wall", wallProps);
+    // Harmless stub C: Y=58..63 ending on stone at Y=57 (outsideLength=2 < 4)
+    for (let wy = 58; wy <= 63; wy++) addBlock(8, wy, 6, "minecraft:cobblestone_wall", wallProps);
+    addBlock(8, 57, 6, "minecraft:stone");
+
+    const sections = [...sectionBlocksBySy.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([sy, blocks]) => makeMcaSection(sy, blocks));
+
+    const chunk00 = {
+      DataVersion: new NBT.Int32(4671),
+      Status: "minecraft:full",
+      xPos: new NBT.Int32(0),
+      zPos: new NBT.Int32(0),
+      yPos: new NBT.Int32(-4),
+      sections,
+      block_entities: [],
+    };
+    fs.writeFileSync(path.join(worldDir, "region", "r.0.0.mca"), await buildSyntheticMcaBuffer([{ lx: 0, lz: 0, nbt: chunk00 }]));
+
+    const cropBounds: Bounds3 = { min: { x: 2, y: 60, z: 2 }, max: { x: 8, y: 63, z: 6 } };
+
+    // 1. Short budget maxTraceDepth=4 MUST still RED-lock BOTH deep columns (2,0..3,2) & (4,0..3,2) and block clearing (2,3,2)!
+    const shortRes = parseMcpJson(
+      await mcp.callTool({
+        name: "projects",
+        arguments: {
+          action: "create_from_world",
+          worldDir,
+          bounds: cropBounds,
+          maxTraceDepth: 4,
+          displayName: "SynthW4Depth4",
+          skipRender: true,
+        },
+      }),
+    );
+    assert.ok(Number(shortRes.injectedBoundaryLockCount) >= 2, `Expected >=2 RED locks at depth 4, got ${JSON.stringify(shortRes)}`);
+    assert.ok(Number(shortRes.unverifiedBoundaryDepsCount) >= 2, `Expected >=2 unverifiedBoundaryDepsCount at depth 4`);
+
+    const shortPts = parseMcpJson(
+      await mcp.callTool({
+        name: "inspect_space",
+        arguments: {
+          projectId: String(shortRes.projectId),
+          mode: "point",
+          target: "base",
+          points: [
+            { x: 2, y: 0, z: 2 }, // Column A bottom
+            { x: 2, y: 3, z: 2 }, // Column A top (matches W4 (305,63,-371)!)
+            { x: 4, y: 0, z: 2 }, // Column B bottom
+            { x: 6, y: 0, z: 4 }, // Harmless 2-block stub ending naturally on stone -> stays GREEN!
+          ],
+        },
+      }),
+    ) as { points: Array<{ lock: { code: number; reason: string | null } }> };
+    assert.equal(shortPts.points[0]!.lock.code, PermissionCode.RED);
+    assert.equal(shortPts.points[1]!.lock.code, PermissionCode.RED);
+    assert.equal(shortPts.points[2]!.lock.code, PermissionCode.RED);
+    assert.equal(shortPts.points[3]!.lock.code, PermissionCode.GREEN, "Short natural-end wall stub must NOT be falsely locked");
+
+    const breakShort = parseMcpJson(
+      await mcp.callTool({
+        name: "script_apply",
+        arguments: {
+          projectId: String(shortRes.projectId),
+          expectedRevision: 1,
+          skipRender: true,
+          scriptSource: `export function renovate(ctx) { ctx.inGroup("cut_col", () => { ctx.clear(2, 3, 2); }); }`,
+        },
+      }),
+    );
+    assert.equal(breakShort.ok, false, "Clearing (2,3,2) under maxTraceDepth=4 MUST be blocked by conservative RED lock!");
+
+    // 2. Default maxTraceDepth=64 ALSO conservatively RED-locks >64-block Column B!
+    const defaultRes = parseMcpJson(
+      await mcp.callTool({
+        name: "projects",
+        arguments: {
+          action: "create_from_world",
+          worldDir,
+          bounds: cropBounds,
+          displayName: "SynthW4Depth64",
+          skipRender: true,
+        },
+      }),
+    );
+    assert.ok(Number(defaultRes.injectedBoundaryLockCount) >= 2);
+    assert.ok(Number(defaultRes.unverifiedBoundaryDepsCount) >= 1, "70-block column exceeding default 64 MUST count as unverified");
+
+    const defPts = parseMcpJson(
+      await mcp.callTool({
+        name: "inspect_space",
+        arguments: {
+          projectId: String(defaultRes.projectId),
+          mode: "point",
+          target: "base",
+          points: [
+            { x: 2, y: 0, z: 2 },
+            { x: 4, y: 0, z: 2 },
+          ],
+        },
+      }),
+    ) as { points: Array<{ lock: { code: number } }> };
+    assert.equal(defPts.points[0]!.lock.code, PermissionCode.RED);
+    assert.equal(defPts.points[1]!.lock.code, PermissionCode.RED);
+
+    // 3. Real City 3 W4 cropped box (303,60,-373)..(309,63,-369) with maxTraceDepth=4 (guarded by fs.existsSync, strictly read-only!)
+    const city3 = resolveLocalRealWorld("City 3 compressed");
+    if (city3 && fs.existsSync(city3)) {
+      const w4ShortRes = parseMcpJson(
+        await mcp.callTool({
+          name: "projects",
+          arguments: {
+            action: "create_from_world",
+            worldDir: city3,
+            bounds: { min: { x: 303, y: 60, z: -373 }, max: { x: 309, y: 63, z: -369 } },
+            maxTraceDepth: 4,
+            displayName: "City3W4Depth4",
+            skipRender: true,
+          },
+        }),
+      );
+      assert.ok(Number(w4ShortRes.injectedBoundaryLockCount) >= 2, "City 3 W4 at maxTraceDepth=4 MUST still inject >=2 RED locks");
+      assert.ok(Number(w4ShortRes.unverifiedBoundaryDepsCount) >= 2, "City 3 W4 at maxTraceDepth=4 MUST record >=2 unverifiedBoundaryDepsCount");
+
+      const w4ShortPts = parseMcpJson(
+        await mcp.callTool({
+          name: "inspect_space",
+          arguments: {
+            projectId: String(w4ShortRes.projectId),
+            mode: "point",
+            target: "base",
+            points: [
+              { x: 2, y: 0, z: 2 },
+              { x: 2, y: 3, z: 2 },
+              { x: 4, y: 0, z: 2 },
+            ],
+          },
+        }),
+      ) as { points: Array<{ lock: { code: number } }> };
+      assert.equal(w4ShortPts.points[0]!.lock.code, PermissionCode.RED);
+      assert.equal(w4ShortPts.points[1]!.lock.code, PermissionCode.RED);
+      assert.equal(w4ShortPts.points[2]!.lock.code, PermissionCode.RED);
+
+      const breakW4 = parseMcpJson(
+        await mcp.callTool({
+          name: "script_apply",
+          arguments: {
+            projectId: String(w4ShortRes.projectId),
+            expectedRevision: 1,
+            skipRender: true,
+            scriptSource: `export function renovate(ctx) { ctx.inGroup("cut_w4", () => { ctx.clear(2, 3, 2); }); }`,
+          },
+        }),
+      );
+      assert.equal(breakW4.ok, false, "City 3 W4 clearing (2,3,2) under maxTraceDepth=4 MUST be blocked!");
+    }
+  } finally {
+    await mcp.close();
+    await daemon.stop();
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(worldDir, { recursive: true, force: true });
   }
 });

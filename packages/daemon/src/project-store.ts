@@ -231,12 +231,58 @@ export interface RejectedGroupSignatureRecord {
   readonly diffSignatures: Readonly<Record<string, string>>;
 }
 
+export type HandEditProtectMode = "advisory" | "lock";
+
+export interface ConfirmedHandEditNote {
+  readonly acceptedAtIso: string;
+  readonly revision: number;
+  readonly liveSiteDigest: string;
+  readonly protectMode: HandEditProtectMode;
+  readonly positions: readonly Vec3[];
+  readonly addedCount: number;
+  readonly removedCount: number;
+  readonly swappedCount: number;
+  readonly summary: string;
+  readonly advisoryReminder: string;
+}
+
+export type ProjectSyncHeader = StatelessSyncHeader & {
+  readonly confirmedHandEditNotes?: readonly ConfirmedHandEditNote[];
+  readonly handEditAdvisoryReminder?: string;
+};
+
+export interface ExemplarPreviewReviewRecord {
+  readonly previewId: string;
+  readonly exemplarId: string;
+  readonly artifactId: string;
+  readonly projectId: ProjectId;
+  readonly revision: number;
+  readonly patchPath: string;
+  readonly patchSha256: string;
+  readonly canonicalPatchSha256: string;
+  readonly groupId: string;
+  readonly preservedGroupIds: readonly string[];
+  readonly hasCriticalExceptions: boolean;
+  readonly requiresPlayerReview: boolean;
+  readonly skippedByExceptionCount: number;
+  readonly exceptionDigest: string;
+  readonly createdAtIso: string;
+  readonly confirmedByPlayer: boolean;
+  readonly confirmedAtIso?: string;
+  readonly confirmedBy?: "webui_player" | "cli_explicit";
+  readonly confirmationNote?: string;
+}
+
 export interface PersistedProjectState {
   readonly record: ProjectRecord;
   /** Original schematic directory (for resolving workspace-relative `scriptPath` without colliding with daemon install cwd). */
   readonly sourceDir?: string;
   /** Explicitly chosen single region when source schematic had multiple regions. */
   readonly selectedRegionName?: string;
+  /** Latest live-site digest absorbed into `source/base.litematic` via confirmed hand-edit rebase (Wave 3.5 P0-01). */
+  readonly rebasedLiveSiteDigest?: string;
+  /** Confirmed player hand-edit rebase records (advisory by default so adjacent demo bays remain editable unless explicitly locked). */
+  readonly confirmedHandEditNotes?: readonly ConfirmedHandEditNote[];
   readonly activeIteration: number | null;
   /** Effective disabled union (`temporarilyHiddenGroupIds ∪ deferredGroupIds ∪ rejectedGroupIds`) kept 100% backwards-compatible. */
   readonly disabledGroupIds: readonly string[];
@@ -288,6 +334,7 @@ interface ActiveDerivedSnapshot {
 }
 
 interface LoadedProjectCache {
+  baseSha256: string;
   baseIr: CanonicalVoxelIR;
   baseSnapshot: BaseAnalysisSnapshot;
   rawBaseLockResult: LockComputationResult;
@@ -2999,13 +3046,101 @@ export function analyzeWorldWindowUnsetCoverage(
  * in-box column/entry + immediate neighbors so even a short 4-block cropped wall stub is RED-locked
  * BEFORE any renovation script runs!
  */
+type BoundaryTerminationReason =
+  | "receiver_found"
+  | "natural_end"
+  | "budget_exhausted"
+  | "missing_chunk";
+
+type ExtendedBoundaryDependency = BoundaryDependency & {
+  readonly terminationReason?: BoundaryTerminationReason;
+  readonly truncatedByBudget?: boolean;
+};
+
+function classifyBoundaryDepProtection(
+  dep: ExtendedBoundaryDependency,
+  effectiveMaxTraceDepth: number,
+): {
+  readonly hasReceiver: boolean;
+  readonly hitBudget: boolean;
+  readonly hitMissingChunk: boolean;
+  readonly isUnverified: boolean;
+  readonly protectionReason: "receiver_found" | "missing_chunk" | "budget_exhausted" | "natural_end";
+} {
+  const termReason = dep.terminationReason;
+  const hasReceiver =
+    termReason === "receiver_found" || dep.hasObserverOrRedstoneReceiver === true;
+  const hitMissingChunk =
+    termReason === "missing_chunk" || dep.truncatedByMissingChunk === true;
+  const hitBudget =
+    termReason === "budget_exhausted" ||
+    dep.truncatedByBudget === true ||
+    (termReason !== "natural_end" &&
+      termReason !== "receiver_found" &&
+      dep.outsideLength >= effectiveMaxTraceDepth);
+  const isUnverified =
+    !hasReceiver &&
+    (hitBudget ||
+      hitMissingChunk ||
+      (termReason !== undefined && termReason !== "natural_end"));
+  const protectionReason: "receiver_found" | "missing_chunk" | "budget_exhausted" | "natural_end" =
+    hasReceiver
+      ? "receiver_found"
+      : hitMissingChunk
+        ? "missing_chunk"
+        : hitBudget || isUnverified
+          ? "budget_exhausted"
+          : "natural_end";
+  return { hasReceiver, hitBudget, hitMissingChunk, isUnverified, protectionReason };
+}
+
+function resolveEffectiveMaxTraceDepth(
+  traceResult: TraceOutOfBoxBoundaryDepsResult,
+  fallbackDepth: number,
+): number {
+  const maybeDepth = (traceResult as unknown as { maxTraceDepth?: unknown }).maxTraceDepth;
+  return typeof maybeDepth === "number" && Number.isFinite(maybeDepth) && maybeDepth >= 1
+    ? maybeDepth
+    : fallbackDepth;
+}
+
+/**
+ * Counts out-of-box boundary dependencies whose trace stopped before a confirmed `natural_end`
+ * (e.g. budget exhausted or missing chunk) and therefore require conservative RED protection.
+ */
+export function countUnverifiedBoundaryDeps(
+  traceResult: TraceOutOfBoxBoundaryDepsResult,
+  maxTraceDepth = 64,
+): number {
+  const effectiveMaxTraceDepth = resolveEffectiveMaxTraceDepth(traceResult, maxTraceDepth);
+  let count = 0;
+  for (const rawDep of traceResult.dependencies) {
+    const dep = rawDep as ExtendedBoundaryDependency;
+    if (dep.kind !== "vertical_wall_signal_column" && dep.kind !== "redstone_circuit") continue;
+    const status = classifyBoundaryDepProtection(dep, effectiveMaxTraceDepth);
+    if (status.isUnverified || status.hitBudget || status.hitMissingChunk) {
+      count++;
+    }
+  }
+  return count;
+}
+
+/**
+ * P1-02 + Wave 3.5 P0-03: Converts out-of-box `vertical_wall_signal_column` and `redstone_circuit`
+ * boundary dependencies into hard `locked` `ZoneIntentRule`s (`RED` locks) covering the in-box column/entry
+ * + immediate neighbors. Any vertical wall or redstone trace that did NOT reach a confirmed `"natural_end"`
+ * (confirmed receiver, budget exhausted, or missing chunk) is conservatively RED-locked so lowering
+ * `maxTraceDepth` can NEVER weaken protection!
+ */
 export function buildOutOfBoxBoundaryLockRules(
   ir: CanonicalVoxelIR,
   traceResult: TraceOutOfBoxBoundaryDepsResult,
+  opts?: { readonly maxTraceDepth?: number },
 ): readonly ZoneIntentRule[] {
   const { size, presence, palette, paletteIndices } = ir;
   const rules: ZoneIntentRule[] = [];
   const seenRuleIds = new Set<string>();
+  const effectiveMaxTraceDepth = resolveEffectiveMaxTraceDepth(traceResult, opts?.maxTraceDepth ?? 64);
 
   const isWallAt = (x: number, y: number, z: number): boolean => {
     if (x < 0 || y < 0 || z < 0 || x >= size.x || y >= size.y || z >= size.z) return false;
@@ -3013,13 +3148,16 @@ export function buildOutOfBoxBoundaryLockRules(
     return presence[i] === VoxelPresence.BLOCK && palette[paletteIndices[i]!]!.blockId.endsWith("_wall");
   };
 
-  for (const dep of traceResult.dependencies) {
+  for (const rawDep of traceResult.dependencies) {
+    const dep = rawDep as ExtendedBoundaryDependency;
     const lx = dep.entryPosLocal.x;
     const ly = dep.entryPosLocal.y;
     const lz = dep.entryPosLocal.z;
     if (lx < 0 || ly < 0 || lz < 0 || lx >= size.x || ly >= size.y || lz >= size.z) continue;
 
-    if (dep.kind === "vertical_wall_signal_column" && dep.hasObserverOrRedstoneReceiver === true) {
+    const status = classifyBoundaryDepProtection(dep, effectiveMaxTraceDepth);
+
+    if (dep.kind === "vertical_wall_signal_column" && (status.hasReceiver || status.isUnverified)) {
       let yBot = ly;
       let yTop = ly;
       while (yBot - 1 >= 0 && isWallAt(lx, yBot - 1, lz)) yBot--;
@@ -3029,9 +3167,18 @@ export function buildOutOfBoxBoundaryLockRules(
       if (seenRuleIds.has(id)) continue;
       seenRuleIds.add(id);
 
+      const label = status.hasReceiver
+        ? `Out-of-box wall signal column (${dep.face}, ${dep.terminalBlockId})`
+        : status.hitMissingChunk
+          ? `Out-of-box wall column [conservative: missing_chunk] (${dep.face})`
+          : `Out-of-box wall column [conservative: budget_exhausted@${dep.outsideLength}/${effectiveMaxTraceDepth}] (${dep.face})`;
+      const conservativeSuffix = status.hasReceiver
+        ? ""
+        : ` [conservative RED lock: trace stopped with ${status.protectionReason} before confirmed natural_end]`;
+
       rules.push({
         id,
-        label: `Out-of-box wall signal column (${dep.face}, ${dep.terminalBlockId})`,
+        label,
         bounds: {
           min: {
             x: Math.max(0, lx - 1),
@@ -3048,12 +3195,17 @@ export function buildOutOfBoxBoundaryLockRules(
         landmarkProtection: "strict",
         allowMove: false,
         allowTerrainEdit: false,
-        note: `out_of_box_boundary_dep:vertical_wall_signal_column: ${dep.note}`,
+        note: `out_of_box_boundary_dep:vertical_wall_signal_column: ${dep.note}${conservativeSuffix}`,
       });
     } else if (dep.kind === "redstone_circuit") {
       const id = `out_of_box_boundary_dep:redstone_circuit:${dep.face}:${lx}_${ly}_${lz}`;
       if (seenRuleIds.has(id)) continue;
       seenRuleIds.add(id);
+
+      const conservativeSuffix =
+        status.hitBudget || status.hitMissingChunk
+          ? ` [conservative RED lock: trace stopped with ${status.protectionReason}]`
+          : "";
 
       rules.push({
         id,
@@ -3074,12 +3226,248 @@ export function buildOutOfBoxBoundaryLockRules(
         landmarkProtection: "strict",
         allowMove: false,
         allowTerrainEdit: false,
-        note: `out_of_box_boundary_dep:redstone_circuit: ${dep.note}`,
+        note: `out_of_box_boundary_dep:redstone_circuit: ${dep.note}${conservativeSuffix}`,
       });
     }
   }
 
   return rules;
+}
+
+function extractTickPosKey(tick: unknown): string | null {
+  if (!tick || typeof tick !== "object") return null;
+  const obj = tick as Record<string, unknown>;
+  const toInt = (val: unknown): number | null => {
+    if (typeof val === "number") return Number.isInteger(val) ? val : null;
+    if (typeof val === "object" && val !== null && typeof (val as { valueOf?: unknown }).valueOf === "function") {
+      const prim = (val as { valueOf: () => unknown }).valueOf();
+      if (typeof prim === "number" && Number.isInteger(prim)) return prim;
+    }
+    return null;
+  };
+  const x = toInt(obj.x ?? obj.X);
+  const y = toInt(obj.y ?? obj.Y);
+  const z = toInt(obj.z ?? obj.Z);
+  if (x !== null && y !== null && z !== null) return posKey(x, y, z);
+  const posVal = obj.pos ?? obj.Pos;
+  if (Array.isArray(posVal) && posVal.length >= 3) {
+    const px = toInt(posVal[0]);
+    const py = toInt(posVal[1]);
+    const pz = toInt(posVal[2]);
+    if (px !== null && py !== null && pz !== null) return posKey(px, py, pz);
+  } else if (posVal && typeof posVal === "object") {
+    const pObj = posVal as Record<string, unknown>;
+    const px = toInt(pObj.x ?? pObj.X);
+    const py = toInt(pObj.y ?? pObj.Y);
+    const pz = toInt(pObj.z ?? pObj.Z);
+    if (px !== null && py !== null && pz !== null) return posKey(px, py, pz);
+  }
+  return null;
+}
+
+function computeCanonicalPatchDigest(patch: GroupedPatchArtifact): string {
+  return crypto
+    .createHash("sha256")
+    .update(
+      JSON.stringify({
+        projectId: patch.projectId,
+        expectedRevision: patch.expectedRevision,
+        baseSiteDigest: patch.baseSiteIdentity.compositeDigest,
+        coordinateFrame: patch.coordinateFrame,
+        palette: patch.palette.map((p) => ({
+          blockId: p.blockId,
+          properties: p.properties,
+          stateStr: p.stateStr,
+        })),
+        groups: patch.groups,
+      }),
+    )
+    .digest("hex");
+}
+
+function mergeLockResultsConservative(
+  baseLocks: LockComputationResult,
+  activeLocks: LockComputationResult,
+): LockComputationResult {
+  const len = Math.min(baseLocks.permissionMask.length, activeLocks.permissionMask.length);
+  const permissionMask = new Uint8Array(activeLocks.permissionMask);
+  const lockReasons = new Map(activeLocks.lockReasons);
+  const observerWatchedIndices = new Set<number>([
+    ...baseLocks.observerWatchedIndices,
+    ...activeLocks.observerWatchedIndices,
+  ]);
+  for (let i = 0; i < len; i++) {
+    const bPerm = baseLocks.permissionMask[i]!;
+    const aPerm = activeLocks.permissionMask[i]!;
+    if (bPerm > aPerm) {
+      permissionMask[i] = bPerm;
+      const bReason = baseLocks.lockReasons.get(i);
+      if (bReason) lockReasons.set(i, bReason);
+    } else if (bPerm === aPerm && !lockReasons.has(i)) {
+      const bReason = baseLocks.lockReasons.get(i);
+      if (bReason) lockReasons.set(i, bReason);
+    }
+  }
+  let red = 0;
+  let yellow = 0;
+  let orangeReskin = 0;
+  let customState = 0;
+  let readonly = 0;
+  let green = 0;
+  for (let i = 0; i < permissionMask.length; i++) {
+    const v = permissionMask[i]!;
+    if (v === PermissionCode.RED) red++;
+    else if (v === PermissionCode.YELLOW) yellow++;
+    else if (v === PermissionCode.ORANGE_RESKIN) orangeReskin++;
+    else if (v === PermissionCode.CUSTOM_STATE) customState++;
+    else if (v === PermissionCode.READONLY) readonly++;
+    else green++;
+  }
+  return {
+    permissionMask,
+    lockReasons,
+    observerWatchedIndices,
+    ...(activeLocks.decorativeSpecialBlockNotice ?? baseLocks.decorativeSpecialBlockNotice
+      ? { decorativeSpecialBlockNotice: activeLocks.decorativeSpecialBlockNotice ?? baseLocks.decorativeSpecialBlockNotice }
+      : {}),
+    stats: { red, yellow, orangeReskin, customState, readonly, green },
+  };
+}
+
+/**
+ * Merges existing active iteration groups with a newly transferred exemplar group into a single
+ * merge-preserving `GroupedPatchArtifact` (Wave 3.5 P0-02). Preserves every existing group's order,
+ * description, intentKind, rationale, dependsOnGroupIds, readDepsBounds, and ops verbatim while
+ * appending the new exemplar group under a distinct non-colliding `groupId`.
+ */
+function buildMergePreservingExemplarPatch(params: {
+  readonly existingPatch: GroupedPatchArtifact | null;
+  readonly exemplarPatch: GroupedPatchArtifact;
+  readonly projectId: ProjectId;
+  readonly expectedRevision: number;
+  readonly baseIr: CanonicalVoxelIR;
+  readonly baseSiteIdentity: SiteIdentityDigest;
+}): {
+  readonly mergedPatch: GroupedPatchArtifact;
+  readonly finalGroupId: string;
+  readonly preservedGroupIds: readonly string[];
+} {
+  const mergedPalette: BlockStateSpec[] = [makeBlockState("minecraft:air")];
+  const paletteMap = new Map<string, number>([["minecraft:air", 0]]);
+  const intern = (spec: BlockStateSpec): number => {
+    const canon = makeBlockState(spec.blockId, spec.properties ?? {});
+    let idx = paletteMap.get(canon.stateStr);
+    if (idx === undefined) {
+      idx = mergedPalette.length;
+      mergedPalette.push(canon);
+      paletteMap.set(canon.stateStr, idx);
+    }
+    return idx;
+  };
+
+  const remapOps = (
+    ops: readonly CompactPatchOp[],
+    srcPalette: readonly BlockStateSpec[],
+    sequenceStart?: number,
+  ): CompactPatchOp[] =>
+    ops.map((op, i) => {
+      const nextNewStateIdx =
+        op.newStateIdx !== undefined && srcPalette[op.newStateIdx]
+          ? intern(srcPalette[op.newStateIdx]!)
+          : undefined;
+      const nextExpOldStateIdx =
+        op.expectedOldStateIdx !== undefined && srcPalette[op.expectedOldStateIdx]
+          ? intern(srcPalette[op.expectedOldStateIdx]!)
+          : undefined;
+      return {
+        pos: { x: op.pos.x, y: op.pos.y, z: op.pos.z },
+        ...(op.expectedOldPresence !== undefined ? { expectedOldPresence: op.expectedOldPresence } : {}),
+        ...(nextExpOldStateIdx !== undefined ? { expectedOldStateIdx: nextExpOldStateIdx } : {}),
+        newPresence: op.newPresence,
+        ...(nextNewStateIdx !== undefined ? { newStateIdx: nextNewStateIdx } : {}),
+        ...(op.writePolicy !== undefined ? { writePolicy: op.writePolicy } : {}),
+        ...(sequenceStart !== undefined
+          ? { sequence: sequenceStart + i }
+          : op.sequence !== undefined
+            ? { sequence: op.sequence }
+            : {}),
+      };
+    });
+
+  const mergedGroups: GroupedPatchArtifact["groups"][number][] = [];
+  const usedGroupIds = new Set<string>();
+  const preservedGroupIds: string[] = [];
+  let maxOrder = -1;
+  let hasAnySequence = false;
+  let maxSequence = -1;
+
+  if (params.existingPatch) {
+    for (const g of params.existingPatch.groups) {
+      usedGroupIds.add(g.groupId);
+      preservedGroupIds.push(g.groupId);
+      if (g.order > maxOrder) maxOrder = g.order;
+      for (const op of g.ops) {
+        if (typeof op.sequence === "number" && Number.isFinite(op.sequence)) {
+          hasAnySequence = true;
+          if (op.sequence > maxSequence) maxSequence = op.sequence;
+        }
+      }
+      mergedGroups.push({
+        groupId: g.groupId,
+        order: g.order,
+        description: g.description,
+        ...(g.intentKind !== undefined ? { intentKind: g.intentKind } : {}),
+        ...(g.rationale !== undefined ? { rationale: g.rationale } : {}),
+        ...(g.dependsOnGroupIds !== undefined ? { dependsOnGroupIds: [...g.dependsOnGroupIds] } : {}),
+        ...(g.readDepsBounds !== undefined ? { readDepsBounds: g.readDepsBounds } : {}),
+        ops: remapOps(g.ops, params.existingPatch.palette),
+      });
+    }
+  }
+
+  const rawNewGroup = params.exemplarPatch.groups[0]!;
+  let finalGroupId = rawNewGroup.groupId;
+  if (usedGroupIds.has(finalGroupId)) {
+    let suffix = 2;
+    while (usedGroupIds.has(`${rawNewGroup.groupId}_${suffix}`)) suffix++;
+    finalGroupId = `${rawNewGroup.groupId}_${suffix}`;
+  }
+  usedGroupIds.add(finalGroupId);
+
+  const nextOrder = mergedGroups.length > 0 ? maxOrder + 1 : rawNewGroup.order;
+  const newOps = remapOps(
+    rawNewGroup.ops,
+    params.exemplarPatch.palette,
+    hasAnySequence ? maxSequence + 1 : undefined,
+  );
+  mergedGroups.push({
+    groupId: finalGroupId,
+    order: nextOrder,
+    description: rawNewGroup.description,
+    ...(rawNewGroup.intentKind !== undefined ? { intentKind: rawNewGroup.intentKind } : {}),
+    ...(rawNewGroup.rationale !== undefined ? { rationale: rawNewGroup.rationale } : {}),
+    ...(rawNewGroup.dependsOnGroupIds !== undefined ? { dependsOnGroupIds: [...rawNewGroup.dependsOnGroupIds] } : {}),
+    ...(rawNewGroup.readDepsBounds !== undefined ? { readDepsBounds: rawNewGroup.readDepsBounds } : {}),
+    ops: newOps,
+  });
+
+  const mergedPatch: GroupedPatchArtifact = {
+    schemaVersion: 1,
+    artifactId: params.exemplarPatch.artifactId,
+    projectId: params.projectId,
+    expectedRevision: params.expectedRevision,
+    producer: "external_patch",
+    baseSiteIdentity: params.baseSiteIdentity,
+    coordinateFrame: {
+      origin: { ...params.baseIr.originalFrame.originalPosition },
+      signedSize: { ...params.baseIr.originalFrame.originalSignedSize },
+      negativeShift: { ...params.baseIr.originalFrame.negativeShift },
+    },
+    palette: mergedPalette,
+    groups: mergedGroups,
+  };
+
+  return { mergedPatch, finalGroupId, preservedGroupIds };
 }
 
 /** Projects an expanded active IR back onto `baseIr`'s exact coordinate frame for exemplar extraction. */
@@ -3264,8 +3652,8 @@ export class ProjectStore {
       .slice(0, 8);
   }
 
-  private buildSyncHeader(state: PersistedProjectState, activePlanOverride?: PlanProposal): StatelessSyncHeader {
-    return buildStatelessSyncHeader(
+  private buildSyncHeader(state: PersistedProjectState, activePlanOverride?: PlanProposal): ProjectSyncHeader {
+    const baseHeader = buildStatelessSyncHeader(
       state.record,
       activePlanOverride ?? this.getActivePlan(state),
       state.revisionLog,
@@ -3275,6 +3663,14 @@ export class ProjectStore {
         enabledGlobalPacksCount: this.globalPacks.filter((p) => p.enabled).length,
       },
     );
+    const notes = state.confirmedHandEditNotes;
+    if (!notes || notes.length === 0) return baseHeader;
+    const latest = notes[notes.length - 1]!;
+    return {
+      ...baseHeader,
+      confirmedHandEditNotes: notes.slice(-8),
+      handEditAdvisoryReminder: latest.advisoryReminder,
+    };
   }
 
   beginAiBusy(projectId: ProjectId, client: string, tool: string, ttlMs = 90_000): AiBusyState {
@@ -4023,6 +4419,7 @@ export class ProjectStore {
 
   private buildAnalysisKey(state: PersistedProjectState, packStamp: string): string {
     return JSON.stringify({
+      baseSha256: state.record.source.mode === "embedded_schematic" ? state.record.source.sha256 : "",
       rulesDigest: computeRulesDigest(state.record),
       packStamp,
       globalPacksGeneration: this.globalPacksGeneration,
@@ -4042,15 +4439,13 @@ export class ProjectStore {
 
     const existing = this.cacheByProject.get(record.projectId);
     let cache: LoadedProjectCache;
-    if (!existing) {
+    if (!existing || existing.baseSha256 !== record.source.sha256) {
       const baseBytes = new Uint8Array(fs.readFileSync(basePath));
-      if (record.source.sha256) {
-        const actualBaseSha = crypto.createHash("sha256").update(baseBytes).digest("hex");
-        if (actualBaseSha !== record.source.sha256) {
-          throw new Error(
-            `BASE_INTEGRITY_MISMATCH: Project base schematic on disk (${actualBaseSha.slice(0, 12)}) does not match recorded SHA-256 (${record.source.sha256.slice(0, 12)}).`,
-          );
-        }
+      const actualBaseSha = crypto.createHash("sha256").update(baseBytes).digest("hex");
+      if (record.source.sha256 && actualBaseSha !== record.source.sha256) {
+        throw new Error(
+          `BASE_INTEGRITY_MISMATCH: Project base schematic on disk (${actualBaseSha.slice(0, 12)}) does not match recorded SHA-256 (${record.source.sha256.slice(0, 12)}).`,
+        );
       }
       const baseIr = await readLitematic(baseBytes, {
         regionName: state.selectedRegionName,
@@ -4066,6 +4461,7 @@ export class ProjectStore {
         lockResult: built.lockResult,
       });
       cache = {
+        baseSha256: record.source.sha256 || actualBaseSha,
         baseIr,
         baseSnapshot: built.snapshot,
         rawBaseLockResult: built.rawBaseLockResult,
@@ -4901,6 +5297,7 @@ export class ProjectStore {
         readonly firstUnsetWorldPos: Vec3 | null;
         readonly suggestedShrinkableBounds: Bounds3 | null;
         readonly boundaryDeps: TraceOutOfBoxBoundaryDepsResult;
+        readonly unverifiedBoundaryDepsCount: number;
         readonly coverage: readonly CoverageRegionSpec[];
         readonly warnings: readonly string[];
       }
@@ -4920,6 +5317,7 @@ export class ProjectStore {
         readonly dimensionId: DimensionId;
         readonly budget: WorldWindowBudgetReport;
         readonly boundaryDeps: TraceOutOfBoxBoundaryDepsResult;
+        readonly unverifiedBoundaryDepsCount: number;
         readonly injectedBoundaryLockCount: number;
         readonly injectedBoundaryRules: readonly ZoneIntentRule[];
         readonly preservedEntityCount: number;
@@ -4931,6 +5329,7 @@ export class ProjectStore {
     const budget = checkWorldWindowBudget(opts.worldDir, opts.bounds, opts.dimensionId, opts.budgetOverrides);
 
     // 2. Read-only extract + out-of-box boundary dependency trace
+    const effectiveMaxTraceDepth = opts.maxTraceDepth ?? 64;
     const extracted = await extractWorldWindowToIr(opts.worldDir, opts.bounds, {
       dimensionId: opts.dimensionId,
       maxVoxels: budget.limits.maxVoxels,
@@ -4938,8 +5337,15 @@ export class ProjectStore {
     });
     const boundaryDeps = await traceOutOfBoxBoundaryDeps(opts.worldDir, opts.bounds, {
       dimensionId: opts.dimensionId,
-      maxTraceDepth: opts.maxTraceDepth ?? 64,
+      maxTraceDepth: effectiveMaxTraceDepth,
     });
+    const unverifiedBoundaryDepsCount = countUnverifiedBoundaryDeps(boundaryDeps, effectiveMaxTraceDepth);
+    const warnings: string[] = [...extracted.warnings];
+    if (unverifiedBoundaryDepsCount > 0) {
+      warnings.push(
+        `Conservative RED protection applied to ${unverifiedBoundaryDepsCount} out-of-box boundary trace(s) that stopped before confirmed natural_end (budget_exhausted at maxTraceDepth=${effectiveMaxTraceDepth} or missing_chunk).`,
+      );
+    }
 
     // 3. P0-01: Refuse formal project creation whenever UNSET/SKIP or incomplete chunk coverage exists
     const unsetCheck = analyzeWorldWindowUnsetCoverage(extracted, opts.bounds);
@@ -4962,8 +5368,9 @@ export class ProjectStore {
           firstUnsetWorldPos: unsetCheck.firstUnsetWorldPos,
           suggestedShrinkableBounds: unsetCheck.suggestedShrinkableBounds,
           boundaryDeps,
+          unverifiedBoundaryDepsCount,
           coverage: extracted.coverage,
-          warnings: extracted.warnings,
+          warnings,
         };
       }
       const suggestStr = unsetCheck.suggestedShrinkableBounds
@@ -4981,8 +5388,11 @@ export class ProjectStore {
     // Validate same-version renovation compatibility (1.21.11 / DV 4671) before creating project
     assertSupportedRenovationVersion(extracted.ir.dataVersion, "create_from_world");
 
-    // 4. P1-02: Convert confirmed out-of-box vertical wall signal columns & redstone circuits to locked ZoneIntentRules
-    const injectedBoundaryRules = buildOutOfBoxBoundaryLockRules(extracted.ir, boundaryDeps);
+    // 4. P1-02 + Wave 3.5 P0-03: Convert confirmed AND unverified (budget_exhausted / missing_chunk)
+    //    out-of-box vertical wall signal columns & redstone circuits to locked ZoneIntentRules!
+    const injectedBoundaryRules = buildOutOfBoxBoundaryLockRules(extracted.ir, boundaryDeps, {
+      maxTraceDepth: effectiveMaxTraceDepth,
+    });
 
     // 5. Export clean window to lossless .litematic preserving world origin = bounds.min (0-offset in-place export!)
     const litematicBytes = await writeLitematic(extracted.ir);
@@ -5017,19 +5427,100 @@ export class ProjectStore {
       dimensionId: extracted.dimensionId,
       budget,
       boundaryDeps,
+      unverifiedBoundaryDepsCount,
       injectedBoundaryLockCount: injectedBoundaryRules.length,
       injectedBoundaryRules,
       preservedEntityCount: extracted.preservedEntityCount,
       preservedBlockEntityCount: extracted.preservedBlockEntityCount,
-      warnings: extracted.warnings,
+      warnings,
     };
   }
 
+  private getExemplarReviewsIndexPath(projectId: ProjectId): string {
+    const projectDir = getProjectDir(this.homeDir, projectId);
+    return assertPathInside(projectDir, path.join(projectDir, "exemplar_previews", "reviews.json"));
+  }
+
+  private readExemplarReviews(projectId: ProjectId): ExemplarPreviewReviewRecord[] {
+    const idxPath = this.getExemplarReviewsIndexPath(projectId);
+    if (!fs.existsSync(idxPath)) return [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(idxPath, "utf8")) as unknown;
+      return Array.isArray(parsed) ? (parsed as ExemplarPreviewReviewRecord[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private async upsertExemplarReview(
+    projectId: ProjectId,
+    record: ExemplarPreviewReviewRecord,
+  ): Promise<void> {
+    const idxPath = this.getExemplarReviewsIndexPath(projectId);
+    const existing = this.readExemplarReviews(projectId);
+    const next = existing.filter(
+      (r) => r.patchSha256 !== record.patchSha256 && r.previewId !== record.previewId,
+    );
+    next.push(record);
+    await atomicWriteJson(idxPath, next.slice(-128));
+    try {
+      const projectDir = getProjectDir(this.homeDir, projectId);
+      const sidecarPath = assertPathInside(projectDir, `${record.patchPath}.review.json`);
+      await atomicWriteJson(sidecarPath, record);
+    } catch {
+      // ignore if patchPath is outside projectDir
+    }
+  }
+
+  private findMatchingExemplarReview(
+    projectId: ProjectId,
+    resolvedPatchPath: string,
+    rawFileSha256: string,
+    canonicalPatchSha256: string,
+    artifactId: string,
+  ): ExemplarPreviewReviewRecord | null {
+    const all = this.readExemplarReviews(projectId);
+    for (let i = all.length - 1; i >= 0; i--) {
+      const rec = all[i]!;
+      if (rec.projectId !== projectId) continue;
+      if (
+        rec.patchSha256 === rawFileSha256 ||
+        rec.canonicalPatchSha256 === canonicalPatchSha256 ||
+        rec.artifactId === artifactId
+      ) {
+        return rec;
+      }
+    }
+    const sidecarPath = `${resolvedPatchPath}.review.json`;
+    if (fs.existsSync(sidecarPath)) {
+      try {
+        const rec = JSON.parse(fs.readFileSync(sidecarPath, "utf8")) as ExemplarPreviewReviewRecord;
+        if (
+          rec &&
+          rec.projectId === projectId &&
+          (rec.patchSha256 === rawFileSha256 ||
+            rec.canonicalPatchSha256 === canonicalPatchSha256 ||
+            rec.artifactId === artifactId)
+        ) {
+          return rec;
+        }
+      } catch {
+        // ignore corrupted external sidecar
+      }
+    }
+    return null;
+  }
+
   /**
-   * P1-13 Pillar C: Two-phase strictly read-only exemplar transfer preview.
-   * Extracts Before/After/Do-Not-Copy triple, plans D4 transfer onto project base IR & locks with real
-   * `projectId`, `expectedRevision`, and `baseSiteIdentity`, writes candidate `transferablePatch` JSON to
-   * `<projectDir>/exemplar_previews/<timestamp>_<id>.json`, and NEVER mutates active project state!
+   * P1-13 + Wave 3.5 P0-02: Two-phase strictly read-only merge-preserving exemplar transfer preview.
+   * - Evaluates target conflicts against the CURRENT active materialized IR & locks (when an active
+   *   iteration exists, else base IR) so existing Bay 1 edits are never clobbered or ignored.
+   * - Produces a merge-preserving `GroupedPatchArtifact` preserving ALL existing active groups (order,
+   *   description, dependsOnGroupIds, ops) PLUS appending the new exemplar group under a distinct
+   *   non-colliding `groupId`.
+   * - Persists a review manifest binding `(projectId, revision, patchSha256, canonicalPatchSha256,
+   *   hasCriticalExceptions, requiresPlayerReview, exceptionDigest, confirmedByPlayer)` without mutating
+   *   project revision; `applyScript` blocks critical/review-required previews until player confirms!
    */
   async previewExemplarTransfer(opts: {
     readonly projectId: ProjectId;
@@ -5045,15 +5536,20 @@ export class ProjectStore {
     readonly avoidNotes?: readonly string[];
     readonly groupId?: string;
   }): Promise<{
-    readonly syncHeader: StatelessSyncHeader;
+    readonly syncHeader: ProjectSyncHeader;
     readonly readOnly: true;
+    readonly mergePreserving: true;
     readonly projectId: ProjectId;
     readonly expectedRevision: number;
     readonly exemplarId: string;
     readonly groupId: string;
+    readonly preservedGroupIds: readonly string[];
     readonly targetAnchor: Vec3;
     readonly transformD4: TransformD4;
     readonly patchPath: string;
+    readonly patchSha256: string;
+    readonly reviewManifestPath: string;
+    readonly exceptionDigest: string;
     readonly totalSourceOps: number;
     readonly appliedOpCount: number;
     readonly skippedByExceptionCount: number;
@@ -5097,6 +5593,29 @@ export class ProjectStore {
         : projectExpandedIrToBaseFrame(cache.baseIr, snap.mat.ir, snap.mat.baseOffset);
     }
 
+    // Evaluate target conflicts against CURRENT active materialized IR & locks when active iteration exists!
+    let targetIr: CanonicalVoxelIR = cache.baseIr;
+    let targetLocks: LockComputationResult = cache.lockResult;
+    if (state.activeIteration !== null && cache.activeSnapshot) {
+      targetIr = projectExpandedIrToBaseFrame(
+        cache.baseIr,
+        cache.activeSnapshot.mat.ir,
+        cache.activeSnapshot.mat.baseOffset,
+      );
+      const rawActiveLocks = computeTopologicalPermissionMask(targetIr, this.mcSnapshot);
+      const allClusters = [
+        ...cache.baseSnapshot.skeleton.clusters,
+        ...cache.baseSnapshot.skeleton.smallClusters,
+      ];
+      const activeWithZones = applyZoneRulesToLocks(
+        targetIr,
+        rawActiveLocks,
+        state.record.zoneRules,
+        allClusters,
+      ).lockResult;
+      targetLocks = mergeLockResultsConservative(cache.lockResult, activeWithZones);
+    }
+
     const previewId = crypto.randomBytes(4).toString("hex");
     const exemplarId = `ex_${previewId}`;
     const triple = extractExemplarTransferTriple({
@@ -5113,9 +5632,14 @@ export class ProjectStore {
       sourceFileSha256: baseSiteIdentity.sourceFileSha256,
     });
 
+    const targetSiteIdentity =
+      targetIr === cache.baseIr
+        ? baseSiteIdentity
+        : computeSiteIdentityDigest(targetIr, baseSiteIdentity.sourceFileSha256, baseSiteIdentity.dimensionId);
+
     const plan = planExemplarTransfer({
-      targetIr: cache.baseIr,
-      targetLocks: cache.lockResult,
+      targetIr,
+      targetLocks,
       triple,
       targetAnchor: opts.targetAnchor,
       transformD4: opts.transformD4,
@@ -5124,8 +5648,32 @@ export class ProjectStore {
       snapshot: this.mcSnapshot,
       projectId: state.record.projectId,
       expectedRevision: state.record.revision,
-      baseSiteIdentity,
+      baseSiteIdentity: targetSiteIdentity,
       sourceFileSha256: baseSiteIdentity.sourceFileSha256,
+    });
+
+    // Build merge-preserving GroupedPatchArtifact keeping ALL existing active groups intact!
+    const existingPatch: GroupedPatchArtifact | null =
+      state.activeIteration !== null
+        ? (cache.activePatchArtifact ??
+          (cache.activeGroups && cache.activeGroups.length > 0
+            ? convertScriptResultToGroupedPatch({
+                projectId: state.record.projectId,
+                expectedRevision: state.record.revision,
+                baseIr: cache.baseIr,
+                baseSiteIdentity,
+                groups: cache.activeGroups,
+              })
+            : null))
+        : null;
+
+    const { mergedPatch, finalGroupId, preservedGroupIds } = buildMergePreservingExemplarPatch({
+      existingPatch,
+      exemplarPatch: plan.transferablePatch,
+      projectId: state.record.projectId,
+      expectedRevision: state.record.revision,
+      baseIr: cache.baseIr,
+      baseSiteIdentity,
     });
 
     const projectDir = getProjectDir(this.homeDir, opts.projectId);
@@ -5133,18 +5681,51 @@ export class ProjectStore {
     fs.mkdirSync(previewsDir, { recursive: true });
     const ts = new Date().toISOString().replace(/[:.]/g, "-");
     const patchPath = assertPathInside(previewsDir, path.join(previewsDir, `${ts}_${previewId}.json`));
-    await atomicWriteJson(patchPath, plan.transferablePatch);
+    await atomicWriteJson(patchPath, mergedPatch);
+
+    const patchSha256 = crypto.createHash("sha256").update(fs.readFileSync(patchPath)).digest("hex");
+    const canonicalPatchSha256 = computeCanonicalPatchDigest(mergedPatch);
+    const exceptionDigest = crypto
+      .createHash("sha256")
+      .update(JSON.stringify({ exceptions: plan.exceptions, warnings: plan.warnings }))
+      .digest("hex");
+    const reviewManifestPath = `${patchPath}.review.json`;
+
+    const reviewRecord: ExemplarPreviewReviewRecord = {
+      previewId,
+      exemplarId: plan.exemplarId,
+      artifactId: mergedPatch.artifactId,
+      projectId: state.record.projectId,
+      revision: state.record.revision,
+      patchPath,
+      patchSha256,
+      canonicalPatchSha256,
+      groupId: finalGroupId,
+      preservedGroupIds,
+      hasCriticalExceptions: plan.hasCriticalExceptions,
+      requiresPlayerReview: plan.requiresPlayerReview,
+      skippedByExceptionCount: plan.skippedByExceptionCount,
+      exceptionDigest,
+      createdAtIso: new Date().toISOString(),
+      confirmedByPlayer: false,
+    };
+    await this.upsertExemplarReview(opts.projectId, reviewRecord);
 
     return {
       syncHeader,
       readOnly: true,
+      mergePreserving: true,
       projectId: state.record.projectId,
       expectedRevision: state.record.revision,
       exemplarId: plan.exemplarId,
-      groupId: plan.groupId,
+      groupId: finalGroupId,
+      preservedGroupIds,
       targetAnchor: plan.targetAnchor,
       transformD4: plan.transformD4,
       patchPath,
+      patchSha256,
+      reviewManifestPath,
+      exceptionDigest,
       totalSourceOps: plan.totalSourceOps,
       appliedOpCount: plan.appliedOpCount,
       skippedByExceptionCount: plan.skippedByExceptionCount,
@@ -5155,6 +5736,113 @@ export class ProjectStore {
       warnings: plan.warnings,
       summary: plan.summary,
     };
+  }
+
+  /**
+   * Wave 3.5 P0-02 player-only confirmation for exemplar previews that contain critical exceptions
+   * or require player review. Binds confirmation strictly to `(projectId, revision, patchSha256,
+   * canonicalPatchSha256, exceptionDigest)` WITHOUT bumping project revision so the previewed
+   * `patchPath` remains directly applicable via `script_apply` at the same revision.
+   */
+  async confirmExemplarPreview(opts: {
+    readonly projectId: ProjectId;
+    readonly patchPath?: string;
+    readonly patchSha256?: string;
+    readonly expectedRevision?: number;
+    readonly expectedExceptionDigest?: string;
+    readonly note?: string;
+    readonly actor: string;
+  }): Promise<{
+    readonly review: ExemplarPreviewReviewRecord;
+    readonly syncHeader: ProjectSyncHeader;
+  }> {
+    return await this.mutex.runExclusive(opts.projectId, async () => {
+      if (!isPlayerAuthorityActor(opts.actor)) {
+        throw new Error(
+          `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${opts.actor}) cannot confirm exemplar review exceptions. Only the player (WebUI/CLI) can confirm exemplar previews.`,
+        );
+      }
+      if (!opts.patchPath && !opts.patchSha256) {
+        throw new Error("confirmExemplarPreview requires `patchPath` or `patchSha256`");
+      }
+      const state = this.readPersistedState(opts.projectId);
+      if (opts.expectedRevision !== undefined) {
+        this.checkExpectedRevision(state, opts.expectedRevision);
+      }
+
+      const reviews = this.readExemplarReviews(opts.projectId);
+      let matched: ExemplarPreviewReviewRecord | undefined;
+      if (opts.patchPath) {
+        const resolved = this.resolveInputFilePath(state, opts.patchPath, "patchPath");
+        const rawBytes = fs.readFileSync(resolved);
+        const fileSha = crypto.createHash("sha256").update(rawBytes).digest("hex");
+        let canonicalSha: string | null = null;
+        let artifactId = "";
+        try {
+          const parsed = JSON.parse(rawBytes.toString("utf8")) as GroupedPatchArtifact;
+          canonicalSha = computeCanonicalPatchDigest(parsed);
+          artifactId = parsed.artifactId ?? "";
+        } catch {
+          // ignore parse error here
+        }
+        matched = [...reviews]
+          .reverse()
+          .find(
+            (r) =>
+              r.projectId === opts.projectId &&
+              (r.patchSha256 === fileSha ||
+                (canonicalSha !== null && r.canonicalPatchSha256 === canonicalSha) ||
+                (artifactId.length > 0 && r.artifactId === artifactId)),
+          );
+      } else if (opts.patchSha256) {
+        const targetSha = opts.patchSha256.trim().toLowerCase();
+        matched = [...reviews]
+          .reverse()
+          .find(
+            (r) =>
+              r.projectId === opts.projectId &&
+              (r.patchSha256.toLowerCase() === targetSha || r.canonicalPatchSha256.toLowerCase() === targetSha),
+          );
+      }
+
+      if (!matched) {
+        throw new Error(
+          `EXEMPLAR_PREVIEW_NOT_FOUND: No recorded exemplar preview matched ${opts.patchPath ?? opts.patchSha256} for project ${opts.projectId}.`,
+        );
+      }
+      if (matched.revision !== state.record.revision) {
+        throw new Error(
+          `EXEMPLAR_PREVIEW_STALE_REVISION: Preview was generated for revision ${matched.revision}, but project is now at revision ${state.record.revision}. Re-run exemplar_preview first.`,
+        );
+      }
+      if (opts.expectedExceptionDigest && opts.expectedExceptionDigest !== matched.exceptionDigest) {
+        throw new Error(
+          `EXEMPLAR_EXCEPTION_DIGEST_MISMATCH: Expected exceptionDigest ${opts.expectedExceptionDigest} != preview exceptionDigest ${matched.exceptionDigest}.`,
+        );
+      }
+
+      const confirmed: ExemplarPreviewReviewRecord = {
+        ...matched,
+        confirmedByPlayer: true,
+        confirmedAtIso: new Date().toISOString(),
+        confirmedBy: opts.actor === "webui" ? "webui_player" : "cli_explicit",
+        ...(opts.note?.trim() ? { confirmationNote: opts.note.trim() } : {}),
+      };
+      await this.upsertExemplarReview(opts.projectId, confirmed);
+      this.events.emit(
+        "project.updated",
+        {
+          projectId: opts.projectId,
+          revision: state.record.revision,
+          exemplarPreviewConfirmed: confirmed.previewId,
+        },
+        opts.projectId,
+      );
+      return {
+        review: confirmed,
+        syncHeader: this.buildSyncHeader(state),
+      };
+    });
   }
 
   /**
@@ -5232,8 +5920,499 @@ export class ProjectStore {
   }
 
   /**
-   * P1-13 Player-only helper: adds `locked` `ZoneIntentRule`s for confirmed `protectedHandEditPositions`
-   * (either explicitly supplied or derived read-only from `liveSchematicPath`).
+   * Wave 3.5 P0-01 (#58): Player-only live-site hand-edit rebase & optional protection.
+   * - ALWAYS reads `liveSchematicPath` read-only, runs `reconcileConstructionLedger`, verifies
+   *   `frameAligned === true`, `ambiguousConflicts.length === 0`, and optional `expectedLiveSiteDigest`.
+   * - ALWAYS rebases confirmed player hand-edits (ADD, REMOVE, SWAP + position-keyed blockEntities,
+   *   entities, pendingBlockTicks, pendingFluidTicks) into `<projectDir>/source/base.litematic` atomically
+   *   (NEVER mutating user's original schematic outside `<projectDir>`!), updates `baseSiteIdentity`,
+   *   re-anchors any active iteration patch cleanly, and rebuilds caches so subsequent iterations,
+   *   exports, cold restarts, and Recycle-First BOMs preserve every hand-edit with zero double-billing!
+   * - `protectMode`:
+   *   * `"advisory"` (default): persists `confirmedHandEditNotes` surfaced in `syncHeader`/`overview`
+   *     and leaves hand-edited voxels GREEN so adjacent demo bays can still be refined or cleaned up!
+   *   * `"lock"` (explicit opt-in): ALSO injects RED `locked` `ZoneIntentRule`s for confirmed positions.
+   */
+  async acceptLiveHandEdits(opts: {
+    readonly projectId: ProjectId;
+    readonly liveSchematicPath?: string;
+    readonly liveRegionName?: string;
+    readonly expectedRevision?: number;
+    readonly expectedLiveSiteDigest?: string;
+    readonly positions?: readonly Vec3[];
+    readonly protectMode?: HandEditProtectMode;
+    readonly lock?: boolean;
+    readonly reason?: string;
+    readonly actor: string;
+  }): Promise<{
+    readonly protectMode: HandEditProtectMode;
+    readonly rebased: boolean;
+    readonly absorbedPositions: readonly Vec3[];
+    readonly lockedPositions: readonly Vec3[];
+    readonly addedRuleCount: number;
+    readonly totalZoneRuleCount: number;
+    readonly zoneRules: readonly ZoneIntentRule[];
+    readonly rebasedLiveSiteDigest: string;
+    readonly baseSiteDigest: string;
+    readonly confirmedHandEditNote?: ConfirmedHandEditNote;
+    readonly syncHeader: ProjectSyncHeader;
+    readonly warnings: readonly string[];
+  }> {
+    return await this.mutex.runExclusive(opts.projectId, async () => {
+      if (!isPlayerAuthorityActor(opts.actor)) {
+        throw new Error(
+          `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${opts.actor}) cannot accept or lock live hand-edits. Only the player (WebUI/CLI) can confirm live-site hand-edits.`,
+        );
+      }
+      if (!opts.liveSchematicPath || typeof opts.liveSchematicPath !== "string" || !opts.liveSchematicPath.trim()) {
+        throw new Error(
+          "HAND_EDIT_REBASE_REQUIRES_LIVE_SCHEMATIC: `liveSchematicPath` is required so confirmed hand-edits are verified and rebased into the working base schematic instead of locking stale base air.",
+        );
+      }
+      const protectMode: HandEditProtectMode =
+        opts.protectMode !== undefined
+          ? opts.protectMode
+          : opts.lock === true
+            ? "lock"
+            : "advisory";
+      if (protectMode !== "advisory" && protectMode !== "lock") {
+        throw new Error(
+          `HAND_EDIT_REBASE_INVALID_PROTECT_MODE: protectMode must be "advisory" or "lock", got "${String(protectMode)}".`,
+        );
+      }
+
+      const state = this.readPersistedState(opts.projectId);
+      if (opts.expectedRevision !== undefined) {
+        this.checkExpectedRevision(state, opts.expectedRevision);
+      }
+      if (state.record.source.mode !== "embedded_schematic") {
+        throw new Error("HAND_EDIT_REBASE_UNSUPPORTED_MODE: Only embedded_schematic projects support hand-edit rebase.");
+      }
+      const cache = await this.ensureProjectCache(state);
+      const baseSiteIdentity = this.getBaseSiteIdentity(state, cache);
+
+      const resolvedLive = this.resolveInputFilePath(state, opts.liveSchematicPath, "liveSchematicPath");
+      const liveBytes = new Uint8Array(fs.readFileSync(resolvedLive));
+      const liveSha = crypto.createHash("sha256").update(liveBytes).digest("hex");
+      const liveIr = await readLitematic(liveBytes, {
+        regionName: opts.liveRegionName,
+        requireSupportedDataVersion: true,
+      });
+
+      const previousPatch: GroupedPatchArtifact =
+        cache.activePatchArtifact ??
+        convertScriptResultToGroupedPatch({
+          projectId: state.record.projectId,
+          expectedRevision: state.record.revision,
+          baseIr: cache.baseIr,
+          baseSiteIdentity,
+          groups: cache.activeGroups ?? [],
+        });
+
+      const report = reconcileConstructionLedger({
+        lastConfirmedBaseIr: cache.baseIr,
+        previousPatch,
+        lastMaterializedIr: cache.activeSnapshot?.mat.ir ?? cache.baseIr,
+        groupDecisions: state.groupDecisions ?? [],
+        permanentlyRejectedGroupIds: [...getRejectedGroupSet(state)],
+        temporarilyHiddenGroupIds: [...getTemporarilyHiddenGroupSet(state)],
+        currentLiveSiteIr: liveIr,
+        baseSourceFileSha256: baseSiteIdentity.sourceFileSha256,
+        liveSourceFileSha256: liveSha,
+        snapshot: this.mcSnapshot,
+      });
+
+      if (!report.frameAligned) {
+        throw new Error(
+          `HAND_EDIT_REBASE_BLOCKED_FRAME_MISMATCH: Live site frame does not align with project base (${report.summary.continuationGuards.blockingReasons.join("; ")}).`,
+        );
+      }
+      if (opts.expectedLiveSiteDigest && opts.expectedLiveSiteDigest !== report.liveSiteDigest) {
+        throw new Error(
+          `HAND_EDIT_REBASE_DIGEST_MISMATCH: Live site digest (${report.liveSiteDigest}) does not match expectedLiveSiteDigest (${opts.expectedLiveSiteDigest}). Re-run reconcile_live first.`,
+        );
+      }
+      if (report.ambiguousConflicts.length > 0 || !report.summary.canAutoContinue) {
+        throw new Error(
+          `HAND_EDIT_REBASE_BLOCKED_CONFLICTS: ${report.ambiguousConflicts.length} ambiguous conflict(s) detected (${report.summary.continuationGuards.blockingReasons.join("; ")}). Resolve conflicts before absorbing hand-edits.`,
+        );
+      }
+
+      const { size } = cache.baseIr;
+      const handEditKeys = new Set<string>();
+      const handEditPosByKey = new Map<string, Vec3>();
+      for (const entry of report.entries) {
+        if (entry.status !== "player_hand_edited") continue;
+        const k = posKey(entry.pos.x, entry.pos.y, entry.pos.z);
+        handEditKeys.add(k);
+        handEditPosByKey.set(k, { x: entry.pos.x, y: entry.pos.y, z: entry.pos.z });
+      }
+
+      const previouslyAcceptedKeys = new Set<string>();
+      for (const note of state.confirmedHandEditNotes ?? []) {
+        for (const p of note.positions) {
+          previouslyAcceptedKeys.add(posKey(p.x, p.y, p.z));
+        }
+      }
+
+      const positionsToAbsorb: Vec3[] = [];
+      const positionsToLock: Vec3[] = [];
+      const seenReq = new Set<string>();
+
+      if (opts.positions !== undefined) {
+        for (const p of opts.positions) {
+          if (!Number.isInteger(p.x) || !Number.isInteger(p.y) || !Number.isInteger(p.z)) {
+            throw new RangeError(
+              `Invalid hand-edit coordinate (${String(p.x)},${String(p.y)},${String(p.z)}): must be integers`,
+            );
+          }
+          if (p.x < 0 || p.y < 0 || p.z < 0 || p.x >= size.x || p.y >= size.y || p.z >= size.z) {
+            throw new Error(
+              `HAND_EDIT_REBASE_OUT_OF_FRAME: Position (${p.x},${p.y},${p.z}) is outside project base bounds (${size.x}x${size.y}x${size.z}).`,
+            );
+          }
+          const k = posKey(p.x, p.y, p.z);
+          if (seenReq.has(k)) continue;
+          seenReq.add(k);
+          const pos: Vec3 = { x: p.x, y: p.y, z: p.z };
+          if (handEditKeys.has(k)) {
+            positionsToAbsorb.push(pos);
+            if (protectMode === "lock") positionsToLock.push(pos);
+          } else if (protectMode === "lock" && previouslyAcceptedKeys.has(k)) {
+            // Allow upgrading previously accepted advisory hand-edit to explicit RED lock!
+            positionsToLock.push(pos);
+          } else {
+            throw new Error(
+              `HAND_EDIT_REBASE_UNCONFIRMED_POSITION: Position (${p.x},${p.y},${p.z}) is not a confirmed player_hand_edited voxel in live site (${report.liveSiteDigest.slice(0, 12)}).`,
+            );
+          }
+        }
+      } else {
+        const sorted = [...handEditPosByKey.values()].sort((a, b) => a.y - b.y || a.z - b.z || a.x - b.x);
+        for (const pos of sorted) {
+          positionsToAbsorb.push(pos);
+          if (protectMode === "lock") positionsToLock.push(pos);
+        }
+      }
+
+      positionsToAbsorb.sort((a, b) => a.y - b.y || a.z - b.z || a.x - b.x);
+      positionsToLock.sort((a, b) => a.y - b.y || a.z - b.z || a.x - b.x);
+
+      // Build optional RED lock rules ONLY when protectMode === "lock"
+      const existingRuleIds = new Set(state.record.zoneRules.map((r) => r.id));
+      const addedRules: ZoneIntentRule[] = [];
+      if (protectMode === "lock") {
+        for (const pos of positionsToLock) {
+          const id = `confirmed_player_hand_edit_${pos.x}_${pos.y}_${pos.z}`;
+          if (existingRuleIds.has(id)) continue;
+          existingRuleIds.add(id);
+          addedRules.push({
+            id,
+            label: `Confirmed player hand-edit (${pos.x},${pos.y},${pos.z})`,
+            bounds: { min: pos, max: pos },
+            intensity: "locked",
+            landmarkProtection: "strict",
+            allowMove: false,
+            allowTerrainEdit: false,
+            note: opts.reason?.trim() || "confirmed_player_hand_edit",
+          });
+        }
+      }
+
+      if (positionsToAbsorb.length === 0 && addedRules.length === 0) {
+        return {
+          protectMode,
+          rebased: false,
+          absorbedPositions: [],
+          lockedPositions: protectMode === "lock" ? positionsToLock : [],
+          addedRuleCount: 0,
+          totalZoneRuleCount: state.record.zoneRules.length,
+          zoneRules: state.record.zoneRules,
+          rebasedLiveSiteDigest: state.rebasedLiveSiteDigest ?? report.liveSiteDigest,
+          baseSiteDigest: baseSiteIdentity.compositeDigest,
+          syncHeader: this.buildSyncHeader(state),
+          warnings: [],
+        };
+      }
+
+      const projectDir = getProjectDir(this.homeDir, opts.projectId);
+      const nextRev = state.record.revision + 1;
+      const nowIso = new Date().toISOString();
+
+      let nextSource = state.record.source;
+      let nextBaseSiteDigest = baseSiteIdentity.compositeDigest;
+      let nextIterations = state.iterations;
+      let addedCount = 0;
+      let removedCount = 0;
+      let swappedCount = 0;
+      const changedFields: string[] = [];
+
+      if (positionsToAbsorb.length > 0) {
+        const palette = [...cache.baseIr.palette];
+        const paletteMap = new Map<string, number>();
+        palette.forEach((spec, idx) => paletteMap.set(spec.stateStr, idx));
+        const intern = (spec: BlockStateSpec): number => {
+          const canon = makeBlockState(spec.blockId, spec.properties ?? {});
+          let idx = paletteMap.get(canon.stateStr);
+          if (idx === undefined) {
+            idx = palette.length;
+            palette.push(canon);
+            paletteMap.set(canon.stateStr, idx);
+          }
+          return idx;
+        };
+        const airIdx = intern(makeBlockState("minecraft:air"));
+        const presence = new Uint8Array(cache.baseIr.presence);
+        const paletteIndices = new Uint16Array(cache.baseIr.paletteIndices);
+        const absorbKeySet = new Set<string>();
+
+        for (const pos of positionsToAbsorb) {
+          const k = posKey(pos.x, pos.y, pos.z);
+          absorbKeySet.add(k);
+          const idx = voxelIndex(pos.x, pos.y, pos.z, size);
+          const oldIsBlock =
+            cache.baseIr.presence[idx] === VoxelPresence.BLOCK &&
+            !AIR_BLOCK_IDS.has(cache.baseIr.palette[cache.baseIr.paletteIndices[idx]!]!.blockId);
+          const livePres = liveIr.presence[idx]!;
+          const liveSpec = livePres === VoxelPresence.BLOCK ? liveIr.palette[liveIr.paletteIndices[idx]!]! : null;
+          const liveIsBlock = Boolean(liveSpec && !AIR_BLOCK_IDS.has(liveSpec.blockId));
+
+          if (!oldIsBlock && liveIsBlock) addedCount++;
+          else if (oldIsBlock && !liveIsBlock) removedCount++;
+          else swappedCount++;
+
+          if (liveIsBlock && liveSpec) {
+            presence[idx] = VoxelPresence.BLOCK;
+            paletteIndices[idx] = intern(liveSpec);
+          } else {
+            presence[idx] = livePres === VoxelPresence.BLOCK ? VoxelPresence.AIR : livePres;
+            paletteIndices[idx] = airIdx;
+          }
+        }
+
+        // Absorb exact position-keyed sidecar data (blockEntities, entities, pendingBlockTicks, pendingFluidTicks)
+        const mergedBlockEntities = [
+          ...cache.baseIr.sidecar.blockEntities.filter(
+            (be) => !absorbKeySet.has(posKey(be.pos.x, be.pos.y, be.pos.z)),
+          ),
+          ...liveIr.sidecar.blockEntities.filter((be) =>
+            absorbKeySet.has(posKey(be.pos.x, be.pos.y, be.pos.z)),
+          ),
+        ];
+        const mergedEntities = [
+          ...cache.baseIr.sidecar.entities.filter((ent) => {
+            const ap = ent.meta.anchor.pos;
+            return !absorbKeySet.has(posKey(ap.x, ap.y, ap.z));
+          }),
+          ...liveIr.sidecar.entities.filter((ent) => {
+            const ap = ent.meta.anchor.pos;
+            return absorbKeySet.has(posKey(ap.x, ap.y, ap.z));
+          }),
+        ];
+        const mergedPendingBlockTicks = [
+          ...cache.baseIr.sidecar.pendingBlockTicks.filter((t) => {
+            const tk = extractTickPosKey(t);
+            return tk === null || !absorbKeySet.has(tk);
+          }),
+          ...liveIr.sidecar.pendingBlockTicks.filter((t) => {
+            const tk = extractTickPosKey(t);
+            return tk !== null && absorbKeySet.has(tk);
+          }),
+        ];
+        const mergedPendingFluidTicks = [
+          ...cache.baseIr.sidecar.pendingFluidTicks.filter((t) => {
+            const tk = extractTickPosKey(t);
+            return tk === null || !absorbKeySet.has(tk);
+          }),
+          ...liveIr.sidecar.pendingFluidTicks.filter((t) => {
+            const tk = extractTickPosKey(t);
+            return tk !== null && absorbKeySet.has(tk);
+          }),
+        ];
+
+        const rebasedBaseIr: CanonicalVoxelIR = {
+          ...cache.baseIr,
+          palette,
+          presence,
+          paletteIndices,
+          sidecar: {
+            blockEntities: mergedBlockEntities,
+            entities: mergedEntities,
+            pendingBlockTicks: mergedPendingBlockTicks,
+            pendingFluidTicks: mergedPendingFluidTicks,
+          },
+        };
+
+        const rebasedBaseBytes = await writeLitematic(rebasedBaseIr, {
+          preserveOriginalSignedFrame: true,
+        });
+        const rebasedBaseSha = crypto.createHash("sha256").update(rebasedBaseBytes).digest("hex");
+        const reloadedBaseIr = await readLitematic(rebasedBaseBytes, {
+          regionName: state.selectedRegionName,
+          requireSupportedDataVersion: true,
+        });
+        const rebasedBaseSiteIdentity = computeSiteIdentityDigest(reloadedBaseIr, rebasedBaseSha);
+        nextBaseSiteDigest = rebasedBaseSiteIdentity.compositeDigest;
+
+        // Atomically update ONLY `<projectDir>/source/base.litematic` (NEVER user's original schematic!)
+        const baseDstPath = assertPathInside(
+          projectDir,
+          path.join(projectDir, state.record.source.relativeBasePath),
+        );
+        await atomicWriteBytes(baseDstPath, rebasedBaseBytes);
+
+        nextSource = {
+          ...state.record.source,
+          sizeBytes: rebasedBaseBytes.byteLength,
+          sha256: rebasedBaseSha,
+        };
+        changedFields.push("source.base");
+
+        // Re-anchor active iteration's persisted patch cleanly to `rebasedBaseSiteIdentity` so
+        // hot queries, exports, and cold restarts replay cleanly without SiteIdentityMismatchError!
+        if (state.activeIteration !== null) {
+          const activeIdx = state.iterations.findIndex((it) => it.iteration === state.activeIteration);
+          const activeRec = activeIdx >= 0 ? state.iterations[activeIdx] : undefined;
+          const activePatchSrc: GroupedPatchArtifact | undefined =
+            cache.activePatchArtifact ??
+            (cache.activeGroups
+              ? convertScriptResultToGroupedPatch({
+                  projectId: state.record.projectId,
+                  expectedRevision: nextRev,
+                  baseIr: cache.baseIr,
+                  baseSiteIdentity,
+                  groups: cache.activeGroups,
+                })
+              : undefined);
+          if (activeRec && activePatchSrc) {
+            const reanchoredPatch: GroupedPatchArtifact = {
+              ...activePatchSrc,
+              expectedRevision: nextRev,
+              baseSiteIdentity: rebasedBaseSiteIdentity,
+              coordinateFrame: {
+                origin: { ...reloadedBaseIr.originalFrame.originalPosition },
+                signedSize: { ...reloadedBaseIr.originalFrame.originalSignedSize },
+                negativeShift: { ...reloadedBaseIr.originalFrame.negativeShift },
+              },
+              groups: activePatchSrc.groups.map((g) => ({
+                ...g,
+                ops: g.ops.filter((op) => !absorbKeySet.has(posKey(op.pos.x, op.pos.y, op.pos.z))),
+              })),
+            };
+            const iterDirRel = `iterations/iter_${String(activeRec.iteration).padStart(4, "0")}`;
+            const rebasedPatchRel = `${iterDirRel}/patch_rebased_r${nextRev}.json`;
+            const rebasedPatchAbs = assertPathInside(projectDir, path.join(projectDir, rebasedPatchRel));
+            await atomicWriteJson(rebasedPatchAbs, reanchoredPatch);
+            const rebasedPatchSha = crypto
+              .createHash("sha256")
+              .update(fs.readFileSync(rebasedPatchAbs))
+              .digest("hex");
+            nextIterations = state.iterations.map((it, idx) =>
+              idx === activeIdx
+                ? { ...it, patchRelPath: rebasedPatchRel, patchSha256: rebasedPatchSha }
+                : it,
+            );
+            changedFields.push("iterations");
+          }
+        }
+      }
+
+      const warnings: string[] = [];
+      const nextZoneRules: ZoneIntentRule[] = [...state.record.zoneRules];
+      for (const r of addedRules) {
+        const resolved = resolveZoneIntentRule(r);
+        if (resolved.downgradedWarning) warnings.push(resolved.downgradedWarning);
+        nextZoneRules.push(resolved.rule);
+      }
+      if (addedRules.length > 0) {
+        changedFields.push("zoneRules");
+      }
+
+      const notePositions = positionsToAbsorb.length > 0 ? positionsToAbsorb : positionsToLock;
+      const summary =
+        `Accepted ${positionsToAbsorb.length} player hand-edit(s) into working base ` +
+        `(add=${addedCount}, remove=${removedCount}, swap=${swappedCount}, protectMode=${protectMode}` +
+        `${opts.reason?.trim() ? `, note="${opts.reason.trim()}"` : ""})`;
+      const advisoryReminder =
+        protectMode === "lock"
+          ? `Player absorbed and RED-locked ${notePositions.length} confirmed hand-edit voxel(s) from live site (${report.liveSiteDigest.slice(0, 12)}). Respect these hand-edits; locked voxels cannot be overwritten.`
+          : `Player absorbed ${notePositions.length} hand-edit voxel(s) from live site (${report.liveSiteDigest.slice(0, 12)}) in advisory mode (add=${addedCount}, remove=${removedCount}, swap=${swappedCount}). Respect player's hand-edited style/exemplar intent; do not revert without instruction, editable if player asks to clean up or refine.`;
+
+      const confirmedHandEditNote: ConfirmedHandEditNote = {
+        acceptedAtIso: nowIso,
+        revision: nextRev,
+        liveSiteDigest: report.liveSiteDigest,
+        protectMode,
+        positions: notePositions,
+        addedCount,
+        removedCount,
+        swappedCount,
+        summary,
+        advisoryReminder,
+      };
+      changedFields.push("confirmedHandEditNotes");
+
+      const nextState = this.appendRevision(
+        state,
+        opts.actor,
+        summary,
+        changedFields,
+        {
+          source: nextSource,
+          zoneRules: nextZoneRules,
+        },
+        {
+          rebasedLiveSiteDigest: report.liveSiteDigest,
+          confirmedHandEditNotes: [...(state.confirmedHandEditNotes ?? []), confirmedHandEditNote].slice(-32),
+          iterations: nextIterations,
+          approvalBinding: this.invalidateApprovalBinding(state, "BASE_SITE_REBASED_FROM_LIVE"),
+        },
+      );
+      await this.writePersistedState(nextState);
+
+      // Invalidate ALL in-memory caches and re-warm against the rebased base schematic!
+      this.cacheByProject.delete(opts.projectId);
+      for (const key of [...this.binarySceneCache.keys()]) {
+        if (key.startsWith(`${opts.projectId}|`) || key.includes(`"projectId":"${opts.projectId}"`)) {
+          this.binarySceneCache.delete(key);
+        }
+      }
+      await this.ensureProjectCache(nextState);
+
+      const syncHeader = this.buildSyncHeader(nextState);
+      this.events.emit(
+        "project.updated",
+        {
+          projectId: opts.projectId,
+          revision: nextState.record.revision,
+          changedFields,
+          summary,
+          protectMode,
+          rebasedLiveSiteDigest: report.liveSiteDigest,
+        },
+        opts.projectId,
+      );
+
+      return {
+        protectMode,
+        rebased: positionsToAbsorb.length > 0,
+        absorbedPositions: positionsToAbsorb,
+        lockedPositions: protectMode === "lock" ? positionsToLock : [],
+        addedRuleCount: addedRules.length,
+        totalZoneRuleCount: nextState.record.zoneRules.length,
+        zoneRules: nextState.record.zoneRules,
+        rebasedLiveSiteDigest: report.liveSiteDigest,
+        baseSiteDigest: nextBaseSiteDigest,
+        confirmedHandEditNote,
+        syncHeader,
+        warnings,
+      };
+    });
+  }
+
+  /**
+   * Backwards-compatible alias for `acceptLiveHandEdits`. Always rebases confirmed hand-edits into
+   * working base IR; defaults to `protectMode: "advisory"` unless `protectMode: "lock"` or `lock: true` is passed (#58).
    */
   async lockHandEditPositions(opts: {
     readonly projectId: ProjectId;
@@ -5241,98 +6420,13 @@ export class ProjectStore {
     readonly liveSchematicPath?: string;
     readonly liveRegionName?: string;
     readonly expectedRevision?: number;
+    readonly expectedLiveSiteDigest?: string;
+    readonly protectMode?: HandEditProtectMode;
+    readonly lock?: boolean;
     readonly reason?: string;
     readonly actor: string;
-  }): Promise<{
-    readonly lockedPositions: readonly Vec3[];
-    readonly addedRuleCount: number;
-    readonly totalZoneRuleCount: number;
-    readonly zoneRules: readonly ZoneIntentRule[];
-    readonly syncHeader: StatelessSyncHeader;
-    readonly warnings: readonly string[];
-  }> {
-    if (!isPlayerAuthorityActor(opts.actor)) {
-      throw new Error(
-        `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${opts.actor}) cannot lock hand-edit coordinates via player ledger endpoint. Only the player (WebUI/CLI) can confirm hand-edit locks.`,
-      );
-    }
-
-    let rawPositions = opts.positions;
-    if (!rawPositions && opts.liveSchematicPath) {
-      const rec = await this.reconcileLiveSite({
-        projectId: opts.projectId,
-        liveSchematicPath: opts.liveSchematicPath,
-        liveRegionName: opts.liveRegionName,
-      });
-      rawPositions = rec.protectedHandEditPositions;
-    }
-    if (!rawPositions) {
-      throw new Error("lockHandEditPositions requires `positions[]` or `liveSchematicPath`");
-    }
-
-    const state = this.readPersistedState(opts.projectId);
-    const cache = await this.ensureProjectCache(state);
-    const { size } = cache.baseIr;
-    const existingIds = new Set(state.record.zoneRules.map((r) => r.id));
-    const seenKeys = new Set<string>();
-    const lockedPositions: Vec3[] = [];
-    const addedRules: ZoneIntentRule[] = [];
-
-    for (const p of rawPositions) {
-      if (!Number.isInteger(p.x) || !Number.isInteger(p.y) || !Number.isInteger(p.z)) {
-        throw new RangeError(`Invalid hand-edit coordinate (${String(p.x)},${String(p.y)},${String(p.z)}): must be integers`);
-      }
-      if (p.x < 0 || p.y < 0 || p.z < 0 || p.x >= size.x || p.y >= size.y || p.z >= size.z) {
-        continue;
-      }
-      const k = posKey(p.x, p.y, p.z);
-      if (seenKeys.has(k)) continue;
-      seenKeys.add(k);
-      const pos: Vec3 = { x: p.x, y: p.y, z: p.z };
-      lockedPositions.push(pos);
-
-      const id = `hand_edit_lock_${pos.x}_${pos.y}_${pos.z}`;
-      if (existingIds.has(id)) continue;
-      existingIds.add(id);
-      addedRules.push({
-        id,
-        label: `Player hand-edit (${pos.x},${pos.y},${pos.z})`,
-        bounds: { min: pos, max: pos },
-        intensity: "locked",
-        landmarkProtection: "strict",
-        allowMove: false,
-        allowTerrainEdit: false,
-        note: opts.reason?.trim() || "Confirmed player hand-edit locked via live-site reconciliation",
-      });
-    }
-
-    if (addedRules.length === 0) {
-      return {
-        lockedPositions,
-        addedRuleCount: 0,
-        totalZoneRuleCount: state.record.zoneRules.length,
-        zoneRules: state.record.zoneRules,
-        syncHeader: this.buildSyncHeader(state),
-        warnings: [],
-      };
-    }
-
-    const updated = await this.configureProject({
-      projectId: opts.projectId,
-      expectedRevision: opts.expectedRevision ?? state.record.revision,
-      actor: opts.actor,
-      patch: {
-        zoneRules: [...state.record.zoneRules, ...addedRules],
-      },
-    });
-    return {
-      lockedPositions,
-      addedRuleCount: addedRules.length,
-      totalZoneRuleCount: updated.state.record.zoneRules.length,
-      zoneRules: updated.state.record.zoneRules,
-      syncHeader: updated.syncHeader,
-      warnings: updated.warnings,
-    };
+  }) {
+    return await this.acceptLiveHandEdits(opts);
   }
 
   /**
@@ -5555,8 +6649,11 @@ export class ProjectStore {
     readonly skipRender?: boolean;
   }): Promise<{
     readonly state: PersistedProjectState;
-    readonly syncHeader: StatelessSyncHeader;
+    readonly syncHeader: ProjectSyncHeader;
     readonly approvalBindingStatus: { readonly valid: boolean; readonly reason?: string };
+    readonly rebasedLiveSiteDigest?: string;
+    readonly confirmedHandEditNotes?: readonly ConfirmedHandEditNote[];
+    readonly handEditAdvisoryReminder?: string;
     readonly compactSkeleton: string;
     readonly analysisPaths: AnalysisArtifactPaths;
     readonly images: readonly SavedImageArtifact[];
@@ -5623,10 +6720,16 @@ export class ProjectStore {
 
     const snap = cache.activeSnapshot;
     const approvalBindingStatus = this.getApprovalBindingStatus(state, cache);
+    const handEditNotes = state.confirmedHandEditNotes;
+    const latestHandEditNote =
+      handEditNotes && handEditNotes.length > 0 ? handEditNotes[handEditNotes.length - 1] : undefined;
     return {
       state,
       syncHeader,
       approvalBindingStatus,
+      ...(state.rebasedLiveSiteDigest ? { rebasedLiveSiteDigest: state.rebasedLiveSiteDigest } : {}),
+      ...(handEditNotes && handEditNotes.length > 0 ? { confirmedHandEditNotes: handEditNotes } : {}),
+      ...(latestHandEditNote ? { handEditAdvisoryReminder: latestHandEditNote.advisoryReminder } : {}),
       compactSkeleton: formatCompactAgentSkeleton(cache.baseSnapshot.skeleton),
       analysisPaths,
       images,
@@ -7165,10 +8268,15 @@ export class ProjectStore {
       if (hasPatch || hasCand) {
         let patchArtifact: GroupedPatchArtifact;
         let sidecarDiff: SidecarDiffSummary = { reasons: [], findings: [] };
+        let resolvedPatchPathForReview: string | null = null;
+        let rawPatchFileSha256: string | null = null;
         try {
           if (hasPatch) {
             const resolvedPatch = this.resolveInputFilePath(state, opts.patchPath!, "patchPath");
-            const rawText = fs.readFileSync(resolvedPatch, "utf8");
+            resolvedPatchPathForReview = resolvedPatch;
+            const rawBytes = fs.readFileSync(resolvedPatch);
+            rawPatchFileSha256 = crypto.createHash("sha256").update(rawBytes).digest("hex");
+            const rawText = rawBytes.toString("utf8");
             const parsed = JSON.parse(rawText) as unknown;
             patchArtifact = validateExternalPatchEnvelope({
               raw: parsed,
@@ -7207,11 +8315,58 @@ export class ProjectStore {
           };
         }
 
+        // Wave 3.5 P0-02: Enforce mandatory player confirmation on exemplar previews that had
+        // critical exceptions or require player review!
+        if (hasPatch && resolvedPatchPathForReview && rawPatchFileSha256) {
+          const canonicalSha = computeCanonicalPatchDigest(patchArtifact);
+          const matchedReview = this.findMatchingExemplarReview(
+            opts.projectId,
+            resolvedPatchPathForReview,
+            rawPatchFileSha256,
+            canonicalSha,
+            patchArtifact.artifactId,
+          );
+          if (
+            matchedReview &&
+            (matchedReview.hasCriticalExceptions === true || matchedReview.requiresPlayerReview === true)
+          ) {
+            const isConfirmed =
+              matchedReview.confirmedByPlayer === true &&
+              matchedReview.revision === state.record.revision &&
+              matchedReview.canonicalPatchSha256 === canonicalSha;
+            if (!isConfirmed) {
+              const syncHeader = this.buildSyncHeader(state);
+              return {
+                ok: false,
+                lint: emptyPassLint,
+                workerError:
+                  `EXEMPLAR_PLAYER_REVIEW_REQUIRED: Exemplar preview "${matchedReview.exemplarId}" ` +
+                  `(patchSha256=${matchedReview.patchSha256.slice(0, 12)}, exceptionDigest=${matchedReview.exceptionDigest.slice(0, 12)}, ` +
+                  `skippedByExceptionCount=${matchedReview.skippedByExceptionCount}, hasCriticalExceptions=${String(matchedReview.hasCriticalExceptions)}) ` +
+                  `requires explicit player confirmation via POST /api/projects/${opts.projectId}/exemplar/confirm or \`renoblock player exemplar-confirm\` before script_apply.`,
+                images: [],
+                syncHeader,
+              };
+            }
+          }
+        }
+
         const tMat0 = performance.now();
+        const intentGroups = groupedPatchToIntentGroups(patchArtifact);
+        const tempHiddenSet = getTemporarilyHiddenGroupSet(state);
+        const deferredSet = getDeferredGroupSet(state);
+        const rejectedSet = getRejectedGroupSet(state);
+        const preservedDisabled = computeEffectiveDisabledGroupIds(tempHiddenSet, rejectedSet, deferredSet);
+        const preservedDisabledSet = new Set(preservedDisabled);
+        const enabledAfterPreserve = new Set(
+          intentGroups.map((g) => g.groupId).filter((id) => !preservedDisabledSet.has(id)),
+        );
+
         let rawFullMat: MaterializeGroupedPatchResult;
         try {
           rawFullMat = materializeGroupedPatch(cache.baseIr, patchArtifact, cache.lockResult, {
             baseSiteIdentity,
+            ...(preservedDisabledSet.size > 0 ? { enabledGroupIds: enabledAfterPreserve } : {}),
             survivalFilter: state.record.survivalFilter,
             snapshot: this.mcSnapshot,
             boundaryTruncated: opts.boundaryTruncated ?? false,
@@ -7230,15 +8385,6 @@ export class ProjectStore {
         const materializeMs = Math.round((performance.now() - tMat0) * 10) / 10;
 
         const tAudit0 = performance.now();
-        const intentGroups = groupedPatchToIntentGroups(patchArtifact);
-        const tempHiddenSet = getTemporarilyHiddenGroupSet(state);
-        const deferredSet = getDeferredGroupSet(state);
-        const rejectedSet = getRejectedGroupSet(state);
-        const preservedDisabled = computeEffectiveDisabledGroupIds(tempHiddenSet, rejectedSet, deferredSet);
-        const preservedDisabledSet = new Set(preservedDisabled);
-        const enabledAfterPreserve = new Set(
-          intentGroups.map((g) => g.groupId).filter((id) => !preservedDisabledSet.has(id)),
-        );
         const resurrection = findRejectedDiffResurrections(state, intentGroups, enabledAfterPreserve, cache.baseIr);
 
         const reconstructedSamples = reconstructMissingSamplesFromPatch({
@@ -7247,6 +8393,7 @@ export class ProjectStore {
           materialization: rawFullMat,
           lockResult: cache.lockResult,
           mcSnapshot: this.mcSnapshot,
+          ...(preservedDisabledSet.size > 0 ? { enabledGroupIds: enabledAfterPreserve } : {}),
           survivalFilter: state.record.survivalFilter,
         });
         const enrichedImpact = enrichImpactWithConstraints(rawFullMat.impact, {
@@ -8499,7 +9646,15 @@ export class ProjectStore {
     readonly recycleFirst?: boolean;
     readonly expectedRevision: number;
     readonly allowDiagnosticDraft?: boolean;
-  }): Promise<ExportDeliveryReceipt & { readonly syncHeader: StatelessSyncHeader }> {
+  }): Promise<
+    ExportDeliveryReceipt & {
+      readonly syncHeader: ProjectSyncHeader;
+      readonly status: DeliveryKind;
+      readonly deliveryEligible: boolean;
+      readonly approvalValid: boolean;
+      readonly draftReasons?: readonly string[];
+    }
+  > {
     return await this.mutex.runExclusive(opts.projectId, async () => {
       if (typeof opts.expectedRevision !== "number" || !Number.isInteger(opts.expectedRevision) || opts.expectedRevision < 1) {
         throw new Error("EXPORT_REVISION_REQUIRED: exportDelivery requires an explicit integer `expectedRevision`.");
@@ -8526,52 +9681,73 @@ export class ProjectStore {
             `EXPORT_AUDIT_MISSING: Active iteration #${state.activeIteration} has no materialized audit report. Refusing to treat missing audit as passed.`,
           );
         }
-        const hasResurrection =
-          snap.impact?.unverifiedReasons.some((r) => r.startsWith("REJECTED_DIFF_RESURRECTION_BLOCKED")) ||
-          snap.audit.offline_checks.new_regressions.some((r) => r.ruleId === "REJECTED_DIFF_RESURRECTION_BLOCKED");
-        if (hasResurrection && !allowDiagnosticDraft) {
-          throw new Error(
-            "REJECTED_DIFF_RESURRECTION_BLOCKED: Active build re-submits voxel diff(s) from a permanently rejected group. Player must explicitly restore the rejected group or change the edit.",
-          );
-        }
       }
 
+      // Wave 3.5 P0-04: Evaluate ALL delivery gates (approval, audit, promises, resurrection)
+      // BEFORE considering `allowDiagnosticDraft` so diagnostic drafts can NEVER bypass approval
+      // to mint `verified_delivery` or escape `<projectDir>/exports/*_DRAFT.litematic`!
       const isBaseOriginal = state.activeIteration === null;
+      const hasResurrection =
+        !isBaseOriginal &&
+        Boolean(
+          snap!.impact?.unverifiedReasons.some((r) => r.startsWith("REJECTED_DIFF_RESURRECTION_BLOCKED")) ||
+            snap!.audit.offline_checks.new_regressions.some((r) => r.ruleId === "REJECTED_DIFF_RESURRECTION_BLOCKED"),
+        );
       const newRegressionsCount = isBaseOriginal ? 0 : snap!.audit.offline_checks.new_regressions.length;
-      const auditPassed = isBaseOriginal
-        ? true
-        : snap!.audit.offline_checks.passed && snap!.impact?.allRequestedPromisesMet !== false;
+      const offlineAuditPassed = isBaseOriginal ? true : snap!.audit.offline_checks.passed;
+      const promisesMet = isBaseOriginal ? true : snap!.impact?.allRequestedPromisesMet !== false;
+      const auditPassed = isBaseOriginal ? true : offlineAuditPassed && promisesMet && !hasResurrection;
       const auditStatus: DeliveryAuditStatus = isBaseOriginal
         ? "base_unmodified"
         : auditPassed
           ? "passed"
           : "failed";
+      const approvalCheck =
+        state.record.requireWebUiApproval === true
+          ? this.getApprovalBindingStatus(state, cache)
+          : ({ valid: true } as const);
+      const deliveryEligible = approvalCheck.valid && promisesMet && auditPassed;
 
-      if (!auditPassed && !allowDiagnosticDraft) {
-        const topReasons = snap!.audit.offline_checks.new_regressions
-          .slice(0, 3)
-          .map((r) => `${r.ruleId}@(${r.pos.x},${r.pos.y},${r.pos.z})`)
-          .join("; ");
+      const draftReasons: string[] = [];
+      if (!approvalCheck.valid) {
+        draftReasons.push(`APPROVAL_BINDING_INVALID:${approvalCheck.reason ?? "UNKNOWN"}`);
+      }
+      if (hasResurrection) {
+        draftReasons.push("REJECTED_DIFF_RESURRECTION_BLOCKED");
+      }
+      if (!offlineAuditPassed) {
+        draftReasons.push(`AUDIT_FAILED:${newRegressionsCount}`);
+      }
+      if (!promisesMet) {
+        const unmet = snap?.impact?.unverifiedReasons.join(",") || "UNMET_PROMISES";
+        draftReasons.push(`PROMISES_UNMET:${unmet}`);
+      }
+
+      if (!deliveryEligible && !allowDiagnosticDraft) {
+        if (hasResurrection) {
+          throw new Error(
+            "REJECTED_DIFF_RESURRECTION_BLOCKED: Active build re-submits voxel diff(s) from a permanently rejected group. Player must explicitly restore the rejected group or change the edit.",
+          );
+        }
+        if (!auditPassed) {
+          const topReasons = snap!.audit.offline_checks.new_regressions
+            .slice(0, 3)
+            .map((r) => `${r.ruleId}@(${r.pos.x},${r.pos.y},${r.pos.z})`)
+            .join("; ");
+          throw new Error(
+            `EXPORT_BLOCKED_AUDIT_FAILED: Current build has ${newRegressionsCount} failing audit regression(s) [${topReasons}]. Fix regressions or pass allowDiagnosticDraft=true to export an unverified diagnostic draft.`,
+          );
+        }
         throw new Error(
-          `EXPORT_BLOCKED_AUDIT_FAILED: Current build has ${newRegressionsCount} failing audit regression(s) [${topReasons}]. Fix regressions or pass allowDiagnosticDraft=true to export an unverified diagnostic draft.`,
+          `APPROVAL_BINDING_INVALID:${approvalCheck.reason ?? "UNKNOWN"}: Strict player approval is enabled and the current state does not have a valid PlayerApprovalBinding. Approve this build in WebUI or via \`renoblock player approve\`.`,
         );
       }
 
-      // P0-08: Enforce cryptographic PlayerApprovalBinding when requireWebUiApproval === true!
-      if (state.record.requireWebUiApproval === true && !allowDiagnosticDraft) {
-        const approvalStatus = this.getApprovalBindingStatus(state, cache);
-        if (!approvalStatus.valid) {
-          throw new Error(
-            `APPROVAL_BINDING_INVALID:${approvalStatus.reason ?? "UNKNOWN"}: Strict player approval is enabled and the current state does not have a valid PlayerApprovalBinding. Approve this build in WebUI or via \`renoblock player approve\`.`,
-          );
-        }
-      }
-
-      const deliveryKind: DeliveryKind = isBaseOriginal
-        ? "base_original"
-        : auditPassed
-          ? "verified_delivery"
-          : "diagnostic_draft";
+      const deliveryKind: DeliveryKind = !deliveryEligible
+        ? "diagnostic_draft"
+        : isBaseOriginal
+          ? "base_original"
+          : "verified_delivery";
 
       const ir = snap ? snap.mat.ir : cache.baseIr;
       const baseOffset = snap ? snap.mat.baseOffset : { x: 0, y: 0, z: 0 };
@@ -8587,24 +9763,35 @@ export class ProjectStore {
       const rand4 = crypto.randomBytes(2).toString("hex");
       const kindSuffix = deliveryKind === "diagnostic_draft" ? "_DRAFT" : "";
       const deliveryId = `${state.record.projectId}_r${state.record.revision}_${stampMs}_${rand4}${kindSuffix}`;
-      const litematicPath = opts.outputPath ? path.resolve(opts.outputPath) : path.join(exportsDir, `${deliveryId}.litematic`);
+      let litematicPath = opts.outputPath
+        ? path.resolve(opts.outputPath)
+        : path.join(exportsDir, `${deliveryId}.litematic`);
 
       // Realpath-aware non-destructive guardrails (defeats Windows junctions, parent/sibling project overwrites, and browser-upload original overwrites!)
       const normReal = (p: string) => {
         const rp = resolveRealPathBestEffort(p);
         return process.platform === "win32" ? rp.toLowerCase() : rp;
       };
-      const targetRealNorm = normReal(litematicPath);
       const projectsRootNorm = normReal(getProjectsRoot(this.homeDir));
       const exportsDirNorm = normReal(exportsDir);
       const isInsideDir = (child: string, dir: string) =>
         child === dir || child.startsWith(dir + path.sep);
 
-      if (deliveryKind === "diagnostic_draft" && !isInsideDir(targetRealNorm, exportsDirNorm)) {
-        throw new Error(
-          "EXPORT_DIAGNOSTIC_PATH_ISOLATED: Unverified diagnostic drafts can only be written inside the project's isolated exports directory.",
-        );
+      if (deliveryKind === "diagnostic_draft") {
+        const rawTargetNorm = normReal(litematicPath);
+        if (!isInsideDir(rawTargetNorm, exportsDirNorm)) {
+          throw new Error(
+            "EXPORT_DIAGNOSTIC_PATH_ISOLATED: Unverified or unapproved diagnostic drafts can only be written inside the project's isolated exports directory.",
+          );
+        }
+        // Always enforce `_DRAFT.litematic` filename suffix so a draft can NEVER masquerade as a verified deliverable!
+        if (!/_DRAFT\.litematic$/i.test(litematicPath)) {
+          const stripped = litematicPath.replace(/\.litematic$/i, "");
+          litematicPath = `${stripped}_DRAFT.litematic`;
+        }
       }
+
+      const targetRealNorm = normReal(litematicPath);
       if (isInsideDir(targetRealNorm, projectsRootNorm) && !isInsideDir(targetRealNorm, exportsDirNorm)) {
         throw new Error(
           "EXPORT_PROTECTED_PATH: Refusing to write inside protected Renoblock project storage (own/parent/sibling project files).",
@@ -8636,8 +9823,18 @@ export class ProjectStore {
         author: "Renoblock",
       });
 
-      const receipt: ExportDeliveryReceipt & { readonly syncHeader: StatelessSyncHeader } = {
+      const receipt: ExportDeliveryReceipt & {
+        readonly syncHeader: ProjectSyncHeader;
+        readonly status: DeliveryKind;
+        readonly deliveryEligible: boolean;
+        readonly approvalValid: boolean;
+        readonly draftReasons?: readonly string[];
+      } = {
         syncHeader,
+        status: deliveryKind,
+        deliveryEligible,
+        approvalValid: approvalCheck.valid,
+        ...(draftReasons.length > 0 ? { draftReasons } : {}),
         deliveryId,
         projectId: opts.projectId,
         revision: state.record.revision,
@@ -8681,7 +9878,11 @@ export class ProjectStore {
           dataVersion: ir.dataVersion,
           regionName: ir.originalFrame.regionName,
           sourceRegionCount: receipt.sourceRegionCount,
+          status: deliveryKind,
           deliveryKind,
+          deliveryEligible,
+          approvalValid: approvalCheck.valid,
+          ...(draftReasons.length > 0 ? { draftReasons } : {}),
           auditStatus,
           auditPassed,
           activeGroupIds,

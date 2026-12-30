@@ -20,7 +20,9 @@ import {
   buildOutOfBoxBoundaryLockRules,
   checkWorldWindowBudget,
   compareSchematicsReadOnly,
+  countUnverifiedBoundaryDeps,
   ProjectStore,
+  type HandEditProtectMode,
 } from "./project-store.js";
 import {
   applyHostSetup,
@@ -82,11 +84,11 @@ Usage:
   renoblock status [--home <dir>] [--json]
   renoblock setup --host <agy|claude-code|codex|opencode|pi|dsh|all> [--print|--apply] [--port 19417] [--config-root <dir>]
   renoblock call <toolName> [--json '<json>' | --file <path>] [--client cli] [--images inline|path] [--layout separate|grid] [--port 19417]
-  renoblock player <group-decide|approve|configure|global-settings> [--project <proj_id>] [--home <dir>] [--port 19417]
+  renoblock player <group-decide|approve|configure|global-settings|exemplar-confirm> [--project <proj_id>] [--home <dir>] [--port 19417]
   renoblock world <scan|extract|trace> --world <worldDir> [--dimension <dim>] [--bounds <x0,y0,z0,x1,y1,z1>] [--out <file.litematic>] [--create-project] [--max-trace-depth <n>] [--sample-regions <n>]
   renoblock compare <base.litematic> <candidate.litematic> [--profile survival_base|creative_landmark] [--boundary-truncated]
-  renoblock ledger reconcile --project <proj_id> --live <live.litematic> [--lock-hand-edits] [--home <dir>] [--port 19417]
-  renoblock exemplar preview --project <proj_id> --exemplar-bounds <x0,y0,z0,x1,y1,z1> --target-anchor <x,y,z> [--before <path>] [--after <path>] [--rot-y <0|90|180|270>] [--mirror-x] [--home <dir>] [--port 19417]
+  renoblock ledger <reconcile|accept-live> --project <proj_id> --live <live.litematic> [--accept-live] [--lock-hand-edits] [--lock] [--protect-mode advisory|lock] [--home <dir>] [--port 19417]
+  renoblock exemplar <preview|confirm> --project <proj_id> [--exemplar-bounds <x0,y0,z0,x1,y1,z1> --target-anchor <x,y,z> | --patch <patchPath>] [--before <path>] [--after <path>] [--rot-y <0|90|180|270>] [--mirror-x] [--home <dir>] [--port 19417]
   renoblock gametest (--project <proj_id> [--target current|base] | --schematic <file.litematic> [--region <name>]) [--contract <jsonOrFile>] [--test-id <id>] [--accept-mojang-eula] [--mirror auto|mojang|bmclapi] [--workdir <dir>]
 `);
 }
@@ -551,7 +553,8 @@ async function cmdWorld(
         `WORLD_WINDOW_CONTAINS_UNSET_CHUNKS: ${unsetCheck.unsetVoxelCount} UNSET, ${unsetCheck.skipVoxelCount} SKIP, ${unsetCheck.incompleteChunkCount} incomplete chunk(s). Suggested shrinkable bounds: ${JSON.stringify(unsetCheck.suggestedShrinkableBounds)}`,
       );
     }
-    const injectedBoundaryRules = buildOutOfBoxBoundaryLockRules(extracted.ir, boundaryDeps);
+    const injectedBoundaryRules = buildOutOfBoxBoundaryLockRules(extracted.ir, boundaryDeps, { maxTraceDepth });
+    const unverifiedBoundaryDepsCount = countUnverifiedBoundaryDeps(boundaryDeps, maxTraceDepth);
     let outPath: string | undefined;
     if (typeof flags.out === "string" && flags.out.trim()) {
       if (unsetCheck.hasUnsetOrIncomplete) {
@@ -576,6 +579,7 @@ async function cmdWorld(
           preservedEntityCount: extracted.preservedEntityCount,
           preservedBlockEntityCount: extracted.preservedBlockEntityCount,
           boundaryDeps,
+          unverifiedBoundaryDepsCount,
           injectedBoundaryLockCount: injectedBoundaryRules.length,
           injectedBoundaryRules,
           ...(outPath ? { outputPath: outPath } : {}),
@@ -646,24 +650,80 @@ async function cmdLedger(
   flags: Readonly<Record<string, string | boolean>>,
 ): Promise<void> {
   const sub = positionals[0] ?? "";
-  if (sub !== "reconcile") {
+  if (sub !== "reconcile" && sub !== "accept-live") {
     throw new Error(
-      "Usage: renoblock ledger reconcile --project <proj_id> --live <live.litematic> [--lock-hand-edits] [--home <dir>] [--port <port>]",
+      "Usage: renoblock ledger <reconcile|accept-live> --project <proj_id> --live <live.litematic> [--accept-live] [--lock-hand-edits] [--lock] [--protect-mode advisory|lock] [--home <dir>] [--port <port>]",
     );
   }
   const projectId = (typeof flags.project === "string" ? flags.project.trim() : "") as ProjectId;
   const livePath = typeof flags.live === "string" ? flags.live : positionals[1] ?? "";
   if (!projectId || !livePath) {
     throw new Error(
-      "Usage: renoblock ledger reconcile --project <proj_id> --live <live.litematic> [--lock-hand-edits] [--home <dir>] [--port <port>]",
+      "Usage: renoblock ledger <reconcile|accept-live> --project <proj_id> --live <live.litematic> [--accept-live] [--lock-hand-edits] [--lock] [--protect-mode advisory|lock] [--home <dir>] [--port <port>]",
     );
   }
   const absLive = path.resolve(livePath);
   const liveRegionName = typeof flags["live-region"] === "string" ? flags["live-region"] : undefined;
-  const lockHandEdits = flags["lock-hand-edits"] === true;
+  const lockHandEdits = flags["lock-hand-edits"] === true || flags.lock === true;
+  const acceptLiveFlag = sub === "accept-live" || flags["accept-live"] === true || lockHandEdits;
+  const explicitProtectMode = typeof flags["protect-mode"] === "string" ? flags["protect-mode"].trim() : undefined;
+  if (explicitProtectMode !== undefined && explicitProtectMode !== "advisory" && explicitProtectMode !== "lock") {
+    throw new Error(`Invalid --protect-mode "${explicitProtectMode}": expected advisory | lock`);
+  }
+  const protectMode: HandEditProtectMode =
+    (explicitProtectMode as HandEditProtectMode | undefined) ?? (lockHandEdits ? "lock" : "advisory");
+  const expectedRevision =
+    typeof flags["expected-revision"] === "string" ? Number(flags["expected-revision"]) : undefined;
+  const expectedLiveSiteDigest =
+    typeof flags["expected-live-digest"] === "string" ? flags["expected-live-digest"].trim() : undefined;
+  const reason = typeof flags.reason === "string" ? flags.reason : undefined;
   const home = getRenoblockHome(typeof flags.home === "string" ? flags.home : undefined);
   const portOverride = typeof flags.port === "string" ? Number(flags.port) : undefined;
   const liveAuth = await tryReadLiveCliPlayerAuth(home, portOverride);
+
+  if (sub === "accept-live") {
+    if (liveAuth) {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        "X-Renoblock-Player-Secret": liveAuth.cliPlayerSecret,
+      };
+      const res = await fetch(
+        `http://127.0.0.1:${liveAuth.port}/api/projects/${encodeURIComponent(projectId)}/ledger/accept-live`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            liveSchematicPath: absLive,
+            ...(liveRegionName ? { liveRegionName } : {}),
+            ...(expectedRevision !== undefined && Number.isInteger(expectedRevision) ? { expectedRevision } : {}),
+            ...(expectedLiveSiteDigest ? { expectedLiveSiteDigest } : {}),
+            protectMode,
+            ...(reason ? { reason } : {}),
+          }),
+        },
+      );
+      console.log(await res.text());
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+    const store = new ProjectStore({ homeDir: home, disableBrowserRender: true });
+    try {
+      const accepted = await store.acceptLiveHandEdits({
+        projectId,
+        liveSchematicPath: absLive,
+        liveRegionName,
+        ...(expectedRevision !== undefined && Number.isInteger(expectedRevision) ? { expectedRevision } : {}),
+        ...(expectedLiveSiteDigest ? { expectedLiveSiteDigest } : {}),
+        protectMode,
+        reason,
+        actor: "cli_player",
+      });
+      console.log(JSON.stringify(accepted, null, 2));
+    } finally {
+      await store.close();
+    }
+    return;
+  }
 
   if (liveAuth) {
     const headers: Record<string, string> = {
@@ -684,16 +744,28 @@ async function cmdLedger(
       process.exitCode = 1;
       return;
     }
-    const parsed = JSON.parse(text) as { protectedHandEditPositions?: Vec3[] };
-    if (lockHandEdits && (parsed.protectedHandEditPositions?.length ?? 0) > 0) {
+    const parsed = JSON.parse(text) as {
+      protectedHandEditPositions?: Vec3[];
+      liveSiteDigest?: string;
+      syncHeader?: { currentRevision?: number };
+    };
+    if (acceptLiveFlag && (parsed.protectedHandEditPositions?.length ?? 0) > 0) {
+      const route = lockHandEdits ? "ledger/lock-hand-edits" : "ledger/accept-live";
       const lockRes = await fetch(
-        `http://127.0.0.1:${liveAuth.port}/api/projects/${encodeURIComponent(projectId)}/ledger/lock-hand-edits`,
+        `http://127.0.0.1:${liveAuth.port}/api/projects/${encodeURIComponent(projectId)}/${route}`,
         {
           method: "POST",
           headers,
           body: JSON.stringify({
+            liveSchematicPath: absLive,
+            ...(liveRegionName ? { liveRegionName } : {}),
+            ...(parsed.syncHeader?.currentRevision !== undefined
+              ? { expectedRevision: parsed.syncHeader.currentRevision }
+              : {}),
+            ...(parsed.liveSiteDigest ? { expectedLiveSiteDigest: parsed.liveSiteDigest } : {}),
             positions: parsed.protectedHandEditPositions,
-            reason: typeof flags.reason === "string" ? flags.reason : undefined,
+            protectMode,
+            ...(reason ? { reason } : {}),
           }),
         },
       );
@@ -713,14 +785,19 @@ async function cmdLedger(
       liveSchematicPath: absLive,
       liveRegionName,
     });
-    if (lockHandEdits && rec.protectedHandEditPositions.length > 0) {
-      const locked = await store.lockHandEditPositions({
+    if (acceptLiveFlag && rec.protectedHandEditPositions.length > 0) {
+      const accepted = await store.acceptLiveHandEdits({
         projectId,
+        liveSchematicPath: absLive,
+        liveRegionName,
+        expectedRevision: rec.syncHeader.currentRevision,
+        expectedLiveSiteDigest: rec.liveSiteDigest,
         positions: rec.protectedHandEditPositions,
-        reason: typeof flags.reason === "string" ? flags.reason : undefined,
+        protectMode,
+        reason,
         actor: "cli_player",
       });
-      console.log(JSON.stringify({ reconcile: rec, handEditLocks: locked }, null, 2));
+      console.log(JSON.stringify({ reconcile: rec, handEditLocks: accepted }, null, 2));
     } else {
       console.log(JSON.stringify(rec, null, 2));
     }
@@ -734,9 +811,65 @@ async function cmdExemplar(
   flags: Readonly<Record<string, string | boolean>>,
 ): Promise<void> {
   const sub = positionals[0] ?? "";
+  if (sub === "confirm") {
+    const projectId = (typeof flags.project === "string" ? flags.project.trim() : "") as ProjectId;
+    const patchPath = typeof flags.patch === "string" ? path.resolve(flags.patch) : undefined;
+    const patchSha256 = typeof flags["patch-sha256"] === "string" ? flags["patch-sha256"].trim() : undefined;
+    if (!projectId || (!patchPath && !patchSha256)) {
+      throw new Error(
+        "Usage: renoblock exemplar confirm --project <proj_id> (--patch <patchPath> | --patch-sha256 <sha>) [--expected-revision <n>] [--exception-digest <sha>] [--note <text>] [--home <dir>] [--port <port>]",
+      );
+    }
+    const expectedRevision =
+      typeof flags["expected-revision"] === "string" ? Number(flags["expected-revision"]) : undefined;
+    const expectedExceptionDigest =
+      typeof flags["exception-digest"] === "string" ? flags["exception-digest"].trim() : undefined;
+    const note = typeof flags.note === "string" ? flags.note : undefined;
+    const home = getRenoblockHome(typeof flags.home === "string" ? flags.home : undefined);
+    const portOverride = typeof flags.port === "string" ? Number(flags.port) : undefined;
+    const liveAuth = await tryReadLiveCliPlayerAuth(home, portOverride);
+    if (liveAuth) {
+      const res = await fetch(
+        `http://127.0.0.1:${liveAuth.port}/api/projects/${encodeURIComponent(projectId)}/exemplar/confirm`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Renoblock-Player-Secret": liveAuth.cliPlayerSecret,
+          },
+          body: JSON.stringify({
+            ...(patchPath ? { patchPath } : {}),
+            ...(patchSha256 ? { patchSha256 } : {}),
+            ...(expectedRevision !== undefined && Number.isInteger(expectedRevision) ? { expectedRevision } : {}),
+            ...(expectedExceptionDigest ? { expectedExceptionDigest } : {}),
+            ...(note ? { note } : {}),
+          }),
+        },
+      );
+      console.log(await res.text());
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+    const store = new ProjectStore({ homeDir: home, disableBrowserRender: true });
+    try {
+      const confirmed = await store.confirmExemplarPreview({
+        projectId,
+        patchPath,
+        patchSha256,
+        ...(expectedRevision !== undefined && Number.isInteger(expectedRevision) ? { expectedRevision } : {}),
+        expectedExceptionDigest,
+        note,
+        actor: "cli_player",
+      });
+      console.log(JSON.stringify(confirmed, null, 2));
+    } finally {
+      await store.close();
+    }
+    return;
+  }
   if (sub !== "preview") {
     throw new Error(
-      "Usage: renoblock exemplar preview --project <proj_id> --exemplar-bounds <x0,y0,z0,x1,y1,z1> --target-anchor <x,y,z> [--before <path>] [--after <path>] [--rot-y <0|90|180|270>] [--mirror-x]",
+      "Usage: renoblock exemplar <preview|confirm> --project <proj_id> [--exemplar-bounds <x0,y0,z0,x1,y1,z1> --target-anchor <x,y,z> | --patch <patchPath>]",
     );
   }
   let body: Record<string, unknown> = {};
@@ -1120,8 +1253,38 @@ async function cmdPlayer(
     return;
   }
 
+  if (sub === "exemplar-confirm") {
+    const patchPath = typeof flags.patch === "string" ? path.resolve(flags.patch) : undefined;
+    const patchSha256 = typeof flags["patch-sha256"] === "string" ? flags["patch-sha256"].trim() : undefined;
+    if (!patchPath && !patchSha256) {
+      throw new Error(
+        "Usage: renoblock player exemplar-confirm --project <proj_id> (--patch <patchPath> | --patch-sha256 <sha>) [--expected-revision <n>] [--exception-digest <sha>] [--note <text>]",
+      );
+    }
+    const expectedExceptionDigest =
+      typeof flags["exception-digest"] === "string" ? flags["exception-digest"].trim() : undefined;
+    const note = typeof flags.note === "string" ? flags.note : undefined;
+    const res = await fetch(
+      `${baseUrl}/api/projects/${encodeURIComponent(projectId)}/exemplar/confirm`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          ...(patchPath ? { patchPath } : {}),
+          ...(patchSha256 ? { patchSha256 } : {}),
+          ...(expectedRevision !== undefined && Number.isInteger(expectedRevision) ? { expectedRevision } : {}),
+          ...(expectedExceptionDigest ? { expectedExceptionDigest } : {}),
+          ...(note ? { note } : {}),
+        }),
+      },
+    );
+    console.log(await res.text());
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
   throw new Error(
-    `Unknown player subcommand "${sub}". Expected one of: group-decide | approve | configure | global-settings`,
+    `Unknown player subcommand "${sub}". Expected one of: group-decide | approve | configure | global-settings | exemplar-confirm`,
   );
 }
 

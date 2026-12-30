@@ -1690,3 +1690,211 @@ test("Wave 2.5 · MCP deferred-group negative guard: MCP manage_groups cannot de
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test("Wave 3.5 · P0-04: strict deliveryEligible before allowDiagnosticDraft (3 approval states x allowDiagnosticDraft=false|true, _DRAFT suffix & isolated exports dir)", async () => {
+  const tmpHome = makeTempDir("rb-w35-p004-");
+  const outsideDir = makeTempDir("rb-w35-p004-out-");
+  const daemon = new RenoblockDaemonServer({
+    homeDir: tmpHome,
+    port: 0,
+    writeDaemonInfo: true,
+    disableBrowserRender: true,
+  });
+  try {
+    const info = await daemon.start();
+    const mcpUrl = `http://127.0.0.1:${info.port}/mcp?client=agy`;
+
+    const b = makeIrBuilder({ x: 8, y: 5, z: 8 });
+    for (let x = 0; x < 8; x++) {
+      for (let z = 0; z < 8; z++) b.set(x, 0, z, "minecraft:stone");
+    }
+    const basePath = path.join(tmpHome, "p004.litematic");
+    fs.writeFileSync(basePath, await writeLitematic(b.ir));
+
+    const created = await daemon.store.createProject({ schematicPath: basePath, actor: "webui", renderOverview: false });
+    const pid = created.state.record.projectId;
+    const exportsDir = path.resolve(tmpHome, "projects", pid, "exports");
+    let rev = created.state.record.revision;
+
+    // Commit a clean, offline-passing stone_bricks build first
+    const applied = await daemon.store.applyScript({
+      projectId: pid,
+      expectedRevision: rev,
+      actor: "mcp:agy",
+      skipRender: true,
+      scriptSource: `export function renovate(ctx) {
+  ctx.inGroup("grp/a", () => { ctx.set(2, 1, 2, "minecraft:stone_bricks"); });
+  ctx.inGroup("grp/b", () => { ctx.set(4, 1, 2, "minecraft:oak_planks"); });
+}`,
+    });
+    assert.equal(applied.ok, true);
+    rev = applied.syncHeader.currentRevision;
+
+    // Enable strict approval gate (without approving yet!)
+    const strictOn = await daemon.store.configureProject({
+      projectId: pid,
+      expectedRevision: rev,
+      actor: "cli_player",
+      patch: { requireWebUiApproval: true },
+    });
+    rev = strictOn.state.record.revision;
+
+    const assertInsideExportsDir = (filePath: string) => {
+      const normFile = process.platform === "win32" ? path.resolve(filePath).toLowerCase() : path.resolve(filePath);
+      const normExp = process.platform === "win32" ? exportsDir.toLowerCase() : exportsDir;
+      assert.ok(
+        normFile.startsWith(normExp + path.sep),
+        `Expected diagnostic draft strictly inside ${exportsDir}, got ${filePath}`,
+      );
+    };
+
+    // ==================== State 1: UNAPPROVED (NO_APPROVAL_BINDING) ====================
+    // 1a. allowDiagnosticDraft=false -> BLOCKED
+    await assert.rejects(
+      async () =>
+        await daemon.store.exportDelivery({
+          projectId: pid,
+          expectedRevision: rev,
+          allowDiagnosticDraft: false,
+        }),
+      /APPROVAL_BINDING_INVALID:NO_APPROVAL_BINDING/,
+    );
+
+    // 1b. allowDiagnosticDraft=true -> MUST emit diagnostic_draft with _DRAFT.litematic inside exportsDir (NEVER verified_delivery!)
+    const unapprovedDraft = await daemon.store.exportDelivery({
+      projectId: pid,
+      expectedRevision: rev,
+      allowDiagnosticDraft: true,
+    });
+    assert.equal(unapprovedDraft.deliveryKind, "diagnostic_draft");
+    assert.equal(unapprovedDraft.status, "diagnostic_draft");
+    assert.equal(unapprovedDraft.deliveryEligible, false);
+    assert.equal(unapprovedDraft.approvalValid, false);
+    assert.ok(unapprovedDraft.draftReasons?.includes("APPROVAL_BINDING_INVALID:NO_APPROVAL_BINDING"));
+    assert.match(path.basename(unapprovedDraft.litematicPath), /_DRAFT\.litematic$/);
+    assertInsideExportsDir(unapprovedDraft.litematicPath);
+
+    // 1c. allowDiagnosticDraft=true + external outputPath -> REJECTED!
+    await assert.rejects(
+      async () =>
+        await daemon.store.exportDelivery({
+          projectId: pid,
+          expectedRevision: rev,
+          allowDiagnosticDraft: true,
+          outputPath: path.join(outsideDir, "escaped_unapproved.litematic"),
+        }),
+      /EXPORT_DIAGNOSTIC_PATH_ISOLATED/,
+    );
+    assert.equal(fs.existsSync(path.join(outsideDir, "escaped_unapproved.litematic")), false);
+
+    // 1d. allowDiagnosticDraft=true + outputPath inside exportsDir WITHOUT _DRAFT suffix -> suffix FORCED to _DRAFT.litematic!
+    const spoofedInside = await daemon.store.exportDelivery({
+      projectId: pid,
+      expectedRevision: rev,
+      allowDiagnosticDraft: true,
+      outputPath: path.join(exportsDir, "pretend_final.litematic"),
+    });
+    assert.equal(spoofedInside.deliveryKind, "diagnostic_draft");
+    assert.equal(spoofedInside.status, "diagnostic_draft");
+    assert.match(path.basename(spoofedInside.litematicPath), /pretend_final_DRAFT\.litematic$/);
+    assert.equal(fs.existsSync(path.join(exportsDir, "pretend_final.litematic")), false);
+
+    // 1e. MCP export_delivery(allowDiagnosticDraft=true) while unapproved MUST ALSO return diagnostic_draft!
+    const mcpUnapprovedDraft = await callMcpTool(mcpUrl, "export_delivery", {
+      projectId: pid,
+      expectedRevision: rev,
+      allowDiagnosticDraft: true,
+    });
+    assert.equal(mcpUnapprovedDraft.isError, false);
+    assert.equal(mcpUnapprovedDraft.json.deliveryKind, "diagnostic_draft");
+    assert.equal(mcpUnapprovedDraft.json.status, "diagnostic_draft");
+    assert.match(String(mcpUnapprovedDraft.json.litematicPath), /_DRAFT\.litematic$/);
+
+    // ==================== State 2: VALID APPROVAL ====================
+    const approved = await daemon.store.approveDelivery({
+      projectId: pid,
+      expectedRevision: rev,
+      actor: "cli_player",
+      note: "Verified by player",
+    });
+    assert.equal(approved.approvalBindingStatus.valid, true);
+    rev = approved.syncHeader.currentRevision;
+
+    // 2a. allowDiagnosticDraft=false -> verified_delivery without _DRAFT
+    const validNormal = await daemon.store.exportDelivery({
+      projectId: pid,
+      expectedRevision: rev,
+      allowDiagnosticDraft: false,
+    });
+    assert.equal(validNormal.deliveryKind, "verified_delivery");
+    assert.equal(validNormal.status, "verified_delivery");
+    assert.equal(validNormal.deliveryEligible, true);
+    assert.equal(validNormal.approvalValid, true);
+    assert.equal(validNormal.draftReasons, undefined);
+    assert.equal(path.basename(validNormal.litematicPath).includes("_DRAFT"), false);
+
+    // 2b. allowDiagnosticDraft=true on validly approved build -> verified_delivery without _DRAFT
+    const validWithFlag = await daemon.store.exportDelivery({
+      projectId: pid,
+      expectedRevision: rev,
+      allowDiagnosticDraft: true,
+    });
+    assert.equal(validWithFlag.deliveryKind, "verified_delivery");
+    assert.equal(validWithFlag.status, "verified_delivery");
+    assert.equal(validWithFlag.deliveryEligible, true);
+    assert.equal(validWithFlag.approvalValid, true);
+    assert.equal(path.basename(validWithFlag.litematicPath).includes("_DRAFT"), false);
+
+    // ==================== State 3: INVALIDATED APPROVAL AFTER GROUP TOGGLE ====================
+    const toggled = await daemon.store.manageGroups({
+      projectId: pid,
+      action: "toggle",
+      groupId: "grp/b",
+      enabled: false,
+      expectedRevision: rev,
+      actor: "webui",
+    });
+    rev = (toggled.syncHeader as { currentRevision: number }).currentRevision;
+
+    // 3a. allowDiagnosticDraft=false -> BLOCKED
+    await assert.rejects(
+      async () =>
+        await daemon.store.exportDelivery({
+          projectId: pid,
+          expectedRevision: rev,
+          allowDiagnosticDraft: false,
+        }),
+      /APPROVAL_BINDING_INVALID:ENABLED_GROUPS_CHANGED/,
+    );
+
+    // 3b. allowDiagnosticDraft=true -> MUST emit diagnostic_draft with _DRAFT.litematic inside exportsDir!
+    const invalidatedDraft = await daemon.store.exportDelivery({
+      projectId: pid,
+      expectedRevision: rev,
+      allowDiagnosticDraft: true,
+    });
+    assert.equal(invalidatedDraft.deliveryKind, "diagnostic_draft");
+    assert.equal(invalidatedDraft.status, "diagnostic_draft");
+    assert.equal(invalidatedDraft.deliveryEligible, false);
+    assert.equal(invalidatedDraft.approvalValid, false);
+    assert.ok(invalidatedDraft.draftReasons?.includes("APPROVAL_BINDING_INVALID:ENABLED_GROUPS_CHANGED"));
+    assert.match(path.basename(invalidatedDraft.litematicPath), /_DRAFT\.litematic$/);
+    assertInsideExportsDir(invalidatedDraft.litematicPath);
+
+    // 3c. allowDiagnosticDraft=true + external outputPath when invalidated -> REJECTED!
+    await assert.rejects(
+      async () =>
+        await daemon.store.exportDelivery({
+          projectId: pid,
+          expectedRevision: rev,
+          allowDiagnosticDraft: true,
+          outputPath: path.join(outsideDir, "escaped_invalidated.litematic"),
+        }),
+      /EXPORT_DIAGNOSTIC_PATH_ISOLATED/,
+    );
+  } finally {
+    await daemon.stop();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
+});

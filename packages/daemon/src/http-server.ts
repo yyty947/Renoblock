@@ -30,7 +30,7 @@ import {
   getProjectDir,
   type DaemonRuntimeInfo,
 } from "./paths.js";
-import { ProjectStore } from "./project-store.js";
+import { ProjectStore, type HandEditProtectMode } from "./project-store.js";
 import { buildCopyPasteAiPrompt, getHostSetupPlan, SUPPORTED_HOSTS } from "./setup.js";
 
 export const DAEMON_VERSION = "0.1.0-alpha.1";
@@ -724,6 +724,7 @@ export class RenoblockDaemonServer {
           dimensionId: created.dimensionId,
           budget: created.budget,
           boundaryDeps: created.boundaryDeps,
+          unverifiedBoundaryDepsCount: created.unverifiedBoundaryDepsCount,
           injectedBoundaryLockCount: created.injectedBoundaryLockCount,
           injectedBoundaryRules: created.injectedBoundaryRules,
           preservedEntityCount: created.preservedEntityCount,
@@ -899,6 +900,34 @@ export class RenoblockDaemonServer {
         return;
       }
 
+      if (sub === "exemplar/confirm" && method === "POST") {
+        const body = (await readJsonBody(req)) as {
+          patchPath?: string;
+          patchSha256?: string;
+          expectedRevision?: number;
+          expectedExceptionDigest?: string;
+          note?: string;
+        };
+        if (!body.patchPath && !body.patchSha256) {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "patchPath or patchSha256 is required",
+          });
+          return;
+        }
+        const confirmed = await this.store.confirmExemplarPreview({
+          projectId,
+          patchPath: body.patchPath,
+          patchSha256: body.patchSha256,
+          expectedRevision: body.expectedRevision,
+          expectedExceptionDigest: body.expectedExceptionDigest,
+          note: body.note,
+          actor,
+        });
+        sendJson(res, 200, confirmed);
+        return;
+      }
+
       if (sub === "ledger/reconcile" && method === "POST") {
         const body = (await readJsonBody(req)) as {
           liveSchematicPath?: string;
@@ -920,31 +949,46 @@ export class RenoblockDaemonServer {
         return;
       }
 
-      if (sub === "ledger/lock-hand-edits" && method === "POST") {
+      if ((sub === "ledger/accept-live" || sub === "ledger/lock-hand-edits") && method === "POST") {
         const body = (await readJsonBody(req)) as {
           positions?: Vec3[];
           liveSchematicPath?: string;
           liveRegionName?: string;
           expectedRevision?: number;
+          expectedLiveSiteDigest?: string;
+          protectMode?: HandEditProtectMode;
+          lock?: boolean;
           reason?: string;
         };
-        if (!body.positions && !body.liveSchematicPath) {
+        if (!body.liveSchematicPath || typeof body.liveSchematicPath !== "string") {
           sendJson(res, 400, {
             error: "BAD_REQUEST",
-            message: "positions[] or liveSchematicPath is required",
+            message:
+              "HAND_EDIT_REBASE_REQUIRES_LIVE_SCHEMATIC: liveSchematicPath is required to verify and rebase confirmed hand-edits into the working base schematic.",
           });
           return;
         }
-        const locked = await this.store.lockHandEditPositions({
+        if (body.protectMode !== undefined && body.protectMode !== "advisory" && body.protectMode !== "lock") {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: 'protectMode must be "advisory" or "lock"',
+          });
+          return;
+        }
+        const protectMode: HandEditProtectMode =
+          body.protectMode ?? (body.lock === true ? "lock" : "advisory");
+        const accepted = await this.store.acceptLiveHandEdits({
           projectId,
-          positions: body.positions,
           liveSchematicPath: body.liveSchematicPath,
           liveRegionName: body.liveRegionName,
           expectedRevision: body.expectedRevision,
+          expectedLiveSiteDigest: body.expectedLiveSiteDigest,
+          positions: body.positions,
+          protectMode,
           reason: body.reason,
           actor,
         });
-        sendJson(res, 200, locked);
+        sendJson(res, 200, accepted);
         return;
       }
 
