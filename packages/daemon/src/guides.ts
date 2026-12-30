@@ -7,6 +7,7 @@ export type GuideTopic =
   | "roof_and_openings"
   | "palette_and_light"
   | "survival_rules"
+  | "anti_ai_slop"
   | "api_cheatsheet"
   | "all";
 
@@ -49,10 +50,11 @@ const API_CHEATSHEET_MD = `# Renoblock 脚本 API 精确速查表（\`export fun
 ## 3. 分组、原子写入与自动连接态
 - \`ctx.inGroup(groupId: string, fn: () => void)\`：按部位分组（如 \`"walls/reclad"\`），\`projects(overview)\` 会自动索引每组行号便于定点二次编辑。
 - **\`ctx.safeSet(x, y, z, targetOrWeighted, extraProps?, { writePolicy?, allowReskin?, scale? }?) -> boolean\`**：
-  - 锁感知安全写：自动跳过 \`protectBlocks\` 与 \`RED\`；\`GREEN\` 走 \`set/swap\`；\`ORANGE_RESKIN\` 与同态 \`YELLOW\` 自动走 \`swap\`。
+  - 锁感知安全写：遇 \`protectBlocks\`、\`RED\`、不可换皮 \`YELLOW\`/\`READONLY\`、越界或写入策略不符时返回 \`false\`，并**精确计入 \`preSkippedCount\` / \`blockedOpsCount\`（及锁/策略分项计数，绝不静默归零）**；\`GREEN\` 走 \`set/swap\`；\`ORANGE_RESKIN\` 与同态 \`YELLOW\` 自动走 \`swap\`。
 - **\`ctx.placeAttached(x, y, z, blockId, props?, writePolicy = "air_only") -> boolean\`**：
   - 落块前自动校验对应承重面（吊灯/铁链查 \`y+1\` 顶面；立灯/火把/地毯查 \`y-1\` 底面；墙火把/牌/按钮按 \`facing\` 查背墙），杜绝 \`UNSUPPORTED_ATTACHMENT\`。
-- \`ctx.set(x, y, z, specOrId, props?, writePolicy = "green_replace", expectedBlockId?) -> boolean\`（新放 \`*_leaves\` 自动补 \`persistent: "true"\`）。
+- \`ctx.set(x, y, z, specOrId, props?, writePolicy = "green_replace", expectedBlockId?) -> boolean\`：
+  - 按当前版本物理表严格校验方块 ID 与属性键/值，**虚构方块 ID 或非法状态会被立即拒绝**（返回 \`false\`、保留原底座并计入 \`invalidBlockStateCount\`）；新放 \`*_leaves\` 自动补 \`persistent: "true"\`。
 - \`ctx.clear(x, y, z) -> boolean\`（删除绿灯块；**没有 \`ctx.erase\`**！）。
 - \`ctx.swap(x, y, z, targetOrWeighted, extraProps?, writePolicy = "green_replace", scale = 0.28) -> boolean\`
   - 保留合法状态（\`facing/half/shape/axis/type/open/hinge/waterlogged\`），支持 GREEN / ORANGE_RESKIN / 同态 YELLOW。
@@ -74,6 +76,11 @@ const API_CHEATSHEET_MD = `# Renoblock 脚本 API 精确速查表（\`export fun
 - \`ctx.onFacade(bounds, facing, (f) => ...)\`（\`u\` 左→右，\`v\` 下→上，\`d>0\` 朝外）
 - \`ctx.withSymmetry(pivot, { mirrorX?, mirrorZ? }, (symSet, symClear) => ...)\` · \`ctx.withFrame\` · \`ctx.cloneRegion\` · \`ctx.stackRegion\` · \`ctx.moveRegion\`
 - \`ctx.geo.{line3D, arch3D, bezier3D, catenary}\` · \`ctx.autoSpawnProofLight(bounds, { maxLanterns?, lanternBlock? }?)\`（结果自动随 \`script_apply\` 的 \`lightDiag\` 返回）。
+
+## 6. 外部计算差分、高级剖切与分组状态协同
+- **脱敏工区与外部差分提交**：面对超大体量或需外部 Python/脚本批量算图时，先调 \`inspect_space(mode="export_workspace")\` 导出不含告示牌/书本/物品自定义名原文的脱敏本地工区；外部算好后通过 \`script_apply(patchPath)\` 提交分组差分 \`GroupedPatchArtifact\`，或用 \`script_apply(candidateLitematicPath)\` 做只读整稿对照。凡触发锁区/策略拦截、非法方块或间接影响暂停风险分支（\`pausedRiskBranches\`），须查明坐标与原因局部修正。
+- **剖切模式切换**：\`render_view\` 剖切默认开启实心封口（\`capCutFaces\`），如需透视山体内部、密闭室或地下红石，可传 **\`spectatorCut: true\`** 启用 MC 旁观者背面剔除。
+- **分组状态与回退验证**：\`manage_groups\` 严格区分临时预览隐藏（\`decision: "temporarily_hidden"\`）与玩家专属永久否决（\`decision: "permanently_rejected"\` / \`permanentReject\` / \`restoreRejected\`，AI 不可越权修改）；\`trial_revert\` / \`trial_revert_all\` 会一并核对保留组的写入承诺（\`remainingPromisesMet\`）。
 `;
 
 const TOPIC_FILE_MAP: Readonly<Record<Exclude<GuideTopic, "api_cheatsheet" | "all">, string>> = {
@@ -81,6 +88,7 @@ const TOPIC_FILE_MAP: Readonly<Record<Exclude<GuideTopic, "api_cheatsheet" | "al
   roof_and_openings: "roof_and_openings.md",
   palette_and_light: "palette_and_light.md",
   survival_rules: "survival_rules.md",
+  anti_ai_slop: "anti_ai_slop.md",
 };
 
 export function loadGuideContent(topic: GuideTopic): {
