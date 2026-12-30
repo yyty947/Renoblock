@@ -16,7 +16,12 @@ import {
   type Vec3,
   type VerifyAndDeliveryReport,
 } from "@renoblock/contracts";
-import { getBlockPhysics, loadMc12111Snapshot, type McVersionSnapshot } from "@renoblock/io";
+import {
+  getBlockPhysics,
+  isCanonicalAirBlockId,
+  loadMc12111Snapshot,
+  type McVersionSnapshot,
+} from "@renoblock/io";
 import { getHangingEntityFootprint, isProtectedFunctionalBlock, isRedstoneComponent } from "./locks.js";
 
 const DIRS6: readonly [number, number, number][] = [
@@ -32,8 +37,9 @@ function makeFingerprint(ruleId: string, pos: Vec3, causeSignature: string): Def
 }
 
 /**
- * Pure-TS 3D BFS `blockLight` propagation (1.18–26.x exact emission + lightBlock attenuation).
- * Uses per-palette cached physics arrays for fast 100^3 execution.
+ * Pure-TS 3D 16-bucket descending light-level propagation (P1-11, 1.18–26.x exact emission + lightBlock attenuation).
+ * Expands from light level 15 down to 2 so every voxel settles at its exact maximum light level in one pass
+ * with ZERO fixed queue-size truncation (even in multi-source corridors!).
  */
 export function computeBlockLight3D(
   ir: CanonicalVoxelIR,
@@ -43,8 +49,7 @@ export function computeBlockLight3D(
   const vol = size.x * size.y * size.z;
   const light = new Uint8Array(vol);
   const lightBlock = new Uint8Array(vol);
-  const queue = new Int32Array(vol * 2);
-  let qh = 0, qt = 0;
+  const buckets: number[][] = Array.from({ length: 16 }, () => []);
 
   const palLen = palette.length;
   const palLightBlock = new Uint8Array(palLen);
@@ -56,13 +61,19 @@ export function computeBlockLight3D(
   }
 
   for (let i = 0; i < vol; i++) {
-    if (presence[i] !== VoxelPresence.BLOCK) continue;
-    const pi = paletteIndices[i]!;
-    lightBlock[i] = palLightBlock[pi]!;
-    const emit = palLightEmit[pi]!;
-    if (emit > 0) {
-      light[i] = emit;
-      queue[qt++] = i;
+    const pres = presence[i]!;
+    if (pres === VoxelPresence.BLOCK) {
+      const pi = paletteIndices[i]!;
+      lightBlock[i] = palLightBlock[pi]!;
+      const emit = palLightEmit[pi]!;
+      if (emit > 0) {
+        const clampedEmit = emit > 15 ? 15 : emit;
+        light[i] = clampedEmit;
+        buckets[clampedEmit]!.push(i);
+      }
+    } else if (pres !== VoxelPresence.AIR) {
+      // P0-01: UNSET/SKIP is conservatively opaque so light never propagates through unknown coverage
+      lightBlock[i] = 15;
     }
   }
 
@@ -70,28 +81,31 @@ export function computeBlockLight3D(
   const sz = size.z;
   const sy = size.y;
   const layer = sx * sz;
-  while (qh < qt) {
-    const cur = queue[qh++]!;
-    const curL = light[cur]!;
-    if (curL <= 1) continue;
-    const y = Math.floor(cur / layer);
-    const rem = cur - y * layer;
-    const z = Math.floor(rem / sx);
-    const x = rem - z * sx;
-    for (let d = 0; d < 6; d++) {
-      const dir = DIRS6[d]!;
-      const nx = x + dir[0], ny = y + dir[1], nz = z + dir[2];
-      if (nx < 0 || ny < 0 || nz < 0 || nx >= sx || ny >= sy || nz >= sz) continue;
-      const ni = ny * layer + nz * sx + nx;
-      const lb = lightBlock[ni]!;
-      const atten = lb > 1 ? lb : 1;
-      if (atten >= 15) continue;
-      const nextL = curL - atten;
-      if (nextL > light[ni]!) {
-        light[ni] = nextL;
-        if (qt < queue.length) queue[qt++] = ni;
+  for (let level = 15; level >= 2; level--) {
+    const bucket = buckets[level]!;
+    for (let bi = 0; bi < bucket.length; bi++) {
+      const cur = bucket[bi]!;
+      if (light[cur] !== level) continue; // Already superseded by a higher light level
+      const y = Math.floor(cur / layer);
+      const rem = cur - y * layer;
+      const z = Math.floor(rem / sx);
+      const x = rem - z * sx;
+      for (let d = 0; d < 6; d++) {
+        const dir = DIRS6[d]!;
+        const nx = x + dir[0], ny = y + dir[1], nz = z + dir[2];
+        if (nx < 0 || ny < 0 || nz < 0 || nx >= sx || ny >= sy || nz >= sz) continue;
+        const ni = ny * layer + nz * sx + nx;
+        const lb = lightBlock[ni]!;
+        const atten = lb > 1 ? lb : 1;
+        if (atten >= 15) continue;
+        const nextL = level - atten;
+        if (nextL > light[ni]!) {
+          light[ni] = nextL;
+          if (nextL >= 2) buckets[nextL]!.push(ni);
+        }
       }
     }
+    bucket.length = 0;
   }
   return light;
 }
@@ -225,7 +239,9 @@ function isThinBarrierBlock(blockId: string): boolean {
 }
 
 function isPassableAirOrDoor(ir: CanonicalVoxelIR, idx: number, snapshot: McVersionSnapshot): boolean {
-  if (ir.presence[idx] !== VoxelPresence.BLOCK) return true;
+  const pres = ir.presence[idx]!;
+  if (pres === VoxelPresence.AIR) return true;
+  if (pres !== VoxelPresence.BLOCK) return false; // P0-01: UNSET/SKIP is NEVER verified walkable air!
   const spec = ir.palette[ir.paletteIndices[idx]!]!;
   if (isThinBarrierBlock(spec.blockId)) return false;
   if (spec.blockId === "minecraft:iron_door") {
@@ -247,7 +263,9 @@ function computeReachableFunctionalKeys(ir: CanonicalVoxelIR, snapshot: McVersio
   let qh = 0, qt = 0;
 
   const isExteriorOpenAir = (idx: number): boolean => {
-    if (presence[idx] !== VoxelPresence.BLOCK) return true;
+    const pres = presence[idx]!;
+    if (pres === VoxelPresence.AIR) return true;
+    if (pres !== VoxelPresence.BLOCK) return false; // P0-01: UNSET/SKIP is NEVER verified exterior air!
     const spec = palette[paletteIndices[idx]!]!;
     if (isThinBarrierBlock(spec.blockId)) return false;
     if (spec.blockId.endsWith("_door") || spec.blockId.endsWith("_fence_gate")) return false;
@@ -438,44 +456,120 @@ export function auditSurvival(
   let totalNewRegressionsCount = 0;
 
   const toBase = (p: Vec3): Vec3 => ({ x: p.x - ox, y: p.y - oy, z: p.z - oz });
+  const isUnsetPresence = (p: number): boolean => p === VoxelPresence.UNSET || p === VoxelPresence.SKIP;
 
-  const normalizeToBaseFinding = (f: CheckFinding): CheckFinding => {
-    if (ox === 0 && oy === 0 && oz === 0) return f;
-    const bp = toBase(f.pos);
-    const oldCoordStr = `(${f.pos.x},${f.pos.y},${f.pos.z})`;
+  // P0-10: Translate EVERY detected array coordinate back by baseOffset ONCE BEFORE generating its
+  // DefectFingerprint or testing baseDefectFingerprints (eliminates negative-expand raw-vs-base collisions!).
+  const translateToBaseFinding = (
+    raw: Omit<CheckFinding, "fingerprint"> & { readonly fingerprintCause?: string },
+  ): CheckFinding => {
+    const bp = toBase(raw.pos);
+    const fpCause = raw.fingerprintCause ?? raw.causeSignature;
+    const oldCoordStr = `(${raw.pos.x},${raw.pos.y},${raw.pos.z})`;
     const newCoordStr = `(${bp.x},${bp.y},${bp.z})`;
+    const message =
+      (ox !== 0 || oy !== 0 || oz !== 0) && raw.message.includes(oldCoordStr)
+        ? raw.message.replace(oldCoordStr, newCoordStr)
+        : raw.message;
     return {
-      ...f,
+      ruleId: raw.ruleId,
+      severity: raw.severity,
       pos: bp,
-      fingerprint: makeFingerprint(f.ruleId, bp, f.causeSignature),
-      message: f.message.includes(oldCoordStr) ? f.message.replace(oldCoordStr, newCoordStr) : f.message,
+      causeSignature: raw.causeSignature,
+      fingerprint: makeFingerprint(raw.ruleId, bp, fpCause),
+      message,
+      ...(raw.advisoryOnly !== undefined ? { advisoryOnly: raw.advisoryOnly } : {}),
     };
   };
 
-  const isInheritedBaseDefect = (f: CheckFinding): boolean => {
-    if (baseFps.has(f.fingerprint)) return true;
-    const bp = toBase(f.pos);
-    if (baseFps.has(makeFingerprint(f.ruleId, bp, f.causeSignature))) return true;
-    return false;
-  };
+  const isInheritedBaseDefect = (baseFinding: CheckFinding): boolean => baseFps.has(baseFinding.fingerprint);
 
-  const pushFinding = (raw: CheckFinding, suppressDisplay = false): "advisory" | "inherited" | "new_regression" => {
-    const f = normalizeToBaseFinding(raw);
-    if (f.advisoryOnly) {
-      if (!suppressDisplay) advisories.push(f);
+  const pushBaseFinding = (
+    baseFinding: CheckFinding,
+    suppressDisplay = false,
+  ): "advisory" | "inherited" | "new_regression" => {
+    if (baseFinding.advisoryOnly) {
+      if (!suppressDisplay) advisories.push(baseFinding);
       return "advisory";
-    } else if (isInheritedBaseDefect(raw) || baseFps.has(f.fingerprint)) {
-      if (!suppressDisplay) inheritedWarnings.push({ ...f, severity: "WARNING" });
+    } else if (isInheritedBaseDefect(baseFinding)) {
+      if (!suppressDisplay) inheritedWarnings.push({ ...baseFinding, severity: "WARNING" });
       return "inherited";
-    } else if (f.severity === "ERROR") {
+    } else if (baseFinding.severity === "ERROR") {
       totalNewRegressionsCount++;
-      if (!suppressDisplay) newRegressions.push(f);
+      if (!suppressDisplay) newRegressions.push(baseFinding);
       return "new_regression";
     } else {
-      if (!suppressDisplay) advisories.push(f);
+      if (!suppressDisplay) advisories.push(baseFinding);
       return "advisory";
     }
   };
+
+  const pushFinding = (
+    raw: Omit<CheckFinding, "fingerprint"> & { readonly fingerprintCause?: string; readonly fingerprint?: DefectFingerprint },
+    suppressDisplay = false,
+  ): "advisory" | "inherited" | "new_regression" => {
+    return pushBaseFinding(translateToBaseFinding(raw), suppressDisplay);
+  };
+
+  let hasAnyUnsetInEdited = false;
+  for (let i = 0; i < vol; i++) {
+    if (isUnsetPresence(presence[i]!)) {
+      hasAnyUnsetInEdited = true;
+      break;
+    }
+  }
+
+  // --- P0-01: Explicit UNVERIFIED_UNSET_COVERAGE check for edits touching or bordering UNSET/SKIP cells ---
+  if (editedIndices.size > 0) {
+    let adjacentUnsetWarnCount = 0;
+    for (const idx of editedIndices) {
+      const pos = coordsFromIndex(idx, size);
+      const bp = toBase(pos);
+      if (isUnsetPresence(presence[idx]!)) {
+        pushFinding({
+          ruleId: "UNVERIFIED_UNSET_COVERAGE",
+          severity: "ERROR",
+          pos,
+          causeSignature: "edited_unset_voxel",
+          message: `Edited voxel at (${bp.x},${bp.y},${bp.z}) has UNSET/SKIP presence (unknown coverage)`,
+        });
+        continue;
+      }
+      if (
+        bp.x >= 0 && bp.y >= 0 && bp.z >= 0 &&
+        bp.x < baseIr.size.x && bp.y < baseIr.size.y && bp.z < baseIr.size.z
+      ) {
+        const bi = voxelIndex(bp.x, bp.y, bp.z, baseIr.size);
+        if (isUnsetPresence(baseIr.presence[bi]!)) {
+          pushFinding({
+            ruleId: "UNVERIFIED_UNSET_COVERAGE",
+            severity: "ERROR",
+            pos,
+            causeSignature: "base_unset_modified",
+            message: `Edited voxel at (${bp.x},${bp.y},${bp.z}) overwrote an UNSET/SKIP base cell with unknown coverage`,
+          });
+          continue;
+        }
+      }
+      if (hasAnyUnsetInEdited && adjacentUnsetWarnCount < 32) {
+        for (const [dx, dy, dz] of DIRS6) {
+          const nx = pos.x + dx, ny = pos.y + dy, nz = pos.z + dz;
+          if (nx < 0 || ny < 0 || nz < 0 || nx >= size.x || ny >= size.y || nz >= size.z) continue;
+          if (isUnsetPresence(presence[voxelIndex(nx, ny, nz, size)]!)) {
+            adjacentUnsetWarnCount++;
+            pushFinding({
+              ruleId: "UNVERIFIED_UNSET_COVERAGE",
+              severity: "WARNING",
+              pos,
+              causeSignature: "adjacent_unset_neighbor",
+              message: `Edited voxel at (${bp.x},${bp.y},${bp.z}) borders an UNSET/SKIP unknown-coverage cell at (${nx - ox},${ny - oy},${nz - oz}); neighborhood physics cannot be fully verified`,
+            });
+            break;
+          }
+        }
+      }
+    }
+  }
 
   // --- CHECK 1: 26-Adjacency Floating Island Guard (grounded at y===0 or original ground y===oy!) ---
   // Note: natural tree leaves (`*_leaves[persistent="false"]`) do NOT propagate structural support to non-leaf blocks
@@ -520,6 +614,54 @@ export function auditSurvival(
         }
       }
     }
+
+    // P0-01: Track unanchored block components touching UNSET/SKIP so we NEVER falsely report them as confirmed floating
+    // (nor silently accept them as verified supported!).
+    let touchesUnset: Uint8Array | null = null;
+    if (hasAnyUnsetInEdited) {
+      touchesUnset = new Uint8Array(vol);
+      let uqh = 0, uqt = 0;
+      for (let i = 0; i < vol; i++) {
+        if (presence[i] !== VoxelPresence.BLOCK || anchored[i]) continue;
+        const { x, y, z } = coordsFromIndex(i, size);
+        let adjUnset = false;
+        for (let dy = -1; dy <= 1 && !adjUnset; dy++) {
+          for (let dz = -1; dz <= 1 && !adjUnset; dz++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              if (dx === 0 && dy === 0 && dz === 0) continue;
+              const nx = x + dx, ny = y + dy, nz = z + dz;
+              if (nx < 0 || ny < 0 || nz < 0 || nx >= size.x || ny >= size.y || nz >= size.z) continue;
+              if (isUnsetPresence(presence[voxelIndex(nx, ny, nz, size)]!)) {
+                adjUnset = true;
+                break;
+              }
+            }
+          }
+        }
+        if (adjUnset) {
+          touchesUnset[i] = 1;
+          q[uqt++] = i;
+        }
+      }
+      while (uqh < uqt) {
+        const cur = q[uqh++]!;
+        const { x, y, z } = coordsFromIndex(cur, size);
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dz = -1; dz <= 1; dz++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              if (dx === 0 && dy === 0 && dz === 0) continue;
+              const nx = x + dx, ny = y + dy, nz = z + dz;
+              if (nx < 0 || ny < 0 || nz < 0 || nx >= size.x || ny >= size.y || nz >= size.z) continue;
+              const ni = voxelIndex(nx, ny, nz, size);
+              if (presence[ni] !== VoxelPresence.BLOCK || anchored[ni] || touchesUnset[ni]) continue;
+              touchesUnset[ni] = 1;
+              q[uqt++] = ni;
+            }
+          }
+        }
+      }
+    }
+
     // Always evaluate EVERY unanchored voxel against baseDefectFingerprints (never break early on inherited defects!).
     // Display truncation applies only to output lists when !opts.scanAllFloating, never to evaluation or new regressions.
     const maxInheritedFloatDisplay = opts.scanAllFloating ? Number.POSITIVE_INFINITY : 64;
@@ -529,24 +671,32 @@ export function auditSurvival(
     for (let i = 0; i < vol; i++) {
       if (presence[i] === VoxelPresence.BLOCK && !anchored[i]) {
         const pos = coordsFromIndex(i, size);
+        const bp = toBase(pos);
         const id = palette[paletteIndices[i]!]!.blockId;
-        const finding: CheckFinding = {
-          ruleId: "FLOATING_26ADJ",
-          severity: "ERROR",
-          pos,
-          causeSignature: id,
-          fingerprint: makeFingerprint("FLOATING_26ADJ", pos, id),
-          message: `Floating disconnected ${id} at (${pos.x},${pos.y},${pos.z}) (26-adjacency check)`,
-        };
-        const inherited = isInheritedBaseDefect(finding);
+        const baseFinding = touchesUnset && touchesUnset[i] === 1
+          ? translateToBaseFinding({
+              ruleId: "UNVERIFIED_UNSET_COVERAGE",
+              severity: "ERROR",
+              pos,
+              causeSignature: `support_borders_unset:${id}`,
+              message: `Cannot verify 26-adjacency support for ${id} at (${bp.x},${bp.y},${bp.z}): component borders UNSET/SKIP unknown coverage`,
+            })
+          : translateToBaseFinding({
+              ruleId: "FLOATING_26ADJ",
+              severity: "ERROR",
+              pos,
+              causeSignature: id,
+              message: `Floating disconnected ${id} at (${bp.x},${bp.y},${bp.z}) (26-adjacency check)`,
+            });
+        const inherited = isInheritedBaseDefect(baseFinding);
         if (inherited) {
           const suppress = inheritedFloatDisplay >= maxInheritedFloatDisplay;
           if (!suppress) inheritedFloatDisplay++;
-          pushFinding(finding, suppress);
+          pushBaseFinding(baseFinding, suppress);
         } else {
           const suppress = newFloatDisplay >= maxNewFloatDisplay;
           if (!suppress) newFloatDisplay++;
-          pushFinding(finding, suppress);
+          pushBaseFinding(baseFinding, suppress);
         }
       }
     }
@@ -605,18 +755,30 @@ export function auditSurvival(
       const { x, y, z } = coordsFromIndex(i, size);
       if (y + 1 < size.y) {
         const upIdx = voxelIndex(x, y + 1, z, size);
-        if (presence[upIdx] === VoxelPresence.BLOCK) {
+        if (isUnsetPresence(presence[upIdx]!)) {
+          if (editedIndices.size === 0 || editedIndices.has(i) || editedIndices.has(upIdx)) {
+            const pos = { x, y: y + 1, z };
+            const bChest = toBase({ x, y, z });
+            pushFinding({
+              ruleId: "UNVERIFIED_UNSET_COVERAGE",
+              severity: editedIndices.has(i) || editedIndices.has(upIdx) ? "ERROR" : "WARNING",
+              pos,
+              causeSignature: "chest_lid_unset",
+              message: `Chest at (${bChest.x},${bChest.y},${bChest.z}) has UNSET/SKIP unknown coverage directly above lid`,
+            });
+          }
+        } else if (presence[upIdx] === VoxelPresence.BLOCK) {
           const upSpec = palette[paletteIndices[upIdx]!]!;
           const upPhys = getBlockPhysics(snapshot, upSpec);
           if (upPhys.isRedstoneConductor) {
             const pos = { x, y: y + 1, z };
+            const bChest = toBase({ x, y, z });
             pushFinding({
               ruleId: "CHEST_LID_BLOCKED",
               severity: "ERROR",
               pos,
               causeSignature: upSpec.blockId,
-              fingerprint: makeFingerprint("CHEST_LID_BLOCKED", pos, upSpec.blockId),
-              message: `Chest at (${x},${y},${z}) blocked by conductive block ${upSpec.blockId} above`,
+              message: `Chest at (${bChest.x},${bChest.y},${bChest.z}) blocked by conductive block ${upSpec.blockId} above`,
             });
           }
         }
@@ -630,29 +792,47 @@ export function auditSurvival(
       const ap = ent.meta.anchor.pos;
       const [fx, fy, fz] = DIR_VEC[ent.meta.facing];
       const bx = ap.x - fx, by = ap.y - fy, bz = ap.z - fz;
-      // Back wall must exist and have a sturdy face
+      // Back wall must exist and have a sturdy face (never treat UNSET/SKIP as confirmed missing support!)
       let backOk = false;
+      let backUnset = false;
       if (bx >= 0 && by >= 0 && bz >= 0 && bx < size.x && by < size.y && bz < size.z) {
         const bi = voxelIndex(bx, by, bz, size);
-        if (presence[bi] === VoxelPresence.BLOCK) {
+        if (isUnsetPresence(presence[bi]!)) {
+          backUnset = true;
+        } else if (presence[bi] === VoxelPresence.BLOCK) {
           const bPhys = getBlockPhysics(snapshot, palette[paletteIndices[bi]!]!);
           backOk = bPhys.isFaceSturdySide || bPhys.occludes;
         }
       }
-      if (!backOk) {
+      if (backUnset) {
+        pushFinding({
+          ruleId: "UNVERIFIED_UNSET_COVERAGE",
+          severity: "ERROR",
+          pos: ap,
+          causeSignature: `hanging_support_unset:${id}`,
+          message: `Hanging ${id} at (${ap.x - ox},${ap.y - oy},${ap.z - oz}) has UNSET/SKIP backing cell (support unverified)`,
+        });
+      } else if (!backOk) {
         pushFinding({
           ruleId: "HANGING_NO_SUPPORT",
           severity: "ERROR",
           pos: ap,
           causeSignature: id,
-          fingerprint: makeFingerprint("HANGING_NO_SUPPORT", ap, id),
           message: `Hanging ${id} at (${ap.x},${ap.y},${ap.z}) lost its support wall behind it`,
         });
       }
       // Front cell (anchor) must NOT be replaced by an opaque solid block
       if (ap.x >= 0 && ap.y >= 0 && ap.z >= 0 && ap.x < size.x && ap.y < size.y && ap.z < size.z) {
         const aIdx = voxelIndex(ap.x, ap.y, ap.z, size);
-        if (presence[aIdx] === VoxelPresence.BLOCK) {
+        if (isUnsetPresence(presence[aIdx]!)) {
+          pushFinding({
+            ruleId: "UNVERIFIED_UNSET_COVERAGE",
+            severity: "ERROR",
+            pos: ap,
+            causeSignature: `hanging_front_unset:${id}`,
+            message: `Hanging ${id} anchor at (${ap.x - ox},${ap.y - oy},${ap.z - oz}) is in UNSET/SKIP unknown coverage`,
+          });
+        } else if (presence[aIdx] === VoxelPresence.BLOCK) {
           const blockSpec = palette[paletteIndices[aIdx]!]!;
           if (getBlockPhysics(snapshot, blockSpec).occludes) {
             pushFinding({
@@ -660,7 +840,6 @@ export function auditSurvival(
               severity: "ERROR",
               pos: ap,
               causeSignature: blockSpec.blockId,
-              fingerprint: makeFingerprint("HANGING_OCCLUDED", ap, blockSpec.blockId),
               message: `Hanging ${id} at (${ap.x},${ap.y},${ap.z}) occluded by solid block ${blockSpec.blockId}`,
             });
           }
@@ -730,20 +909,30 @@ export function auditSurvival(
     const pos = { x, y, z };
     if (isAnyRail) {
       let hasSturdyFloor = y === 0;
+      let floorUnset = false;
       if (!hasSturdyFloor) {
         const belowIdx = voxelIndex(x, y - 1, z, size);
-        if (presence[belowIdx] === VoxelPresence.BLOCK) {
+        if (isUnsetPresence(presence[belowIdx]!)) {
+          floorUnset = true;
+        } else if (presence[belowIdx] === VoxelPresence.BLOCK) {
           const belowSpec = palette[paletteIndices[belowIdx]!]!;
           hasSturdyFloor = canSupportRailTop(belowSpec);
         }
       }
-      if (!hasSturdyFloor) {
+      if (floorUnset) {
+        pushFinding({
+          ruleId: "UNVERIFIED_UNSET_COVERAGE",
+          severity: "ERROR",
+          pos,
+          causeSignature: `${id}:floor_unset`,
+          message: `Rail ${id} at (${x - ox},${y - oy},${z - oz}) rests above UNSET/SKIP unknown coverage (support unverified)`,
+        });
+      } else if (!hasSturdyFloor) {
         pushFinding({
           ruleId: "UNSUPPORTED_ATTACHMENT",
           severity: "ERROR",
           pos,
           causeSignature: `${id}:floor`,
-          fingerprint: makeFingerprint("UNSUPPORTED_ATTACHMENT", pos, `${id}:floor`),
           message: `Rail ${id} at (${x},${y},${z}) lacks a sturdy supporting top face at y-1`,
         });
       }
@@ -752,47 +941,71 @@ export function auditSurvival(
         const bx = x + backDir[0];
         const bz = z + backDir[1];
         let hasSturdyBack = bx < 0 || bz < 0 || bx >= size.x || bz >= size.z;
+        let backUnset = false;
         if (!hasSturdyBack) {
           const backIdx = voxelIndex(bx, y, bz, size);
-          if (presence[backIdx] === VoxelPresence.BLOCK) {
+          if (isUnsetPresence(presence[backIdx]!)) {
+            backUnset = true;
+          } else if (presence[backIdx] === VoxelPresence.BLOCK) {
             const backSpec = palette[paletteIndices[backIdx]!]!;
             hasSturdyBack = canSupportRailTop(backSpec);
           }
         }
-        if (!hasSturdyBack) {
+        if (backUnset) {
+          pushFinding({
+            ruleId: "UNVERIFIED_UNSET_COVERAGE",
+            severity: "ERROR",
+            pos,
+            causeSignature: `${id}:slope_backing_unset`,
+            message: `Sloped rail ${id} (${spec.properties.shape}) at (${x - ox},${y - oy},${z - oz}) has UNSET/SKIP backing at (${bx - ox},${y - oy},${bz - oz})`,
+          });
+        } else if (!hasSturdyBack) {
           pushFinding({
             ruleId: "UNSUPPORTED_ATTACHMENT",
             severity: "ERROR",
             pos,
             causeSignature: `${id}:slope_backing`,
-            fingerprint: makeFingerprint("UNSUPPORTED_ATTACHMENT", pos, `${id}:slope_backing`),
-            message: `Sloped rail ${id} (${spec.properties.shape}) at (${x},${y},${z}) lacks a sturdy backing block at (${bx},${y},${bz})`,
+            message: `Sloped rail ${id} (${spec.properties.shape}) at (${x},${y},${z}) lacks a sturdy backing block at (${bx - ox},${y - oy},${bz - oz})`,
           });
         }
       }
       continue;
     }
     if (isLantern && spec.properties.hanging === "true") {
-      const hasCeiling = y + 1 < size.y && presence[voxelIndex(x, y + 1, z, size)] === VoxelPresence.BLOCK;
-      if (!hasCeiling) {
+      const ceilIdx = y + 1 < size.y ? voxelIndex(x, y + 1, z, size) : -1;
+      if (ceilIdx >= 0 && isUnsetPresence(presence[ceilIdx]!)) {
+        pushFinding({
+          ruleId: "UNVERIFIED_UNSET_COVERAGE",
+          severity: "ERROR",
+          pos,
+          causeSignature: `${id}:hanging_unset`,
+          message: `Hanging ${id} at (${x - ox},${y - oy},${z - oz}) has UNSET/SKIP ceiling cell above it (support unverified)`,
+        });
+      } else if (ceilIdx < 0 || presence[ceilIdx] !== VoxelPresence.BLOCK) {
         pushFinding({
           ruleId: "UNSUPPORTED_ATTACHMENT",
           severity: "ERROR",
           pos,
           causeSignature: `${id}:hanging`,
-          fingerprint: makeFingerprint("UNSUPPORTED_ATTACHMENT", pos, `${id}:hanging`),
           message: `Hanging ${id} at (${x},${y},${z}) has empty air directly above it (must attach to a ceiling block at y+1)`,
         });
       }
     } else {
-      const hasFloor = y === 0 || presence[voxelIndex(x, y - 1, z, size)] === VoxelPresence.BLOCK;
-      if (!hasFloor) {
+      const floorIdx = y > 0 ? voxelIndex(x, y - 1, z, size) : -1;
+      if (floorIdx >= 0 && isUnsetPresence(presence[floorIdx]!)) {
+        pushFinding({
+          ruleId: "UNVERIFIED_UNSET_COVERAGE",
+          severity: "ERROR",
+          pos,
+          causeSignature: `${id}:standing_unset`,
+          message: `Standing ${id} at (${x - ox},${y - oy},${z - oz}) rests on UNSET/SKIP unknown coverage (support unverified)`,
+        });
+      } else if (y > 0 && presence[floorIdx] !== VoxelPresence.BLOCK) {
         pushFinding({
           ruleId: "UNSUPPORTED_ATTACHMENT",
           severity: "ERROR",
           pos,
           causeSignature: `${id}:standing`,
-          fingerprint: makeFingerprint("UNSUPPORTED_ATTACHMENT", pos, `${id}:standing`),
           message: `Standing ${id} at (${x},${y},${z}) has empty air directly below it (must rest on a support block at y-1)`,
         });
       }
@@ -824,24 +1037,24 @@ export function auditSurvival(
         editedIndices.has(up1) ||
         editedIndices.has(up2);
       if (!isNearEdit) continue;
-      const finding: CheckFinding = {
+      const baseFinding = translateToBaseFinding({
         ruleId: "SPAWN_DARK_SPOT",
         severity: profile === "survival_base" ? "WARNING" : "INFO",
         pos,
         causeSignature: `${spec.blockId}@L${blockLight[up1]!}`,
-        fingerprint: makeFingerprint("SPAWN_DARK_SPOT", pos, spec.blockId),
-        message: `Dark spawnable air at (${pos.x},${pos.y},${pos.z}) above floor ${spec.blockId} at (${x - ox},${y - oy},${z - oz}) (blockLight=${blockLight[up1]!})`,
+        fingerprintCause: spec.blockId,
+        message: `Dark spawnable air at (${pos.x - ox},${pos.y - oy},${pos.z - oz}) above floor ${spec.blockId} at (${x - ox},${y - oy},${z - oz}) (blockLight=${blockLight[up1]!})`,
         advisoryOnly: profile === "creative_landmark",
-      };
-      const inherited = !finding.advisoryOnly && isInheritedBaseDefect(finding);
+      });
+      const inherited = !baseFinding.advisoryOnly && isInheritedBaseDefect(baseFinding);
       if (inherited) {
         if (inheritedSpawnDisplay < maxSpawn) {
           inheritedSpawnDisplay++;
-          pushFinding(finding);
+          pushBaseFinding(baseFinding);
         }
       } else if (newSpawnDisplay < maxSpawn) {
         newSpawnDisplay++;
-        pushFinding(finding);
+        pushBaseFinding(baseFinding);
       }
     }
   }
@@ -870,10 +1083,12 @@ export function auditSurvival(
       }
     }
 
-    // --- CHECK 5b: Single-Door 2-Tall Headroom Clearance (`DOOR_HEADROOM_BLOCKED`, ERROR in BOTH survival & creative!) ---
+    // --- CHECK 5b: Door Removal/Half-Breakage (`DOOR_REMOVED_OR_BROKEN`, P0-12) & 2-Tall Headroom Clearance (`DOOR_HEADROOM_BLOCKED`) ---
     const isDoorApproachCellClear = (irObj: CanonicalVoxelIR, x: number, y: number, z: number, dyOffset: 0 | 1): boolean => {
       const idx = voxelIndex(x, y, z, irObj.size);
-      if (irObj.presence[idx] !== VoxelPresence.BLOCK) return true;
+      const pres = irObj.presence[idx]!;
+      if (pres === VoxelPresence.AIR) return true;
+      if (pres !== VoxelPresence.BLOCK) return false; // P0-01: UNSET/SKIP is NEVER verified clear!
       const cellSpec = irObj.palette[irObj.paletteIndices[idx]!]!;
       if (cellSpec.blockId.endsWith("_trapdoor")) {
         if (cellSpec.properties.open === "true") return true;
@@ -887,6 +1102,7 @@ export function auditSurvival(
     const inEdited = (x: number, y: number, z: number) =>
       x >= 0 && y >= 0 && z >= 0 && x < size.x && y < size.y && z < size.z;
 
+    const checkedBaseDoorLowerIndices = new Set<number>();
     const baseVol = baseIr.size.x * baseIr.size.y * baseIr.size.z;
     for (let bi = 0; bi < baseVol; bi++) {
       if (baseIr.presence[bi] !== VoxelPresence.BLOCK) continue;
@@ -896,9 +1112,70 @@ export function auditSurvival(
       const ex = bx + ox, ey = by + oy, ez = bz + oz;
       if (!inEdited(ex, ey, ez)) continue;
       const ei = voxelIndex(ex, ey, ez, size);
-      if (presence[ei] !== VoxelPresence.BLOCK) continue;
+      checkedBaseDoorLowerIndices.add(ei);
+
+      // Check whether the original base door had a matching upper half
+      let baseHadUpper = false;
+      if (inBase(bx, by + 1, bz)) {
+        const bui = voxelIndex(bx, by + 1, bz, baseIr.size);
+        if (baseIr.presence[bui] === VoxelPresence.BLOCK) {
+          const bUpSpec = baseIr.palette[baseIr.paletteIndices[bui]!]!;
+          if (bUpSpec.blockId.endsWith("_door") && bUpSpec.properties.half === "upper") {
+            baseHadUpper = true;
+          }
+        }
+      }
+
+      const lowerIsDoor =
+        presence[ei] === VoxelPresence.BLOCK &&
+        palette[paletteIndices[ei]!]!.blockId.endsWith("_door") &&
+        palette[paletteIndices[ei]!]!.properties.half !== "upper";
+
+      if (!lowerIsDoor) {
+        const replacementLabel =
+          presence[ei] === VoxelPresence.BLOCK
+            ? palette[paletteIndices[ei]!]!.blockId
+            : presence[ei] === VoxelPresence.AIR
+              ? "minecraft:air"
+              : "UNSET";
+        pushFinding({
+          ruleId: "DOOR_REMOVED_OR_BROKEN",
+          severity: "ERROR",
+          pos: { x: ex, y: ey, z: ez },
+          causeSignature: `${baseSpec.blockId}:removed:${replacementLabel}`,
+          message: `Base door ${baseSpec.blockId} at (${bx},${by},${bz}) was removed or replaced by ${replacementLabel}`,
+        });
+        continue;
+      }
+
       const editedSpec = palette[paletteIndices[ei]!]!;
-      if (!editedSpec.blockId.endsWith("_door") || editedSpec.properties.half === "upper") continue;
+      if (baseHadUpper) {
+        let upperValid = false;
+        if (inEdited(ex, ey + 1, ez)) {
+          const eui = voxelIndex(ex, ey + 1, ez, size);
+          if (presence[eui] === VoxelPresence.BLOCK) {
+            const eUpSpec = palette[paletteIndices[eui]!]!;
+            if (
+              eUpSpec.blockId === editedSpec.blockId &&
+              eUpSpec.properties.half === "upper" &&
+              (eUpSpec.properties.facing ?? "") === (editedSpec.properties.facing ?? "") &&
+              (eUpSpec.properties.hinge ?? "") === (editedSpec.properties.hinge ?? "")
+            ) {
+              upperValid = true;
+            }
+          }
+        }
+        if (!upperValid) {
+          pushFinding({
+            ruleId: "DOOR_REMOVED_OR_BROKEN",
+            severity: "ERROR",
+            pos: { x: ex, y: ey + 1, z: ez },
+            causeSignature: `${baseSpec.blockId}:half_broken`,
+            message: `Base door ${baseSpec.blockId} at (${bx},${by},${bz}) lost its matching upper half at (${bx},${by + 1},${bz})`,
+          });
+          continue;
+        }
+      }
 
       const facing = (editedSpec.properties.facing ?? baseSpec.properties.facing) as HorizontalDir | undefined;
       let approachDirs: readonly (readonly [number, number])[];
@@ -941,8 +1218,18 @@ export function auditSurvival(
         for (const dy of [0, 1] as const) {
           const ax = ex + dx, ay = ey + dy, az = ez + dz;
           if (!inEdited(ax, ay, az)) continue;
-          if (isDoorApproachCellClear(editedIr, ax, ay, az, dy)) continue;
           const aIdx = voxelIndex(ax, ay, az, size);
+          if (isUnsetPresence(presence[aIdx]!)) {
+            pushFinding({
+              ruleId: "UNVERIFIED_UNSET_COVERAGE",
+              severity: "ERROR",
+              pos: { x: ax, y: ay, z: az },
+              causeSignature: `door_approach_unset:dy${dy}`,
+              message: `Doorway (${bx},${by},${bz}) approach cell (${ax - ox},${ay - oy},${az - oz}) is UNSET/SKIP (clearance unverified)`,
+            });
+            continue;
+          }
+          if (isDoorApproachCellClear(editedIr, ax, ay, az, dy)) continue;
           const blockerId = presence[aIdx] === VoxelPresence.BLOCK
             ? palette[paletteIndices[aIdx]!]!.blockId
             : "minecraft:unknown";
@@ -953,10 +1240,55 @@ export function auditSurvival(
             severity: "ERROR",
             pos,
             causeSignature: causeSig,
-            fingerprint: makeFingerprint("DOOR_HEADROOM_BLOCKED", pos, causeSig),
             message: `Blocked ${dy === 1 ? "upper headroom" : "lower passage"} at (${ax},${ay},${az}) by ${blockerId} for doorway (${bx},${by},${bz}) (${editedSpec.blockId})`,
           });
         }
+      }
+    }
+
+    // Also catch any newly created orphan single half-door among edited voxels (P0-12 / P1-12)
+    for (const idx of editedIndices) {
+      if (presence[idx] !== VoxelPresence.BLOCK) continue;
+      const spec = palette[paletteIndices[idx]!]!;
+      if (!spec.blockId.endsWith("_door")) continue;
+      const { x: ex, y: ey, z: ez } = coordsFromIndex(idx, size);
+      const isUpper = spec.properties.half === "upper";
+      const mateY = isUpper ? ey - 1 : ey + 1;
+      let hasMatchingMate = false;
+      if (inEdited(ex, mateY, ez)) {
+        const mi = voxelIndex(ex, mateY, ez, size);
+        if (presence[mi] === VoxelPresence.BLOCK) {
+          const mate = palette[paletteIndices[mi]!]!;
+          if (
+            mate.blockId === spec.blockId &&
+            (isUpper ? mate.properties.half !== "upper" : mate.properties.half === "upper") &&
+            (mate.properties.facing ?? "") === (spec.properties.facing ?? "") &&
+            (mate.properties.hinge ?? "") === (spec.properties.hinge ?? "")
+          ) {
+            hasMatchingMate = true;
+          }
+        }
+      }
+      if (!hasMatchingMate) {
+        if (!isUpper && checkedBaseDoorLowerIndices.has(idx)) {
+          // Already emitted half_broken above if base had upper; only skip if base itself was already an orphan lower door
+          const bx = ex - ox, by = ey - oy, bz = ez - oz;
+          const baseAlreadyOrphan =
+            inBase(bx, by, bz) &&
+            baseIr.presence[voxelIndex(bx, by, bz, baseIr.size)] === VoxelPresence.BLOCK &&
+            baseIr.palette[baseIr.paletteIndices[voxelIndex(bx, by, bz, baseIr.size)]!]!.blockId.endsWith("_door") &&
+            (!inBase(bx, by + 1, bz) ||
+              baseIr.presence[voxelIndex(bx, by + 1, bz, baseIr.size)] !== VoxelPresence.BLOCK ||
+              !baseIr.palette[baseIr.paletteIndices[voxelIndex(bx, by + 1, bz, baseIr.size)]!]!.blockId.endsWith("_door"));
+          if (baseAlreadyOrphan) continue;
+        }
+        pushFinding({
+          ruleId: "DOOR_REMOVED_OR_BROKEN",
+          severity: "ERROR",
+          pos: { x: ex, y: ey, z: ez },
+          causeSignature: `${spec.blockId}:${isUpper ? "orphan_upper" : "orphan_lower"}`,
+          message: `Broken single half-door (${spec.blockId}, half=${spec.properties.half ?? "lower"}) at (${ex - ox},${ey - oy},${ez - oz}) lacks its matching ${isUpper ? "lower" : "upper"} half`,
+        });
       }
     }
   }
@@ -1145,24 +1477,23 @@ export function auditSurvival(
         }
         seenFlam.add(fIdx);
         const pos = { x: fx, y: fy, z: fz };
-        const finding: CheckFinding = {
+        const baseFinding = translateToBaseFinding({
           ruleId: "LAVA_FIRE_HAZARD",
           severity: profile === "survival_base" ? "ERROR" : "WARNING",
           pos,
           causeSignature: `${srcId}:${fSpec.blockId}`,
-          fingerprint: makeFingerprint("LAVA_FIRE_HAZARD", pos, `${srcId}:${fSpec.blockId}`),
-          message: `Fire hazard: flammable ${fSpec.blockId} at (${fx},${fy},${fz}) can ignite from ${srcId} at (${srcPos.x - ox},${srcPos.y - oy},${srcPos.z - oz}) via air cell (${ax - ox},${ay - oy},${az - oz})`,
+          message: `Fire hazard: flammable ${fSpec.blockId} at (${fx - ox},${fy - oy},${fz - oz}) can ignite from ${srcId} at (${srcPos.x - ox},${srcPos.y - oy},${srcPos.z - oz}) via air cell (${ax - ox},${ay - oy},${az - oz})`,
           advisoryOnly: profile === "creative_landmark",
-        };
-        const inherited = !finding.advisoryOnly && isInheritedBaseDefect(finding);
+        });
+        const inherited = !baseFinding.advisoryOnly && isInheritedBaseDefect(baseFinding);
         if (inherited) {
           const suppress = inheritedHazardDisplay >= maxInheritedHazardDisplay;
           if (!suppress) inheritedHazardDisplay++;
-          pushFinding(finding, suppress);
+          pushBaseFinding(baseFinding, suppress);
         } else {
           const suppress = newHazardDisplay >= maxNewHazardDisplay;
           if (!suppress) newHazardDisplay++;
-          pushFinding(finding, suppress);
+          pushBaseFinding(baseFinding, suppress);
         }
       }
     };
@@ -1337,7 +1668,7 @@ export function auditSurvival(
             }
           }
           if (exemptedByExistingCount) continue;
-          // Pass editedIr coords to pushFinding (normalizeToBaseFinding subtracts baseOffset exactly once!)
+          // P0-10: Pass array-space editedPos ONCE into pushFinding -> translateToBaseFinding translates pos & fingerprint cleanly to (bx,by,bz)
           const editedPos = { x: ex, y: ey, z: ez };
           const suppress = bannedDisplayCount >= maxBannedDisplay;
           if (!suppress) bannedDisplayCount++;
@@ -1346,7 +1677,6 @@ export function auditSurvival(
             severity: "ERROR",
             pos: editedPos,
             causeSignature: `banned:${newId}`,
-            fingerprint: makeFingerprint("USER_BANNED_BLOCK", { x: bx, y: by, z: bz }, `banned:${newId}`),
             message: `Placed user-banned block ${newId} at (${bx},${by},${bz})`,
           }, suppress);
         }
@@ -1558,12 +1888,14 @@ export function computeDeliveryBom(
     for (let ez = 0; ez < eSize.z; ez++) {
       for (let ex = 0; ex < eSize.x; ex++) {
         const ei = voxelIndex(ex, ey, ez, eSize);
-        const newSpec = editedIr.presence[ei] === VoxelPresence.BLOCK ? editedIr.palette[editedIr.paletteIndices[ei]!]! : null;
+        const rawNewSpec = editedIr.presence[ei] === VoxelPresence.BLOCK ? editedIr.palette[editedIr.paletteIndices[ei]!]! : null;
+        const newSpec = rawNewSpec && !isCanonicalAirBlockId(rawNewSpec.blockId) ? rawNewSpec : null;
         const bx = ex - ox, by = ey - oy, bz = ez - oz;
         let oldSpec = null;
         if (bx >= 0 && by >= 0 && bz >= 0 && bx < bSize.x && by < bSize.y && bz < bSize.z) {
           const bi = voxelIndex(bx, by, bz, bSize);
-          oldSpec = baseIr.presence[bi] === VoxelPresence.BLOCK ? baseIr.palette[baseIr.paletteIndices[bi]!]! : null;
+          const rawOldSpec = baseIr.presence[bi] === VoxelPresence.BLOCK ? baseIr.palette[baseIr.paletteIndices[bi]!]! : null;
+          oldSpec = rawOldSpec && !isCanonicalAirBlockId(rawOldSpec.blockId) ? rawOldSpec : null;
         }
         if ((oldSpec?.stateStr ?? "AIR") === (newSpec?.stateStr ?? "AIR")) continue;
         const oldId = oldSpec?.blockId ?? null;

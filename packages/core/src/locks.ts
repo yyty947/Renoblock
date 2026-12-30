@@ -251,6 +251,7 @@ export function getHangingEntityFootprint(ent: {
   let ph = 1;
   const raw = ent.rawNbt && typeof ent.rawNbt === "object" ? (ent.rawNbt as Record<string, unknown>) : null;
   const rawVariant = raw?.variant ?? raw?.Motive;
+  const clampPaintingDim = (n: number): number => Math.max(1, Math.min(16, Math.round(n)));
   if (typeof rawVariant === "string" && rawVariant.trim().length > 0) {
     const key = rawVariant.trim().replace(/^minecraft:/, "");
     const dims = PAINTING_VARIANT_DIMS[key];
@@ -263,14 +264,14 @@ export function getHangingEntityFootprint(ent: {
     const rw = Number(rv.width);
     const rh = Number(rv.height);
     if (Number.isFinite(rw) && rw >= 1 && Number.isFinite(rh) && rh >= 1) {
-      pw = Math.round(rw);
-      ph = Math.round(rh);
+      pw = clampPaintingDim(rw);
+      ph = clampPaintingDim(rh);
     }
   } else if (ent.meta.boundingSize) {
     const bs = ent.meta.boundingSize;
     const horiz = facing === "north" || facing === "south" ? bs.x : bs.z;
-    if (Number.isFinite(horiz) && horiz >= 1) pw = Math.round(horiz);
-    if (Number.isFinite(bs.y) && bs.y >= 1) ph = Math.round(bs.y);
+    if (Number.isFinite(horiz) && horiz >= 1) pw = clampPaintingDim(horiz);
+    if (Number.isFinite(bs.y) && bs.y >= 1) ph = clampPaintingDim(bs.y);
   }
 
   const ccw: readonly [number, number] =
@@ -445,10 +446,20 @@ export function canReskinLockedVoxel(
   return false;
 }
 
+export interface DecorativeSpecialBlockNotice {
+  readonly count: number;
+  readonly samplePositions: readonly Vec3[];
+}
+
+export interface ComputeLockOptions {
+  readonly buildProfile?: BuildProfile;
+}
+
 export interface LockComputationResult {
   readonly permissionMask: Uint8Array;
   readonly lockReasons: ReadonlyMap<number, string>;
   readonly observerWatchedIndices: ReadonlySet<number>;
+  readonly decorativeSpecialBlockNotice?: DecorativeSpecialBlockNotice;
   readonly stats: {
     readonly red: number;
     readonly yellow: number;
@@ -459,21 +470,53 @@ export interface LockComputationResult {
   };
 }
 
+const COMMAND_BLOCK_IDS: ReadonlySet<string> = new Set([
+  "minecraft:command_block",
+  "minecraft:chain_command_block",
+  "minecraft:repeating_command_block",
+]);
+
+const STRUCT_JIGSAW_IDS: ReadonlySet<string> = new Set([
+  "minecraft:structure_block",
+  "minecraft:jigsaw",
+]);
+
+function unwrapNbtPrimitive(v: unknown): unknown {
+  if (v && typeof v === "object" && "valueOf" in v) {
+    return (v as { valueOf(): unknown }).valueOf();
+  }
+  return v;
+}
+
+function isNonEmptyNbtString(v: unknown): boolean {
+  const prim = unwrapNbtPrimitive(v);
+  return typeof prim === "string" && prim.trim().length > 0;
+}
+
+function isNbtTruthyFlag(v: unknown): boolean {
+  const prim = unwrapNbtPrimitive(v);
+  return prim === true || prim === 1 || prim === 1n;
+}
+
 /**
  * Computes deterministic Red / Yellow / CustomState / Green topological protection mask (D-05, D-13, D-15):
  * - RED: Redstone/mechanical core + support/attachment + conductive neighbors + QC zones + piston 12-block chains
  *   + slime/honey domains + observer watch/output + note_block base/air + containers/BEs/enchanting/farmland+crops
- *   + entity attachment walls & occupied spaces + non-minecraft:* mod blocks + ice/water-elevator stop signs.
+ *   + entity attachment walls & occupied spaces + non-minecraft:* mod blocks + ice/water-elevator stop signs
+ *   + active command/structure/jigsaw blocks (and barrier/light; isolated empty ones stay RED in survival_base, GREEN+notice in creative_landmark).
  * - YELLOW: Anti-stick slime buffers + diagonal climbing-wire cutoff air + fluid-retaining walls + chest/shulker lid
  *   clearance + sculk wool buffers + 1-block mod/entity buffer.
+ * - READONLY: UNSET/SKIP unknown-coverage cells (`unknown_coverage_unset`) and wall-signal neighbors.
  * - CUSTOM_STATE: Preserves intentional special states (waterlogged, persistent leaves) against updateShape clobbering.
  */
 export function computeTopologicalPermissionMask(
   ir: CanonicalVoxelIR,
   snapshot: McVersionSnapshot = loadMc12111Snapshot(),
+  options?: ComputeLockOptions,
 ): LockComputationResult {
   const { size, presence, palette, paletteIndices } = ir;
   const vol = size.x * size.y * size.z;
+  const buildProfile: BuildProfile = options?.buildProfile ?? "survival_base";
   const mask = new Uint8Array(vol); // defaults to PermissionCode.GREEN (0)
   const reasons = new Map<number, string>();
   const observerWatchedIndices = new Set<number>();
@@ -481,9 +524,36 @@ export function computeTopologicalPermissionMask(
   const inBounds = (x: number, y: number, z: number) =>
     x >= 0 && y >= 0 && z >= 0 && x < size.x && y < size.y && z < size.z;
 
+  const isUnknownIdx = (idx: number): boolean =>
+    presence[idx] === VoxelPresence.UNSET || presence[idx] === VoxelPresence.SKIP;
+
+  const isUnknownAt = (x: number, y: number, z: number): boolean => {
+    if (!inBounds(x, y, z)) return false;
+    return isUnknownIdx(voxelIndex(x, y, z, size));
+  };
+
+  const isConfirmedAirAt = (x: number, y: number, z: number): boolean => {
+    if (!inBounds(x, y, z)) return false;
+    return presence[voxelIndex(x, y, z, size)] === VoxelPresence.AIR;
+  };
+
+  // P0-01: Mark ALL UNSET/SKIP voxels READONLY ("unknown_coverage_unset") upfront so unknown coverage is never editable
+  for (let i = 0; i < vol; i++) {
+    if (isUnknownIdx(i)) {
+      mask[i] = PermissionCode.READONLY;
+      reasons.set(i, "unknown_coverage_unset");
+    }
+  }
+
   const setPerm = (x: number, y: number, z: number, level: PermissionCodeValue, reason: string) => {
     if (!inBounds(x, y, z)) return;
     const idx = voxelIndex(x, y, z, size);
+    if (isUnknownIdx(idx)) {
+      // Never reclassify UNSET/SKIP unknown-coverage voxels as confirmed dry air clearances or reskinnable!
+      mask[idx] = PermissionCode.READONLY;
+      reasons.set(idx, "unknown_coverage_unset");
+      return;
+    }
     if (
       level > mask[idx]! ||
       (level === PermissionCode.ORANGE_RESKIN && mask[idx] === PermissionCode.ORANGE_RESKIN && reason === "piston_push_chain_movable")
@@ -516,8 +586,94 @@ export function computeTopologicalPermissionMask(
     }
   };
 
-  // Mark BlockEntity positions RED unconditionally
+  // Pre-index BlockEntities & smart-grade active vs isolated-empty command/structure/jigsaw blocks
+  const beByIndex = new Map<number, (typeof ir.sidecar.blockEntities)[number]>();
   for (const be of ir.sidecar.blockEntities) {
+    if (inBounds(be.pos.x, be.pos.y, be.pos.z)) {
+      beByIndex.set(voxelIndex(be.pos.x, be.pos.y, be.pos.z, size), be);
+    }
+  }
+
+  const hasAdjacentRedstone = (x: number, y: number, z: number): boolean => {
+    for (const [dx, dy, dz] of DIRS6) {
+      const nb = blockAt(x + dx, y + dy, z + dz);
+      if (nb && isRedstoneComponent(nb.blockId)) return true;
+    }
+    return false;
+  };
+
+  const commandBlockIndices = new Set<number>();
+  const activeCommandBlocks = new Set<number>();
+  const activeStructJigsaw = new Set<number>();
+
+  for (let i = 0; i < vol; i++) {
+    if (presence[i] !== VoxelPresence.BLOCK) continue;
+    const bid = palette[paletteIndices[i]!]!.blockId;
+    if (COMMAND_BLOCK_IDS.has(bid)) {
+      commandBlockIndices.add(i);
+      const { x, y, z } = coordsFromIndex(i, size);
+      const raw = beByIndex.get(i)?.rawNbt as Record<string, unknown> | undefined;
+      if (
+        (raw && (isNonEmptyNbtString(raw.Command) || isNbtTruthyFlag(raw.auto))) ||
+        hasAdjacentRedstone(x, y, z)
+      ) {
+        activeCommandBlocks.add(i);
+      }
+    } else if (STRUCT_JIGSAW_IDS.has(bid)) {
+      const { x, y, z } = coordsFromIndex(i, size);
+      const raw = beByIndex.get(i)?.rawNbt as Record<string, unknown> | undefined;
+      if (
+        (raw &&
+          (isNonEmptyNbtString(raw.name) ||
+            isNonEmptyNbtString(raw.target) ||
+            isNonEmptyNbtString(raw.pool))) ||
+        hasAdjacentRedstone(x, y, z)
+      ) {
+        activeStructJigsaw.add(i);
+      }
+    }
+  }
+
+  // Transitive 6-adjacent active command-block chain propagation
+  if (activeCommandBlocks.size > 0 && commandBlockIndices.size > activeCommandBlocks.size) {
+    const cmdQueue = [...activeCommandBlocks];
+    let qh = 0;
+    while (qh < cmdQueue.length) {
+      const cur = cmdQueue[qh++]!;
+      const { x, y, z } = coordsFromIndex(cur, size);
+      for (const [dx, dy, dz] of DIRS6) {
+        const nx = x + dx, ny = y + dy, nz = z + dz;
+        if (!inBounds(nx, ny, nz)) continue;
+        const ni = voxelIndex(nx, ny, nz, size);
+        if (commandBlockIndices.has(ni) && !activeCommandBlocks.has(ni)) {
+          activeCommandBlocks.add(ni);
+          cmdQueue.push(ni);
+        }
+      }
+    }
+  }
+
+  // Mark active command/structure/jigsaw blocks RED with specific reasons BEFORE generic BE loop
+  for (const idx of activeCommandBlocks) {
+    const { x, y, z } = coordsFromIndex(idx, size);
+    setPerm(x, y, z, PermissionCode.RED, "active_command_block");
+  }
+  for (const idx of activeStructJigsaw) {
+    const { x, y, z } = coordsFromIndex(idx, size);
+    const bid = palette[paletteIndices[idx]!]!.blockId;
+    setPerm(x, y, z, PermissionCode.RED, `active_special_block:${bid}`);
+  }
+
+  const decorativeSpecialCandidates: number[] = [];
+
+  // Mark BlockEntity positions RED unconditionally EXCEPT command/structure/jigsaw blocks
+  // (which are explicitly smart-graded above and in step 1b with accurate active/protected/creative reasons).
+  for (const be of ir.sidecar.blockEntities) {
+    if (!inBounds(be.pos.x, be.pos.y, be.pos.z)) continue;
+    const bAt = blockAt(be.pos.x, be.pos.y, be.pos.z);
+    if (bAt !== null && (COMMAND_BLOCK_IDS.has(bAt.blockId) || STRUCT_JIGSAW_IDS.has(bAt.blockId))) {
+      continue;
+    }
     setPerm(be.pos.x, be.pos.y, be.pos.z, PermissionCode.RED, `block_entity:${be.meta.id}`);
   }
 
@@ -574,6 +730,7 @@ export function computeTopologicalPermissionMask(
       for (let x = 0; x < size.x; x++) {
         if (x !== 0 && x !== size.x - 1 && z !== 0 && z !== size.z - 1) continue;
         for (let y = size.y - 1; y >= 0; y--) {
+          if (isUnknownAt(x, y, z)) break;
           const b = blockAt(x, y, z);
           if (!b) continue;
           if (b.blockId === "minecraft:water") {
@@ -598,6 +755,7 @@ export function computeTopologicalPermissionMask(
           if (wy > seaSurfaceY) return true;
           if (mask[wIdx]! >= PermissionCode.YELLOW) return true; // entity / mob / redstone cell
           for (const [dx, dy, dz] of DIRS6) {
+            if (isUnknownAt(wx + dx, wy + dy, wz + dz)) return true;
             const nb = blockAt(wx + dx, wy + dy, wz + dz);
             if (!nb) continue;
             const nid = nb.blockId;
@@ -674,8 +832,10 @@ export function computeTopologicalPermissionMask(
     for (const [dx, dy, dz] of DIRS6) {
       const nx = wx + dx, ny = wy + dy, nz = wz + dz;
       if (nx < 0 || ny < 0 || nz < 0 || nx >= size.x || ny >= size.y || nz >= size.z) continue;
+      if (isUnknownAt(nx, ny, nz)) continue; // P0-01: never treat UNSET/SKIP as confirmed dry air!
+      if (isConfirmedAirAt(nx, ny, nz)) return true; // confirmed dry air pocket behind this wall/floor!
       const nb = blockAt(nx, ny, nz);
-      if (!nb) return true; // dry air pocket behind this wall/floor!
+      if (!nb) continue;
       if (isFluidBlock(nb.blockId) || nb.properties.waterlogged === "true" || isAquaticSubmergedBlock(nb.blockId)) {
         continue;
       }
@@ -698,9 +858,28 @@ export function computeTopologicalPermissionMask(
       continue;
     }
 
-    // 1b. Special map/technical/command blocks: always RED even when sidecar.blockEntities is empty!
+    // 1b. Special map/technical/command blocks with smart active vs creative decorative grading
     if (isProtectedSpecialBlock(id)) {
-      setPerm(x, y, z, PermissionCode.RED, `protected_special_block:${id}`);
+      if (COMMAND_BLOCK_IDS.has(id)) {
+        if (activeCommandBlocks.has(i)) {
+          setPerm(x, y, z, PermissionCode.RED, "active_command_block");
+        } else if (buildProfile === "creative_landmark") {
+          decorativeSpecialCandidates.push(i);
+        } else {
+          setPerm(x, y, z, PermissionCode.RED, `protected_special_block:${id}`);
+        }
+      } else if (STRUCT_JIGSAW_IDS.has(id)) {
+        if (activeStructJigsaw.has(i)) {
+          setPerm(x, y, z, PermissionCode.RED, `active_special_block:${id}`);
+        } else if (buildProfile === "creative_landmark") {
+          decorativeSpecialCandidates.push(i);
+        } else {
+          setPerm(x, y, z, PermissionCode.RED, `protected_special_block:${id}`);
+        }
+      } else {
+        // barrier & light remain RED by default in all profiles
+        setPerm(x, y, z, PermissionCode.RED, `protected_special_block:${id}`);
+      }
     }
 
     // 2. Functional blocks, containers, beds, signs, portals
@@ -781,9 +960,9 @@ export function computeTopologicalPermissionMask(
       }
     }
 
-    // 5. Ice boatway (D-15): packed_ice/blue_ice with 2-tall air above
+    // 5. Ice boatway (D-15): packed_ice/blue_ice with 2-tall confirmed air above (never UNSET/SKIP!)
     if (id === "minecraft:packed_ice" || id === "minecraft:blue_ice") {
-      if (!blockAt(x, y + 1, z) && !blockAt(x, y + 2, z)) {
+      if (isConfirmedAirAt(x, y + 1, z) && isConfirmedAirAt(x, y + 2, z)) {
         setPerm(x, y, z, PermissionCode.YELLOW, "ice_boatway_surface");
       }
     }
@@ -889,6 +1068,10 @@ export function computeTopologicalPermissionMask(
           for (let step = 1; step <= 12; step++) {
             const px = x + dx * step, py = y + dy * step, pz = z + dz * step;
             if (!inBounds(px, py, pz)) break;
+            if (isUnknownAt(px, py, pz)) {
+              // P0-01: stop without assuming unknown neighbor is confirmed empty clearance
+              break;
+            }
             const pb = blockAt(px, py, pz);
             if (!pb) {
               setPerm(px, py, pz, PermissionCode.YELLOW, "piston_extension_clearance");
@@ -1121,6 +1304,17 @@ export function computeTopologicalPermissionMask(
     }
   }
 
+  let decorativeSpecialCount = 0;
+  const decorativeSpecialSamples: Vec3[] = [];
+  for (const candIdx of decorativeSpecialCandidates) {
+    if (mask[candIdx] === PermissionCode.GREEN) {
+      decorativeSpecialCount++;
+      if (decorativeSpecialSamples.length < 16) {
+        decorativeSpecialSamples.push(coordsFromIndex(candIdx, size));
+      }
+    }
+  }
+
   let red = 0, yellow = 0, orangeReskin = 0, customState = 0, readonlyCount = 0, green = 0;
   for (let i = 0; i < vol; i++) {
     const p = mask[i]!;
@@ -1136,6 +1330,14 @@ export function computeTopologicalPermissionMask(
     permissionMask: mask,
     lockReasons: reasons,
     observerWatchedIndices,
+    ...(decorativeSpecialCount > 0
+      ? {
+          decorativeSpecialBlockNotice: {
+            count: decorativeSpecialCount,
+            samplePositions: decorativeSpecialSamples,
+          },
+        }
+      : {}),
     stats: { red, yellow, orangeReskin, customState, readonly: readonlyCount, green },
   };
 }
@@ -1253,11 +1455,26 @@ export function computeSiteIdentityDigest(
     y: ir.originalFrame.originalSignedSize.y,
     z: ir.originalFrame.originalSignedSize.z,
   };
+  const negativeShift: Vec3 = {
+    x: ir.originalFrame.negativeShift.x,
+    y: ir.originalFrame.negativeShift.y,
+    z: ir.originalFrame.negativeShift.z,
+  };
+  const origMinCorner: Vec3 = {
+    x: frameSignedSize.x < 0 ? frameOrigin.x + frameSignedSize.x + 1 : frameOrigin.x,
+    y: frameSignedSize.y < 0 ? frameOrigin.y + frameSignedSize.y + 1 : frameOrigin.y,
+    z: frameSignedSize.z < 0 ? frameOrigin.z + frameSignedSize.z + 1 : frameOrigin.z,
+  };
+  const effectiveMinCorner: Vec3 = {
+    x: origMinCorner.x + negativeShift.x,
+    y: origMinCorner.y + negativeShift.y,
+    z: origMinCorner.z + negativeShift.z,
+  };
 
   const h = crypto.createHash("sha256");
   h.update(
     [
-      "site_v1",
+      "site_v2",
       geometryHash,
       sidecarHash,
       sourceFileSha256,
@@ -1265,6 +1482,9 @@ export function computeSiteIdentityDigest(
       dimensionId ?? "",
       `${frameOrigin.x},${frameOrigin.y},${frameOrigin.z}`,
       `${frameSignedSize.x},${frameSignedSize.y},${frameSignedSize.z}`,
+      `${negativeShift.x},${negativeShift.y},${negativeShift.z}`,
+      `${effectiveMinCorner.x},${effectiveMinCorner.y},${effectiveMinCorner.z}`,
+      `${ir.size.x}x${ir.size.y}x${ir.size.z}`,
     ].join("|"),
   );
   const compositeDigest = h.digest("hex");
@@ -1304,7 +1524,7 @@ export function createBaseAnalysisSnapshot(
     excludedBlockIds: options.palettePolicy?.excludedBlockIds ?? [],
     preferredBlockIds: options.palettePolicy?.preferredBlockIds ?? [],
   };
-  const lockResult = computeTopologicalPermissionMask(ir, mcSnap);
+  const lockResult = computeTopologicalPermissionMask(ir, mcSnap, { buildProfile });
   const skeleton = extractHardFactSkeleton(ir, mcSnap, {
     includeRecycleStock: buildProfile === "survival_base" && palettePolicy.recycleFirst,
   });

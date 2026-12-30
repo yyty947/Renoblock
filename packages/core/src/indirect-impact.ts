@@ -1,43 +1,28 @@
 import {
   coordsFromIndex,
-  makeBlockState,
   PermissionCode,
   voxelIndex,
   VoxelPresence,
   type BlockStateSpec,
   type CanonicalVoxelIR,
-  type HorizontalDir,
   type IndirectRiskBranch,
   type Vec3,
 } from "@renoblock/contracts";
-import { getBlockPhysics, loadMc12111Snapshot, type McVersionSnapshot } from "@renoblock/io";
+import {
+  createBoundedPaletteInterner,
+  loadMc12111Snapshot,
+  type McVersionSnapshot,
+} from "@renoblock/io";
 import { isRedstoneComponent, type LockComputationResult } from "./locks.js";
-
-const CW: Readonly<Record<HorizontalDir, HorizontalDir>> = {
-  north: "east",
-  east: "south",
-  south: "west",
-  west: "north",
-};
-const CCW: Readonly<Record<HorizontalDir, HorizontalDir>> = {
-  north: "west",
-  west: "south",
-  south: "east",
-  east: "north",
-};
-const OPP: Readonly<Record<HorizontalDir, HorizontalDir>> = {
-  north: "south",
-  south: "north",
-  east: "west",
-  west: "east",
-};
-
-const H_OFF: Readonly<Record<HorizontalDir, readonly [number, number]>> = {
-  north: [0, -1],
-  south: [0, 1],
-  east: [1, 0],
-  west: [-1, 0],
-};
+import {
+  computeFenceOrPaneConnectionState,
+  computeStairConnectionState,
+  computeWallConnectionState,
+  isNonWallConnectionBlock,
+  isStairsBlock,
+  isWallBlock,
+  type BlockLookupFn,
+} from "./update-shape.js";
 
 const HORIZ4: readonly (readonly [number, number])[] = [
   [1, 0],
@@ -54,66 +39,6 @@ const DIRS6: readonly (readonly [number, number, number])[] = [
   [0, 0, 1],
   [0, 0, -1],
 ];
-
-function isFence(id: string): boolean {
-  return id.endsWith("_fence");
-}
-function isWall(id: string): boolean {
-  return id.endsWith("_wall");
-}
-function isPaneOrBars(id: string): boolean {
-  return id.endsWith("_pane") || id === "minecraft:iron_bars";
-}
-function isStairs(id: string): boolean {
-  return id.endsWith("_stairs");
-}
-function isNonWallConnectionBlock(id: string): boolean {
-  return isFence(id) || isPaneOrBars(id) || isStairs(id);
-}
-
-function isFenceGatePerpendicular(nb: BlockStateSpec, dirFromSelf: HorizontalDir): boolean {
-  if (!nb.blockId.endsWith("_fence_gate")) return false;
-  const gateFacing = nb.properties.facing as HorizontalDir | undefined;
-  if (!gateFacing) return false;
-  return gateFacing === "north" || gateFacing === "south"
-    ? dirFromSelf === "east" || dirFromSelf === "west"
-    : dirFromSelf === "north" || dirFromSelf === "south";
-}
-
-function canFenceConnect(
-  selfId: string,
-  nb: BlockStateSpec | null,
-  dirFromSelf: HorizontalDir,
-  snapshot: McVersionSnapshot,
-): boolean {
-  if (!nb) return false;
-  if (isFence(nb.blockId)) {
-    const selfNether = selfId.includes("nether_brick");
-    const nbNether = nb.blockId.includes("nether_brick");
-    return selfNether === nbNether;
-  }
-  if (isFenceGatePerpendicular(nb, dirFromSelf)) return true;
-  const phys = getBlockPhysics(snapshot, nb);
-  return phys.isFaceSturdySide && phys.occludes && !nb.blockId.includes("leaves") && !nb.blockId.includes("pumpkin");
-}
-
-function canPaneConnect(nb: BlockStateSpec | null, snapshot: McVersionSnapshot): boolean {
-  if (!nb) return false;
-  if (isPaneOrBars(nb.blockId) || isWall(nb.blockId) || nb.blockId.includes("glass")) return true;
-  const phys = getBlockPhysics(snapshot, nb);
-  return phys.isFaceSturdySide && phys.occludes;
-}
-
-function canWallConnect(
-  nb: BlockStateSpec | null,
-  dirFromSelf: HorizontalDir,
-  snapshot: McVersionSnapshot,
-): boolean {
-  if (!nb) return false;
-  if (isWall(nb.blockId) || isPaneOrBars(nb.blockId) || isFenceGatePerpendicular(nb, dirFromSelf)) return true;
-  const phys = getBlockPhysics(snapshot, nb);
-  return phys.isFaceSturdySide && phys.occludes;
-}
 
 function isWallSignalTriggerBlock(blockId: string): boolean {
   return (
@@ -153,6 +78,13 @@ function permLevelLabel(code: number): string {
   return "GREEN";
 }
 
+function presenceStateToken(ir: CanonicalVoxelIR, idx: number): string {
+  const pres = ir.presence[idx]!;
+  if (pres === VoxelPresence.BLOCK) return ir.palette[ir.paletteIndices[idx]!]!.stateStr;
+  if (pres === VoxelPresence.AIR) return "AIR";
+  return pres === VoxelPresence.SKIP ? "SKIP" : "UNSET";
+}
+
 /**
  * Extracts all voxel indices belonging to detected wall-signal columns from a `LockComputationResult`.
  * When `ir` is provided, also includes contiguous `*_wall` cells in those columns whose earlier RED reason
@@ -173,7 +105,7 @@ export function collectWallSignalColumnIndices(
     const isWallAt = (x: number, y: number, z: number): boolean => {
       if (x < 0 || y < 0 || z < 0 || x >= size.x || y >= size.y || z >= size.z) return false;
       const i = voxelIndex(x, y, z, size);
-      return presence[i] === VoxelPresence.BLOCK && isWall(palette[paletteIndices[i]!]!.blockId);
+      return presence[i] === VoxelPresence.BLOCK && isWallBlock(palette[paletteIndices[i]!]!.blockId);
     };
     for (const seed of [...out]) {
       const { x, y, z } = coordsFromIndex(seed, size);
@@ -219,15 +151,16 @@ interface TriggerInfo {
 }
 
 /**
- * Previewable Indirect Connection-Family Settlement (D-29 Wave 2):
+ * Previewable Indirect Connection-Family Settlement (D-29 Wave 2 / Wave 2.5 P0-01 & P1-07):
+ * - Shares single-voxel connection solvers directly with `update-shape.ts` (zero rule drift).
  * - Scoped strictly to the 4 visual connection families: `*_wall` (full vertical top-down cascade up to
  *   `maxWallColumnHeight = 128`), `*_fence`, `*_pane` / `minecraft:iron_bars`, and `*_stairs`.
- * - Separates `explicitNetChangedCount` (`baseIr` -> `directIr`) from `indirectNetChangedCount`
- *   (derived connection-state changes on voxels NOT in `explicitChangedIndices`).
- * - Pauses mutation and emits `IndirectRiskBranch` whenever an explicit edit borders or cascades into:
- *   1) a non-GREEN / observer-watched / wall-signal-column voxel (`signal_chain_suspect` or `locked_neighbor`),
- *   2) a vertical wall column touching `y === 0` or `y === size.y - 1` when `boundaryTruncated === true` (`boundary_truncated`), or
- *   3) a vertical wall cascade exceeding `maxWallColumnHeight` (`non_convergent`).
+ * - Pauses mutation and emits `IndirectRiskBranch` whenever an explicit or indirect connection edit:
+ *   1) borders an `UNSET`/`SKIP` unknown-coverage neighbor (`unknown_neighbor`),
+ *   2) borders or cascades into a non-GREEN / observer-watched / wall-signal-column voxel (`signal_chain_suspect` or `locked_neighbor`),
+ *   3) touches a vertical wall column reaching `y === 0` or `y === size.y - 1` when `boundaryTruncated === true` (`boundary_truncated`) —
+ *      checked BEFORE direct-wall rewrites and including base walls removed at truncated boundaries, or
+ *   4) exceeds `maxWallColumnHeight` (`non_convergent`).
  */
 export function settleIndirectConnections(
   params: SettleIndirectConnectionsParams,
@@ -265,18 +198,33 @@ export function settleIndirectConnections(
       return "AIR";
     }
     const bi = voxelIndex(bx, by, bz, baseIr.size);
+    return presenceStateToken(baseIr, bi);
+  };
+
+  const baseBlockAtDirectPos = (x: number, y: number, z: number): BlockStateSpec | null => {
+    const bx = x - baseOffset.x;
+    const by = y - baseOffset.y;
+    const bz = z - baseOffset.z;
+    if (
+      bx < 0 ||
+      by < 0 ||
+      bz < 0 ||
+      bx >= baseIr.size.x ||
+      by >= baseIr.size.y ||
+      bz >= baseIr.size.z
+    ) {
+      return null;
+    }
+    const bi = voxelIndex(bx, by, bz, baseIr.size);
     return baseIr.presence[bi] === VoxelPresence.BLOCK
-      ? baseIr.palette[baseIr.paletteIndices[bi]!]!.stateStr
-      : "AIR";
+      ? baseIr.palette[baseIr.paletteIndices[bi]!]!
+      : null;
   };
 
   let explicitNetChangedCount = 0;
   for (let i = 0; i < vol; i++) {
     const { x, y, z } = coordsFromIndex(i, size);
-    const directState =
-      presence[i] === VoxelPresence.BLOCK
-        ? directIr.palette[directIr.paletteIndices[i]!]!.stateStr
-        : "AIR";
+    const directState = presenceStateToken(directIr, i);
     if (directState !== baseStateAtDirectPos(x, y, z)) {
       explicitNetChangedCount++;
     }
@@ -294,101 +242,34 @@ export function settleIndirectConnections(
   }
 
   const palette = [...directIr.palette];
-  const paletteMap = new Map<string, number>();
-  palette.forEach((p, idx) => paletteMap.set(p.stateStr, idx));
   const paletteIndices = new Uint16Array(directIr.paletteIndices);
-
-  const intern = (spec: BlockStateSpec): number => {
-    const existing = paletteMap.get(spec.stateStr);
-    if (existing !== undefined) return existing;
-    const idx = palette.length;
-    palette.push(spec);
-    paletteMap.set(spec.stateStr, idx);
-    return idx;
-  };
+  const interner = createBoundedPaletteInterner(palette, paletteIndices, presence);
 
   const inBounds = (x: number, y: number, z: number): boolean =>
     x >= 0 && y >= 0 && z >= 0 && x < size.x && y < size.y && z < size.z;
 
-  const blockAt = (x: number, y: number, z: number): BlockStateSpec | null => {
+  const isUnknownAt = (x: number, y: number, z: number): boolean => {
+    if (!inBounds(x, y, z)) return false;
+    const p = presence[voxelIndex(x, y, z, size)]!;
+    return p === VoxelPresence.UNSET || p === VoxelPresence.SKIP;
+  };
+
+  const findUnknownNeighbor = (x: number, y: number, z: number, includeVertical: boolean): Vec3 | null => {
+    for (const [dx, dz] of HORIZ4) {
+      if (isUnknownAt(x + dx, y, z + dz)) return { x: x + dx, y, z: z + dz };
+    }
+    if (includeVertical) {
+      if (isUnknownAt(x, y + 1, z)) return { x, y: y + 1, z };
+      if (isUnknownAt(x, y - 1, z)) return { x, y: y - 1, z };
+    }
+    return null;
+  };
+
+  const blockAt: BlockLookupFn = (x, y, z) => {
     if (!inBounds(x, y, z)) return null;
     const i = voxelIndex(x, y, z, size);
     if (presence[i] !== VoxelPresence.BLOCK) return null;
     return palette[paletteIndices[i]!]!;
-  };
-
-  const computeStairState = (x: number, y: number, z: number, spec: BlockStateSpec): BlockStateSpec => {
-    const facing = (spec.properties.facing as HorizontalDir | undefined) ?? "north";
-    const half = spec.properties.half ?? "bottom";
-    const [fdx, fdz] = H_OFF[facing];
-    const front = blockAt(x + fdx, y, z + fdz);
-    const back = blockAt(x - fdx, y, z - fdz);
-
-    const canTakeShape = (dirToAvoid: HorizontalDir): boolean => {
-      const [adx, adz] = H_OFF[dirToAvoid];
-      const nb = blockAt(x + adx, y, z + adz);
-      return !(nb && isStairs(nb.blockId) && nb.properties.facing === facing && nb.properties.half === half);
-    };
-
-    let shape = "straight";
-    if (front && isStairs(front.blockId) && front.properties.half === half) {
-      const ff = front.properties.facing as HorizontalDir | undefined;
-      if (ff && ff !== facing && ff !== OPP[facing] && canTakeShape(OPP[ff])) {
-        if (ff === CCW[facing]) shape = "outer_left";
-        else if (ff === CW[facing]) shape = "outer_right";
-      }
-    }
-    if (shape === "straight" && back && isStairs(back.blockId) && back.properties.half === half) {
-      const bf = back.properties.facing as HorizontalDir | undefined;
-      if (bf && bf !== facing && bf !== OPP[facing] && canTakeShape(bf)) {
-        if (bf === CCW[facing]) shape = "inner_left";
-        else if (bf === CW[facing]) shape = "inner_right";
-      }
-    }
-    if (spec.properties.shape === shape) return spec;
-    return makeBlockState(spec.blockId, { ...spec.properties, facing, half, shape });
-  };
-
-  const computeFenceOrPaneState = (x: number, y: number, z: number, spec: BlockStateSpec): BlockStateSpec => {
-    const nextProps: Record<string, string> = { ...spec.properties };
-    let changed = false;
-    const fence = isFence(spec.blockId);
-    for (const dir of ["north", "south", "east", "west"] as const) {
-      const [dx, dz] = H_OFF[dir];
-      const nb = blockAt(x + dx, y, z + dz);
-      const conn = fence ? canFenceConnect(spec.blockId, nb, dir, snapshot) : canPaneConnect(nb, snapshot);
-      const val = conn ? "true" : "false";
-      if (nextProps[dir] !== val) {
-        nextProps[dir] = val;
-        changed = true;
-      }
-    }
-    return changed ? makeBlockState(spec.blockId, nextProps) : spec;
-  };
-
-  const computeWallState = (x: number, y: number, z: number, spec: BlockStateSpec): BlockStateSpec => {
-    const above = blockAt(x, y + 1, z);
-    const aboveFull = above ? getBlockPhysics(snapshot, above).isFaceSturdyDown : false;
-    const nextProps: Record<string, string> = { ...spec.properties };
-    const connDirs: HorizontalDir[] = [];
-    for (const dir of ["north", "south", "east", "west"] as const) {
-      const [dx, dz] = H_OFF[dir];
-      const nb = blockAt(x + dx, y, z + dz);
-      const connected = canWallConnect(nb, dir, snapshot);
-      if (!connected) {
-        nextProps[dir] = "none";
-      } else {
-        connDirs.push(dir);
-        const aboveWallTall = Boolean(above && isWall(above.blockId) && above.properties[dir] !== "none");
-        nextProps[dir] = aboveFull || aboveWallTall ? "tall" : "low";
-      }
-    }
-    const isStraightLine = connDirs.length === 2 && OPP[connDirs[0]!] === connDirs[1]!;
-    nextProps.up =
-      !isStraightLine || aboveFull || Boolean(above && isWall(above.blockId) && above.properties.up === "true")
-        ? "true"
-        : "false";
-    return makeBlockState(spec.blockId, nextProps);
   };
 
   // Detect wall-signal columns on any touched wall segment (mirrors locks.ts 6c rule even when lockReasons is omitted)
@@ -470,7 +351,7 @@ export function settleIndirectConnections(
     }
   };
 
-  // Phase 1: Collect explicit self-snaps and 1-hop indirect candidates
+  // Phase 1: Collect explicit self-snaps and 1-hop indirect candidates (across BOTH directIr & baseIr for walls!)
   const explicitSelfNonWall: number[] = [];
   const directNonWallCandidates = new Map<number, TriggerInfo>();
   const touchedWallCols = new Map<
@@ -496,12 +377,16 @@ export function settleIndirectConnections(
     const tGroups = groupIdsByIndex?.get(idx);
 
     const selfSpec = blockAt(x, y, z);
+    const baseSelfSpec = baseBlockAtDirectPos(x, y, z);
     if (selfSpec) {
       if (isNonWallConnectionBlock(selfSpec.blockId)) {
         explicitSelfNonWall.push(idx);
-      } else if (isWall(selfSpec.blockId)) {
+      } else if (isWallBlock(selfSpec.blockId)) {
         getWallCol(x, z).explicitYs.add(y);
       }
+    }
+    if (baseSelfSpec && isWallBlock(baseSelfSpec.blockId)) {
+      getWallCol(x, z).explicitYs.add(y);
     }
 
     // 4 horizontal neighbors (can affect walls, fences, panes/bars, stairs)
@@ -513,7 +398,7 @@ export function settleIndirectConnections(
       if (explicitChangedIndices.has(ni)) continue;
       const nbSpec = blockAt(nx, y, nz);
       if (!nbSpec) continue;
-      if (isWall(nbSpec.blockId)) {
+      if (isWallBlock(nbSpec.blockId)) {
         const col = getWallCol(nx, nz);
         mergeTrigger(col.triggersByY, y, tPos, tGroups);
       } else if (isNonWallConnectionBlock(nbSpec.blockId)) {
@@ -526,7 +411,7 @@ export function settleIndirectConnections(
       const bi = voxelIndex(x, y - 1, z, size);
       if (!explicitChangedIndices.has(bi)) {
         const belowSpec = blockAt(x, y - 1, z);
-        if (belowSpec && isWall(belowSpec.blockId)) {
+        if (belowSpec && isWallBlock(belowSpec.blockId)) {
           const col = getWallCol(x, z);
           mergeTrigger(col.triggersByY, y - 1, tPos, tGroups);
         }
@@ -553,11 +438,25 @@ export function settleIndirectConnections(
     const { x, y, z } = coordsFromIndex(idx, size);
     const curSpec = blockAt(x, y, z);
     if (!curSpec) continue;
-    const nextSpec = isStairs(curSpec.blockId)
-      ? computeStairState(x, y, z, curSpec)
-      : computeFenceOrPaneState(x, y, z, curSpec);
+
+    // P0-01: Never assume UNSET/SKIP neighbor is air when settling a connection-family block!
+    const unk = findUnknownNeighbor(x, y, z, false);
+    if (unk) {
+      pushRiskBranch({
+        kind: "unknown_neighbor",
+        triggerPos: { x, y, z },
+        affectedPos: { x, y, z },
+        groupIds: [...(groupIdsByIndex?.get(idx) ?? [])].sort(),
+        reason: `Paused connection settlement for ${curSpec.blockId} at (${x},${y},${z}): borders UNSET/SKIP neighbor at (${unk.x},${unk.y},${unk.z})`,
+      });
+      continue;
+    }
+
+    const nextSpec = isStairsBlock(curSpec.blockId)
+      ? computeStairConnectionState(x, y, z, curSpec, blockAt)
+      : computeFenceOrPaneConnectionState(x, y, z, curSpec, blockAt, snapshot);
     if (nextSpec.stateStr !== curSpec.stateStr) {
-      paletteIndices[idx] = intern(nextSpec);
+      paletteIndices[idx] = interner.intern(nextSpec);
     }
   }
 
@@ -567,12 +466,26 @@ export function settleIndirectConnections(
     const { x, y, z } = coordsFromIndex(ni, size);
     const curSpec = blockAt(x, y, z);
     if (!curSpec) continue;
-    const nextSpec = isStairs(curSpec.blockId)
-      ? computeStairState(x, y, z, curSpec)
-      : computeFenceOrPaneState(x, y, z, curSpec);
+    const trig = directNonWallCandidates.get(ni)!;
+
+    // P0-01: If indirect connection block borders UNSET/SKIP, pause and emit unknown_neighbor!
+    const unk = findUnknownNeighbor(x, y, z, false);
+    if (unk) {
+      pushRiskBranch({
+        kind: "unknown_neighbor",
+        triggerPos: trig.triggerPos,
+        affectedPos: { x, y, z },
+        groupIds: [...trig.groupIds].sort(),
+        reason: `Paused indirect connection settlement for ${curSpec.blockId} at (${x},${y},${z}): borders UNSET/SKIP neighbor at (${unk.x},${unk.y},${unk.z})`,
+      });
+      continue;
+    }
+
+    const nextSpec = isStairsBlock(curSpec.blockId)
+      ? computeStairConnectionState(x, y, z, curSpec, blockAt)
+      : computeFenceOrPaneConnectionState(x, y, z, curSpec, blockAt, snapshot);
     if (nextSpec.stateStr === curSpec.stateStr) continue;
 
-    const trig = directNonWallCandidates.get(ni)!;
     const perm = permissionMask[ni] ?? PermissionCode.GREEN;
     const isProtected =
       perm !== PermissionCode.GREEN || observerWatchedIndices.has(ni) || wallSignalColumnIndices.has(ni);
@@ -588,33 +501,66 @@ export function settleIndirectConnections(
       continue;
     }
 
-    paletteIndices[ni] = intern(nextSpec);
+    paletteIndices[ni] = interner.intern(nextSpec);
     derivedIndices.add(ni);
   }
 
   // Phase 3: Top-down vertical wall column settlement (up to maxWallColumnHeight)
-  const sortedCols = [...touchedWallCols.values()].sort((a, b) => a.z - b.z || a.x - b.x);
-  for (const col of sortedCols) {
-    const { x, z, triggersByY, explicitYs } = col;
-
-    // Partition column into contiguous vertical wall segments [yBot..yTop]
+  const scanWallSegments = (lookup: BlockLookupFn, x: number, z: number): Array<{ yBot: number; yTop: number }> => {
     const segments: Array<{ yBot: number; yTop: number }> = [];
     let yScan = 0;
     while (yScan < size.y) {
-      const b = blockAt(x, yScan, z);
-      if (!b || !isWall(b.blockId)) {
+      const b = lookup(x, yScan, z);
+      if (!b || !isWallBlock(b.blockId)) {
         yScan++;
         continue;
       }
       const yBot = yScan;
       while (yScan + 1 < size.y) {
-        const nb = blockAt(x, yScan + 1, z);
-        if (!nb || !isWall(nb.blockId)) break;
+        const nb = lookup(x, yScan + 1, z);
+        if (!nb || !isWallBlock(nb.blockId)) break;
         yScan++;
       }
       segments.push({ yBot, yTop: yScan });
       yScan++;
     }
+    return segments;
+  };
+
+  const sortedCols = [...touchedWallCols.values()].sort((a, b) => a.z - b.z || a.x - b.x);
+  for (const col of sortedCols) {
+    const { x, z, triggersByY, explicitYs } = col;
+
+    // P1-07: Check baseIr wall segments too so removing/replacing a boundary-touching wall at y=0 or y=size.y-1
+    // when boundaryTruncated=true is NEVER silently skipped even if no wall remains in directIr!
+    if (boundaryTruncated && explicitYs.size > 0) {
+      const baseSegments = scanWallSegments(baseBlockAtDirectPos, x, z);
+      for (const bSeg of baseSegments) {
+        if (bSeg.yBot !== 0 && bSeg.yTop !== size.y - 1) continue;
+        for (const ey of explicitYs) {
+          if (ey < bSeg.yBot || ey > bSeg.yTop) continue;
+          const curAfter = blockAt(x, ey, z);
+          if (!curAfter || !isWallBlock(curAfter.blockId)) {
+            const idx = voxelIndex(x, ey, z, size);
+            const touchedEdge =
+              bSeg.yBot === 0 && bSeg.yTop === size.y - 1
+                ? "y=0 and y=size.y-1"
+                : bSeg.yBot === 0
+                  ? "y=0"
+                  : `y=${size.y - 1}`;
+            pushRiskBranch({
+              kind: "boundary_truncated",
+              triggerPos: { x, y: ey, z },
+              affectedPos: { x, y: ey, z },
+              groupIds: [...(groupIdsByIndex?.get(idx) ?? [])].sort(),
+              reason: `Paused removal/replacement of vertical wall at (${x},${ey},${z}): original column touches truncated schematic boundary (${touchedEdge}) with potential out-of-box observer`,
+            });
+          }
+        }
+      }
+    }
+
+    const segments = scanWallSegments(blockAt, x, z);
 
     for (const seg of segments) {
       let segmentTouched = false;
@@ -645,14 +591,7 @@ export function settleIndirectConnections(
         }
 
         const curSpec = blockAt(x, y, z);
-        if (!curSpec || !isWall(curSpec.blockId)) {
-          cascadingFromAbove = false;
-          cascadeTrigger = null;
-          continue;
-        }
-
-        const nextSpec = computeWallState(x, y, z, curSpec);
-        if (nextSpec.stateStr === curSpec.stateStr) {
+        if (!curSpec || !isWallBlock(curSpec.blockId)) {
           cascadingFromAbove = false;
           cascadeTrigger = null;
           continue;
@@ -664,6 +603,53 @@ export function settleIndirectConnections(
             groupIds: new Set<string>(groupIdsByIndex?.get(idx) ?? []),
           };
 
+        // P0-01: Never assume UNSET/SKIP neighbor is air on wall settlement!
+        const unk = findUnknownNeighbor(x, y, z, true);
+        if (unk) {
+          pushRiskBranch({
+            kind: "unknown_neighbor",
+            triggerPos: activeTrig.triggerPos,
+            affectedPos: { x, y, z },
+            groupIds: [...activeTrig.groupIds].sort(),
+            reason: `Paused vertical wall settlement at (${x},${y},${z}): borders UNSET/SKIP neighbor at (${unk.x},${unk.y},${unk.z})`,
+          });
+          cascadingFromAbove = false;
+          cascadeTrigger = null;
+          continue;
+        }
+
+        const nextSpec = computeWallConnectionState(x, y, z, curSpec, blockAt, snapshot);
+
+        // P1-07: Check boundaryTruncated BEFORE applying direct-wall rewrites!
+        // Directly editing a wall on a truncated boundary column (y=0 or y=size.y-1) must pause instead of silently rewriting/passing.
+        if (segTouchesBoundary && (isExplicit || nextSpec.stateStr !== curSpec.stateStr)) {
+          if (!boundaryBranchRecorded) {
+            const touchedEdge =
+              seg.yBot === 0 && seg.yTop === size.y - 1
+                ? "y=0 and y=size.y-1"
+                : seg.yBot === 0
+                  ? "y=0"
+                  : `y=${size.y - 1}`;
+            pushRiskBranch({
+              kind: "boundary_truncated",
+              triggerPos: activeTrig.triggerPos,
+              affectedPos: { x, y, z },
+              groupIds: [...activeTrig.groupIds].sort(),
+              reason: `Paused vertical wall column ${isExplicit ? "direct edit" : "cascade"} at (${x},${y},${z}): column touches truncated schematic boundary (${touchedEdge}) with potential out-of-box observer`,
+            });
+            boundaryBranchRecorded = true;
+          }
+          cascadingFromAbove = false;
+          cascadeTrigger = null;
+          continue;
+        }
+
+        if (nextSpec.stateStr === curSpec.stateStr) {
+          cascadingFromAbove = false;
+          cascadeTrigger = null;
+          continue;
+        }
+
         if (isExplicit) {
           const perm = permissionMask[idx] ?? PermissionCode.GREEN;
           if (
@@ -671,7 +657,7 @@ export function settleIndirectConnections(
             !observerWatchedIndices.has(idx) &&
             !wallSignalColumnIndices.has(idx)
           ) {
-            paletteIndices[idx] = intern(nextSpec);
+            paletteIndices[idx] = interner.intern(nextSpec);
             cascadingFromAbove = true;
             cascadeTrigger = {
               triggerPos: { x, y, z },
@@ -708,28 +694,6 @@ export function settleIndirectConnections(
           continue;
         }
 
-        if (segTouchesBoundary) {
-          if (!boundaryBranchRecorded) {
-            const touchedEdge =
-              seg.yBot === 0 && seg.yTop === size.y - 1
-                ? "y=0 and y=size.y-1"
-                : seg.yBot === 0
-                  ? "y=0"
-                  : `y=${size.y - 1}`;
-            pushRiskBranch({
-              kind: "boundary_truncated",
-              triggerPos: activeTrig.triggerPos,
-              affectedPos: { x, y, z },
-              groupIds: [...activeTrig.groupIds].sort(),
-              reason: `Paused vertical wall column cascade at (${x},${y},${z}): column touches truncated schematic boundary (${touchedEdge}) with potential out-of-box observer`,
-            });
-            boundaryBranchRecorded = true;
-          }
-          cascadingFromAbove = false;
-          cascadeTrigger = null;
-          continue;
-        }
-
         if (cascadeSteps >= maxWallColumnHeight) {
           pushRiskBranch({
             kind: "non_convergent",
@@ -744,7 +708,7 @@ export function settleIndirectConnections(
         }
 
         // Clean GREEN decorative wall: settle state & continue cascading downward
-        paletteIndices[idx] = intern(nextSpec);
+        paletteIndices[idx] = interner.intern(nextSpec);
         derivedIndices.add(idx);
         cascadingFromAbove = true;
         cascadeTrigger = activeTrig;
@@ -758,10 +722,7 @@ export function settleIndirectConnections(
   let indirectNetChangedCount = 0;
   for (const idx of derivedIndices) {
     const { x, y, z } = coordsFromIndex(idx, size);
-    const outState =
-      outIr.presence[idx] === VoxelPresence.BLOCK
-        ? outIr.palette[outIr.paletteIndices[idx]!]!.stateStr
-        : "AIR";
+    const outState = presenceStateToken(outIr, idx);
     if (outState !== baseStateAtDirectPos(x, y, z)) {
       indirectNetChangedCount++;
     }

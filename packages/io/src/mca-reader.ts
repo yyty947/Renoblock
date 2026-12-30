@@ -29,12 +29,14 @@ import {
   gunzipConcatSafe,
 } from "./gzip.js";
 import {
+  assertValidVolumeBudget,
   DEFAULT_MAX_VOXELS,
   HARD_MAX_VOXELS,
   MAX_LITEMATIC_PALETTE_LENGTH,
 } from "./litematic.js";
 import {
   classifyItem,
+  isCanonicalAirBlockId,
   loadMc12111Snapshot,
   SUPPORTED_RENOVATION_DATA_VERSION,
   SUPPORTED_RENOVATION_VERSION_ID,
@@ -340,11 +342,7 @@ function toNum(v: unknown, fallback = 0): number {
 }
 
 function isAirBlockId(blockId: string): boolean {
-  return (
-    blockId === "minecraft:air" ||
-    blockId === "minecraft:cave_air" ||
-    blockId === "minecraft:void_air"
-  );
+  return isCanonicalAirBlockId(blockId);
 }
 
 function isChunkStatusFull(status: string): boolean {
@@ -1632,24 +1630,12 @@ export async function extractWorldWindowToIr(
   }
 
   const size = validateBounds(bounds);
-  const volumeBig = BigInt(size.x) * BigInt(size.y) * BigInt(size.z);
   const maxVoxels = options.maxVoxels ?? DEFAULT_MAX_VOXELS;
-  if (!Number.isSafeInteger(maxVoxels) || maxVoxels < 1) {
-    throw new RangeError(`Invalid maxVoxels ${maxVoxels}: must be a positive safe integer`);
-  }
-  if (maxVoxels > HARD_MAX_VOXELS) {
-    throw new RangeError(
-      `VOXEL_LIMIT_EXCEEDED: Requested maxVoxels ${maxVoxels} exceeds hard safety ceiling ${HARD_MAX_VOXELS}`,
-    );
-  }
-  if (volumeBig > BigInt(maxVoxels)) {
-    throw new RangeError(
-      `VOXEL_LIMIT_EXCEEDED: Requested world window volume ${volumeBig.toString()} exceeds limit ${maxVoxels} ` +
-        `(size=${size.x}x${size.y}x${size.z}, ` +
-        `bounds=[${bounds.min.x},${bounds.min.y},${bounds.min.z}]..[${bounds.max.x},${bounds.max.y},${bounds.max.z}]).`,
-    );
-  }
-  const volume = Number(volumeBig);
+  const volume = assertValidVolumeBudget(
+    size,
+    maxVoxels,
+    `world window [${bounds.min.x},${bounds.min.y},${bounds.min.z}]..[${bounds.max.x},${bounds.max.y},${bounds.max.z}]`,
+  );
 
   const { dimensionId, regionDir, entitiesDir } = resolveDimensionSubdirs(
     resolvedWorldDir,

@@ -133,6 +133,15 @@ export function loadMc12111Snapshot(): McVersionSnapshot {
   return cached12111;
 }
 
+export function isCanonicalAirBlockId(blockId: string): boolean {
+  const fullId = blockId.includes(":") ? blockId : `minecraft:${blockId}`;
+  return (
+    fullId === "minecraft:air" ||
+    fullId === "minecraft:cave_air" ||
+    fullId === "minecraft:void_air"
+  );
+}
+
 export function isValidBlockState(snapshot: McVersionSnapshot, spec: BlockStateSpec): boolean {
   const entry = snapshot.blocks[spec.blockId];
   if (!entry) return false;

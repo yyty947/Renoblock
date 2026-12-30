@@ -1,5 +1,6 @@
 import * as NBT from "nbtify";
 import {
+  coordsFromIndex,
   makeBlockState,
   voxelIndex,
   VoxelPresence,
@@ -19,6 +20,7 @@ import { DEFAULT_MAX_DECOMPRESSED_BYTES, gunzipConcatSafe, gzipCompress } from "
 import {
   assertSupportedRenovationVersion,
   classifyItem,
+  isCanonicalAirBlockId,
   loadMc12111Snapshot,
   type McVersionSnapshot,
 } from "./snapshot.js";
@@ -100,9 +102,155 @@ export interface ReadLitematicOptions {
 
 export interface WriteLitematicOptions {
   readonly preserveOriginalSignedFrame?: boolean;
+  readonly allowUnsetAsAir?: boolean;
   readonly author?: string;
   readonly name?: string;
   readonly description?: string;
+}
+
+/**
+ * Validates integer 3D dimensions and enforces a unified voxel budget BEFORE allocating typed arrays (P0-11).
+ */
+export function assertValidVolumeBudget(
+  size: Size3,
+  maxVoxels: number = DEFAULT_MAX_VOXELS,
+  context = "volume",
+): number {
+  if (
+    !Number.isSafeInteger(size.x) ||
+    !Number.isSafeInteger(size.y) ||
+    !Number.isSafeInteger(size.z) ||
+    size.x < 1 ||
+    size.y < 1 ||
+    size.z < 1
+  ) {
+    throw new RangeError(
+      `Invalid ${context} dimensions (${String(size.x)}x${String(size.y)}x${String(size.z)}): expected positive safe integers`,
+    );
+  }
+  if (!Number.isSafeInteger(maxVoxels) || maxVoxels < 1) {
+    throw new RangeError(`Invalid maxVoxels ${String(maxVoxels)}: must be a positive safe integer`);
+  }
+  if (maxVoxels > HARD_MAX_VOXELS) {
+    throw new RangeError(
+      `VOXEL_LIMIT_EXCEEDED: Requested maxVoxels ${maxVoxels} exceeds hard safety ceiling ${HARD_MAX_VOXELS}`,
+    );
+  }
+  const volumeBig = BigInt(size.x) * BigInt(size.y) * BigInt(size.z);
+  if (volumeBig > BigInt(maxVoxels)) {
+    throw new RangeError(
+      `VOXEL_LIMIT_EXCEEDED: ${context} volume ${volumeBig.toString()} (${size.x}x${size.y}x${size.z}) exceeds limit ${maxVoxels}`,
+    );
+  }
+  return Number(volumeBig);
+}
+
+export interface BoundedPaletteInterner {
+  intern(spec: BlockStateSpec): number;
+  getAirIndex(): number;
+}
+
+const CANONICAL_AIR_SPEC = makeBlockState("minecraft:air");
+
+/**
+ * Bounded palette interner with automatic unused-entry compaction before throwing `PALETTE_LIMIT_EXCEEDED` (P0-11).
+ * Prevents Uint16 palette index wraparound (>= 65536) and guarantees `palette.length <= maxPaletteLength` (default 65535).
+ */
+export function createBoundedPaletteInterner(
+  palette: BlockStateSpec[],
+  paletteIndices: Uint16Array,
+  presence: Uint8Array,
+  maxPaletteLength: number = MAX_LITEMATIC_PALETTE_LENGTH,
+): BoundedPaletteInterner {
+  if (!Number.isSafeInteger(maxPaletteLength) || maxPaletteLength < 1 || maxPaletteLength > MAX_LITEMATIC_PALETTE_LENGTH) {
+    throw new RangeError(
+      `Invalid maxPaletteLength ${String(maxPaletteLength)}: must be in 1..${MAX_LITEMATIC_PALETTE_LENGTH}`,
+    );
+  }
+  const paletteMap = new Map<string, number>();
+  for (let i = 0; i < palette.length; i++) {
+    const st = palette[i]!.stateStr;
+    if (!paletteMap.has(st)) paletteMap.set(st, i);
+  }
+
+  const compactUnused = (): void => {
+    const usedOld = new Uint8Array(palette.length);
+    let hasConfirmedAir = false;
+    for (let i = 0; i < presence.length; i++) {
+      const pres = presence[i]!;
+      if (pres === VoxelPresence.BLOCK) {
+        const pi = paletteIndices[i]!;
+        if (pi < usedOld.length) usedOld[pi] = 1;
+      } else if (pres === VoxelPresence.AIR) {
+        hasConfirmedAir = true;
+      }
+    }
+    const existingAirOldIdx = paletteMap.get(CANONICAL_AIR_SPEC.stateStr);
+    if (hasConfirmedAir && existingAirOldIdx !== undefined && existingAirOldIdx < usedOld.length) {
+      usedOld[existingAirOldIdx] = 1;
+    }
+
+    const remap = new Int32Array(palette.length).fill(-1);
+    const nextPalette: BlockStateSpec[] = [];
+    const nextMap = new Map<string, number>();
+    for (let oldIdx = 0; oldIdx < palette.length; oldIdx++) {
+      if (usedOld[oldIdx] !== 1) continue;
+      const spec = palette[oldIdx]!;
+      const dup = nextMap.get(spec.stateStr);
+      if (dup !== undefined) {
+        remap[oldIdx] = dup;
+      } else {
+        const newIdx = nextPalette.length;
+        nextPalette.push(spec);
+        nextMap.set(spec.stateStr, newIdx);
+        remap[oldIdx] = newIdx;
+      }
+    }
+
+    const remappedAirIdx = nextMap.get(CANONICAL_AIR_SPEC.stateStr) ?? 0;
+    for (let i = 0; i < presence.length; i++) {
+      const pres = presence[i]!;
+      if (pres === VoxelPresence.BLOCK) {
+        const mapped = remap[paletteIndices[i]!]!;
+        paletteIndices[i] = mapped >= 0 ? mapped : 0;
+      } else if (pres === VoxelPresence.AIR) {
+        paletteIndices[i] = remappedAirIdx;
+      } else {
+        paletteIndices[i] = 0;
+      }
+    }
+
+    palette.length = 0;
+    for (const spec of nextPalette) palette.push(spec);
+    paletteMap.clear();
+    for (const [k, v] of nextMap.entries()) paletteMap.set(k, v);
+  };
+
+  const intern = (spec: BlockStateSpec): number => {
+    const existing = paletteMap.get(spec.stateStr);
+    if (existing !== undefined) return existing;
+    if (palette.length >= maxPaletteLength) {
+      compactUnused();
+      const afterCompact = paletteMap.get(spec.stateStr);
+      if (afterCompact !== undefined) return afterCompact;
+      if (palette.length >= maxPaletteLength) {
+        throw new RangeError(
+          `PALETTE_LIMIT_EXCEEDED: Active palette reached maximum supported Uint16 length (${maxPaletteLength}) even after compacting unused entries; cannot intern "${spec.stateStr}"`,
+        );
+      }
+    }
+    const idx = palette.length;
+    palette.push(spec);
+    paletteMap.set(spec.stateStr, idx);
+    return idx;
+  };
+
+  return {
+    intern,
+    getAirIndex(): number {
+      return intern(CANONICAL_AIR_SPEC);
+    },
+  };
 }
 
 function toNum(v: unknown, fallback = 0): number {
@@ -1052,13 +1200,21 @@ function shiftEntityInNbt(
 export function expandVolumeBounds(
   ir: CanonicalVoxelIR,
   pad: { negX?: number; posX?: number; negY?: number; posY?: number; negZ?: number; posZ?: number },
+  maxVoxels: number = DEFAULT_MAX_VOXELS,
 ): CanonicalVoxelIR {
-  const negX = Math.max(0, pad.negX ?? 0);
-  const posX = Math.max(0, pad.posX ?? 0);
-  const negY = Math.max(0, pad.negY ?? 0);
-  const posY = Math.max(0, pad.posY ?? 0);
-  const negZ = Math.max(0, pad.negZ ?? 0);
-  const posZ = Math.max(0, pad.posZ ?? 0);
+  const normPad = (name: string, raw: number | undefined): number => {
+    if (raw === undefined) return 0;
+    if (!Number.isSafeInteger(raw)) {
+      throw new RangeError(`Invalid expandVolumeBounds padding ${name}=${String(raw)}: expected safe integer`);
+    }
+    return Math.max(0, raw);
+  };
+  const negX = normPad("negX", pad.negX);
+  const posX = normPad("posX", pad.posX);
+  const negY = normPad("negY", pad.negY);
+  const posY = normPad("posY", pad.posY);
+  const negZ = normPad("negZ", pad.negZ);
+  const posZ = normPad("posZ", pad.posZ);
   if (negX === 0 && posX === 0 && negY === 0 && posY === 0 && negZ === 0 && posZ === 0) return ir;
 
   const newSize: Size3 = {
@@ -1066,17 +1222,12 @@ export function expandVolumeBounds(
     y: ir.size.y + negY + posY,
     z: ir.size.z + negZ + posZ,
   };
-  const newVol = newSize.x * newSize.y * newSize.z;
+  const newVol = assertValidVolumeBudget(newSize, maxVoxels, "expandVolumeBounds");
 
-  // Ensure minecraft:air exists in palette at an air index
-  let airIdx = ir.palette.findIndex((p) => p.blockId === "minecraft:air" && Object.keys(p.properties).length === 0);
-  const palette = airIdx === -1 ? [...ir.palette, makeBlockState("minecraft:air")] : [...ir.palette];
-  if (airIdx === -1) airIdx = palette.length - 1;
-
+  const palette = [...ir.palette];
   const presence = new Uint8Array(newVol);
   presence.fill(VoxelPresence.AIR);
   const paletteIndices = new Uint16Array(newVol);
-  paletteIndices.fill(airIdx);
 
   for (let y = 0; y < ir.size.y; y++) {
     for (let z = 0; z < ir.size.z; z++) {
@@ -1086,6 +1237,15 @@ export function expandVolumeBounds(
         presence[newIdx] = ir.presence[oldIdx]!;
         paletteIndices[newIdx] = ir.paletteIndices[oldIdx]!;
       }
+    }
+  }
+
+  // Ensure minecraft:air exists via bounded palette interner (compacts unused entries before throwing PALETTE_LIMIT_EXCEEDED)
+  const interner = createBoundedPaletteInterner(palette, paletteIndices, presence);
+  const airIdx = interner.getAirIndex();
+  for (let i = 0; i < newVol; i++) {
+    if (presence[i] === VoxelPresence.AIR) {
+      paletteIndices[i] = airIdx;
     }
   }
 
@@ -1173,9 +1333,12 @@ export function trimAirBounds(
     for (let z = 0; z < ir.size.z; z++) {
       for (let x = 0; x < ir.size.x; x++) {
         const idx = voxelIndex(x, y, z, ir.size);
-        if (ir.presence[idx] !== VoxelPresence.BLOCK) continue;
-        const bid = ir.palette[ir.paletteIndices[idx]!]?.blockId;
-        if (bid === "minecraft:air" || bid === "minecraft:cave_air" || bid === "minecraft:void_air") continue;
+        const pres = ir.presence[idx]!;
+        if (pres === VoxelPresence.AIR) continue;
+        if (pres === VoxelPresence.BLOCK) {
+          const bid = ir.palette[ir.paletteIndices[idx]!]?.blockId;
+          if (bid && isCanonicalAirBlockId(bid)) continue;
+        }
         if (x < minX) minX = x; if (x > maxX) maxX = x;
         if (y < minY) minY = y; if (y > maxY) maxY = y;
         if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
@@ -1291,18 +1454,8 @@ export function normalizeTransientStates(
 ): CanonicalVoxelIR {
   if (editedVoxelIndices.size === 0) return ir;
   const palette = [...ir.palette];
-  const paletteMap = new Map<string, number>();
-  palette.forEach((p, idx) => paletteMap.set(p.stateStr, idx));
   const paletteIndices = new Uint16Array(ir.paletteIndices);
-
-  const intern = (spec: BlockStateSpec): number => {
-    const existing = paletteMap.get(spec.stateStr);
-    if (existing !== undefined) return existing;
-    const idx = palette.length;
-    palette.push(spec);
-    paletteMap.set(spec.stateStr, idx);
-    return idx;
-  };
+  const interner = createBoundedPaletteInterner(palette, paletteIndices, ir.presence);
 
   for (const idx of editedVoxelIndices) {
     if (ir.presence[idx] !== VoxelPresence.BLOCK) continue;
@@ -1323,7 +1476,7 @@ export function normalizeTransientStates(
     }
 
     if (changed) {
-      paletteIndices[idx] = intern(makeBlockState(spec.blockId, nextProps));
+      paletteIndices[idx] = interner.intern(makeBlockState(spec.blockId, nextProps));
     }
   }
 
@@ -1339,7 +1492,28 @@ export async function writeLitematic(
       `PALETTE_LIMIT_EXCEEDED: Cannot write litematic with palette length ${ir.palette.length} (max ${MAX_LITEMATIC_PALETTE_LENGTH})`,
     );
   }
-  // Compact palette & convert UNSET/SKIP to air in exported region (single-region v7 export)
+  const volume = assertValidVolumeBudget(ir.size, HARD_MAX_VOXELS, "writeLitematic");
+
+  // P0-01: Reject UNSET / SKIP voxels by default so unknown world coverage is NEVER silently exported as air!
+  if (!options.allowUnsetAsAir) {
+    let unsetCount = 0;
+    let firstUnsetIdx = -1;
+    for (let i = 0; i < volume; i++) {
+      const pres = ir.presence[i]!;
+      if (pres === VoxelPresence.UNSET || pres === VoxelPresence.SKIP) {
+        if (firstUnsetIdx === -1) firstUnsetIdx = i;
+        unsetCount++;
+      }
+    }
+    if (unsetCount > 0) {
+      const firstPos = coordsFromIndex(firstUnsetIdx, ir.size);
+      throw new Error(
+        `UNSET_VOXELS_IN_EXPORT: Refusing to export litematic with ${unsetCount} UNSET/SKIP voxel(s) (first at (${firstPos.x},${firstPos.y},${firstPos.z})). Narrow the selection to complete coverage or pass { allowUnsetAsAir: true } explicitly.`,
+      );
+    }
+  }
+
+  // Compact palette & convert explicitly opted-in UNSET/SKIP to air in exported region (single-region v7 export)
   const usedPalette: BlockStateSpec[] = [];
   const stateToNewIdx = new Map<string, number>();
   const intern = (spec: BlockStateSpec): number => {
@@ -1357,7 +1531,6 @@ export async function writeLitematic(
   };
 
   const airIdx = intern(makeBlockState("minecraft:air"));
-  const volume = ir.size.x * ir.size.y * ir.size.z;
   const remapped = new Uint16Array(volume);
   let totalBlocks = 0;
 
@@ -1369,8 +1542,12 @@ export async function writeLitematic(
       if (!spec) {
         throw new RangeError(`Corrupt IR palette index ${pIdx} >= palette length ${ir.palette.length} at voxel ${i}`);
       }
-      remapped[i] = intern(spec);
-      totalBlocks++;
+      if (isCanonicalAirBlockId(spec.blockId)) {
+        remapped[i] = airIdx;
+      } else {
+        remapped[i] = intern(spec);
+        totalBlocks++;
+      }
     } else {
       remapped[i] = airIdx;
     }
