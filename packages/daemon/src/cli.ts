@@ -7,7 +7,7 @@ import { readLitematic } from "@renoblock/io";
 import type { AssetMirrorMode } from "@renoblock/render";
 import { runHeadlessGameTests } from "./gametest.js";
 import { DAEMON_VERSION, RenoblockDaemonServer } from "./http-server.js";
-import { DEFAULT_DAEMON_PORT, getRenoblockHome, readDaemonInfo } from "./paths.js";
+import { DEFAULT_DAEMON_PORT, getDaemonInfoPath, getRenoblockHome, readDaemonInfo } from "./paths.js";
 import {
   applyHostSetup,
   buildCopyPasteAiPrompt,
@@ -68,6 +68,7 @@ Usage:
   renoblock status [--home <dir>] [--json]
   renoblock setup --host <agy|claude-code|codex|opencode|pi|dsh|all> [--print|--apply] [--port 19417] [--config-root <dir>]
   renoblock call <toolName> [--json '<json>' | --file <path>] [--client cli] [--images inline|path] [--layout separate|grid] [--port 19417]
+  renoblock player <group-decide|approve|configure|global-settings> [--project <proj_id>] [--home <dir>] [--port 19417]
   renoblock gametest --schematic <file.litematic> [--region <name>] [--test-id <id>] [--accept-mojang-eula] [--mirror auto|mojang|bmclapi] [--workdir <dir>]
 `);
 }
@@ -319,6 +320,185 @@ async function cmdGametest(flags: Readonly<Record<string, string | boolean>>): P
   if (!summary.passed) process.exitCode = 1;
 }
 
+function readCliPlayerAuth(
+  home: string,
+  portOverride?: number,
+): { readonly port: number; readonly cliPlayerSecret: string } {
+  const infoPath = getDaemonInfoPath(home);
+  if (!fs.existsSync(infoPath)) {
+    throw new Error(`Renoblock daemon is not running (missing ${infoPath}). Start it with \`renoblock start\`.`);
+  }
+  const raw = JSON.parse(fs.readFileSync(infoPath, "utf8")) as {
+    port?: unknown;
+    cliPlayerSecret?: unknown;
+  };
+  const port = portOverride ?? (typeof raw.port === "number" ? raw.port : DEFAULT_DAEMON_PORT);
+  if (typeof raw.cliPlayerSecret !== "string" || raw.cliPlayerSecret.length === 0) {
+    throw new Error(
+      `daemon.json at ${infoPath} has no cliPlayerSecret. Restart the Renoblock daemon to generate a fresh player secret.`,
+    );
+  }
+  return { port, cliPlayerSecret: raw.cliPlayerSecret };
+}
+
+function parseBoolFlag(raw: string | boolean | undefined, flagName: string): boolean {
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw === "string") {
+    const lc = raw.trim().toLowerCase();
+    if (lc === "true" || lc === "1" || lc === "yes") return true;
+    if (lc === "false" || lc === "0" || lc === "no") return false;
+  }
+  throw new Error(`Invalid boolean for --${flagName}: expected true|false`);
+}
+
+/** Authenticated player-only CLI command (`renoblock player <group-decide|approve|configure|global-settings>`, P0-08 / P1-05). */
+async function cmdPlayer(
+  positionals: readonly string[],
+  flags: Readonly<Record<string, string | boolean>>,
+): Promise<void> {
+  const sub = positionals[0] ?? "";
+  const home = getRenoblockHome(typeof flags.home === "string" ? flags.home : undefined);
+  const portOverride = typeof flags.port === "string" ? Number(flags.port) : undefined;
+  const { port, cliPlayerSecret } = readCliPlayerAuth(home, portOverride);
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "X-Renoblock-Player-Secret": cliPlayerSecret,
+  };
+
+  if (sub === "global-settings") {
+    if (flags["allow-ai-blueprint-text-read"] !== undefined) {
+      const allow = parseBoolFlag(flags["allow-ai-blueprint-text-read"], "allow-ai-blueprint-text-read");
+      const res = await fetch(`${baseUrl}/api/settings/global`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ allowAiBlueprintTextRead: allow }),
+      });
+      const text = await res.text();
+      console.log(text);
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+    const res = await fetch(`${baseUrl}/api/settings/global`, { method: "GET" });
+    const text = await res.text();
+    console.log(text);
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
+  const projectId = typeof flags.project === "string" ? flags.project.trim() : "";
+  if (!projectId) {
+    throw new Error(
+      `Usage: renoblock player <group-decide|approve|configure|global-settings> --project <proj_id> ...`,
+    );
+  }
+  const expectedRevision =
+    typeof flags["expected-revision"] === "string" ? Number(flags["expected-revision"]) : undefined;
+
+  if (sub === "group-decide") {
+    const groupId = typeof flags.group === "string" ? flags.group : undefined;
+    const enabledGroups =
+      typeof flags["enabled-groups"] === "string"
+        ? flags["enabled-groups"]
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : undefined;
+    const decision = typeof flags.decision === "string" ? flags.decision : undefined;
+    const permanentReject =
+      flags["permanent-reject"] === true || decision === "permanently_rejected";
+    const restoreRejected = flags.restore === true || flags["restore-rejected"] === true;
+    const reason = typeof flags.reason === "string" ? flags.reason : undefined;
+    const payload: Record<string, unknown> = {
+      ...(groupId ? { groupId } : {}),
+      ...(enabledGroups ? { enabledGroupIds: enabledGroups } : {}),
+      ...(decision ? { decision } : {}),
+      ...(permanentReject ? { permanentReject: true } : {}),
+      ...(restoreRejected ? { restoreRejected: true } : {}),
+      ...(reason ? { reason } : {}),
+      ...(expectedRevision !== undefined && Number.isInteger(expectedRevision) ? { expectedRevision } : {}),
+    };
+    const res = await fetch(`${baseUrl}/api/projects/${encodeURIComponent(projectId)}/groups/toggle`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+    console.log(await res.text());
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (sub === "approve") {
+    const planId = typeof flags.plan === "string" ? flags.plan.trim() : "";
+    const note =
+      typeof flags.note === "string"
+        ? flags.note
+        : typeof flags.feedback === "string"
+          ? flags.feedback
+          : undefined;
+    if (planId) {
+      const res = await fetch(
+        `${baseUrl}/api/projects/${encodeURIComponent(projectId)}/plans/${encodeURIComponent(planId)}/decide`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ decision: "approved", ...(note ? { feedback: note } : {}) }),
+        },
+      );
+      console.log(await res.text());
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+    const res = await fetch(`${baseUrl}/api/projects/${encodeURIComponent(projectId)}/approve`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        ...(expectedRevision !== undefined && Number.isInteger(expectedRevision) ? { expectedRevision } : {}),
+        ...(note ? { note } : {}),
+      }),
+    });
+    console.log(await res.text());
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (sub === "configure") {
+    let patch: Record<string, unknown> = {};
+    if (typeof flags.file === "string") {
+      patch = JSON.parse(fs.readFileSync(path.resolve(flags.file), "utf8")) as Record<string, unknown>;
+    } else if (typeof flags.json === "string") {
+      patch = JSON.parse(flags.json) as Record<string, unknown>;
+    }
+    if (flags["require-approval"] !== undefined) {
+      patch.requireWebUiApproval = parseBoolFlag(flags["require-approval"], "require-approval");
+    }
+    if (typeof flags.profile === "string") {
+      patch.buildProfile = flags.profile;
+    }
+    if (typeof flags["max-expand"] === "string") {
+      patch.maxExpandBlocks = flags["max-expand"] === "null" ? null : Number(flags["max-expand"]);
+    }
+    if (typeof flags["edge-policy"] === "string") {
+      patch.edgePolicy = flags["edge-policy"];
+    }
+    if (expectedRevision !== undefined && Number.isInteger(expectedRevision)) {
+      patch.expectedRevision = expectedRevision;
+    }
+    const res = await fetch(`${baseUrl}/api/projects/${encodeURIComponent(projectId)}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify(patch),
+    });
+    console.log(await res.text());
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
+  throw new Error(
+    `Unknown player subcommand "${sub}". Expected one of: group-decide | approve | configure | global-settings`,
+  );
+}
+
 async function main(): Promise<void> {
   const { cmd, positionals, flags } = parseArgs(process.argv.slice(2));
   if (cmd === "help" || cmd === "--help" || cmd === "-h") {
@@ -330,6 +510,7 @@ async function main(): Promise<void> {
   if (cmd === "status") return await cmdStatus(flags);
   if (cmd === "setup") return await cmdSetup(flags);
   if (cmd === "call") return await cmdCall(positionals, flags);
+  if (cmd === "player") return await cmdPlayer(positionals, flags);
   if (cmd === "gametest") return await cmdGametest(flags);
   throw new Error(`Unknown command "${cmd}". Run \`renoblock --help\` for usage.`);
 }

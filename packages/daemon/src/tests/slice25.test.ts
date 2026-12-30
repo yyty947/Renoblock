@@ -34,7 +34,7 @@ function makeBlankIr(sx: number, sy: number, sz: number): {
   set: (x: number, y: number, z: number, id: string, props?: Record<string, string>) => void;
 } {
   const vol = sx * sy * sz;
-  const presence = new Uint8Array(vol);
+  const presence = new Uint8Array(vol).fill(VoxelPresence.AIR);
   const paletteIndices = new Uint16Array(vol);
   const palette = [makeBlockState("minecraft:air")];
   const palMap = new Map<string, number>([["minecraft:air", 0]]);

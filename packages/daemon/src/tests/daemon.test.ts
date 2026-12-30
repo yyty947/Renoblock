@@ -561,7 +561,7 @@ test("Step 5a Slice 2: Zero-Hook 3-layer sync, CONFLICT_REVISION_STALE, locked z
       expectedRevision: revAfterApprove,
       scriptSource: bannedScript,
     });
-    assert.equal(appliedBanned.json.ok, true);
+    assert.equal(appliedBanned.json.ok, false, "P0-02: blocked lock op + failing audit must set script_apply ok=false");
     const audit = appliedBanned.json.auditSummary as {
       passed: boolean;
       newRegressions: Array<{ ruleId: string }>;

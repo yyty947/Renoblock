@@ -23,7 +23,7 @@ function makeIr(
   entities: CanonicalVoxelIR["sidecar"]["entities"] = [],
 ): CanonicalVoxelIR {
   const vol = sx * sy * sz;
-  const presence = new Uint8Array(vol);
+  const presence = new Uint8Array(vol).fill(VoxelPresence.AIR);
   const paletteIndices = new Uint16Array(vol);
   const palette = [makeBlockState("minecraft:air")];
   const palMap = new Map<string, number>([["minecraft:air", 0]]);
@@ -233,7 +233,7 @@ test("Batch 1 daemon: global packs add/toggle/remove, creative bannedBlockIds en
       skipRender: true,
       actor: "test",
     });
-    assert.equal(applyRes.ok, true);
+    assert.equal(applyRes.ok, false, "P0-02: failing audit must set applyScript ok=false");
     assert.equal(applyRes.auditSummary?.passed, false, "Banned block must fail audit even when survivalFilter.enabled=false");
     assert.ok(
       applyRes.auditSummary?.newRegressions.some((r) => r.ruleId === "USER_BANNED_BLOCK"),

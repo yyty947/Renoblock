@@ -273,7 +273,9 @@ test("Wave 1 (1b): safeSet on RED/ORANGE/protected/policy-mismatched voxels incr
   });
 }`,
     });
-    assert.equal(applied.ok, true);
+    assert.equal(applied.ok, false, "P0-02: pre-skipped/blocked ops must fail applyScript ok");
+    assert.equal(applied.impact?.allRequestedPromisesMet, false);
+    assert.equal(applied.auditSummary?.passed, false);
     assert.ok((applied.iteration?.blockedOpsCount ?? 0) >= 2, `Expected blockedOpsCount >= 2, got ${applied.iteration?.blockedOpsCount}`);
   } finally {
     await daemon.stop();

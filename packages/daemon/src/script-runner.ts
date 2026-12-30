@@ -80,14 +80,34 @@ export async function runScriptInWorker(opts: RunScriptWorkerOptions): Promise<W
             scriptMs: elapsed,
             groups: [],
             blockedOpsCount: 0,
+            preSkippedCount: 0,
+            blockedByLockCount: 0,
+            blockedByPolicyCount: 0,
+            invalidBlockStateCount: 0,
+            rejectedOpsSample: [],
             expandWarnings: [],
             logs: [],
           });
           return;
         }
         if (fs.existsSync(resultPath)) {
-          const parsed = v8.deserialize(fs.readFileSync(resultPath)) as WorkerExecutionOutput;
-          resolve({ ...parsed, scriptMs: elapsed });
+          const parsed = v8.deserialize(fs.readFileSync(resultPath)) as Partial<WorkerExecutionOutput>;
+          resolve({
+            ok: Boolean(parsed.ok),
+            ...(parsed.error !== undefined ? { error: parsed.error } : {}),
+            scriptMs: elapsed,
+            groups: Array.isArray(parsed.groups) ? parsed.groups : [],
+            blockedOpsCount: typeof parsed.blockedOpsCount === "number" ? parsed.blockedOpsCount : 0,
+            preSkippedCount: typeof parsed.preSkippedCount === "number" ? parsed.preSkippedCount : 0,
+            blockedByLockCount: typeof parsed.blockedByLockCount === "number" ? parsed.blockedByLockCount : 0,
+            blockedByPolicyCount: typeof parsed.blockedByPolicyCount === "number" ? parsed.blockedByPolicyCount : 0,
+            invalidBlockStateCount: typeof parsed.invalidBlockStateCount === "number" ? parsed.invalidBlockStateCount : 0,
+            rejectedOpsSample: Array.isArray(parsed.rejectedOpsSample) ? parsed.rejectedOpsSample : [],
+            expandWarnings: Array.isArray(parsed.expandWarnings) ? parsed.expandWarnings : [],
+            ...(parsed.expandedBounds ? { expandedBounds: parsed.expandedBounds } : {}),
+            ...(parsed.lastLightDiag ? { lastLightDiag: parsed.lastLightDiag } : {}),
+            logs: Array.isArray(parsed.logs) ? parsed.logs : [],
+          });
           return;
         }
         resolve({
@@ -98,6 +118,11 @@ export async function runScriptInWorker(opts: RunScriptWorkerOptions): Promise<W
           scriptMs: elapsed,
           groups: [],
           blockedOpsCount: 0,
+          preSkippedCount: 0,
+          blockedByLockCount: 0,
+          blockedByPolicyCount: 0,
+          invalidBlockStateCount: 0,
+          rejectedOpsSample: [],
           expandWarnings: [],
           logs: [],
         });
@@ -108,6 +133,11 @@ export async function runScriptInWorker(opts: RunScriptWorkerOptions): Promise<W
           scriptMs: elapsed,
           groups: [],
           blockedOpsCount: 0,
+          preSkippedCount: 0,
+          blockedByLockCount: 0,
+          blockedByPolicyCount: 0,
+          invalidBlockStateCount: 0,
+          rejectedOpsSample: [],
           expandWarnings: [],
           logs: [],
         });
@@ -125,6 +155,11 @@ export async function runScriptInWorker(opts: RunScriptWorkerOptions): Promise<W
         scriptMs: Math.round((performance.now() - t0) * 10) / 10,
         groups: [],
         blockedOpsCount: 0,
+        preSkippedCount: 0,
+        blockedByLockCount: 0,
+        blockedByPolicyCount: 0,
+        invalidBlockStateCount: 0,
+        rejectedOpsSample: [],
         expandWarnings: [],
         logs: [],
       });

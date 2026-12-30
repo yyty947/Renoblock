@@ -6,6 +6,7 @@ import path from "node:path";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type {
   BuildProfile,
+  GroupToggleState,
   ProjectEdgePolicy,
   ProjectId,
   SurvivalPaletteFilter,
@@ -194,6 +195,7 @@ export class RenoblockDaemonServer {
   readonly requestedPort: number;
   readonly csrfToken: string;
   readonly shutdownSecret: string;
+  readonly cliPlayerSecret: string;
   readonly startedAtIso: string;
   private readonly webDistDir?: string;
   private readonly devOrigin?: string;
@@ -214,6 +216,7 @@ export class RenoblockDaemonServer {
     this.onShutdownRequested = opts.onShutdownRequested;
     this.csrfToken = crypto.randomBytes(24).toString("hex");
     this.shutdownSecret = crypto.randomBytes(24).toString("hex");
+    this.cliPlayerSecret = crypto.randomBytes(24).toString("hex");
     this.startedAtIso = new Date().toISOString();
     this.store = new ProjectStore({
       homeDir: opts.homeDir,
@@ -264,6 +267,20 @@ export class RenoblockDaemonServer {
     return typeof token === "string" && token === this.csrfToken;
   }
 
+  private hasValidCliPlayerSecret(req: IncomingMessage): boolean {
+    const secret = req.headers["x-renoblock-player-secret"];
+    if (typeof secret !== "string" || secret.length === 0) return false;
+    const a = Buffer.from(secret, "utf8");
+    const b = Buffer.from(this.cliPlayerSecret, "utf8");
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  private resolveApiActor(req: IncomingMessage): "webui" | "cli_player" | null {
+    if (this.hasValidCliPlayerSecret(req)) return "cli_player";
+    if (this.hasValidCsrf(req)) return "webui";
+    return null;
+  }
+
   async start(): Promise<DaemonRuntimeInfo> {
     if (this.server) {
       return {
@@ -304,7 +321,10 @@ export class RenoblockDaemonServer {
     };
 
     if (this.writeDaemonInfoFlag) {
-      await atomicWriteJson(getDaemonInfoPath(this.store.homeDir), info);
+      await atomicWriteJson(getDaemonInfoPath(this.store.homeDir), {
+        ...info,
+        cliPlayerSecret: this.cliPlayerSecret,
+      });
     }
     return info;
   }
@@ -380,7 +400,7 @@ export class RenoblockDaemonServer {
       return;
     }
 
-    // 3. WebUI bootstrap & SSE
+    // 3. WebUI bootstrap & SSE (NEVER exposes cliPlayerSecret or shutdownSecret!)
     if (pathname === "/api/bootstrap" && method === "GET") {
       sendJson(res, 200, {
         version: DAEMON_VERSION,
@@ -389,6 +409,7 @@ export class RenoblockDaemonServer {
         vanillaAssets: this.store.getVanillaAssetsStatus(),
         activeClients: this.store.events.getActiveClients(),
         globalPacks: this.store.listGlobalPacks(),
+        globalSettings: this.store.getGlobalSettings(),
         aiBusyByProject: this.store.getAllAiBusyStates(),
         projects: this.store.listProjects(),
       });
@@ -418,13 +439,17 @@ export class RenoblockDaemonServer {
       return;
     }
 
-    // 5. WebUI REST API (/api/*)
+    // 5. WebUI / CLI Player REST API (/api/*)
     if (pathname.startsWith("/api/")) {
-      if (method !== "GET" && !this.hasValidCsrf(req)) {
-        sendJson(res, 403, { error: "CSRF_REQUIRED", message: "State-mutating /api/* requires X-Renoblock-Csrf" });
+      const apiActor = this.resolveApiActor(req);
+      if (method !== "GET" && !apiActor) {
+        sendJson(res, 403, {
+          error: "CSRF_REQUIRED",
+          message: "State-mutating /api/* requires X-Renoblock-Csrf or X-Renoblock-Player-Secret",
+        });
         return;
       }
-      await this.handleRestApi(req, res, method, pathname, url);
+      await this.handleRestApi(req, res, method, pathname, url, apiActor ?? "webui");
       return;
     }
 
@@ -486,8 +511,32 @@ export class RenoblockDaemonServer {
     method: string,
     pathname: string,
     url: URL,
+    actor: "webui" | "cli_player",
   ): Promise<void> {
     try {
+      // Global workbench settings (player-only via WebUI CSRF or X-Renoblock-Player-Secret)
+      if (pathname === "/api/settings/global" && method === "GET") {
+        sendJson(res, 200, this.store.getGlobalSettings());
+        return;
+      }
+
+      if (pathname === "/api/settings/global" && method === "PUT") {
+        const body = (await readJsonBody(req)) as { allowAiBlueprintTextRead?: unknown };
+        if (typeof body.allowAiBlueprintTextRead !== "boolean") {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "boolean `allowAiBlueprintTextRead` is required",
+          });
+          return;
+        }
+        const updated = await this.store.updateGlobalSettings(
+          { allowAiBlueprintTextRead: body.allowAiBlueprintTextRead },
+          actor,
+        );
+        sendJson(res, 200, updated);
+        return;
+      }
+
       // Lazy Mojang EULA vanilla asset download
       if (pathname === "/api/assets/download" && method === "POST") {
         const body = (await readJsonBody(req)) as {
@@ -529,6 +578,12 @@ export class RenoblockDaemonServer {
       // Global resource packs management (default across all projects, with per-pack enable/disable)
       if (pathname === "/api/packs" && method === "GET") {
         sendJson(res, 200, { packs: this.store.listGlobalPacks() });
+        return;
+      }
+
+      if (pathname === "/api/packs/refresh" && method === "POST") {
+        const generation = this.store.refreshGlobalPacks();
+        sendJson(res, 200, { ok: true, globalPacksGeneration: generation, packs: this.store.listGlobalPacks() });
         return;
       }
 
@@ -683,7 +738,7 @@ export class RenoblockDaemonServer {
           projectId,
           expectedRevision,
           opId: body.opId,
-          actor: "webui",
+          actor,
           patch: {
             displayName: body.displayName,
             buildProfile: body.buildProfile,
@@ -700,7 +755,7 @@ export class RenoblockDaemonServer {
       }
 
       if (sub === "" && method === "DELETE") {
-        const deleted = await this.store.deleteProject(projectId, "webui");
+        const deleted = await this.store.deleteProject(projectId, actor);
         sendJson(res, 200, deleted);
         return;
       }
@@ -713,8 +768,20 @@ export class RenoblockDaemonServer {
 
       if (sub === "clone" && method === "POST") {
         const body = (await readJsonBody(req)) as { displayName?: string };
-        const cloned = await this.store.cloneProject(projectId, body.displayName, "webui");
+        const cloned = await this.store.cloneProject(projectId, body.displayName, actor);
         sendJson(res, 201, { project: cloned });
+        return;
+      }
+
+      if (sub === "approve" && method === "POST") {
+        const body = (await readJsonBody(req)) as { expectedRevision?: number; note?: string; feedback?: string };
+        const approved = await this.store.approveDelivery({
+          projectId,
+          expectedRevision: body.expectedRevision,
+          actor,
+          note: body.note ?? body.feedback,
+        });
+        sendJson(res, 200, approved);
         return;
       }
 
@@ -723,6 +790,10 @@ export class RenoblockDaemonServer {
           groupId?: string;
           enabled?: boolean;
           enabledGroupIds?: string[];
+          decision?: GroupToggleState;
+          permanentReject?: boolean;
+          restoreRejected?: boolean;
+          reason?: string;
           expectedRevision?: number;
         };
         const current = this.store.getPersistedProject(projectId);
@@ -732,8 +803,12 @@ export class RenoblockDaemonServer {
           groupId: body.groupId,
           enabled: body.enabled,
           enabledGroupIds: body.enabledGroupIds,
+          decision: body.decision,
+          permanentReject: body.permanentReject,
+          restoreRejected: body.restoreRejected,
+          reason: body.reason,
           expectedRevision: body.expectedRevision ?? current.record.revision,
-          actor: "webui",
+          actor,
         });
         sendJson(res, 200, result);
         return;
@@ -854,7 +929,7 @@ export class RenoblockDaemonServer {
           iteration: body.iteration ?? 0,
           expectedRevision: body.expectedRevision ?? current.record.revision,
           opId: body.opId,
-          actor: "webui",
+          actor,
         });
         sendJson(res, 200, result);
         return;
@@ -923,7 +998,7 @@ export class RenoblockDaemonServer {
           planId,
           decision: body.decision,
           feedback: body.feedback,
-          actor: "webui",
+          actor,
         });
         sendJson(res, 200, decided);
         return;
@@ -940,7 +1015,11 @@ export class RenoblockDaemonServer {
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
-      const status = message.includes("not found") ? 404 : 400;
+      const status = message.includes("FORBIDDEN_PLAYER_ONLY_SETTING")
+        ? 403
+        : message.includes("not found")
+          ? 404
+          : 400;
       sendJson(res, status, { error: "API_ERROR", message });
     }
   }

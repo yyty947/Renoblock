@@ -301,6 +301,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
               survivalFilter: ov.state.record.survivalFilter,
               edgePolicy: ov.state.record.edgePolicy ?? "ask_if_cut",
               requireWebUiApproval: Boolean(ov.state.record.requireWebUiApproval),
+              approvalBindingStatus: ov.approvalBindingStatus,
               activeResourcePacks: store.getActiveResourcePacksSummary(ov.state),
               activePlan: store.getActivePlan(ov.state),
               ...(ov.activeGroups ? { activeGroups: ov.activeGroups } : {}),
@@ -361,13 +362,13 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     },
   );
 
-  // 2. inspect_space (slice | elevation | locks | probe | trace | pack_blocks | query | point | dark_spots | heightmap | export_workspace)
+  // 2. inspect_space (slice | elevation | locks | probe | trace | pack_blocks | query | point | dark_spots | heightmap | export_workspace | compare_candidate)
   server.registerTool(
     "inspect_space",
     {
-      title: "Inspect Build Geometry, Blocks, Points, Dark Spots, Heightmap, Locks & Desensitized Export",
+      title: "Inspect Build Geometry, Blocks, Points, Dark Spots, Heightmap, Locks, Desensitized Export & Read-Only Candidate Compare",
       description:
-        "Deterministic spatial probes: ruled 2D slice (batch coords[]), orthogonal N/S/E/W facade elevation sheets, compact locks summary, aggregated region probe, network trace, pack texture compare, untruncated block histogram + coord lookup (query), batch 1..32 voxel properties/lock lookup (point), filtered spawnable dark-spot coords (dark_spots), natural terrain 2D heightmap (heightmap), or strictly desensitized local workspace bundle export (export_workspace).",
+        "Deterministic read-only spatial probes: ruled 2D slice (batch coords[]), orthogonal N/S/E/W facade elevation sheets, compact locks summary, aggregated region probe, network trace, pack texture compare, untruncated block histogram + coord lookup (query, optional includeText when player enabled global opt-in), batch 1..32 voxel properties/lock lookup (point, optional includeText when player enabled global opt-in), filtered spawnable dark-spot coords (dark_spots), natural terrain 2D heightmap (heightmap), strictly desensitized local workspace bundle export (export_workspace), or pure read-only full .litematic candidate comparison (compare_candidate, zero project mutation).",
       inputSchema: {
         projectId: z.string().min(1),
         mode: z.enum([
@@ -382,6 +383,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
           "dark_spots",
           "heightmap",
           "export_workspace",
+          "compare_candidate",
         ]),
         target: z.enum(["current", "base"]).optional(),
         axis: z.enum(["x", "y", "z"]).optional(),
@@ -408,6 +410,22 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         skipFoliage: z.boolean().optional().describe("For mode='heightmap': skip leaves/grass/flowers (default true)"),
         skipManmade: z.boolean().optional().describe("For mode='heightmap': skip manmade roofs/bridges (default true)"),
         maxCoordsPerBlock: z.number().int().min(1).max(512).optional(),
+        includeText: z
+          .boolean()
+          .optional()
+          .describe("For mode='point'|'query': request bounded untrusted blueprint text (signs/books/CustomName/command strings); requires player Global Settings allowAiBlueprintTextRead=true"),
+        candidateLitematicPath: z
+          .string()
+          .optional()
+          .describe("For mode='compare_candidate': path to external full .litematic candidate for pure read-only diff/verification (zero project mutation)"),
+        candidateRegionName: z
+          .string()
+          .optional()
+          .describe("For mode='compare_candidate': optional region name when candidate schematic has multiple regions"),
+        boundaryTruncated: z
+          .boolean()
+          .optional()
+          .describe("For mode='compare_candidate': flag when schematic vertical bounds are cropped"),
       },
     },
     async (args) => {
@@ -440,6 +458,10 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
           skipFoliage: args.skipFoliage,
           skipManmade: args.skipManmade,
           maxCoordsPerBlock: args.maxCoordsPerBlock,
+          includeText: args.includeText,
+          candidateLitematicPath: args.candidateLitematicPath,
+          candidateRegionName: args.candidateRegionName,
+          boundaryTruncated: args.boundaryTruncated,
         });
         markAiSynced(args.projectId, `inspect_space:${args.mode}`, res.syncHeader.currentRevision);
         return formatToolResponse({ syncHeader: res.syncHeader, ...res.data }, res.images, reqCtx);
@@ -600,9 +622,9 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
   server.registerTool(
     "script_apply",
     {
-      title: "Apply Renovation Script, GroupedPatchArtifact, or Read-Only Candidate .litematic & Verify",
+      title: "Commit & Verify Renovation Script, GroupedPatchArtifact, or Candidate .litematic",
       description:
-        "Apply and verify a renovation via JS script (`scriptPath` preferred or `scriptSource`), a verified JSON `GroupedPatchArtifact` (`patchPath`), or a read-only full `.litematic` candidate diff (`candidateLitematicPath`). Enforces locks, whitelist, indirect connection-family settlement, survival/redstone/lighting audits, and Zero Silent Alteration PASS.",
+        "Commit and verify a renovation iteration via JS script (`scriptPath` preferred or `scriptSource`), a verified JSON `GroupedPatchArtifact` (`patchPath`), or a full `.litematic` candidate diff (`candidateLitematicPath`; note: candidate file stays read-only, while a passing commit advances the project iteration — use `inspect_space(mode='compare_candidate')` for pure read-only comparison without mutating the project). Enforces locks, whitelist, sidecar integrity, indirect connection-family settlement, survival/redstone/lighting audits, and Zero Silent Alteration PASS.",
       inputSchema: {
         projectId: z.string().min(1),
         expectedRevision: z.number().int().min(1),
@@ -613,7 +635,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         candidateLitematicPath: z
           .string()
           .optional()
-          .describe("Path to a read-only full .litematic candidate to diff and verify against project base"),
+          .describe("Path to an external full .litematic candidate to diff, verify, and commit if passing (candidate file stays read-only)"),
         boundaryTruncated: z
           .boolean()
           .optional()

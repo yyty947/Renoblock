@@ -19,7 +19,7 @@ const SYNTHETIC_FIXTURE = path.join(REPO_ROOT, "fixtures", "synthetic", "02_nega
 function makeSmallWaterIr(): CanonicalVoxelIR {
   const sx = 6, sy = 4, sz = 4;
   const vol = sx * sy * sz;
-  const presence = new Uint8Array(vol);
+  const presence = new Uint8Array(vol).fill(VoxelPresence.AIR);
   const paletteIndices = new Uint16Array(vol);
   const palette = [
     makeBlockState("minecraft:air"),

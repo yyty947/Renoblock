@@ -45,7 +45,7 @@ function makeIr(size: Size3, dataVersion = 4671): {
   const air = makeBlockState("minecraft:air");
   const palette = [air];
   const pMap = new Map<string, number>([[air.stateStr, 0]]);
-  const presence = new Uint8Array(vol);
+  const presence = new Uint8Array(vol).fill(VoxelPresence.AIR);
   const paletteIndices = new Uint16Array(vol);
   const intern = (blockId: string, props?: Record<string, string>) => {
     const spec = makeBlockState(blockId, props);
