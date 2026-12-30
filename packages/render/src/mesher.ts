@@ -90,6 +90,13 @@ export interface BuildSceneMeshOptions {
    * to a full-volume mesh clipped on the GPU. Vertices stay in original world/IR coords.
    */
   readonly meshBounds?: Bounds3;
+  /**
+   * When true and meshing is bounded (`meshBounds` or `clipBounds` narrows the volume),
+   * emits solid cross-section faces on blocks sliced by the cut plane (with exposed daylight
+   * lighting so sliced cliffs/walls look solid instead of hollow paper shells).
+   * Open air rooms/caves stay completely open.
+   */
+  readonly capCutFaces?: boolean;
   /** Strips natural terrain, persistent=false leaves, tree trunks, and sky-exposed grass torches (keeps building & underground torches!). */
   readonly stripNatural?: boolean;
   /** Hides water/lava/bubble_column voxels while keeping underwater terrain & glass intact (D-23). */
@@ -1625,6 +1632,9 @@ export function buildSceneMeshes(
   const isBounded =
     !isEmptyRange &&
     (minXClip > 0 || maxXClip < sx - 1 || minYClip > 0 || maxY < sy - 1 || minZClip > 0 || maxZClip < sz - 1);
+  const capCut = Boolean(options.capCutFaces && isBounded);
+  const isOutsideCutBox = (x: number, y: number, z: number): boolean =>
+    capCut && (x < minXClip || x > maxXClip || y < minYClip || y > maxY || z < minZClip || z > maxZClip);
   const effectiveClipBounds: Bounds3 | undefined = isBounded
     ? { min: { x: minXClip, y: minYClip, z: minZClip }, max: { x: maxXClip, y: maxY, z: maxZClip } }
     : clip;
@@ -1949,10 +1959,12 @@ export function buildSceneMeshes(
   }
 
   const isOpaqueAt = (x: number, y: number, z: number): boolean => {
+    if (isOutsideCutBox(x, y, z)) return false;
     if (x < padMinX || y < padMinY || z < padMinZ || x > padMaxX || y > padMaxY || z > padMaxZ) return false;
     return opaqueGrid[(y - padMinY) * pLayer + (z - padMinZ) * psx + (x - padMinX)] === 1;
   };
   const sameSelfCull = (x: number, y: number, z: number, blockId: string): boolean => {
+    if (isOutsideCutBox(x, y, z)) return false;
     if (x < padMinX || y < padMinY || z < padMinZ || x > padMaxX || y > padMaxY || z > padMaxZ) return false;
     const i = y * layer + z * sx + x;
     if (isSkippedNatural(i)) return false;
@@ -2050,6 +2062,11 @@ export function buildSceneMeshes(
   let sSl = 15;
   const sampleLightCellInto = (ax: number, ay: number, az: number, fallbackBl: number, fallbackSl: number): void => {
     if (!hasLight) { sBl = 0; sSl = 15; return; }
+    if (isOutsideCutBox(ax, ay, az)) {
+      sBl = fallbackBl > 1 ? fallbackBl - 1 : 0;
+      sSl = 15;
+      return;
+    }
     if (ax >= 0 && ay >= 0 && az >= 0 && ax < sx && ay < sy && az < sz) {
       sBl = getBlockLightAt(ax, ay, az);
       sSl = getSkyLightAt(ax, ay, az);

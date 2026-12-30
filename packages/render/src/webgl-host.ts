@@ -41,6 +41,7 @@ export interface RenderShotOptions {
   readonly showLocks?: boolean;
   readonly showEntities?: boolean;
   readonly showDarkSpots?: boolean;
+  readonly spectatorCull?: boolean;
 }
 
 export interface FastCardPanelSpec {
@@ -54,6 +55,7 @@ export interface FastCardPanelSpec {
   readonly showLocks?: boolean;
   readonly showEntities?: boolean;
   readonly showDarkSpots?: boolean;
+  readonly spectatorCull?: boolean;
 }
 
 export interface FastCardRenderOptions {
@@ -378,6 +380,7 @@ function drawScenePass(opts) {
   const showLocks = opts.showLocks !== false;
   const showEntities = opts.showEntities !== false;
   const showDarkSpots = opts.showDarkSpots === true;
+  const spectatorCull = opts.spectatorCull === true;
 
   if (canvas.width !== width || canvas.height !== height) {
     canvas.width = width;
@@ -406,6 +409,13 @@ function drawScenePass(opts) {
 
   // Pass 1: Opaque + alpha-tested cutout geometry
   if (sceneBuffers.opaque) {
+    if (spectatorCull) {
+      gl.enable(gl.CULL_FACE);
+      gl.cullFace(gl.BACK);
+      gl.frontFace(gl.CCW);
+    } else {
+      gl.disable(gl.CULL_FACE);
+    }
     gl.disable(gl.BLEND);
     gl.depthMask(true);
     gl.uniform1f(uAlphaLoc, 0.5);
@@ -415,6 +425,7 @@ function drawScenePass(opts) {
   }
 
   // Pass 2: Semi-transparent blocks (stained glass, water, ice)
+  gl.disable(gl.CULL_FACE);
   if (sceneBuffers.transparent) {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -556,6 +567,7 @@ function bRefineFraming(p, rounds) {
       width: 160, height: 120, mvp: mvpProbe, bg: p.bg,
       clipMin: p.clipMin, clipMax: p.clipMax, offset: p.offset,
       nightMix: 0.0, showLocks: p.showLocks, showEntities: p.showEntities, showDarkSpots: false,
+      spectatorCull: p.spectatorCull === true,
     });
     const pr = probeViewportPixels(160, 120, p.bg);
     if (pr.nonBg < 10) break;
@@ -666,6 +678,7 @@ window.__renderFastCardJpeg = (opts) => {
       width: ssW, height: ssH, mvp: mvpFinal, bg: p.bg,
       clipMin: p.clipMin, clipMax: p.clipMax, offset: p.offset,
       nightMix: p.nightMix, showLocks: p.showLocks, showEntities: p.showEntities, showDarkSpots: p.showDarkSpots,
+      spectatorCull: p.spectatorCull === true,
     });
     gl.finish();
 
@@ -735,6 +748,7 @@ window.__renderFastSeparateJpegs = (opts) => {
       width: ssW, height: ssH, mvp: mvpFinal, bg: p.bg,
       clipMin: p.clipMin, clipMax: p.clipMax, offset: p.offset,
       nightMix: p.nightMix, showLocks: p.showLocks, showEntities: p.showEntities, showDarkSpots: p.showDarkSpots,
+      spectatorCull: p.spectatorCull === true,
     });
     gl.finish();
 
@@ -1250,6 +1264,7 @@ export class PersistentWebGLRenderer {
             showLocks: shotOpts.showLocks,
             showEntities: shotOpts.showEntities,
             showDarkSpots: false,
+            spectatorCull: shotOpts.spectatorCull === true,
             probeOnly: true,
           },
         )) as { fillRatio: number; nonBg: number; touchesEdge: boolean };
@@ -1284,6 +1299,7 @@ export class PersistentWebGLRenderer {
         showLocks: shotOpts.showLocks,
         showEntities: shotOpts.showEntities,
         showDarkSpots: shotOpts.showDarkSpots,
+        spectatorCull: shotOpts.spectatorCull === true,
         probeOnly: false,
       },
     )) as { dataUrl: string };
@@ -1369,6 +1385,7 @@ export class PersistentWebGLRenderer {
         showLocks: p.showLocks ?? true,
         showEntities: p.showEntities ?? true,
         showDarkSpots: p.showDarkSpots ?? false,
+        spectatorCull: p.spectatorCull === true,
       };
     });
 
@@ -1478,6 +1495,7 @@ export class PersistentWebGLRenderer {
         showLocks: p.showLocks ?? true,
         showEntities: p.showEntities ?? true,
         showDarkSpots: p.showDarkSpots ?? false,
+        spectatorCull: p.spectatorCull === true,
       };
     });
 

@@ -2633,6 +2633,7 @@ export class ProjectStore {
     readonly layout?: "grid" | "separate";
     readonly nightOverview?: boolean;
     readonly hideFluids?: boolean;
+    readonly spectatorCut?: boolean;
     readonly focusBounds?: Bounds3;
     readonly forceCpuFallback?: boolean;
   }): Promise<{
@@ -2746,6 +2747,7 @@ export class ProjectStore {
         skyLight,
         darkSpots,
         hideFluids: opts.hideFluids,
+        spectatorCut: opts.spectatorCut,
         renderer,
         layout,
         format: "jpeg",

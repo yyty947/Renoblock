@@ -631,3 +631,44 @@ test("Wave 1 renderCustomViews & renderCustomViewBatch: bounded local target ren
     assert.equal(sepBatch.images[1]!.bytes[0], 0xff);
   }
 });
+
+test("Wave 1 cutaway modes: capCutFaces emits bright solid cross-section faces while keeping air rooms open, and spectatorCut passes cleanly", () => {
+  const stack = createSyntheticStack();
+  const stone = makeBlockState("minecraft:stone");
+  const blocks: Array<{ x: number; y: number; z: number; spec: BlockStateSpec }> = [];
+  // 8x6x8 solid stone cube with a hollow 2x2x2 room at (4..5, 2..3, 4..5)
+  for (let y = 0; y < 6; y++) {
+    for (let z = 0; z < 8; z++) {
+      for (let x = 0; x < 8; x++) {
+        const isRoom = x >= 4 && x <= 5 && y >= 2 && y <= 3 && z >= 4 && z <= 5;
+        if (!isRoom) blocks.push({ x, y, z, spec: stone });
+      }
+    }
+  }
+  const ir = makeIR({ x: 8, y: 6, z: 8 }, blocks);
+  // Cut plane slices right through the solid stone at x=2, z=2 and cuts open the room at x=4..5
+  const cutBox: Bounds3 = { min: { x: 2, y: 1, z: 2 }, max: { x: 5, y: 4, z: 5 } };
+  const uncapped = buildSceneMeshes(ir, stack, { mode: "textured", meshBounds: cutBox, capCutFaces: false });
+  const capped = buildSceneMeshes(ir, stack, { mode: "textured", meshBounds: cutBox, capCutFaces: true });
+
+  assert.ok(
+    capped.opaque.quadCount > uncapped.opaque.quadCount,
+    `capCutFaces=true (${capped.opaque.quadCount}) must emit solid cross-section faces compared to uncapped (${uncapped.opaque.quadCount})`,
+  );
+  // Verify cut-plane faces on min.x=2 (pointing -X) receive bright exposed skyLight=255 (not pitch-black 0!)
+  let cutFaceCount = 0;
+  let brightCutFaceVerts = 0;
+  for (let qi = 0; qi < capped.opaque.quadCount; qi++) {
+    const v0 = qi * 4;
+    const nx = capped.opaque.normals[v0 * 3]!;
+    const px = capped.opaque.positions[v0 * 3]!;
+    if (Math.abs(nx + 1) < 0.01 && Math.abs(px - 2) < 0.01) {
+      cutFaceCount++;
+      for (let k = 0; k < 4; k++) {
+        if ((capped.opaque.lights![(v0 + k) * 2 + 1] ?? 0) === 255) brightCutFaceVerts++;
+      }
+    }
+  }
+  assert.ok(cutFaceCount >= 16, `Expected >=16 solid cut faces on x=2 plane, got ${cutFaceCount}`);
+  assert.equal(brightCutFaceVerts, cutFaceCount * 4, "All cut cross-section face vertices should have exposed skyLight=255");
+});

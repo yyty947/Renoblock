@@ -115,6 +115,7 @@ const CustomViewRequestSchema = z.object({
   nightMix: z.number().min(0).max(1).optional(),
   showDarkSpots: z.boolean().optional(),
   hideFluids: z.boolean().optional().describe("Hide water/lava while preserving underwater terrain and glass"),
+  spectatorCut: z.boolean().optional().describe("Optional MC Spectator-mode backface culling on cutaways (default false = solid cross-section cap; true = see cleanly through solid rock into caves/redstone)"),
   eye: FloatVec3Schema.optional().describe("Free 1st-person/interior camera eye position (supports floats, base-anchored, paired with lookAt)"),
   lookAt: FloatVec3Schema.optional().describe("Free 1st-person/interior camera look-at target (supports floats, paired with eye)"),
   fovDeg: z.number().min(20).max(110).optional().describe("Optional camera vertical FOV in degrees (default 62 for free cam)"),
@@ -460,6 +461,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         layout: z.enum(["separate", "grid"]).optional(),
         nightOverview: z.boolean().optional(),
         hideFluids: z.boolean().optional().describe("Hide water/lava while keeping underwater terrain & glass visible"),
+        spectatorCut: z.boolean().optional().describe("Optional MC Spectator-mode backface culling on cutaways (default false = solid cross-section cap)"),
         focusBounds: Bounds3Schema.optional(),
         views: z.array(CustomViewRequestSchema).min(1).max(4).optional(),
       },
@@ -489,6 +491,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
             ...(v.nightMix !== undefined ? { nightMix: v.nightMix } : {}),
             ...(v.showDarkSpots !== undefined ? { showDarkSpots: v.showDarkSpots } : {}),
             ...(v.hideFluids !== undefined ? { hideFluids: v.hideFluids } : {}),
+            ...(v.spectatorCut !== undefined ? { spectatorCut: v.spectatorCut } : {}),
             ...(v.eye && v.lookAt ? { eye: v.eye, lookAt: v.lookAt } : {}),
             ...(v.fovDeg !== undefined ? { fovDeg: v.fovDeg } : {}),
           };
@@ -499,6 +502,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
           layout: args.layout ?? reqCtx.defaultLayout,
           nightOverview: args.nightOverview,
           hideFluids: args.hideFluids,
+          spectatorCut: args.spectatorCut,
           focusBounds: args.focusBounds as Bounds3 | undefined,
           views: normalizedViews,
         });

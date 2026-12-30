@@ -72,6 +72,8 @@ export interface CustomViewRequest {
   readonly nightMix?: number;
   readonly showDarkSpots?: boolean;
   readonly hideFluids?: boolean;
+  /** Optional MC Spectator-mode backface culling on cutaways (default false = solid cross-section cap). */
+  readonly spectatorCut?: boolean;
   readonly eye?: Vec3;
   readonly lookAt?: Vec3;
   readonly fovDeg?: number;
@@ -1075,6 +1077,8 @@ export interface RenderCustomViewsOptions {
   readonly nightMix?: number;
   readonly showDarkSpots?: boolean;
   readonly hideFluids?: boolean;
+  /** Optional MC Spectator-mode backface culling on cutaways (default false = solid cross-section cap). */
+  readonly spectatorCut?: boolean;
   readonly forceCpuFallback?: boolean;
 }
 
@@ -1128,8 +1132,16 @@ export async function renderCustomViewBatch(
   const ownedRenderer = !options.renderer;
   const renderer = options.renderer ?? new PersistentWebGLRenderer();
   try {
-    const baseKeyOf = (r: CustomViewRequest) =>
-      `${(r.mode ?? "textured") === "clay" ? "clay" : (r.mode ?? "textured") === "manmade" ? "manmade" : "textured"}|${Boolean(options.hideFluids || r.hideFluids) ? "nf" : "f"}`;
+    const clipKeyOf = (r: CustomViewRequest): string => {
+      const b = resolveRequestClipBounds(ir, r);
+      return b ? `${b.min.x},${b.min.y},${b.min.z}:${b.max.x},${b.max.y},${b.max.z}` : "full";
+    };
+    const isSpecOf = (r: CustomViewRequest): boolean => Boolean(r.spectatorCut ?? options.spectatorCut);
+    const baseKeyOf = (r: CustomViewRequest) => {
+      const isSpec = isSpecOf(r);
+      const cKey = isSpec ? "spec" : `cap:${clipKeyOf(r)}`;
+      return `${(r.mode ?? "textured") === "clay" ? "clay" : (r.mode ?? "textured") === "manmade" ? "manmade" : "textured"}|${Boolean(options.hideFluids || r.hideFluids) ? "nf" : "f"}|${cKey}`;
+    };
     const uniqueBaseModes = new Set(capped.map((r) => baseKeyOf(r)));
     const pw = options.panelWidth ?? 1280;
     const ph = options.panelHeight ?? 960;
@@ -1181,6 +1193,7 @@ export async function renderCustomViewBatch(
         showLocks: mode === "locks",
         showEntities: true,
         showDarkSpots: Boolean((req.showDarkSpots ?? options.showDarkSpots) && hasDarkOverlay),
+        ...(isSpecOf(req) ? { spectatorCull: true } : {}),
       };
     };
 
@@ -1189,11 +1202,12 @@ export async function renderCustomViewBatch(
       const [onlyBase, fluidTag] = [...uniqueBaseModes][0]!.split("|") as [string, string];
       const anyLocks = capped.some((r) => (r.mode ?? "textured") === "locks");
       const anyHideFluids = fluidTag === "nf";
+      const isBatchSpec = isSpecOf(capped[0]!);
       const batchMeshBounds = computeUnionMeshBounds(ir, capped);
       const scene = buildSceneMeshes(ir, stack, {
         mode: onlyBase === "clay" ? "semantic_clay" : "textured",
         stripNatural: onlyBase === "manmade",
-        ...(batchMeshBounds ? { meshBounds: batchMeshBounds } : {}),
+        ...(batchMeshBounds ? { meshBounds: batchMeshBounds, capCutFaces: !isBatchSpec } : {}),
         ...(anyHideFluids ? { hideFluids: true } : {}),
         ...(anyLocks && options.permissionMask ? { permissionMask: options.permissionMask } : {}),
         ...(options.blockLight ? { blockLight: options.blockLight } : {}),
@@ -1228,10 +1242,11 @@ export async function renderCustomViewBatch(
       const req = capped[i]!;
       const mode = req.mode ?? "textured";
       const reqMeshBounds = resolveRequestClipBounds(ir, req);
+      const reqSpec = isSpecOf(req);
       const scene = buildSceneMeshes(ir, stack, {
         mode: mode === "clay" ? "semantic_clay" : "textured",
         stripNatural: mode === "manmade",
-        ...(reqMeshBounds ? { meshBounds: reqMeshBounds } : {}),
+        ...(reqMeshBounds ? { meshBounds: reqMeshBounds, capCutFaces: !reqSpec } : {}),
         ...(options.hideFluids || req.hideFluids ? { hideFluids: true } : {}),
         ...(mode === "locks" && options.permissionMask ? { permissionMask: options.permissionMask } : {}),
         ...(options.blockLight ? { blockLight: options.blockLight } : {}),
@@ -1319,8 +1334,16 @@ export async function renderCustomViews(
   const renderer = options.renderer ?? new PersistentWebGLRenderer();
 
   try {
-    const baseKeyOf = (r: CustomViewRequest) =>
-      `${(r.mode ?? "textured") === "clay" ? "clay" : (r.mode ?? "textured") === "manmade" ? "manmade" : "textured"}|${Boolean(options.hideFluids || r.hideFluids) ? "nf" : "f"}`;
+    const clipKeyOf = (r: CustomViewRequest): string => {
+      const b = resolveRequestClipBounds(ir, r);
+      return b ? `${b.min.x},${b.min.y},${b.min.z}:${b.max.x},${b.max.y},${b.max.z}` : "full";
+    };
+    const isSpecOf = (r: CustomViewRequest): boolean => Boolean(r.spectatorCut ?? options.spectatorCut);
+    const baseKeyOf = (r: CustomViewRequest) => {
+      const isSpec = isSpecOf(r);
+      const cKey = isSpec ? "spec" : `cap:${clipKeyOf(r)}`;
+      return `${(r.mode ?? "textured") === "clay" ? "clay" : (r.mode ?? "textured") === "manmade" ? "manmade" : "textured"}|${Boolean(options.hideFluids || r.hideFluids) ? "nf" : "f"}|${cKey}`;
+    };
     const uniqueBaseModes = new Set(capped.map((r) => baseKeyOf(r)));
     const wantsFastJpeg = options.format === "jpeg";
 
@@ -1329,11 +1352,12 @@ export async function renderCustomViews(
       const [onlyBase, fluidTag] = [...uniqueBaseModes][0]!.split("|") as [string, string];
       const anyLocks = capped.some((r) => (r.mode ?? "textured") === "locks");
       const anyHideFluids = fluidTag === "nf";
+      const isBatchSpec = isSpecOf(capped[0]!);
       const batchMeshBounds = computeUnionMeshBounds(ir, capped);
       const scene = buildSceneMeshes(ir, stack, {
         mode: onlyBase === "clay" ? "semantic_clay" : "textured",
         stripNatural: onlyBase === "manmade",
-        ...(batchMeshBounds ? { meshBounds: batchMeshBounds } : {}),
+        ...(batchMeshBounds ? { meshBounds: batchMeshBounds, capCutFaces: !isBatchSpec } : {}),
         ...(anyHideFluids ? { hideFluids: true } : {}),
         ...(anyLocks && options.permissionMask ? { permissionMask: options.permissionMask } : {}),
         ...(options.blockLight ? { blockLight: options.blockLight } : {}),
@@ -1393,6 +1417,7 @@ export async function renderCustomViews(
           showLocks: mode === "locks",
           showEntities: true,
           showDarkSpots: Boolean((req.showDarkSpots ?? options.showDarkSpots) && scene.darkSpotsOverlay),
+          ...(isSpecOf(req) ? { spectatorCull: true } : {}),
         };
       });
 
@@ -1429,13 +1454,14 @@ export async function renderCustomViews(
           : getFullBounds();
 
       const reqMeshBounds = resolveRequestClipBounds(ir, req);
+      const reqSpec = isSpecOf(req);
       const cutMin = req.cutY?.min;
       const cutMax = req.cutY?.max;
       const scene = buildSceneMeshes(ir, stack, {
         mode: mode === "clay" ? "semantic_clay" : "textured",
         stripNatural: mode === "manmade",
         ...(options.hideFluids || req.hideFluids ? { hideFluids: true } : {}),
-        ...(reqMeshBounds ? { meshBounds: reqMeshBounds } : {}),
+        ...(reqMeshBounds ? { meshBounds: reqMeshBounds, capCutFaces: !reqSpec } : {}),
         ...(mode === "locks" && options.permissionMask ? { permissionMask: options.permissionMask } : {}),
         ...(options.blockLight ? { blockLight: options.blockLight } : {}),
         ...(options.skyLight ? { skyLight: options.skyLight } : {}),
@@ -1484,6 +1510,7 @@ export async function renderCustomViews(
           showLocks: mode === "locks",
           showEntities: true,
           showDarkSpots: Boolean(req.showDarkSpots ?? options.showDarkSpots),
+          ...(reqSpec ? { spectatorCull: true } : {}),
         },
       );
       rendered.push(view);
