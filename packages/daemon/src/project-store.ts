@@ -468,6 +468,16 @@ function mergeImpactIntoAuditReport(
   };
 }
 
+function computeEffectiveMinCorner(frame: CanonicalVoxelIR["originalFrame"]): Vec3 {
+  const minAxis = (pos: number, signedSize: number): number =>
+    signedSize < 0 ? pos + signedSize + 1 : pos;
+  return {
+    x: minAxis(frame.originalPosition.x, frame.originalSignedSize.x) + frame.negativeShift.x,
+    y: minAxis(frame.originalPosition.y, frame.originalSignedSize.y) + frame.negativeShift.y,
+    z: minAxis(frame.originalPosition.z, frame.originalSignedSize.z) + frame.negativeShift.z,
+  };
+}
+
 function buildDiffPatchFromCandidateIr(params: {
   readonly projectId: ProjectId;
   readonly expectedRevision: number;
@@ -484,10 +494,12 @@ function buildDiffPatchFromCandidateIr(params: {
     );
   }
 
+  const baseMin = computeEffectiveMinCorner(baseIr.originalFrame);
+  const candMin = computeEffectiveMinCorner(candidateIr.originalFrame);
   const candShift: Vec3 = {
-    x: candidateIr.originalFrame.originalPosition.x - baseIr.originalFrame.originalPosition.x,
-    y: candidateIr.originalFrame.originalPosition.y - baseIr.originalFrame.originalPosition.y,
-    z: candidateIr.originalFrame.originalPosition.z - baseIr.originalFrame.originalPosition.z,
+    x: candMin.x - baseMin.x,
+    y: candMin.y - baseMin.y,
+    z: candMin.z - baseMin.z,
   };
 
   const minX = Math.min(0, candShift.x);

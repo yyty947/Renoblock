@@ -863,6 +863,68 @@ test("Wave 2 (3): Zero-Silent-Alteration-PASS rejects locked RED target, fabrica
     assert.equal(mcpCandClean.json.ok, true);
     assert.equal((mcpCandClean.json.auditSummary as { passed: boolean }).passed, true);
     assert.equal((mcpCandClean.json.impact as PatchMaterializationImpact).allRequestedPromisesMet, true);
+
+    // (c) Negative originalSignedSize alignment regression:
+    // Base saved with negative signedSize (-5, 5, -5) at Position (10, 64, 10) -> minCorner (6, 64, 6),
+    // compared against writeLitematic-exported candidate (positive Size (5, 5, 5) at Position (6, 64, 6)):
+    // MUST align 1:1 (candShift = 0,0,0 -> exact 1 changed voxel, zero 4-block shift!).
+    const negBase = makeIrBuilder({ x: 5, y: 5, z: 5 }, { x: 10, y: 64, z: 10 });
+    const negBaseIr: CanonicalVoxelIR = {
+      ...negBase.ir,
+      originalFrame: {
+        ...negBase.ir.originalFrame,
+        originalPosition: { x: 10, y: 64, z: 10 },
+        originalSignedSize: { x: -5, y: 5, z: -5 },
+      },
+    };
+    for (let x = 0; x < 5; x++) {
+      for (let z = 0; z < 5; z++) negBase.set(x, 0, z, "minecraft:stone");
+    }
+    negBase.set(2, 1, 2, "minecraft:cobblestone");
+    const negBasePath = path.join(tmpHome, "neg_signed_base.litematic");
+    fs.writeFileSync(negBasePath, await writeLitematic(negBaseIr, { preserveOriginalSignedFrame: true }));
+
+    // Export candidate using default writeLitematic (emits positive Size (5,5,5) at minCorner (6,64,6))
+    const negCand = makeIrBuilder({ x: 5, y: 5, z: 5 }, { x: 10, y: 64, z: 10 });
+    const negCandIr: CanonicalVoxelIR = {
+      ...negCand.ir,
+      originalFrame: {
+        ...negCand.ir.originalFrame,
+        originalPosition: { x: 10, y: 64, z: 10 },
+        originalSignedSize: { x: -5, y: 5, z: -5 },
+      },
+    };
+    for (let x = 0; x < 5; x++) {
+      for (let z = 0; z < 5; z++) negCand.set(x, 0, z, "minecraft:stone");
+    }
+    negCand.set(2, 1, 2, "minecraft:stone_bricks"); // single GREEN voxel changed!
+    const negCandPath = path.join(tmpHome, "neg_signed_cand.litematic");
+    fs.writeFileSync(negCandPath, await writeLitematic(negCandIr));
+
+    const negCmp = await compareSchematicsReadOnly(negBasePath, negCandPath);
+    assert.equal(negCmp.passed, true, "Negative signedSize base vs writeLitematic positive-size candidate MUST align 1:1");
+    assert.equal(negCmp.impact.requestedOpCount, 1, `Expected exact 1 diff op (no misalignment), got ${negCmp.impact.requestedOpCount}`);
+    assert.equal(negCmp.impact.explicitNetChangedCount, 1);
+    assert.deepEqual(negCmp.patchArtifact.groups[0]!.ops[0]!.pos, { x: 2, y: 1, z: 2 });
+
+    // Also verify via project create + inspectCandidateLitematic + MCP script_apply(candidateLitematicPath)
+    const negProj = await daemon.store.createProject({
+      schematicPath: negBasePath,
+      actor: "webui",
+      renderOverview: false,
+    });
+    const negInsp = await daemon.store.inspectCandidateLitematic(negProj.state.record.projectId, negCandPath);
+    assert.equal(negInsp.passed, true);
+    assert.equal(negInsp.impact.requestedOpCount, 1);
+    const negApply = await callMcpTool(mcpUrl, "script_apply", {
+      projectId: negProj.state.record.projectId,
+      expectedRevision: negProj.state.record.revision,
+      candidateLitematicPath: negCandPath,
+      skipRender: true,
+    });
+    assert.equal(negApply.isError, false);
+    assert.equal(negApply.json.ok, true);
+    assert.equal((negApply.json.impact as PatchMaterializationImpact).explicitNetChangedCount, 1);
   } finally {
     await daemon.stop();
     fs.rmSync(tmpHome, { recursive: true, force: true });
