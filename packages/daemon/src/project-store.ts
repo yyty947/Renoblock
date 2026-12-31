@@ -446,6 +446,7 @@ function buildPalettePolicy(buildProfile: BuildProfile, filter: SurvivalPaletteF
 function isDecorativeRedstoneUnlockableReason(reason: string | undefined): boolean {
   if (!reason) return false;
   return (
+    reason === "decorative_piston_creative" ||
     reason.startsWith("redstone:") ||
     reason === "redstone_support_floor" ||
     reason === "redstone_ceiling_anchor" ||
@@ -655,6 +656,8 @@ export function describeLockReasonZh(level: string, reason?: string): string {
   if (r.startsWith("entity:") || r.startsWith("painting_") || r.startsWith("item_frame_") || r.startsWith("armor_stand_") || r.startsWith("mob_") || r.startsWith("villager_stall_")) {
     return "实体、画作或村民围栏保护";
   }
+  if (r === "decorative_piston_creative") return "创造模式孤立装饰活塞（仅原位换皮，玩家可勾选解锁）";
+  if (r === "enchanting_air_gap") return "附魔台与书架间传能空气隙（禁止堵塞）";
   if (r === "qc_stair_reskin") return "活塞准连接楼梯（仅允许同朝向同形换材）";
   if (r === "piston_push_chain_stair") return "活塞行程楼梯（仅允许同朝向同形换材）";
   if (r === "piston_push_chain_movable") return "活塞可推实心块（仅允许普通实心块换皮）";
@@ -4422,6 +4425,9 @@ function mergeLockResultsConservative(
     else if (v === PermissionCode.READONLY) readonly++;
     else green++;
   }
+  const decorativePistonNotice =
+    (activeLocks as unknown as { readonly decorativePistonNotice?: unknown }).decorativePistonNotice ??
+    (baseLocks as unknown as { readonly decorativePistonNotice?: unknown }).decorativePistonNotice;
   return {
     permissionMask,
     lockReasons,
@@ -4429,8 +4435,9 @@ function mergeLockResultsConservative(
     ...(activeLocks.decorativeSpecialBlockNotice ?? baseLocks.decorativeSpecialBlockNotice
       ? { decorativeSpecialBlockNotice: activeLocks.decorativeSpecialBlockNotice ?? baseLocks.decorativeSpecialBlockNotice }
       : {}),
+    ...(decorativePistonNotice !== undefined ? { decorativePistonNotice } : {}),
     stats: { red, yellow, orangeReskin, customState, readonly, green },
-  };
+  } as LockComputationResult;
 }
 
 /**
@@ -5416,6 +5423,18 @@ export class ProjectStore {
     };
   }
 
+  private getProjectDimensionId(state: PersistedProjectState): DimensionId | undefined {
+    if (state.worldSource?.dimensionId) return state.worldSource.dimensionId;
+    if (state.record.source.mode === "readonly_world_ref") {
+      const dim = state.record.source.dimension;
+      if (dim === "overworld") return "minecraft:overworld";
+      if (dim === "the_nether") return "minecraft:the_nether";
+      if (dim === "the_end") return "minecraft:the_end";
+      return dim;
+    }
+    return undefined;
+  }
+
   private buildBaseSnapshotWithPacks(
     baseIr: CanonicalVoxelIR,
     state: PersistedProjectState,
@@ -5426,6 +5445,7 @@ export class ProjectStore {
     readonly lockResult: LockComputationResult;
   } {
     const { record } = state;
+    const dimensionId = this.getProjectDimensionId(state);
     const effectivePacks = this.resolveEffectivePackPaths(state);
     const palettePolicy = buildPalettePolicy(record.buildProfile, record.survivalFilter);
     const baseBuilt = createBaseAnalysisSnapshot(baseIr, {
@@ -5437,17 +5457,24 @@ export class ProjectStore {
     });
 
     let effectiveSkeleton = baseBuilt.snapshot.skeleton;
+    let packOklabLookup: ((blockId: string) => readonly [number, number, number] | null) | undefined;
+    let packOverriddenRatio: number | undefined;
     if (effectivePacks.length > 0) {
       const { stack } = this.getResourceStack(effectivePacks, record.versionId);
       if (stack.customPacks.length > 0) {
         const packOklab = buildPackOklabLookup(stack);
-        effectiveSkeleton = extractHardFactSkeleton(baseIr, this.mcSnapshot, {
-          includeRecycleStock:
-            record.buildProfile === "survival_base" && (palettePolicy.recycleFirst ?? true),
-          packOklabLookup: (blockId) => packOklab.lookup(blockId) ?? null,
-          packOverriddenRatio: packOklab.overriddenRatio,
-        });
+        packOklabLookup = (blockId) => packOklab.lookup(blockId) ?? null;
+        packOverriddenRatio = packOklab.overriddenRatio;
       }
+    }
+    if (packOklabLookup !== undefined || dimensionId !== undefined) {
+      const skelOpts = {
+        includeRecycleStock:
+          record.buildProfile === "survival_base" && (palettePolicy.recycleFirst ?? true),
+        ...(packOklabLookup !== undefined ? { packOklabLookup, packOverriddenRatio } : {}),
+        ...(dimensionId ? { dimensionId } : {}),
+      } as Parameters<typeof extractHardFactSkeleton>[2];
+      effectiveSkeleton = extractHardFactSkeleton(baseIr, this.mcSnapshot, skelOpts);
     }
 
     const allClusters = [...effectiveSkeleton.clusters, ...effectiveSkeleton.smallClusters];
@@ -6742,6 +6769,7 @@ export class ProjectStore {
     readonly exceptionCountsByKind: ExemplarTransferPlan["exceptionCountsByKind"];
     readonly hasCriticalExceptions: boolean;
     readonly requiresPlayerReview: boolean;
+    readonly reconcileBrief?: unknown;
     readonly warnings: ExemplarTransferPlan["warnings"];
     readonly summary: string;
   }> {
@@ -6787,7 +6815,9 @@ export class ProjectStore {
         cache.activeSnapshot.mat.ir,
         cache.activeSnapshot.mat.baseOffset,
       );
-      const rawActiveLocks = computeTopologicalPermissionMask(targetIr, this.mcSnapshot);
+      const rawActiveLocks = computeTopologicalPermissionMask(targetIr, this.mcSnapshot, {
+        buildProfile: state.record.buildProfile,
+      });
       const allClusters = [
         ...cache.baseSnapshot.skeleton.clusters,
         ...cache.baseSnapshot.skeleton.smallClusters,
@@ -6877,13 +6907,14 @@ export class ProjectStore {
     const reviewManifestPath = `${patchPath}.review.json`;
 
     const enrichedExceptions = plan.exceptions.map((ex) => {
-      const rec = ex as unknown as { kind?: string; reason?: string };
+      const rec = ex as unknown as { kind?: string; reason?: string; humanLabel?: string };
       return {
         ...ex,
-        humanLabel: describeExemplarExceptionZh(String(rec.kind ?? ""), String(rec.reason ?? "")),
+        humanLabel: rec.humanLabel ?? describeExemplarExceptionZh(String(rec.kind ?? ""), String(rec.reason ?? "")),
       };
     });
     const exceptionsCompact = aggregateExemplarExceptionsCompact(plan.exceptions);
+    const reconcileBrief = (plan as unknown as { readonly reconcileBrief?: unknown }).reconcileBrief;
     const reviewRecord: ExemplarPreviewReviewRecord = {
       previewId,
       exemplarId: plan.exemplarId,
@@ -6903,10 +6934,11 @@ export class ProjectStore {
       confirmedByPlayer: false,
     };
     await this.upsertExemplarReview(opts.projectId, reviewRecord);
-    // Persist full untruncated exceptions list alongside review manifest on disk so compact responses never lose detail
+    // Persist full untruncated exceptions list & reconcileBrief alongside review manifest on disk so compact responses never lose detail
     try {
       await atomicWriteJson(assertPathInside(projectDir, reviewManifestPath), {
         ...reviewRecord,
+        ...(reconcileBrief !== undefined ? { reconcileBrief } : {}),
         exceptionsCompact,
         exceptions: enrichedExceptions,
         warnings: plan.warnings,
@@ -6946,6 +6978,7 @@ export class ProjectStore {
       exceptionCountsByKind: plan.exceptionCountsByKind,
       hasCriticalExceptions: plan.hasCriticalExceptions,
       requiresPlayerReview: plan.requiresPlayerReview,
+      ...(reconcileBrief !== undefined ? { reconcileBrief } : {}),
       warnings: plan.warnings,
       summary: plan.summary,
     };
@@ -9436,16 +9469,19 @@ export class ProjectStore {
     }
 
     if (opts.mode === "heightmap") {
+      const dimensionId = this.getProjectDimensionId(state);
       const res = computeNaturalHeightmap(ir, {
         bbox: opts.bbox,
         skipFoliage: opts.skipFoliage ?? true,
         skipManmade: opts.skipManmade ?? true,
         coordOffset,
-      });
+        ...(dimensionId ? { dimensionId } : {}),
+      } as Parameters<typeof computeNaturalHeightmap>[1]);
       return { syncHeader, data: { mode: "heightmap", target: useCurrent ? "current" : "base", ...res } };
     }
 
     if (opts.mode === "dark_spots") {
+      const dimensionId = this.getProjectDimensionId(state);
       const bl = useCurrent && snap ? snap.blockLight : computeBlockLight3D(ir, this.mcSnapshot);
       const sl = useCurrent && snap ? snap.skyLight : computeSkyColumnLight(ir, this.mcSnapshot);
       const ds = useCurrent && snap ? snap.darkSpots : computeSpawnableDarkSpots(ir, bl, sl, this.mcSnapshot);
@@ -9455,7 +9491,8 @@ export class ProjectStore {
         maxY: opts.maxY,
         kind: opts.darkSpotKind ?? "all",
         baseOffset: coordOffset,
-      });
+        ...(dimensionId ? { dimensionId } : {}),
+      } as Parameters<typeof queryDarkSpots>[1]);
       return { syncHeader, data: { mode: "dark_spots", target: useCurrent ? "current" : "base", ...res } };
     }
 
@@ -10351,11 +10388,13 @@ export class ProjectStore {
             z: Math.max(ab.max.z, cb ? cb.max.z : ab.max.z) + 2,
           },
         };
+        const patchDimId = this.getProjectDimensionId(state);
         const builtDs = queryDarkSpots(darkSpots, {
           bbox: builtCheckBox,
           baseOffset: fullMat.baseOffset,
           limit: 1,
-        });
+          ...(patchDimId ? { dimensionId: patchDimId } : {}),
+        } as Parameters<typeof queryDarkSpots>[1]);
 
         const cleanPass = enrichedImpact.allRequestedPromisesMet && effectiveAudit.offline_checks.passed;
         if (!cleanPass) {
@@ -10606,7 +10645,8 @@ export class ProjectStore {
           bbox: builtCheckBox,
           baseOffset: snap.mat.baseOffset,
           limit: 1,
-        });
+          ...(patchDimId ? { dimensionId: patchDimId } : {}),
+        } as Parameters<typeof queryDarkSpots>[1]);
         const finalRegressions = finalAudit.offline_checks.new_regressions.map(enrichCheckFinding);
         const finalAdvisories = finalAudit.offline_checks.advisories.map(enrichCheckFinding);
         const finalImpactLabeled = enrichImpactHumanLabels(finalImpact);
@@ -10988,11 +11028,13 @@ export class ProjectStore {
           z: Math.max(ab.max.z, cb ? cb.max.z : ab.max.z) + 2,
         },
       };
+      const scriptDimId = this.getProjectDimensionId(state);
       const builtDs = queryDarkSpots(darkSpots, {
         bbox: builtCheckBox,
         baseOffset: snap.mat.baseOffset,
         limit: 1,
-      });
+        ...(scriptDimId ? { dimensionId: scriptDimId } : {}),
+      } as Parameters<typeof queryDarkSpots>[1]);
 
       const errorsCompact = aggregateScriptErrorsCompact(activeImpact, enrichedRegressions);
       const unverifiedReasonsSummary = activeImpact.unverifiedReasons.map((code) => ({
@@ -11351,16 +11393,28 @@ export class ProjectStore {
         ...(results.length === 0 ? { unevaluated: true } : {}),
         allPassed,
         totalMs: Math.round((performance.now() - t0) * 10) / 10,
-        results: results.map((r) => ({
-          removedGroupId: r.removedGroupId,
-          impactedRemainingVoxels: r.impactedRemainingVoxels,
-          remainingPromisesMet: r.remainingPromisesMet,
-          unmetRemainingOpsCount: r.unmetRemainingOpsCount,
-          ...(r.unmetRemainingGroupIds.length > 0 ? { unmetRemainingGroupIds: r.unmetRemainingGroupIds } : {}),
-          ...(r.affectedDependentGroupIds.length > 0 ? { affectedDependentGroupIds: r.affectedDependentGroupIds } : {}),
-          newRegressionsCount: r.newRegressions.length,
-          ...(r.newRegressions.length > 0 ? { newRegressions: r.newRegressions.slice(0, 6) } : {}),
-        })),
+        results: results.map((r) => {
+          const w4 = r as unknown as {
+            readonly canRevertIndependently?: boolean;
+            readonly minimalCascadeGroupIds?: readonly string[];
+            readonly remainingBuildDeliverable?: boolean;
+            readonly removedGroupChangedVoxels?: number;
+          };
+          return {
+            removedGroupId: r.removedGroupId,
+            impactedRemainingVoxels: r.impactedRemainingVoxels,
+            remainingPromisesMet: r.remainingPromisesMet,
+            unmetRemainingOpsCount: r.unmetRemainingOpsCount,
+            ...(w4.canRevertIndependently !== undefined ? { canRevertIndependently: w4.canRevertIndependently } : {}),
+            ...(w4.minimalCascadeGroupIds !== undefined ? { minimalCascadeGroupIds: w4.minimalCascadeGroupIds } : {}),
+            ...(w4.remainingBuildDeliverable !== undefined ? { remainingBuildDeliverable: w4.remainingBuildDeliverable } : {}),
+            ...(w4.removedGroupChangedVoxels !== undefined ? { removedGroupChangedVoxels: w4.removedGroupChangedVoxels } : {}),
+            ...(r.unmetRemainingGroupIds.length > 0 ? { unmetRemainingGroupIds: r.unmetRemainingGroupIds } : {}),
+            ...(r.affectedDependentGroupIds.length > 0 ? { affectedDependentGroupIds: r.affectedDependentGroupIds } : {}),
+            newRegressionsCount: r.newRegressions.length,
+            ...(r.newRegressions.length > 0 ? { newRegressions: r.newRegressions.slice(0, 6) } : {}),
+          };
+        }),
       };
     }
 

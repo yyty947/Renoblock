@@ -22,6 +22,7 @@ import {
 } from "@renoblock/contracts";
 import { readLitematic, writeLitematic } from "@renoblock/io";
 import { RenoblockDaemonServer } from "../http-server.js";
+import { describeLockReasonZh } from "../project-store.js";
 
 const execFileAsync = promisify(execFile);
 const CLI_DIST_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "cli.js");
@@ -1064,6 +1065,10 @@ test("Wave 4A (4): One-click .mca world re-read (reconcile_live & accept-live WI
     const exCompact = exPrev.json.exceptionsCompact as Array<{ humanLabel: string; count: number; samples: string[] }>;
     assert.ok(Array.isArray(exCompact) && exCompact.length >= 1, "exemplar_preview must populate exceptionsCompact");
     assert.ok(exCompact.every((e) => typeof e.humanLabel === "string" && e.humanLabel.length > 0 && e.samples.length >= 1));
+
+    // Verify plain-Chinese labels for cross-worker Wave 4A lock reasons (decorative_piston_creative & enchanting_air_gap)
+    assert.match(describeLockReasonZh("ORANGE_RESKIN", "decorative_piston_creative"), /活塞/);
+    assert.match(describeLockReasonZh("YELLOW", "enchanting_air_gap"), /附魔台/);
   } finally {
     await daemon.stop();
     fs.rmSync(tmpHome, { recursive: true, force: true });
