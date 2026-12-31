@@ -218,21 +218,25 @@ test("resolveDimensionSubdirs maps overworld, nether, end, custom dimensions, an
     dimensionId: "minecraft:overworld",
     regionDir: path.join(root, "region"),
     entitiesDir: path.join(root, "entities"),
+    poiDir: path.join(root, "poi"),
   });
   assert.deepEqual(resolveDimensionSubdirs(root, "the_nether"), {
     dimensionId: "minecraft:the_nether",
     regionDir: path.join(root, "DIM-1", "region"),
     entitiesDir: path.join(root, "DIM-1", "entities"),
+    poiDir: path.join(root, "DIM-1", "poi"),
   });
   assert.deepEqual(resolveDimensionSubdirs(root, "minecraft:the_end"), {
     dimensionId: "minecraft:the_end",
     regionDir: path.join(root, "DIM1", "region"),
     entitiesDir: path.join(root, "DIM1", "entities"),
+    poiDir: path.join(root, "DIM1", "poi"),
   });
   assert.deepEqual(resolveDimensionSubdirs(root, "twilightforest:twilight_forest"), {
     dimensionId: "twilightforest:twilight_forest",
     regionDir: path.join(root, "dimensions", "twilightforest", "twilight_forest", "region"),
     entitiesDir: path.join(root, "dimensions", "twilightforest", "twilight_forest", "entities"),
+    poiDir: path.join(root, "dimensions", "twilightforest", "twilight_forest", "poi"),
   });
   assert.throws(() => resolveDimensionSubdirs(root, "mod:../escape"), RangeError);
 });

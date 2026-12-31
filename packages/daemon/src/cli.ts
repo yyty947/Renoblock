@@ -86,6 +86,7 @@ Usage:
   renoblock call <toolName> [--json '<json>' | --file <path>] [--client cli] [--images inline|path] [--layout separate|grid] [--port 19417]
   renoblock player <group-decide|approve|configure|global-settings|exemplar-confirm> [--project <proj_id>] [--home <dir>] [--port 19417]
   renoblock world <scan|extract|trace> --world <worldDir> [--dimension <dim>] [--bounds <x0,y0,z0,x1,y1,z1>] [--out <file.litematic>] [--create-project] [--max-trace-depth <n>] [--sample-regions <n>]
+  renoblock world <writeback|status|recover|rollback> --project <proj_id> [--dry-run | --commit --confirm-backup --preview-digest <sha> --expected-revision <n>] [--tx <txId>] [--home <dir>] [--port 19417]
   renoblock compare <base.litematic> <candidate.litematic> [--profile survival_base|creative_landmark] [--boundary-truncated]
   renoblock ledger <reconcile|accept-live> --project <proj_id> [--live <live.litematic>] [--accept-live] [--lock-hand-edits] [--lock] [--protect-mode advisory|lock] [--home <dir>] [--port 19417]
   renoblock exemplar <preview|confirm> --project <proj_id> [--exemplar-bounds <x0,y0,z0,x1,y1,z1> --target-anchor <x,y,z> | --patch <patchPath>] [--before <path>] [--after <path>] [--rot-y <0|90|180|270>] [--mirror-x] [--home <dir>] [--port 19417]
@@ -418,6 +419,182 @@ async function cmdWorld(
   flags: Readonly<Record<string, string | boolean>>,
 ): Promise<void> {
   const sub = positionals[0] ?? "";
+
+  // Player-only D1 surgical single-`.mca` write-back lifecycle subcommands (`writeback`, `status`, `recover`, `rollback`)
+  if (sub === "writeback" || sub === "status" || sub === "recover" || sub === "rollback") {
+    const projectId = (typeof flags.project === "string" ? flags.project.trim() : "") as ProjectId;
+    if (!projectId) {
+      throw new Error(
+        `Usage: renoblock world ${sub} --project <proj_id> [--dry-run | --commit --confirm-backup --preview-digest <sha> --expected-revision <n>] [--tx <txId>] [--home <dir>] [--port <port>]`,
+      );
+    }
+    const home = getRenoblockHome(typeof flags.home === "string" ? flags.home : undefined);
+    const portOverride = typeof flags.port === "string" ? Number(flags.port) : undefined;
+    const liveAuth = await tryReadLiveCliPlayerAuth(home, portOverride);
+
+    if (sub === "status") {
+      if (liveAuth) {
+        const res = await fetch(
+          `http://127.0.0.1:${liveAuth.port}/api/projects/${encodeURIComponent(projectId)}/world/writeback/status`,
+          { headers: { "X-Renoblock-Player-Secret": liveAuth.cliPlayerSecret } },
+        );
+        console.log(await res.text());
+        if (!res.ok) process.exitCode = 1;
+        return;
+      }
+      const store = new ProjectStore({ homeDir: home, disableBrowserRender: true });
+      try {
+        console.log(JSON.stringify(store.getWorldWriteBackStatus(projectId), null, 2));
+      } finally {
+        await store.close();
+      }
+      return;
+    }
+
+    if (sub === "recover") {
+      const txId = typeof flags.tx === "string" && flags.tx.trim() ? flags.tx.trim() : undefined;
+      if (liveAuth) {
+        const res = await fetch(
+          `http://127.0.0.1:${liveAuth.port}/api/projects/${encodeURIComponent(projectId)}/world/writeback/recover`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Renoblock-Player-Secret": liveAuth.cliPlayerSecret,
+            },
+            body: JSON.stringify(txId ? { txId } : {}),
+          },
+        );
+        console.log(await res.text());
+        if (!res.ok) process.exitCode = 1;
+        return;
+      }
+      const store = new ProjectStore({ homeDir: home, disableBrowserRender: true });
+      try {
+        const res = await store.recoverWorldWriteBack({ projectId, txId, actor: "cli_player" });
+        console.log(JSON.stringify(res, null, 2));
+      } finally {
+        await store.close();
+      }
+      return;
+    }
+
+    if (sub === "rollback") {
+      const txId = typeof flags.tx === "string" ? flags.tx.trim() : "";
+      if (!txId) {
+        throw new Error("renoblock world rollback requires --tx <txId>");
+      }
+      if (liveAuth) {
+        const res = await fetch(
+          `http://127.0.0.1:${liveAuth.port}/api/projects/${encodeURIComponent(projectId)}/world/writeback/rollback`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Renoblock-Player-Secret": liveAuth.cliPlayerSecret,
+            },
+            body: JSON.stringify({ txId }),
+          },
+        );
+        console.log(await res.text());
+        if (!res.ok) process.exitCode = 1;
+        return;
+      }
+      const store = new ProjectStore({ homeDir: home, disableBrowserRender: true });
+      try {
+        const res = await store.rollbackWorldWriteBack({ projectId, txId, actor: "cli_player" });
+        console.log(JSON.stringify(res, null, 2));
+      } finally {
+        await store.close();
+      }
+      return;
+    }
+
+    // sub === "writeback" (default dry-run preview unless explicit --commit + --confirm-backup + --preview-digest + --expected-revision)
+    const isCommit = flags.commit === true && flags["dry-run"] !== true;
+    const expectedRevision =
+      typeof flags["expected-revision"] === "string" ? Number(flags["expected-revision"]) : undefined;
+
+    if (!isCommit) {
+      if (liveAuth) {
+        const res = await fetch(
+          `http://127.0.0.1:${liveAuth.port}/api/projects/${encodeURIComponent(projectId)}/world/writeback/preview`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Renoblock-Player-Secret": liveAuth.cliPlayerSecret,
+            },
+            body: JSON.stringify(expectedRevision !== undefined ? { expectedRevision } : {}),
+          },
+        );
+        console.log(await res.text());
+        if (!res.ok) process.exitCode = 1;
+        return;
+      }
+      const store = new ProjectStore({ homeDir: home, disableBrowserRender: true });
+      try {
+        const preview = await store.previewWorldWriteBack({
+          projectId,
+          ...(expectedRevision !== undefined && Number.isInteger(expectedRevision) ? { expectedRevision } : {}),
+          actor: "cli_player",
+        });
+        console.log(JSON.stringify(preview, null, 2));
+      } finally {
+        await store.close();
+      }
+      return;
+    }
+
+    const previewDigest = typeof flags["preview-digest"] === "string" ? flags["preview-digest"].trim() : "";
+    const confirmBackup = flags["confirm-backup"] === true;
+    if (!confirmBackup) {
+      throw new Error(
+        "EXTERNAL_BACKUP_CONFIRMATION_REQUIRED: Pass --confirm-backup to acknowledge you keep your own full world backup before committing D1 write-back.",
+      );
+    }
+    if (!previewDigest) {
+      throw new Error("WRITEBACK_PREVIEW_DIGEST_REQUIRED: Pass --preview-digest <sha256> from `renoblock world writeback --dry-run`.");
+    }
+    if (expectedRevision === undefined || !Number.isInteger(expectedRevision) || expectedRevision < 1) {
+      throw new Error("WRITEBACK_REVISION_REQUIRED: Pass --expected-revision <n> matching the previewed revision.");
+    }
+    if (liveAuth) {
+      const res = await fetch(
+        `http://127.0.0.1:${liveAuth.port}/api/projects/${encodeURIComponent(projectId)}/world/writeback/commit`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Renoblock-Player-Secret": liveAuth.cliPlayerSecret,
+          },
+          body: JSON.stringify({
+            expectedRevision,
+            expectedPreviewDigest: previewDigest,
+            playerConfirmedExternalBackup: true,
+          }),
+        },
+      );
+      console.log(await res.text());
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+    const store = new ProjectStore({ homeDir: home, disableBrowserRender: true });
+    try {
+      const receipt = await store.commitWorldWriteBack({
+        projectId,
+        expectedRevision,
+        expectedPreviewDigest: previewDigest,
+        playerConfirmedExternalBackup: true,
+        actor: "cli_player",
+      });
+      console.log(JSON.stringify(receipt, null, 2));
+    } finally {
+      await store.close();
+    }
+    return;
+  }
+
   const worldDir =
     typeof flags.world === "string"
       ? flags.world
@@ -592,7 +769,9 @@ async function cmdWorld(
     return;
   }
 
-  throw new Error(`Unknown world subcommand "${sub}". Expected one of: scan | extract | trace`);
+  throw new Error(
+    `Unknown world subcommand "${sub}". Expected one of: scan | extract | trace | writeback | status | recover | rollback`,
+  );
 }
 
 async function cmdCompare(

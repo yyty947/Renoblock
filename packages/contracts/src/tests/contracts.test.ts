@@ -147,7 +147,7 @@ test("D-29 Wave 0 contracts: DimensionId normalization, VersionContext, Coverage
   assert.throws(() => normalizeDimensionId("not_a_dim"), RangeError);
 
   assert.equal(MC_1_21_11_VERSION_CONTEXT.dataVersion, 4671);
-  assert.equal(MC_1_21_11_VERSION_CONTEXT.capabilities.worldWriteBack, false);
+  assert.equal(MC_1_21_11_VERSION_CONTEXT.capabilities.worldWriteBack, true);
 
   const cov: CoverageRegionSpec = {
     bounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 15, y: 63, z: 15 } },

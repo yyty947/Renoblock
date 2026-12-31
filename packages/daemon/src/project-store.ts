@@ -55,6 +55,10 @@ import {
   type Vec3,
   type VerifyAndDeliveryReport,
   type VersionContext,
+  type WorldWriteBackBlocker,
+  type WorldWriteBackJournal,
+  type WorldWriteBackPreview,
+  type WorldWriteBackReceipt,
   type ZoneAnnotation,
   type ZoneIntentRule,
 } from "@renoblock/contracts";
@@ -170,6 +174,17 @@ import {
   type RevisionLogEntry,
   type StatelessSyncHeader,
 } from "./concurrency.js";
+import {
+  detectPendingWorldWriteBacks,
+  executeSingleRegionWriteBackTransaction,
+  listWorldWriteBackJournals,
+  previewSingleRegionWriteBack,
+  recoverWorldWriteBackTransaction,
+  rollbackWorldWriteBackTransaction,
+  type WorldWriteBackDebugFault,
+  type WorldWriteBackRecoveryResult,
+  type WorldWriteBackRollbackResult,
+} from "./world-writeback.js";
 import {
   allocateProjectId,
   assertPathInside,
@@ -13013,5 +13028,262 @@ export class ProjectStore {
     const filePath = assertPathInside(targetDir, path.join(targetDir, fileName));
     await atomicWriteText(filePath, markdown);
     return { markdown, filePath, projectCount, ruleCount };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Milestone D1: Single-version 1.21.11 offline `.mca` surgical local write-back
+  // Strictly player-only (`webui` / `cli_player`) — NEVER exposed to MCP AI hosts!
+  // ---------------------------------------------------------------------------
+
+  private buildWorldWriteBackGateBlockers(
+    state: PersistedProjectState,
+    cache: LoadedProjectCache,
+  ): readonly WorldWriteBackBlocker[] {
+    const blockers: WorldWriteBackBlocker[] = [];
+    if (!state.worldSource) {
+      blockers.push({
+        code: "PROJECT_NOT_FROM_WORLD",
+        message: "D1 write-back requires a project created from a read-only `.mca` world window (`create_from_world`).",
+        humanLabel: "当前工程来自独立蓝图文件而非存档窗口，无法执行存档局部直写",
+      });
+    }
+    if (state.activeIteration === null) {
+      blockers.push({
+        code: "NO_ACTIVE_RENOVATION_TO_WRITE",
+        message: "Active iteration is null (base original); there are no renovation changes to write back.",
+        humanLabel: "当前停留在原始底稿版本，没有可写回的翻新方案",
+      });
+      return blockers;
+    }
+    if (cache.activeReplayError || !cache.activeSnapshot) {
+      blockers.push({
+        code: "ACTIVE_ITERATION_REPLAY_FAILED",
+        message: `Active iteration #${state.activeIteration} failed to replay cleanly (${cache.activeReplayError ?? "missing snapshot"}).`,
+        humanLabel: "当前活动版本重放异常，拒绝直写存档",
+      });
+      return blockers;
+    }
+    const snap = cache.activeSnapshot;
+    const hasResurrection = Boolean(
+      snap.impact?.unverifiedReasons.some((r) => r.startsWith("REJECTED_DIFF_RESURRECTION_BLOCKED")) ||
+        snap.audit.offline_checks.new_regressions.some((r) => r.ruleId === "REJECTED_DIFF_RESURRECTION_BLOCKED"),
+    );
+    if (hasResurrection) {
+      blockers.push({
+        code: "REJECTED_DIFF_RESURRECTION_BLOCKED",
+        message: "Active build re-submits voxel diff(s) from a permanently rejected group.",
+        humanLabel: "当前稿件包含已被你永久否决分组的改动，拒绝直写",
+      });
+    }
+    if (!snap.audit.offline_checks.passed || snap.audit.offline_checks.new_regressions.length > 0) {
+      blockers.push({
+        code: "AUDIT_REGRESSIONS_PRESENT",
+        message: `Active build has ${snap.audit.offline_checks.new_regressions.length} failing audit regression(s). D1 never writes diagnostic drafts.`,
+        humanLabel: `当前稿件仍有 ${snap.audit.offline_checks.new_regressions.length} 项未通过体检回归，D1 严禁写回草稿`,
+      });
+    }
+    if (snap.impact?.allRequestedPromisesMet === false) {
+      blockers.push({
+        code: "REQUESTED_PROMISES_UNMET",
+        message: `Active build has unmet patch promises: ${snap.impact.unverifiedReasons.join(", ") || "UNMET_PROMISES"}`,
+        humanLabel: "当前稿件有未兑现的改动承诺，拒绝直写存档",
+      });
+    }
+    if ((snap.impact?.pausedRiskBranches.length ?? 0) > 0) {
+      blockers.push({
+        code: "PAUSED_INDIRECT_RISK_BRANCHES_UNRESOLVED",
+        message: `Active build still has ${snap.impact!.pausedRiskBranches.length} paused indirect risk branch(es). Resolve them before direct world write-back.`,
+        humanLabel: `当前稿件还有 ${snap.impact!.pausedRiskBranches.length} 处相邻传导/连接悬疑未解决，请先处理再直写`,
+      });
+    }
+    if ((state.unverifiedBoundaryDepsCount ?? 0) > 0) {
+      blockers.push({
+        code: "UNVERIFIED_OUT_OF_BOX_BOUNDARY_DEPS",
+        message: `Project has ${state.unverifiedBoundaryDepsCount} unverified out-of-box boundary dependency trace(s) (budget_exhausted/missing_chunk).`,
+        humanLabel: `选区边界外有 ${state.unverifiedBoundaryDepsCount} 处未追到底的潜在红石/机关链，D1 拒绝直写，请改用蓝图导出`,
+      });
+    }
+    // Always require a valid PlayerApprovalBinding for direct world write-back (strictly harder than exportDelivery!)
+    const approvalCheck = this.getApprovalBindingStatus(state, cache);
+    if (!approvalCheck.valid) {
+      blockers.push({
+        code: `APPROVAL_BINDING_INVALID:${approvalCheck.reason ?? "UNKNOWN"}`,
+        message: `Direct world write-back ALWAYS requires an explicit valid PlayerApprovalBinding (${approvalCheck.reason ?? "UNKNOWN"}). Approve this revision first via WebUI or \`renoblock player approve\`.`,
+        humanLabel: "存档直写必须先完成当前版本的玩家显式批准（PlayerApprovalBinding）",
+      });
+    }
+    return blockers;
+  }
+
+  /** Strictly read-only D1 journal & pending-recovery inspector (never writes to disk). */
+  getWorldWriteBackStatus(projectId: ProjectId): {
+    readonly projectId: ProjectId;
+    readonly revision: number;
+    readonly worldSource: PersistedProjectState["worldSource"] | null;
+    readonly journals: readonly WorldWriteBackJournal[];
+    readonly pendingTransactions: readonly WorldWriteBackJournal[];
+    readonly hasPendingRecovery: boolean;
+  } {
+    const state = this.readPersistedState(projectId);
+    const projectDir = getProjectDir(this.homeDir, projectId);
+    const journals = listWorldWriteBackJournals(projectDir);
+    const pendingTransactions = detectPendingWorldWriteBacks(projectDir);
+    return {
+      projectId,
+      revision: state.record.revision,
+      worldSource: state.worldSource ?? null,
+      journals,
+      pendingTransactions,
+      hasPendingRecovery: pendingTransactions.length > 0,
+    };
+  }
+
+  /** Strictly read-only D1 preview + cryptographic previewDigest (player-only). */
+  async previewWorldWriteBack(opts: {
+    readonly projectId: ProjectId;
+    readonly expectedRevision?: number;
+    readonly actor?: string;
+  }): Promise<WorldWriteBackPreview> {
+    if (!isPlayerAuthorityActor(opts.actor)) {
+      throw new Error("WORLD_WRITEBACK_PLAYER_ONLY: D1 world write-back preview/commit is restricted to explicit player authority (WebUI or CLI).");
+    }
+    const state = this.readPersistedState(opts.projectId);
+    if (opts.expectedRevision !== undefined) {
+      this.checkExpectedRevision(state, opts.expectedRevision);
+    }
+    const cache = await this.ensureProjectCache(state);
+    const projectDir = getProjectDir(this.homeDir, opts.projectId);
+    const gateBlockers = this.buildWorldWriteBackGateBlockers(state, cache);
+
+    if (!state.worldSource) {
+      return {
+        readOnly: true,
+        eligible: false,
+        previewDigest: crypto.createHash("sha256").update(`${opts.projectId}:${state.record.revision}:not_from_world`).digest("hex"),
+        projectId: opts.projectId,
+        revision: state.record.revision,
+        worldDir: "",
+        dimensionId: "minecraft:overworld",
+        dataVersion: state.record.dataVersion,
+        targetRegionFile: null,
+        targetRegionCoord: null,
+        touchedRegionCount: 0,
+        modifiedChunkCoords: [],
+        netChangedVoxels: 0,
+        crossChunkLightBoundaryVoxels: 0,
+        staleModLodCaches: [],
+        blockers: gateBlockers,
+        warnings: [],
+      };
+    }
+
+    const snap = cache.activeSnapshot;
+    const targetIr = snap ? snap.mat.ir : cache.baseIr;
+    const baseOffset = snap ? snap.mat.baseOffset : { x: 0, y: 0, z: 0 };
+
+    return await previewSingleRegionWriteBack({
+      projectId: opts.projectId,
+      revision: state.record.revision,
+      projectDir,
+      worldDir: state.worldSource.worldDir,
+      dimensionId: state.worldSource.dimensionId,
+      worldBounds: state.worldSource.bounds,
+      baseIr: cache.baseIr,
+      targetIr,
+      baseOffset,
+      snapshot: this.mcSnapshot,
+      extraBlockers: gateBlockers,
+    });
+  }
+
+  /** Executes D1 single-`.mca` surgical write-back under exclusive `session.lock` (player-only). */
+  async commitWorldWriteBack(opts: {
+    readonly projectId: ProjectId;
+    readonly expectedRevision: number;
+    readonly expectedPreviewDigest: string;
+    readonly playerConfirmedExternalBackup: boolean;
+    readonly actor?: string;
+    /** Internal fault-injection hook strictly for crash/corruption recovery tests. */
+    readonly _debugFaultInjection?: WorldWriteBackDebugFault;
+  }): Promise<WorldWriteBackReceipt> {
+    if (!isPlayerAuthorityActor(opts.actor)) {
+      throw new Error("WORLD_WRITEBACK_PLAYER_ONLY: D1 world write-back commit is restricted to explicit player authority (WebUI or CLI); AI/MCP hosts can never write directly to Minecraft worlds.");
+    }
+    if (opts.playerConfirmedExternalBackup !== true) {
+      throw new Error("EXTERNAL_BACKUP_CONFIRMATION_REQUIRED: You must explicitly confirm you keep your own full world backup (`playerConfirmedExternalBackup: true` / `--confirm-backup`) before D1 writes directly to `.mca`.");
+    }
+    if (typeof opts.expectedRevision !== "number" || !Number.isInteger(opts.expectedRevision) || opts.expectedRevision < 1) {
+      throw new Error("WRITEBACK_REVISION_REQUIRED: Explicit integer `expectedRevision` is required.");
+    }
+    if (typeof opts.expectedPreviewDigest !== "string" || opts.expectedPreviewDigest.trim().length < 16) {
+      throw new Error("WRITEBACK_PREVIEW_DIGEST_REQUIRED: Explicit `expectedPreviewDigest` from a fresh preview is required.");
+    }
+
+    return await this.mutex.runExclusive(opts.projectId, async () => {
+      const state = this.readPersistedState(opts.projectId);
+      this.checkExpectedRevision(state, opts.expectedRevision);
+      const cache = await this.ensureProjectCache(state);
+      const gateBlockers = this.buildWorldWriteBackGateBlockers(state, cache);
+      if (gateBlockers.length > 0) {
+        throw new Error(
+          `WRITEBACK_GATE_BLOCKED: ${gateBlockers.map((b) => `${b.code}: ${b.message}`).join(" | ")}`,
+        );
+      }
+
+      const snap = cache.activeSnapshot!;
+      const projectDir = getProjectDir(this.homeDir, opts.projectId);
+      return await executeSingleRegionWriteBackTransaction({
+        projectId: opts.projectId,
+        revision: state.record.revision,
+        projectDir,
+        worldDir: state.worldSource!.worldDir,
+        dimensionId: state.worldSource!.dimensionId,
+        worldBounds: state.worldSource!.bounds,
+        baseIr: cache.baseIr,
+        targetIr: snap.mat.ir,
+        baseOffset: snap.mat.baseOffset,
+        expectedPreviewDigest: opts.expectedPreviewDigest.trim(),
+        snapshot: this.mcSnapshot,
+        ...(opts._debugFaultInjection ? { _debugFaultInjection: opts._debugFaultInjection } : {}),
+      });
+    });
+  }
+
+  /** Explicit player-triggered recovery for an interrupted D1 write-back transaction. */
+  async recoverWorldWriteBack(opts: {
+    readonly projectId: ProjectId;
+    readonly txId?: string;
+    readonly actor?: string;
+  }): Promise<WorldWriteBackRecoveryResult> {
+    if (!isPlayerAuthorityActor(opts.actor)) {
+      throw new Error("WORLD_WRITEBACK_PLAYER_ONLY: D1 write-back recovery is restricted to explicit player authority.");
+    }
+    return await this.mutex.runExclusive(opts.projectId, async () => {
+      this.readPersistedState(opts.projectId); // verify project exists
+      const projectDir = getProjectDir(this.homeDir, opts.projectId);
+      return await recoverWorldWriteBackTransaction({
+        projectDir,
+        ...(opts.txId ? { txId: opts.txId } : {}),
+      });
+    });
+  }
+
+  /** Explicit player-triggered rollback of a committed D1 write-back transaction. */
+  async rollbackWorldWriteBack(opts: {
+    readonly projectId: ProjectId;
+    readonly txId: string;
+    readonly actor?: string;
+  }): Promise<WorldWriteBackRollbackResult> {
+    if (!isPlayerAuthorityActor(opts.actor)) {
+      throw new Error("WORLD_WRITEBACK_PLAYER_ONLY: D1 write-back rollback is restricted to explicit player authority.");
+    }
+    return await this.mutex.runExclusive(opts.projectId, async () => {
+      this.readPersistedState(opts.projectId); // verify project exists
+      const projectDir = getProjectDir(this.homeDir, opts.projectId);
+      return await rollbackWorldWriteBackTransaction({
+        projectDir,
+        txId: opts.txId,
+      });
+    });
   }
 }

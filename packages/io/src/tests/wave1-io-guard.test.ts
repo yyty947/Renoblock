@@ -392,7 +392,7 @@ test("getVersionContext returns MC_1_21_11_VERSION_CONTEXT for 4671 and read-onl
   assert.equal(supported.capabilities.sameVersionEdit, true);
   assert.equal(supported.capabilities.render, true);
   assert.equal(supported.capabilities.blueprintExport, true);
-  assert.equal(supported.capabilities.worldWriteBack, false);
+  assert.equal(supported.capabilities.worldWriteBack, true);
   assert.equal(supported.capabilities.liveActionVerify, true);
 
   for (const dv of [4903, 3465]) {

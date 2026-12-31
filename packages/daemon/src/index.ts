@@ -1,5 +1,7 @@
 export * from "./paths.js";
 export * from "./concurrency.js";
+export * from "./world-lock.js";
+export * from "./world-writeback.js";
 export type { WorkerCachePayload, WorkerExecutionOutput } from "./script-worker.js";
 export * from "./script-runner.js";
 export * from "./guides.js";

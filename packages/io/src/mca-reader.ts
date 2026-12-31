@@ -120,6 +120,7 @@ export interface DimensionSubdirs {
   readonly dimensionId: DimensionId;
   readonly regionDir: string;
   readonly entitiesDir: string;
+  readonly poiDir: string;
 }
 
 export interface WorldLevelMetadata {
@@ -345,7 +346,7 @@ function dimensionYLimits(dimensionId: DimensionId): readonly [number, number] {
 }
 
 /**
- * Resolves read-only `region/` and `entities/` subdirectories for any standard or custom dimension.
+ * Resolves read-only `region/`, `entities/`, and `poi/` subdirectories for any standard or custom dimension.
  */
 export function resolveDimensionSubdirs(
   worldDir: string,
@@ -357,6 +358,7 @@ export function resolveDimensionSubdirs(
       dimensionId: normalized,
       regionDir: path.join(worldDir, "region"),
       entitiesDir: path.join(worldDir, "entities"),
+      poiDir: path.join(worldDir, "poi"),
     };
   }
   if (normalized === "minecraft:the_nether") {
@@ -364,6 +366,7 @@ export function resolveDimensionSubdirs(
       dimensionId: normalized,
       regionDir: path.join(worldDir, "DIM-1", "region"),
       entitiesDir: path.join(worldDir, "DIM-1", "entities"),
+      poiDir: path.join(worldDir, "DIM-1", "poi"),
     };
   }
   if (normalized === "minecraft:the_end") {
@@ -371,6 +374,7 @@ export function resolveDimensionSubdirs(
       dimensionId: normalized,
       regionDir: path.join(worldDir, "DIM1", "region"),
       entitiesDir: path.join(worldDir, "DIM1", "entities"),
+      poiDir: path.join(worldDir, "DIM1", "poi"),
     };
   }
 
@@ -391,6 +395,7 @@ export function resolveDimensionSubdirs(
     dimensionId: normalized,
     regionDir: path.join(baseDimDir, "region"),
     entitiesDir: path.join(baseDimDir, "entities"),
+    poiDir: path.join(baseDimDir, "poi"),
   };
 }
 

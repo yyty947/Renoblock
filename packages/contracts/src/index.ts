@@ -568,7 +568,7 @@ export const MC_1_21_11_VERSION_CONTEXT: VersionContext = {
     sameVersionEdit: true,
     render: true,
     blueprintExport: true,
-    worldWriteBack: false, // Unlocked only after D1 single-file atomic verification
+    worldWriteBack: true, // Unlocked after D1 single-file atomic + live MC 1.21.11 verification
     liveActionVerify: true,
   },
 };
@@ -782,4 +782,94 @@ export interface ExemplarTransferTriple {
   readonly changeNotes: readonly string[];
   readonly avoidNotes: readonly string[];
   readonly extractedGroupDiff: GroupedPatchArtifact;
+}
+
+/** Milestone D1: Single-version 1.21.11 offline `.mca` surgical local write-back contracts. */
+export type WorldWriteBackTxPhase =
+  | "prepared"
+  | "staged"
+  | "replacing"
+  | "committed"
+  | "aborted"
+  | "rolled_back"
+  | "manual_intervention_required";
+
+export interface StaleModLodCacheNotice {
+  readonly mod: "voxy" | "distant_horizons";
+  readonly detectedPath: string;
+  readonly notice: string;
+}
+
+export interface WorldWriteBackBlocker {
+  readonly code: string;
+  readonly message: string;
+  readonly humanLabel: string;
+  readonly samplePositions?: readonly Vec3[];
+}
+
+export interface WorldWriteBackPreview {
+  readonly readOnly: true;
+  readonly eligible: boolean;
+  readonly previewDigest: string;
+  readonly projectId: ProjectId;
+  readonly revision: number;
+  readonly worldDir: string;
+  readonly dimensionId: DimensionId;
+  readonly dataVersion: number;
+  readonly targetRegionFile: string | null;
+  readonly targetRegionCoord: { readonly rx: number; readonly rz: number } | null;
+  readonly touchedRegionCount: number;
+  readonly modifiedChunkCoords: readonly { readonly cx: number; readonly cz: number }[];
+  readonly netChangedVoxels: number;
+  readonly crossChunkLightBoundaryVoxels: number;
+  readonly crossChunkLightNotice?: string;
+  readonly staleModLodCaches: readonly StaleModLodCacheNotice[];
+  readonly blockers: readonly WorldWriteBackBlocker[];
+  readonly warnings: readonly string[];
+}
+
+export interface WorldWriteBackJournal {
+  readonly schemaVersion: 1;
+  readonly txId: string;
+  readonly projectId: ProjectId;
+  readonly revision: number;
+  readonly previewDigest: string;
+  readonly phase: WorldWriteBackTxPhase;
+  readonly worldDir: string;
+  readonly dimensionId: DimensionId;
+  readonly targetRegionFile: string;
+  readonly targetMcaPath: string;
+  readonly backupMcaPath: string;
+  readonly sameVolBackupPath: string;
+  readonly stagedTmpPath: string;
+  readonly originalMcaSha256: string;
+  readonly stagedNewMcaSha256?: string;
+  readonly netChangedVoxels: number;
+  readonly modifiedChunkCoords: readonly { readonly cx: number; readonly cz: number }[];
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+  readonly committedAtIso?: string;
+  readonly rolledBackAtIso?: string;
+  readonly lastError?: string;
+  readonly recoveryNote?: string;
+}
+
+export interface WorldWriteBackReceipt {
+  readonly txId: string;
+  readonly projectId: ProjectId;
+  readonly revision: number;
+  readonly phase: WorldWriteBackTxPhase;
+  readonly worldDir: string;
+  readonly dimensionId: DimensionId;
+  readonly targetRegionFile: string;
+  readonly targetMcaPath: string;
+  readonly backupMcaPath: string;
+  readonly originalMcaSha256: string;
+  readonly committedNewMcaSha256: string;
+  readonly netChangedVoxels: number;
+  readonly modifiedChunkCount: number;
+  readonly untouchedChunkSlotsVerified: number;
+  readonly crossChunkLightNotice?: string;
+  readonly staleModLodCaches: readonly StaleModLodCacheNotice[];
+  readonly committedAtIso: string;
 }

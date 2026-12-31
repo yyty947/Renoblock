@@ -1096,6 +1096,93 @@ export class RenoblockDaemonServer {
         return;
       }
 
+      if (sub === "world/writeback/status" && method === "GET") {
+        sendJson(res, 200, this.store.getWorldWriteBackStatus(projectId));
+        return;
+      }
+
+      if (sub === "world/writeback/preview" && method === "POST") {
+        const body = (await readJsonBody(req)) as { expectedRevision?: unknown };
+        const expectedRevision =
+          typeof body.expectedRevision === "number" && Number.isInteger(body.expectedRevision)
+            ? body.expectedRevision
+            : undefined;
+        const preview = await this.store.previewWorldWriteBack({
+          projectId,
+          ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+          actor,
+        });
+        sendJson(res, 200, preview);
+        return;
+      }
+
+      if (sub === "world/writeback/commit" && method === "POST") {
+        const body = (await readJsonBody(req)) as {
+          expectedRevision?: unknown;
+          expectedPreviewDigest?: unknown;
+          playerConfirmedExternalBackup?: unknown;
+        };
+        if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision) || body.expectedRevision < 1) {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "WRITEBACK_REVISION_REQUIRED: expectedRevision (positive integer) is required.",
+          });
+          return;
+        }
+        if (typeof body.expectedPreviewDigest !== "string" || body.expectedPreviewDigest.trim().length < 16) {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "WRITEBACK_PREVIEW_DIGEST_REQUIRED: expectedPreviewDigest from preview is required.",
+          });
+          return;
+        }
+        if (body.playerConfirmedExternalBackup !== true) {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "EXTERNAL_BACKUP_CONFIRMATION_REQUIRED: playerConfirmedExternalBackup must be strictly true.",
+          });
+          return;
+        }
+        const receipt = await this.store.commitWorldWriteBack({
+          projectId,
+          expectedRevision: body.expectedRevision,
+          expectedPreviewDigest: body.expectedPreviewDigest.trim(),
+          playerConfirmedExternalBackup: true,
+          actor,
+        });
+        sendJson(res, 200, receipt);
+        return;
+      }
+
+      if (sub === "world/writeback/recover" && method === "POST") {
+        const body = (await readJsonBody(req)) as { txId?: unknown };
+        const result = await this.store.recoverWorldWriteBack({
+          projectId,
+          ...(typeof body.txId === "string" && body.txId.trim() ? { txId: body.txId.trim() } : {}),
+          actor,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (sub === "world/writeback/rollback" && method === "POST") {
+        const body = (await readJsonBody(req)) as { txId?: unknown };
+        if (typeof body.txId !== "string" || !body.txId.trim()) {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "WRITEBACK_TX_ID_REQUIRED: `txId` is required for rollback.",
+          });
+          return;
+        }
+        const result = await this.store.rollbackWorldWriteBack({
+          projectId,
+          txId: body.txId.trim(),
+          actor,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
       if (sub === "scene" && method === "GET") {
         const target = url.searchParams.get("target") === "base" ? "base" : "current";
         const iterRaw = url.searchParams.get("iter");
