@@ -23,6 +23,8 @@ import {
   getBlockPhysics,
   loadMc12111Snapshot,
   transformBlockStateD4,
+  transformedSize,
+  transformHorizontalDir,
   transformVoxelPos,
   type McVersionSnapshot,
 } from "@renoblock/io";
@@ -64,6 +66,8 @@ export interface ExemplarTransferException {
   readonly targetCurrentPresence: VoxelPresenceValue | null;
   readonly targetCurrentStateStr: string | null;
   readonly reason: string;
+  /** Plain-Chinese explanation of why this voxel was withheld (Wave 4). */
+  readonly humanLabel: string;
   readonly sourceRole?: VoxelFunctionalRole;
   readonly targetRole?: VoxelFunctionalRole;
 }
@@ -75,6 +79,50 @@ export interface ExemplarTransferWarning {
   readonly plannedStateStr: string | null;
   readonly targetCurrentStateStr: string | null;
   readonly reason: string;
+}
+
+export interface ExemplarShellMatchSummary {
+  readonly cleanShellOps: number;
+  readonly conflictingShellOps: number;
+  readonly totalShellOps: number;
+  readonly shellCleanRatio: number;
+  readonly note: string;
+}
+
+export interface InteriorPartitionFeature {
+  readonly axis: "x" | "z";
+  readonly coord: number;
+  readonly borderSide: HorizontalDir;
+  readonly yRange: readonly [number, number];
+  readonly depthBlocks: number;
+  readonly hasLockedVoxels: boolean;
+}
+
+export interface ExemplarInteriorPartitionDiff {
+  readonly sourceScanned: boolean;
+  readonly inSourceOnly: readonly InteriorPartitionFeature[];
+  readonly inTargetOnly: readonly InteriorPartitionFeature[];
+  readonly shared: readonly InteriorPartitionFeature[];
+  readonly summary: string;
+}
+
+export interface ExemplarLockFeatureGroup {
+  readonly reason: string;
+  readonly level: string;
+  readonly yBand: readonly [number, number];
+  readonly count: number;
+  readonly bounds: Bounds3;
+  readonly humanLabel: string;
+}
+
+export type ExemplarRecommendedStrategy = "apply_patch" | "parametric_script";
+
+export interface ExemplarReconcileBrief {
+  readonly shellMatchSummary: ExemplarShellMatchSummary;
+  readonly interiorPartitionDiff: ExemplarInteriorPartitionDiff;
+  readonly lockGroupsByFeature: readonly ExemplarLockFeatureGroup[];
+  readonly recommendedStrategy: ExemplarRecommendedStrategy;
+  readonly strategyRationale: string;
 }
 
 export interface ExemplarTransferPlan {
@@ -91,6 +139,7 @@ export interface ExemplarTransferPlan {
   readonly skippedByExceptionCount: number;
   readonly hasCriticalExceptions: boolean;
   readonly requiresPlayerReview: boolean;
+  readonly reconcileBrief: ExemplarReconcileBrief;
   readonly summary: string;
 }
 
@@ -124,6 +173,8 @@ export interface PlanExemplarTransferParams {
   readonly baseSiteIdentity?: SiteIdentityDigest;
   readonly sourceFileSha256?: string;
   readonly dimensionId?: DimensionId;
+  /** Optional source `beforeIr` for cross-schematic interior partition comparison in `reconcileBrief`. */
+  readonly sourceBeforeIr?: CanonicalVoxelIR;
 }
 
 interface NormalizedVoxel {
@@ -741,6 +792,210 @@ export function extractExemplarTransferTriple(
   };
 }
 
+function buildExceptionHumanLabel(kind: ExemplarExceptionKind, reason: string): string {
+  switch (kind) {
+    case "locked_mechanism_or_entity":
+      if (reason.startsWith("orange_reskin_denied:")) {
+        return "受保护邻接方块仅允许同态换材，不能拆空或改变形状";
+      }
+      if (
+        reason.includes("redstone") ||
+        reason.includes("observer") ||
+        reason.includes("piston") ||
+        reason.includes("qc_")
+      ) {
+        return "红石机关或邻近传导格受保护，禁止直接覆盖";
+      }
+      if (reason.includes("block_entity") || reason.includes("functional:") || reason.includes("chest")) {
+        return "箱子或功能方块受保护，禁止直接覆盖";
+      }
+      if (reason.includes("fluid")) {
+        return "水体或流体挡墙受保护，禁止直接破坏";
+      }
+      return "受保护的机关、容器或实体格，已自动跳过";
+    case "do_not_copy_zone":
+      return "位于禁复制保护区内，已保留原样";
+    case "thin_shared_wall_breach":
+      if (reason.includes("merges_distinct_interior_room")) {
+        return "拆除此墙会打通两间原本独立的室内房间";
+      }
+      if (reason.includes("protects_locked_neighbor")) {
+        return "此隔墙紧贴受保护设施，不能直接打穿";
+      }
+      return "拆除此薄墙会破坏房间封闭性或漏空到室外";
+    case "door_headroom_blocked":
+      if (reason.startsWith("refused_overwriting_")) {
+        return "目标格是现有门或活板门，不能被普通墙体覆盖";
+      }
+      if (reason.startsWith("coupled_")) {
+        return "双格门另一半受阻，整扇门已成对保留";
+      }
+      return "放置此方块会挡住现有门的通行净空";
+    case "entity_surface_overlap":
+      return "目标格有画、展示框或盔甲架等实体，不能放置方块";
+    case "out_of_bounds":
+      return "变换后的坐标超出目标建筑边界";
+    case "incompatible_host_geometry":
+      if (reason === "expected_host_block_but_target_is_air") {
+        return "源处有实心墙体但目标处是空气，基础结构不匹配";
+      }
+      if (reason.startsWith("expected_host_air_but_target_is_")) {
+        return "源处是空气但目标处已有方块，基础结构不匹配";
+      }
+      if (reason.includes("climbable_or_rail")) {
+        return "目标格是梯子或铁轨，不能被普通方块覆盖";
+      }
+      if (reason.includes("functional_or_container")) {
+        return "目标格是工作台或功能设施，不能被普通方块覆盖";
+      }
+      if (reason.startsWith("coupled_")) {
+        return "成对结构的另一半受阻，已整组跳过避免残缺";
+      }
+      return "目标位置的基础结构与示范不一致，已跳过";
+  }
+}
+
+function buildLockGroupHumanLabel(level: string, reason: string): string {
+  if (reason.includes("qc_") || reason.includes("piston") || reason.includes("redstone") || reason.includes("observer")) {
+    return level === "ORANGE_RESKIN"
+      ? "紧贴机关的实心外墙，仅可同态换材不可拆空"
+      : "红石机关或信号敏感区，禁止直接改形";
+  }
+  if (reason.includes("pane") || reason.includes("glass")) {
+    return "与受保护区域相连的玻璃或薄片隔断";
+  }
+  if (reason.includes("block_entity") || reason.includes("functional")) {
+    return "容器或功能设施受保护，禁止覆盖";
+  }
+  if (reason.includes("fluid")) {
+    return "挡水/流体边界受保护，防止漏水";
+  }
+  if (reason.includes("entity") || reason.includes("painting")) {
+    return "实体占据或挂画背墙受保护";
+  }
+  if (level === "ORANGE_RESKIN") return "允许同态换材的邻接保护格";
+  if (level === "YELLOW") return "需保持形状或连接关系的黄锁保护格";
+  return "红锁保护格，禁止修改";
+}
+
+function levelNameFromCode(code: number): string {
+  if (code === PermissionCode.RED) return "RED";
+  if (code === PermissionCode.YELLOW) return "YELLOW";
+  if (code === PermissionCode.ORANGE_RESKIN) return "ORANGE_RESKIN";
+  if (code === PermissionCode.READONLY) return "READONLY";
+  if (code === PermissionCode.CUSTOM_STATE) return "CUSTOM_STATE";
+  return "GREEN";
+}
+
+const HORIZ_DIR_VEC: Readonly<Record<HorizontalDir, readonly [number, number]>> = {
+  north: [0, -1],
+  south: [0, 1],
+  east: [1, 0],
+  west: [-1, 0],
+};
+
+/**
+ * Scans all 4 horizontal borders immediately outside `box` for orthogonal solid interior partitions
+ * (depth >= 2, height >= 2, flanked by interior air/passable space) so asymmetric interior diffs
+ * (like extra/missing cabin dividers) surface immediately on turn 1.
+ */
+function scanBorderingInteriorPartitions(
+  ir: CanonicalVoxelIR,
+  box: Bounds3,
+  snapshot: McVersionSnapshot,
+  locks?: LockComputationResult,
+): InteriorPartitionFeature[] {
+  const MAX_DEPTH = 4;
+  const results: InteriorPartitionFeature[] = [];
+  const isSolid = (x: number, y: number, z: number): boolean => {
+    if (!inIrBounds(x, y, z, ir.size)) return false;
+    const v = readNormalizedVoxel(ir, x, y, z);
+    return v.presence === VoxelPresence.BLOCK && isFullSolidOpaqueBlock(v.spec, snapshot);
+  };
+  const isPassable = (x: number, y: number, z: number): boolean => {
+    if (!inIrBounds(x, y, z, ir.size)) return false;
+    const v = readNormalizedVoxel(ir, x, y, z);
+    return isRoomWalkPassable(v, snapshot);
+  };
+  const isLocked = (x: number, y: number, z: number): boolean => {
+    if (!locks || !inIrBounds(x, y, z, ir.size)) return false;
+    return locks.permissionMask[voxelIndex(x, y, z, ir.size)]! !== PermissionCode.GREEN;
+  };
+
+  const scanSide = (borderSide: HorizontalDir) => {
+    const [dx, dz] = HORIZ_DIR_VEC[borderSide];
+    const isXBorder = dx !== 0; // east/west border -> partitions are Z-planes extending along X
+    const partitionAxis: "x" | "z" = isXBorder ? "z" : "x";
+    const startPlane = isXBorder
+      ? dx > 0
+        ? box.max.x
+        : box.min.x
+      : dz > 0
+        ? box.max.z
+        : box.min.z;
+    const alongMin = isXBorder ? box.min.z : box.min.x;
+    const alongMax = isXBorder ? box.max.z : box.max.x;
+
+    for (let coord = alongMin; coord <= alongMax; coord++) {
+      let minY = 1e9;
+      let maxY = -1e9;
+      let validRows = 0;
+      let maxDepthSeen = 0;
+      let hasLockedVoxels = false;
+
+      for (let y = box.min.y; y <= box.max.y; y++) {
+        // Count consecutive solid blocks extending outward from box border (starting at depth=1 immediately bordering the box)
+        let depth = 0;
+        let hasInteriorAirFlank = false;
+        let rowLocked = false;
+        for (let d = 1; d <= MAX_DEPTH; d++) {
+          const px = isXBorder ? startPlane + dx * d : coord;
+          const pz = isXBorder ? coord : startPlane + dz * d;
+          if (!isSolid(px, y, pz)) break;
+          depth++;
+          if (isLocked(px, y, pz)) rowLocked = true;
+          // Check passable air flanking the partition along the orthogonal axis so solid rock masses aren't misread as walls
+          const flank1X = isXBorder ? px : coord - 1;
+          const flank1Z = isXBorder ? coord - 1 : pz;
+          const flank2X = isXBorder ? px : coord + 1;
+          const flank2Z = isXBorder ? coord + 1 : pz;
+          if (isPassable(flank1X, y, flank1Z) || isPassable(flank2X, y, flank2Z)) {
+            hasInteriorAirFlank = true;
+          }
+        }
+        // Also check d=0 on the box face for lock metadata
+        if (depth >= 2 && hasInteriorAirFlank) {
+          const faceX = isXBorder ? startPlane : coord;
+          const faceZ = isXBorder ? coord : startPlane;
+          if (isLocked(faceX, y, faceZ)) rowLocked = true;
+          validRows++;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+          if (depth > maxDepthSeen) maxDepthSeen = depth;
+          if (rowLocked) hasLockedVoxels = true;
+        }
+      }
+
+      if (validRows >= 2) {
+        results.push({
+          axis: partitionAxis,
+          coord,
+          borderSide,
+          yRange: [minY, maxY],
+          depthBlocks: maxDepthSeen,
+          hasLockedVoxels,
+        });
+      }
+    }
+  };
+
+  scanSide("east");
+  scanSide("west");
+  scanSide("north");
+  scanSide("south");
+  return results;
+}
+
 interface CandidateEvalOp {
   readonly op: CompactPatchOp;
   readonly sourceRelPos: Vec3;
@@ -972,6 +1227,7 @@ export function planExemplarTransfer(params: PlanExemplarTransferParams): Exempl
       targetCurrentPresence,
       targetCurrentStateStr,
       reason,
+      humanLabel: buildExceptionHumanLabel(kind, reason),
       ...(sourceRole !== undefined ? { sourceRole } : {}),
       ...(targetRole !== undefined ? { targetRole } : {}),
     });
@@ -1374,15 +1630,35 @@ export function planExemplarTransfer(params: PlanExemplarTransferParams): Exempl
     });
   }
 
-  // Phase 2: Bounded Local 3D Walkable-Connectivity Check & Whole-Group Multi-Layer Breach Detection (P1-09)
+  // Phase 2: Bounded Local 3D Walkable-Connectivity Check & Post-Patch Outward-Hull Enclosure Simulation (P1-09 + Wave 4)
   const breachCandidateByKey = new Map<string, CandidateEvalOp>();
   const transparencyCandidateByKey = new Map<string, CandidateEvalOp>();
   const postEditOverlayByKey = new Map<string, NormalizedVoxel>();
+  const wouldFailPriority7HostCompat = (cand: CandidateEvalOp): boolean => {
+    if (cand.op.expectedOldPresence === VoxelPresence.BLOCK && cand.targetVal.presence !== VoxelPresence.BLOCK) {
+      return true;
+    }
+    if (cand.op.expectedOldPresence === VoxelPresence.AIR && cand.targetVal.presence === VoxelPresence.BLOCK) {
+      return true;
+    }
+    if (
+      (cand.sourceOldRole === "door_or_gate" ||
+        cand.sourceOldRole === "climbable_or_rail" ||
+        cand.sourceOldRole === "functional_or_container") &&
+      cand.targetRole !== cand.sourceOldRole
+    ) {
+      return true;
+    }
+    return false;
+  };
   for (const c of phase1Candidates) {
-    postEditOverlayByKey.set(c.targetKey, {
-      presence: c.effectiveNewPresence,
-      spec: c.transformedNewSpec,
-    });
+    // Only apply sealing/placement ops that won't be withheld at Priority 7 so failed hull blocks can never falsely seal!
+    if (c.breachMode !== "none" || !wouldFailPriority7HostCompat(c)) {
+      postEditOverlayByKey.set(c.targetKey, {
+        presence: c.effectiveNewPresence,
+        spec: c.transformedNewSpec,
+      });
+    }
     if (c.breachMode === "open_air_hole" || c.breachMode === "recess_solid_wall") {
       breachCandidateByKey.set(c.targetKey, c);
     } else if (c.breachMode === "transparency_only") {
@@ -1391,7 +1667,7 @@ export function planExemplarTransfer(params: PlanExemplarTransferParams): Exempl
   }
 
   const PAD_H = 12;
-  const PAD_Y = 4;
+  const PAD_Y = 6;
   const boxMinX = Number.isFinite(opMinX) ? Math.max(0, opMinX - PAD_H) : 0;
   const boxMaxX = Number.isFinite(opMaxX) ? Math.min(targetIr.size.x - 1, opMaxX + PAD_H) : 0;
   const boxMinY = Number.isFinite(opMinY) ? Math.max(0, opMinY - PAD_Y) : 0;
@@ -1454,14 +1730,186 @@ export function planExemplarTransfer(params: PlanExemplarTransferParams): Exempl
     return null;
   };
 
-  const hasOpenSkyAt = (x: number, y: number, z: number): boolean => {
+  const hasOpenSkyAt = (x: number, y: number, z: number, usePostEdit = false): boolean => {
     for (let cy = y + 1; cy < targetIr.size.y; cy++) {
-      const v = readNormalizedVoxel(targetIr, x, cy, z);
+      const v = getSimVoxel(x, cy, z, usePostEdit);
       if (v.presence === VoxelPresence.BLOCK && v.spec && !isVanillaAirId(v.spec.blockId)) {
         return false;
       }
     }
     return true;
+  };
+
+  // Lazily-built 3D 6-connected passable enclosure components (pre-edit vs post-edit) for outward-hull expansion verification.
+  interface BeforeEnclosureCompMeta {
+    reachesOpenSky: boolean;
+    hasWalkableFloor: boolean;
+    touchesBoxFace: boolean;
+  }
+  interface PostEnclosureCompMeta {
+    readonly beforeComps: Set<number>;
+    readonly postSkyBeforeComps: Set<number>;
+    postSkyAtCarvedCell: boolean;
+    readonly boxFaceBeforeComps: Set<number>;
+    boxFaceAtCarvedCell: boolean;
+    touchedNewSealBlock: boolean;
+  }
+  interface EnclosureSimulationContext {
+    readonly beforeCompId: Int32Array;
+    readonly beforeMeta: readonly BeforeEnclosureCompMeta[];
+    readonly postCompId: Int32Array;
+    readonly postMeta: readonly PostEnclosureCompMeta[];
+  }
+  let cachedEnclosureCtx: EnclosureSimulationContext | null = null;
+  const DIRS6_LOCAL: readonly (readonly [number, number, number])[] = [
+    [1, 0, 0],
+    [-1, 0, 0],
+    [0, 1, 0],
+    [0, -1, 0],
+    [0, 0, 1],
+    [0, 0, -1],
+  ];
+  const getEnclosureContext = (): EnclosureSimulationContext => {
+    if (cachedEnclosureCtx) return cachedEnclosureCtx;
+    const total = boxSx * boxSy * boxSz;
+    const layer = boxSx * boxSz;
+    const q = new Int32Array(total);
+
+    // 1. Pre-edit 6-connected passable components
+    const beforeCompId = new Int32Array(total).fill(-1);
+    const beforeMeta: BeforeEnclosureCompMeta[] = [];
+    for (let li = 0; li < total; li++) {
+      if (beforeCompId[li] !== -1) continue;
+      const cyRel = Math.floor(li / layer);
+      const rem = li - cyRel * layer;
+      const czRel = Math.floor(rem / boxSx);
+      const cxRel = rem - czRel * boxSx;
+      const x0 = boxMinX + cxRel;
+      const y0 = boxMinY + cyRel;
+      const z0 = boxMinZ + czRel;
+      if (!isRoomWalkPassable(getSimVoxel(x0, y0, z0, false), snapshot)) continue;
+
+      const cid = beforeMeta.length;
+      const meta: BeforeEnclosureCompMeta = {
+        reachesOpenSky: false,
+        hasWalkableFloor: false,
+        touchesBoxFace: false,
+      };
+      beforeMeta.push(meta);
+      beforeCompId[li] = cid;
+      let qh = 0, qt = 0;
+      q[qt++] = li;
+      while (qh < qt) {
+        const cur = q[qh++]!;
+        const yRel = Math.floor(cur / layer);
+        const r = cur - yRel * layer;
+        const zRel = Math.floor(r / boxSx);
+        const xRel = r - zRel * boxSx;
+        const cx = boxMinX + xRel;
+        const cy = boxMinY + yRel;
+        const cz = boxMinZ + zRel;
+
+        if (!meta.reachesOpenSky && hasOpenSkyAt(cx, cy, cz, false)) {
+          meta.reachesOpenSky = true;
+        }
+        if (
+          !meta.touchesBoxFace &&
+          (cx === boxMinX || cx === boxMaxX || cy === boxMinY || cy === boxMaxY || cz === boxMinZ || cz === boxMaxZ)
+        ) {
+          meta.touchesBoxFace = true;
+        }
+        if (!meta.hasWalkableFloor && isStandingValid(cx, cy, cz, false)) {
+          meta.hasWalkableFloor = true;
+        }
+
+        for (const [dx, dy, dz] of DIRS6_LOCAL) {
+          const nx = cx + dx, ny = cy + dy, nz = cz + dz;
+          if (!inLocalBox(nx, ny, nz)) continue;
+          const nli = localIdx3(nx, ny, nz);
+          if (beforeCompId[nli] !== -1) continue;
+          if (!isRoomWalkPassable(getSimVoxel(nx, ny, nz, false), snapshot)) continue;
+          beforeCompId[nli] = cid;
+          q[qt++] = nli;
+        }
+      }
+    }
+
+    // 2. Post-edit 6-connected passable components (with patch's own new solid/glass shell blocks applied!)
+    const postCompId = new Int32Array(total).fill(-1);
+    const postMeta: PostEnclosureCompMeta[] = [];
+    for (let li = 0; li < total; li++) {
+      if (postCompId[li] !== -1) continue;
+      const cyRel = Math.floor(li / layer);
+      const rem = li - cyRel * layer;
+      const czRel = Math.floor(rem / boxSx);
+      const cxRel = rem - czRel * boxSx;
+      const x0 = boxMinX + cxRel;
+      const y0 = boxMinY + cyRel;
+      const z0 = boxMinZ + czRel;
+      if (!isRoomWalkPassable(getSimVoxel(x0, y0, z0, true), snapshot)) continue;
+
+      const pcid = postMeta.length;
+      const meta: PostEnclosureCompMeta = {
+        beforeComps: new Set<number>(),
+        postSkyBeforeComps: new Set<number>(),
+        postSkyAtCarvedCell: false,
+        boxFaceBeforeComps: new Set<number>(),
+        boxFaceAtCarvedCell: false,
+        touchedNewSealBlock: false,
+      };
+      postMeta.push(meta);
+      postCompId[li] = pcid;
+      let qh = 0, qt = 0;
+      q[qt++] = li;
+      while (qh < qt) {
+        const cur = q[qh++]!;
+        const yRel = Math.floor(cur / layer);
+        const r = cur - yRel * layer;
+        const zRel = Math.floor(r / boxSx);
+        const xRel = r - zRel * boxSx;
+        const cx = boxMinX + xRel;
+        const cy = boxMinY + yRel;
+        const cz = boxMinZ + zRel;
+
+        const bCid = beforeCompId[cur]!;
+        if (bCid >= 0) meta.beforeComps.add(bCid);
+
+        if (hasOpenSkyAt(cx, cy, cz, true)) {
+          if (bCid >= 0) meta.postSkyBeforeComps.add(bCid);
+          else meta.postSkyAtCarvedCell = true;
+        }
+        if (
+          cx === boxMinX ||
+          cx === boxMaxX ||
+          cy === boxMinY ||
+          cy === boxMaxY ||
+          cz === boxMinZ ||
+          cz === boxMaxZ
+        ) {
+          if (bCid >= 0) meta.boxFaceBeforeComps.add(bCid);
+          else meta.boxFaceAtCarvedCell = true;
+        }
+
+        for (const [dx, dy, dz] of DIRS6_LOCAL) {
+          const nx = cx + dx, ny = cy + dy, nz = cz + dz;
+          if (!inLocalBox(nx, ny, nz)) continue;
+          const nli = localIdx3(nx, ny, nz);
+          const nv = getSimVoxel(nx, ny, nz, true);
+          if (!isRoomWalkPassable(nv, snapshot)) {
+            if (!meta.touchedNewSealBlock && postEditOverlayByKey.has(posKey(nx, ny, nz))) {
+              meta.touchedNewSealBlock = true;
+            }
+            continue;
+          }
+          if (postCompId[nli] !== -1) continue;
+          postCompId[nli] = pcid;
+          q[qt++] = nli;
+        }
+      }
+    }
+
+    cachedEnclosureCtx = { beforeCompId, beforeMeta, postCompId, postMeta };
+    return cachedEnclosureCtx;
   };
 
   // Bounded local 3D walkable BFS (or horizontal layer BFS when no floor exists in a floating wall slice)
@@ -1805,6 +2253,55 @@ export function planExemplarTransfer(params: PlanExemplarTransferParams): Exempl
       }
 
       if (cand.breachMode === "open_air_hole") {
+        // Wave 4 outward-hull enclosure check: if this unlocked wall separates an enclosed interior room
+        // from outdoor air AND the patch itself constructs a sealed new outer enclosure around the removed wall
+        // without leaking to exterior air or merging a DIFFERENT interior room, it is NOT a partition breach!
+        const enc = getEnclosureContext();
+        const aIdx = inLocalBox(sideA.x, sideA.y, sideA.z) ? localIdx3(sideA.x, sideA.y, sideA.z) : -1;
+        const bIdx = inLocalBox(sideB.x, sideB.y, sideB.z) ? localIdx3(sideB.x, sideB.y, sideB.z) : -1;
+        const tLocalIdx = inLocalBox(tx, ty, tz) ? localIdx3(tx, ty, tz) : -1;
+        const compA = aIdx >= 0 ? enc.beforeCompId[aIdx]! : -1;
+        const compB = bIdx >= 0 ? enc.beforeCompId[bIdx]! : -1;
+        const aIsOutdoor =
+          beforeConn.sideAIsOpenOutdoor || (compA >= 0 && enc.beforeMeta[compA]!.reachesOpenSky);
+        const bIsOutdoor =
+          beforeConn.sideBIsOpenOutdoor || (compB >= 0 && enc.beforeMeta[compB]!.reachesOpenSky);
+
+        if (aIsOutdoor !== bIsOutdoor && compA >= 0 && compB >= 0 && compA !== compB && tLocalIdx >= 0) {
+          const intComp = aIsOutdoor ? compB : compA;
+          const extComp = aIsOutdoor ? compA : compB;
+          const pcIdx = enc.postCompId[tLocalIdx]!;
+          if (pcIdx >= 0) {
+            const pc = enc.postMeta[pcIdx]!;
+            const leaksToPostSky =
+              pc.postSkyAtCarvedCell ||
+              [...pc.postSkyBeforeComps].some((c) => c !== intComp);
+            const leaksOutViaOutdoorBoxFace =
+              pc.boxFaceAtCarvedCell ||
+              pc.boxFaceBeforeComps.has(extComp) ||
+              [...pc.boxFaceBeforeComps].some((c) => c !== intComp && enc.beforeMeta[c]!.reachesOpenSky);
+            const intHasFloor = enc.beforeMeta[intComp]!.hasWalkableFloor;
+            const mergesDistinctInteriorRoom = [...pc.beforeComps].some(
+              (c) =>
+                c !== intComp &&
+                c !== extComp &&
+                !enc.beforeMeta[c]!.reachesOpenSky &&
+                (!intHasFloor || enc.beforeMeta[c]!.hasWalkableFloor),
+            );
+
+            if (mergesDistinctInteriorRoom) {
+              return {
+                exceptionReason: `outward_hull_expansion_${axisName}_merges_distinct_interior_room`,
+                warningReason: null,
+              };
+            }
+            if (!leaksToPostSky && !leaksOutViaOutdoorBoxFace && pc.touchedNewSealBlock) {
+              // Sealed outward hull expansion: interior room stays airtight and does not merge any other room!
+              continue;
+            }
+          }
+        }
+
         // Opening air / non-colliding hole across a partition between disconnected spaces!
         const afterConn = getLocalConnectivity(sideA, sideB, true);
         if (cand.targetRole === "thin_barrier_pane") {
@@ -2077,6 +2574,267 @@ export function planExemplarTransfer(params: PlanExemplarTransferParams): Exempl
       ? `Exemplar "${triple.exemplarId}" transfer at (${targetAnchor.x},${targetAnchor.y},${targetAnchor.z}) [rotY=${d4.rotY}, mirrorX=${d4.mirrorX}]: ${safeOps.length}/${sourceOps.length} ops transferable, 0 exceptions${warningSuffix}.`
       : `Exemplar "${triple.exemplarId}" transfer at (${targetAnchor.x},${targetAnchor.y},${targetAnchor.z}) [rotY=${d4.rotY}, mirrorX=${d4.mirrorX}]: ${safeOps.length}/${sourceOps.length} ops transferable, ${exceptions.length} withheld (${activeKinds})${warningSuffix}.`;
 
+  // --- Wave 4: Architect-Oriented Compact `reconcileBrief` for Asymmetric-Interior Transfers ---
+  const tSpan = transformedSize(span, d4);
+  const targetBox: Bounds3 = {
+    min: { x: targetAnchor.x, y: targetAnchor.y, z: targetAnchor.z },
+    max: {
+      x: targetAnchor.x + tSpan.x - 1,
+      y: targetAnchor.y + tSpan.y - 1,
+      z: targetAnchor.z + tSpan.z - 1,
+    },
+  };
+
+  // 1) Shell Match Summary: ops on the outer envelope (protruding into air or sitting on box exterior perimeter)
+  const finalSafeKeySet = new Set(finalCandidates.map((c) => c.targetKey));
+  let cleanShellOps = 0;
+  let conflictingShellOps = 0;
+  for (const op of sourceOps) {
+    const localT = transformVoxelPos(op.pos, span, d4);
+    const tx = targetAnchor.x + localT.x;
+    const ty = targetAnchor.y + localT.y;
+    const tz = targetAnchor.z + localT.z;
+    const onBoxPerimeter =
+      localT.x === 0 ||
+      localT.x === tSpan.x - 1 ||
+      localT.y === 0 ||
+      localT.y === tSpan.y - 1 ||
+      localT.z === 0 ||
+      localT.z === tSpan.z - 1;
+    const isAirPlacement = op.expectedOldPresence === VoxelPresence.AIR;
+    if (!onBoxPerimeter && !isAirPlacement) continue;
+    if (finalSafeKeySet.has(posKey(tx, ty, tz))) cleanShellOps++;
+    else conflictingShellOps++;
+  }
+  const totalShellOps = cleanShellOps + conflictingShellOps;
+  const shellCleanRatio =
+    totalShellOps > 0 ? Number((cleanShellOps / totalShellOps).toFixed(3)) : 1;
+  const shellMatchSummary: ExemplarShellMatchSummary = {
+    cleanShellOps,
+    conflictingShellOps,
+    totalShellOps,
+    shellCleanRatio,
+    note:
+      conflictingShellOps === 0
+        ? `外壳包络 100% 干净匹配（${cleanShellOps}/${totalShellOps} 格无冲突）。`
+        : `外壳包络 ${cleanShellOps}/${totalShellOps} 格干净匹配（${(shellCleanRatio * 100).toFixed(0)}%），有 ${conflictingShellOps} 格存在冲突。`,
+  };
+
+  // 2) Interior Partition Diff: compare orthogonal solid partitions (depth >= 2) bordering source box vs target box
+  const targetPartitions = scanBorderingInteriorPartitions(targetIr, targetBox, snapshot, targetLocks);
+  let sourceIrForPartitions: CanonicalVoxelIR | null = params.sourceBeforeIr ?? null;
+  if (!sourceIrForPartitions) {
+    const srcB = triple.targetSelectionBounds;
+    const fitsTarget =
+      inIrBounds(srcB.min.x, srcB.min.y, srcB.min.z, targetIr.size) &&
+      inIrBounds(srcB.max.x, srcB.max.y, srcB.max.z, targetIr.size);
+    const srcId = triple.extractedGroupDiff.baseSiteIdentity;
+    const sameBuildFrame =
+      triple.beforeSiteDigest === targetSiteIdentity.compositeDigest ||
+      (srcId.geometryHash === targetSiteIdentity.geometryHash &&
+        srcId.sidecarHash === targetSiteIdentity.sidecarHash) ||
+      (srcId.sourceFileSha256 === targetSiteIdentity.sourceFileSha256 &&
+        vec3Eq(srcId.frameSignedSize, targetIr.originalFrame.originalSignedSize)) ||
+      (vec3Eq(srcId.frameOrigin, targetSiteIdentity.frameOrigin) &&
+        vec3Eq(srcId.frameSignedSize, targetSiteIdentity.frameSignedSize) &&
+        srcId.dataVersion === targetSiteIdentity.dataVersion);
+    if (fitsTarget && sameBuildFrame) {
+      sourceIrForPartitions = targetIr;
+    }
+  }
+
+  const partKey = (p: InteriorPartitionFeature) => `${p.borderSide}:${p.axis}:${p.coord}`;
+  const inSourceOnly: InteriorPartitionFeature[] = [];
+  const inTargetOnly: InteriorPartitionFeature[] = [];
+  const sharedPartitions: InteriorPartitionFeature[] = [];
+
+  if (sourceIrForPartitions) {
+    const srcBox = triple.targetSelectionBounds;
+    const rawSourcePartitions = scanBorderingInteriorPartitions(sourceIrForPartitions, srcBox, snapshot);
+    const mappedSourceByKey = new Map<string, InteriorPartitionFeature>();
+    for (const sp of rawSourcePartitions) {
+      const mappedSide = transformHorizontalDir(sp.borderSide, d4);
+      const relSample: Vec3 =
+        sp.axis === "z"
+          ? { x: 0, y: Math.max(0, sp.yRange[0] - srcBox.min.y), z: sp.coord - srcBox.min.z }
+          : { x: sp.coord - srcBox.min.x, y: Math.max(0, sp.yRange[0] - srcBox.min.y), z: 0 };
+      const mappedLocal = transformVoxelPos(relSample, span, d4);
+      const mappedAxis: "x" | "z" =
+        d4.rotY === 90 || d4.rotY === 270 ? (sp.axis === "z" ? "x" : "z") : sp.axis;
+      const mappedCoord =
+        mappedAxis === "z" ? targetAnchor.z + mappedLocal.z : targetAnchor.x + mappedLocal.x;
+      const mappedYMin = targetAnchor.y + (sp.yRange[0] - srcBox.min.y);
+      const mappedYMax = targetAnchor.y + (sp.yRange[1] - srcBox.min.y);
+      const mapped: InteriorPartitionFeature = {
+        axis: mappedAxis,
+        coord: mappedCoord,
+        borderSide: mappedSide,
+        yRange: [mappedYMin, mappedYMax],
+        depthBlocks: sp.depthBlocks,
+        hasLockedVoxels: false,
+      };
+      mappedSourceByKey.set(partKey(mapped), mapped);
+    }
+
+    const targetByKey = new Map<string, InteriorPartitionFeature>(targetPartitions.map((tp) => [partKey(tp), tp]));
+    for (const [k, tp] of targetByKey.entries()) {
+      if (mappedSourceByKey.has(k)) sharedPartitions.push(tp);
+      else inTargetOnly.push(tp);
+    }
+    for (const [k, sp] of mappedSourceByKey.entries()) {
+      if (!targetByKey.has(k)) inSourceOnly.push(sp);
+    }
+  } else {
+    inTargetOnly.push(...targetPartitions);
+  }
+
+  const fmtPart = (p: InteriorPartitionFeature) =>
+    `${p.axis.toUpperCase()}=${p.coord}(${p.borderSide},Y=${p.yRange[0]}..${p.yRange[1]}${p.hasLockedVoxels ? ",含锁" : ""})`;
+  const interiorPartitionDiff: ExemplarInteriorPartitionDiff = {
+    sourceScanned: sourceIrForPartitions !== null,
+    inSourceOnly,
+    inTargetOnly,
+    shared: sharedPartitions,
+    summary:
+      inSourceOnly.length === 0 && inTargetOnly.length === 0
+        ? `源侧与目标侧邻接室内隔墙完全一致（共用 ${sharedPartitions.length} 道）。`
+        : `隔墙差异：目标侧多出 [${inTargetOnly.map(fmtPart).join(", ") || "无"}]，源侧独有 [${inSourceOnly.map(fmtPart).join(", ") || "无"}]，共用 ${sharedPartitions.length} 道。`,
+  };
+
+  // 3) Target Lock Groups by Feature: group target locks inside targetBox (+ locked exceptions) by (level, reason, yBand)
+  interface LockBucket {
+    readonly level: string;
+    readonly reason: string;
+    minY: number;
+    maxY: number;
+    minX: number;
+    maxX: number;
+    minZ: number;
+    maxZ: number;
+    count: number;
+  }
+  const lockPointsByKey = new Map<string, Array<{ x: number; y: number; z: number }>>();
+  const seenLockIdx = new Set<number>();
+  const collectLockAt = (x: number, y: number, z: number) => {
+    if (!inIrBounds(x, y, z, targetIr.size)) return;
+    const idx = voxelIndex(x, y, z, targetIr.size);
+    if (seenLockIdx.has(idx)) return;
+    const code = targetLocks.permissionMask[idx]!;
+    if (code === PermissionCode.GREEN) return;
+    seenLockIdx.add(idx);
+    const level = levelNameFromCode(code);
+    const reason = targetLocks.lockReasons.get(idx) ?? level;
+    const k = `${level}::${reason}`;
+    let list = lockPointsByKey.get(k);
+    if (!list) {
+      list = [];
+      lockPointsByKey.set(k, list);
+    }
+    list.push({ x, y, z });
+  };
+  const scanMinX = Math.max(0, targetBox.min.x);
+  const scanMaxX = Math.min(targetIr.size.x - 1, targetBox.max.x);
+  const scanMinY = Math.max(0, targetBox.min.y);
+  const scanMaxY = Math.min(targetIr.size.y - 1, targetBox.max.y);
+  const scanMinZ = Math.max(0, targetBox.min.z);
+  const scanMaxZ = Math.min(targetIr.size.z - 1, targetBox.max.z);
+  for (let y = scanMinY; y <= scanMaxY; y++) {
+    for (let z = scanMinZ; z <= scanMaxZ; z++) {
+      for (let x = scanMinX; x <= scanMaxX; x++) {
+        collectLockAt(x, y, z);
+      }
+    }
+  }
+  for (const ex of exceptions) {
+    if (ex.kind === "locked_mechanism_or_entity") {
+      collectLockAt(ex.targetPos.x, ex.targetPos.y, ex.targetPos.z);
+    }
+  }
+
+  const lockBuckets: LockBucket[] = [];
+  for (const [key, pts] of lockPointsByKey.entries()) {
+    const sep = key.indexOf("::");
+    const level = key.slice(0, sep);
+    const reason = key.slice(sep + 2);
+    pts.sort((a, b) => a.y - b.y || a.z - b.z || a.x - b.x);
+    // Split into contiguous yBands (gap > 2 splits upper/lower deck locks cleanly)
+    let cur: LockBucket | null = null;
+    for (const p of pts) {
+      if (!cur || p.y > cur.maxY + 2) {
+        cur = {
+          level,
+          reason,
+          minY: p.y,
+          maxY: p.y,
+          minX: p.x,
+          maxX: p.x,
+          minZ: p.z,
+          maxZ: p.z,
+          count: 1,
+        };
+        lockBuckets.push(cur);
+      } else {
+        cur.count++;
+        if (p.y > cur.maxY) cur.maxY = p.y;
+        if (p.x < cur.minX) cur.minX = p.x;
+        if (p.x > cur.maxX) cur.maxX = p.x;
+        if (p.z < cur.minZ) cur.minZ = p.z;
+        if (p.z > cur.maxZ) cur.maxZ = p.z;
+      }
+    }
+  }
+
+  const LOCK_SEV_ORDER: Readonly<Record<string, number>> = {
+    RED: 0,
+    READONLY: 1,
+    YELLOW: 2,
+    ORANGE_RESKIN: 3,
+    CUSTOM_STATE: 4,
+  };
+  lockBuckets.sort(
+    (a, b) =>
+      (LOCK_SEV_ORDER[a.level] ?? 9) - (LOCK_SEV_ORDER[b.level] ?? 9) ||
+      b.count - a.count ||
+      a.minY - b.minY ||
+      a.reason.localeCompare(b.reason),
+  );
+  const lockGroupsByFeature: ExemplarLockFeatureGroup[] = lockBuckets.slice(0, 24).map((b) => ({
+    reason: b.reason,
+    level: b.level,
+    yBand: [b.minY, b.maxY],
+    count: b.count,
+    bounds: {
+      min: { x: b.minX, y: b.minY, z: b.minZ },
+      max: { x: b.maxX, y: b.maxY, z: b.maxZ },
+    },
+    humanLabel: buildLockGroupHumanLabel(b.level, b.reason),
+  }));
+
+  const hasAsymmetricPartitions =
+    sourceIrForPartitions !== null && (inSourceOnly.length > 0 || inTargetOnly.length > 0);
+  const transferRatio = sourceOps.length > 0 ? safeOps.length / sourceOps.length : 1;
+  const recommendedStrategy: ExemplarRecommendedStrategy =
+    hasAsymmetricPartitions ||
+    exceptions.length >= 6 ||
+    (hasCriticalExceptions && transferRatio < 0.85) ||
+    (lockGroupsByFeature.length >= 3 && exceptions.length > 0)
+      ? "parametric_script"
+      : "apply_patch";
+  const strategyRationale =
+    recommendedStrategy === "parametric_script"
+      ? hasAsymmetricPartitions
+        ? `目标侧存在室内隔墙不对称（${interiorPartitionDiff.summary}），建议基于本简报编写参数化脚本，外壳直接镜像复用、隔墙位收口为实心分界肋。`
+        : `目标侧存在 ${exceptions.length} 处例外（涉及 ${lockGroupsByFeature.length} 组锁区），建议改用参数化脚本按功能区语义重组，避免机械扣留形成夹层。`
+      : `外壳与内部约束高度一致（${safeOps.length}/${sourceOps.length} 格可直接迁移），可直接应用自动生成的补丁。`;
+
+  const reconcileBrief: ExemplarReconcileBrief = {
+    shellMatchSummary,
+    interiorPartitionDiff,
+    lockGroupsByFeature,
+    recommendedStrategy,
+    strategyRationale,
+  };
+
   return {
     exemplarId: triple.exemplarId,
     groupId: outGroupId,
@@ -2091,6 +2849,7 @@ export function planExemplarTransfer(params: PlanExemplarTransferParams): Exempl
     skippedByExceptionCount: exceptions.length,
     hasCriticalExceptions,
     requiresPlayerReview,
+    reconcileBrief,
     summary,
   };
 }

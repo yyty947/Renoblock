@@ -1,5 +1,6 @@
 import {
   coordsFromIndex,
+  normalizeDimensionId,
   posKey,
   voxelIndex,
   VoxelPresence,
@@ -7,6 +8,7 @@ import {
   type Bounds3,
   type CanonicalVoxelIR,
   type CardinalDir,
+  type DimensionId,
   type FacadePatch,
   type FacadeProminence,
   type HabitableStory,
@@ -19,18 +21,88 @@ import {
   type Vec3,
 } from "@renoblock/contracts";
 import { getBlockPhysics, loadMc12111Snapshot, type McVersionSnapshot } from "@renoblock/io";
-import { getBlockApproxOklab } from "./palette-families.js";
+import { getBlockOklabWithPack, type PackOklabLookup } from "./palette-families.js";
 import { isPost114BlockId } from "./audit.js";
 
-const NATURAL_TERRAIN = new Set([
+const OVERWORLD_NATURAL_TERRAIN = new Set([
   "minecraft:grass_block", "minecraft:dirt", "minecraft:coarse_dirt", "minecraft:rooted_dirt",
   "minecraft:podzol", "minecraft:mycelium", "minecraft:mud", "minecraft:stone", "minecraft:deepslate",
   "minecraft:granite", "minecraft:diorite", "minecraft:andesite", "minecraft:tuff", "minecraft:calcite",
-  "minecraft:gravel", "minecraft:sand", "minecraft:red_sand", "minecraft:sandstone", "minecraft:clay",
-  "minecraft:snow", "minecraft:snow_block", "minecraft:ice", "minecraft:water", "minecraft:lava",
-  "minecraft:bedrock", "minecraft:moss_block", "minecraft:moss_carpet", "minecraft:dripstone_block",
-  "minecraft:pointed_dripstone", "minecraft:netherrack", "minecraft:soul_sand", "minecraft:soul_soil",
+  "minecraft:gravel", "minecraft:sand", "minecraft:red_sand", "minecraft:sandstone", "minecraft:red_sandstone",
+  "minecraft:clay", "minecraft:snow", "minecraft:snow_block", "minecraft:ice", "minecraft:packed_ice",
+  "minecraft:blue_ice", "minecraft:water", "minecraft:lava", "minecraft:bedrock",
+  "minecraft:moss_block", "minecraft:moss_carpet", "minecraft:dripstone_block", "minecraft:pointed_dripstone",
 ]);
+
+const NETHER_NATURAL_TERRAIN = new Set([
+  "minecraft:netherrack", "minecraft:basalt", "minecraft:smooth_basalt", "minecraft:blackstone",
+  "minecraft:soul_sand", "minecraft:soul_soil", "minecraft:crimson_nylium", "minecraft:warped_nylium",
+  "minecraft:magma_block", "minecraft:gravel", "minecraft:lava", "minecraft:bedrock",
+]);
+
+const END_NATURAL_TERRAIN = new Set([
+  "minecraft:end_stone", "minecraft:bedrock",
+]);
+
+const DEFAULT_NATURAL_TERRAIN = new Set([
+  ...OVERWORLD_NATURAL_TERRAIN,
+  "minecraft:netherrack", "minecraft:basalt", "minecraft:smooth_basalt",
+  "minecraft:soul_sand", "minecraft:soul_soil", "minecraft:end_stone",
+]);
+
+/** Masonry-capable blocks that can be either natural terrain OR artificial walls/roofs/pillars (Codex C2). */
+const ARCHITECTURAL_RESCUE_CANDIDATE_TERRAIN = new Set([
+  "minecraft:stone", "minecraft:deepslate", "minecraft:granite", "minecraft:diorite", "minecraft:andesite",
+  "minecraft:tuff", "minecraft:calcite", "minecraft:sandstone", "minecraft:red_sandstone",
+  "minecraft:basalt", "minecraft:smooth_basalt", "minecraft:blackstone", "minecraft:end_stone",
+  "minecraft:netherrack", "minecraft:clay", "minecraft:mud", "minecraft:dirt", "minecraft:snow_block",
+]);
+
+const UNSAFE_FLOOR_RESCUE_TERRAIN = new Set([
+  "minecraft:grass_block", "minecraft:podzol", "minecraft:mycelium",
+  "minecraft:water", "minecraft:lava", "minecraft:bedrock",
+]);
+
+function safeNormalizeDim(dimensionId?: DimensionId | string): DimensionId | undefined {
+  if (!dimensionId) return undefined;
+  try {
+    return normalizeDimensionId(dimensionId);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Shared dimension-aware natural terrain block registry (Codex C5).
+ * Unifies `skeleton.ts` and `probes.ts` (`computeNaturalHeightmap`) so `calcite`,
+ * Nether (`netherrack`/`basalt`/`soul_sand`), and End (`end_stone`) never disagree.
+ */
+export function getNaturalTerrainBlockIds(dimensionId?: DimensionId | string): ReadonlySet<string> {
+  const norm = safeNormalizeDim(dimensionId);
+  if (norm === "minecraft:the_nether") return NETHER_NATURAL_TERRAIN;
+  if (norm === "minecraft:the_end") return END_NATURAL_TERRAIN;
+  if (norm === "minecraft:overworld") return OVERWORLD_NATURAL_TERRAIN;
+  return DEFAULT_NATURAL_TERRAIN;
+}
+
+export function isNaturalTerrainBlock(blockId: string, dimensionId?: DimensionId | string): boolean {
+  if (getNaturalTerrainBlockIds(dimensionId).has(blockId)) return true;
+  if (blockId.endsWith("_ore") || blockId.startsWith("minecraft:raw_")) return true;
+  return false;
+}
+
+/**
+ * Resolves whether a dimension has genuine skylight (`false` for Nether & End unless explicitly overridden).
+ */
+export function dimensionHasSkyLight(
+  dimensionId?: DimensionId | string,
+  explicitHasSkyLight?: boolean,
+): boolean {
+  if (explicitHasSkyLight !== undefined) return explicitHasSkyLight;
+  const norm = safeNormalizeDim(dimensionId);
+  if (norm === "minecraft:the_nether" || norm === "minecraft:the_end") return false;
+  return true;
+}
 
 const GROUND_DEBRIDGE = new Set([
   "minecraft:dirt_path", "minecraft:farmland", "minecraft:torch", "minecraft:soul_torch",
@@ -45,10 +117,8 @@ const GROUND_DEBRIDGE = new Set([
   "minecraft:leaf_litter", "minecraft:wildflowers", "minecraft:bush", "minecraft:firefly_bush",
 ]);
 
-function isNaturalTerrainOrOre(blockId: string): boolean {
-  if (NATURAL_TERRAIN.has(blockId)) return true;
-  if (blockId.endsWith("_ore") || blockId.startsWith("minecraft:raw_")) return true;
-  return false;
+function isNaturalTerrainOrOre(blockId: string, dimensionId?: DimensionId | string): boolean {
+  return isNaturalTerrainBlock(blockId, dimensionId);
 }
 
 function isNaturalLeaf(blockId: string, props: Readonly<Record<string, string>>): boolean {
@@ -128,7 +198,10 @@ export interface NaturalVoxelMasks {
  * Shared deterministic classifier for natural terrain, persistent=false leaves, tree trunks,
  * wild flora/grass/vines, and sky-exposed outdoor ground torches seated on natural terrain.
  */
-export function computeNaturalMasks(ir: CanonicalVoxelIR): NaturalVoxelMasks {
+export function computeNaturalMasks(
+  ir: CanonicalVoxelIR,
+  opts: { readonly dimensionId?: DimensionId | string } = {},
+): NaturalVoxelMasks {
   const { size, presence, palette, paletteIndices } = ir;
   const vol = size.x * size.y * size.z;
   const isNatLeafMask = new Uint8Array(vol);
@@ -143,7 +216,7 @@ export function computeNaturalMasks(ir: CanonicalVoxelIR): NaturalVoxelMasks {
     totalNonAirCount++;
     if (isNaturalLeaf(spec.blockId, spec.properties)) {
       isNatLeafMask[i] = 1;
-    } else if (isNaturalTerrainOrOre(spec.blockId)) {
+    } else if (isNaturalTerrainOrOre(spec.blockId, opts.dimensionId)) {
       isTerrainMask[i] = 1;
     } else if (isFloraOrPath(spec.blockId) && spec.blockId !== "minecraft:farmland" && spec.blockId !== "minecraft:torch" && spec.blockId !== "minecraft:soul_torch") {
       isFloraMask[i] = 1;
@@ -268,9 +341,66 @@ export interface ExtractSkeletonOptions {
   /** Emits recycleStock in styleDna ONLY for survival builds (recycleFirst=true); omitted for creative builds! */
   readonly includeRecycleStock?: boolean;
   /** Optional custom-resource-pack OKLab lookup so pack textures override vanilla color assumptions. */
-  readonly packOklabLookup?: (blockId: string) => readonly [number, number, number] | null;
+  readonly packOklabLookup?: PackOklabLookup;
   /** Share (0..1) of build textures overridden by custom resource packs (>0.25 suppresses vanilla name-based shellMix). */
   readonly packOverriddenRatio?: number;
+  /** Optional dimension context (e.g. minecraft:the_nether / minecraft:the_end) for terrain & skylight semantics (Codex C5). */
+  readonly dimensionId?: DimensionId | string;
+  /** Explicit skylight override (`false` suppresses sky assumptions in cave/Nether/End builds). */
+  readonly hasSkyLight?: boolean;
+}
+
+export interface SkeletonHabitableStory extends HabitableStory {
+  readonly ceilingStatus?: "confirmed" | "above_scan_cap";
+  readonly skylightBounds?: Bounds3;
+  readonly clusterId?: string;
+}
+
+export interface SkeletonFacadePatch extends FacadePatch {
+  readonly facadeGuessBasis?: "door_verified" | "largest_unblocked_wall";
+  readonly prominenceAmbiguous?: boolean;
+}
+
+export interface SkeletonStyleDnaSummary extends StyleDnaSummary {
+  readonly albedoOklab: StyleDnaSummary["albedoOklab"] & {
+    readonly packCoverageRatio: number;
+  };
+  readonly roofPitchedMetricBasis?: "top_block_stair_share";
+}
+
+export interface SkeletonRailCutPort {
+  readonly edge: HorizontalDir;
+  readonly pos: Vec3;
+  readonly blockId: string;
+  readonly shape?: string;
+  readonly direction: HorizontalDir;
+  readonly slope: "flat" | "ascending" | "descending";
+  readonly requiredClearanceY: number;
+}
+
+export interface SkeletonFluidCutInterface {
+  readonly edge: HorizontalDir;
+  readonly medium: "water" | "lava";
+  readonly yRange: readonly [number, number];
+  readonly count: number;
+  readonly span: Bounds3;
+}
+
+export interface SkeletonBoundaryContextSummary extends BoundaryContextSummary {
+  readonly railCutPorts?: readonly SkeletonRailCutPort[];
+  readonly fluidCutInterfaces?: readonly SkeletonFluidCutInterface[];
+}
+
+export interface SkeletonTopologyJSON extends TopologySkeletonJSON {
+  readonly stories?: readonly SkeletonHabitableStory[];
+  readonly facades: readonly SkeletonFacadePatch[];
+  readonly boundaryContext?: SkeletonBoundaryContextSummary;
+  readonly styleDna?: SkeletonStyleDnaSummary;
+  readonly truncatedClusterCount?: number;
+  readonly facadesOmittedClusterIds?: readonly string[];
+  readonly fallbackNote?: string;
+  readonly dimensionId?: DimensionId;
+  readonly hasSkyLight?: boolean;
 }
 
 function classifyShellCategory(blockId: string): "smoothSynthetic" | "glazing" | "cutMasonry" | "roughStone" | "timber" | "foliage" | null {
@@ -296,7 +426,8 @@ function computeStyleDna(
   ir: CanonicalVoxelIR,
   natMasks: NaturalVoxelMasks,
   opts: ExtractSkeletonOptions,
-): StyleDnaSummary {
+  effectiveArchMask?: Uint8Array,
+): SkeletonStyleDnaSummary {
   const { size, presence, palette, paletteIndices } = ir;
   const vol = size.x * size.y * size.z;
   const catCounts = { smoothSynthetic: 0, glazing: 0, cutMasonry: 0, roughStone: 0, timber: 0, foliage: 0 };
@@ -305,7 +436,8 @@ function computeStyleDna(
   let post114Count = 0;
   const lSamples: number[] = [];
   const cSamples: number[] = [];
-  let usedPackOklab = false;
+  let packOklabHits = 0;
+  let totalOklabSamples = 0;
   const cleanLights: Record<string, number> = {};
   const rusticLights: Record<string, number> = {};
   const archBlockCounts = new Map<string, number>();
@@ -316,7 +448,15 @@ function computeStyleDna(
 
   for (let i = 0; i < vol; i++) {
     if (presence[i] !== VoxelPresence.BLOCK) continue;
-    if (natMasks.isTerrainMask[i] === 1 || natMasks.isNatLeafMask[i] === 1 || natMasks.isNaturalTreeTrunk[i] === 1 || natMasks.isFloraMask[i] === 1 || natMasks.isSurfaceGroundTorch[i] === 1) {
+    const isEffectiveArch = effectiveArchMask ? effectiveArchMask[i] === 1 : false;
+    if (
+      !isEffectiveArch &&
+      (natMasks.isTerrainMask[i] === 1 ||
+        natMasks.isNatLeafMask[i] === 1 ||
+        natMasks.isNaturalTreeTrunk[i] === 1 ||
+        natMasks.isFloraMask[i] === 1 ||
+        natMasks.isSurfaceGroundTorch[i] === 1)
+    ) {
       continue;
     }
     const bid = palette[paletteIndices[i]!]!.blockId;
@@ -345,12 +485,12 @@ function computeStyleDna(
       catTotal++;
     }
     if (cat !== "glazing") {
-      const packLab = opts.packOklabLookup?.(bid) ?? null;
-      const lab = packLab ?? getBlockApproxOklab(bid);
-      if (packLab) usedPackOklab = true;
-      if (lab) {
-        lSamples.push(lab[0]);
-        cSamples.push(Math.hypot(lab[1], lab[2]));
+      const resolvedLab = getBlockOklabWithPack(bid, opts.packOklabLookup);
+      if (resolvedLab.oklab) {
+        totalOklabSamples++;
+        if (resolvedLab.source === "resource_pack") packOklabHits++;
+        lSamples.push(resolvedLab.oklab[0]);
+        cSamples.push(Math.hypot(resolvedLab.oklab[1], resolvedLab.oklab[2]));
       }
     }
   }
@@ -370,6 +510,8 @@ function computeStyleDna(
   const medianL = lSamples.length > 0 ? Number(lSamples[Math.floor(lSamples.length / 2)]!.toFixed(2)) : 0.55;
   const medianChroma = cSamples.length > 0 ? Number(cSamples[Math.floor(cSamples.length / 2)]!.toFixed(3)) : 0.02;
   const polarity: "light" | "mid" | "dark" = medianL >= 0.70 ? "light" : medianL <= 0.42 ? "dark" : "mid";
+  const packCoverageRatio =
+    totalOklabSamples > 0 ? Number((packOklabHits / totalOklabSamples).toFixed(3)) : 0;
   const suppressVanillaNames = (opts.packOverriddenRatio ?? 0) > 0.25;
 
   const recycleStock = opts.includeRecycleStock
@@ -397,9 +539,11 @@ function computeStyleDna(
       medianL,
       medianChroma,
       polarity,
-      source: usedPackOklab ? "resource_pack" : "vanilla_approx",
+      source: packOklabHits > 0 ? "resource_pack" : "vanilla_approx",
+      packCoverageRatio,
     },
     roofPitchedRatio: Number((roofPitched / Math.max(1, roofTotal)).toFixed(2)),
+    roofPitchedMetricBasis: "top_block_stair_share",
     lightingSignature: {
       architecturalClean: cleanLights,
       flameRustic: rusticLights,
@@ -413,15 +557,17 @@ export function extractHardFactSkeleton(
   ir: CanonicalVoxelIR,
   snapshot: McVersionSnapshot = loadMc12111Snapshot(),
   options: ExtractSkeletonOptions = {},
-): TopologySkeletonJSON {
+): SkeletonTopologyJSON {
   const { size, presence, palette, paletteIndices } = ir;
   const vol = size.x * size.y * size.z;
   const sub = options.subBounds;
   const inSub = (x: number, y: number, z: number) =>
     !sub || (x >= sub.min.x && x <= sub.max.x && y >= sub.min.y && y <= sub.max.y && z >= sub.min.z && z <= sub.max.z);
+  const normalizedDim = safeNormalizeDim(options.dimensionId);
+  const effectiveHasSkyLight = dimensionHasSkyLight(normalizedDim, options.hasSkyLight);
 
-  // Step A & B: Shared natural terrain/foliage/tree/ground-torch classifier
-  const natMasks = computeNaturalMasks(ir);
+  // Step A & B: Shared dimension-aware natural terrain/foliage/tree/ground-torch classifier
+  const natMasks = computeNaturalMasks(ir, { dimensionId: normalizedDim });
   const { isNatLeafMask, isTerrainMask, isNaturalTreeTrunk } = natMasks;
 
   // Step C: Build architectural mask (excluding natural terrain, natural leaves, natural tree trunks, flora/paths)
@@ -436,6 +582,214 @@ export function extractHardFactSkeleton(
       if (!inSub(x, y, z)) continue;
     }
     isArchMask[i] = 1;
+  }
+
+  // Step C2 (Codex C2): Secondary architectural evidence rescue for stone/sandstone/cobblestone/masonry houses
+  // that would otherwise be classified as 100% natural terrain (0 clusters / 0 stories).
+  // Rescues: (1) flat elevated roofs/slabs over air, (2) freestanding 1-thick walls & vertical pillars,
+  // (3) floors directly beneath rescued roofs/pillars/walls (never rescuing grass_block/water/lava/bedrock).
+  const rescuedArchMask = new Uint8Array(vol);
+  let rescuedNaturalCount = 0;
+  {
+    const isPassableAirAt = (x: number, y: number, z: number): boolean => {
+      if (x < 0 || y < 0 || z < 0 || x >= size.x || y >= size.y || z >= size.z) return true;
+      const idx = voxelIndex(x, y, z, size);
+      if (presence[idx] !== VoxelPresence.BLOCK) return true;
+      const bid = palette[paletteIndices[idx]!]!.blockId;
+      return isPassableCavityBlock(bid) || isDoor(bid);
+    };
+    const isMasonryTerrainAt = (idx: number): boolean => {
+      if (isTerrainMask[idx] !== 1) return false;
+      const bid = palette[paletteIndices[idx]!]!.blockId;
+      return ARCHITECTURAL_RESCUE_CANDIDATE_TERRAIN.has(bid);
+    };
+    const notDeeplyBuried = (x: number, y: number, z: number): boolean => {
+      // Require the voxel directly above (y+1) NOT to be natural terrain so underground cave ceilings
+      // buried under dirt/grass_block/stone are NEVER rescued as exposed artificial roofs!
+      if (y + 1 >= size.y) return true;
+      return isTerrainMask[voxelIndex(x, y + 1, z, size)] !== 1;
+    };
+
+    const sliceArea2 = size.x * size.z;
+    const roofCand = new Uint8Array(sliceArea2);
+    const roofVis = new Uint8Array(sliceArea2);
+    const roofQ = new Int32Array(sliceArea2);
+
+    // Evidence 1: Flat planar elevated roofs/ceilings (area >= 4 at constant y >= 2 with air directly below)
+    for (let y = 2; y < size.y; y++) {
+      roofCand.fill(0);
+      let candCount = 0;
+      for (let z = 0; z < size.z; z++) {
+        for (let x = 0; x < size.x; x++) {
+          if (sub && !inSub(x, y, z)) continue;
+          const idx = voxelIndex(x, y, z, size);
+          if (!isMasonryTerrainAt(idx)) continue;
+          if (!isPassableAirAt(x, y - 1, z)) continue;
+          if (!notDeeplyBuried(x, y, z)) continue;
+          roofCand[z * size.x + x] = 1;
+          candCount++;
+        }
+      }
+      if (candCount < 4) continue;
+      roofVis.fill(0);
+      for (let c = 0; c < sliceArea2; c++) {
+        if (roofCand[c] !== 1 || roofVis[c] === 1) continue;
+        let qh = 0, qt = 0;
+        roofVis[c] = 1;
+        roofQ[qt++] = c;
+        const members: number[] = [];
+        while (qh < qt) {
+          const cur = roofQ[qh++]!;
+          members.push(cur);
+          const cx = cur % size.x;
+          const cz = (cur - cx) / size.x;
+          for (const { dx, dz } of HORIZ_DIRS) {
+            const nx = cx + dx, nz = cz + dz;
+            if (nx < 0 || nx >= size.x || nz < 0 || nz >= size.z) continue;
+            const n2 = nz * size.x + nx;
+            if (roofCand[n2] === 1 && roofVis[n2] === 0) {
+              roofVis[n2] = 1;
+              roofQ[qt++] = n2;
+            }
+          }
+        }
+        if (members.length >= 4) {
+          for (const m of members) {
+            const mx = m % size.x;
+            const mz = (m - mx) / size.x;
+            rescuedArchMask[voxelIndex(mx, y, mz, size)] = 1;
+            // Also include 1-ring edge rim of the roof slab sitting on walls/pillars at the same Y
+            for (let dz = -1; dz <= 1; dz++) {
+              for (let dx = -1; dx <= 1; dx++) {
+                const rx = mx + dx, rz = mz + dz;
+                if (rx < 0 || rx >= size.x || rz < 0 || rz >= size.z) continue;
+                if (sub && !inSub(rx, y, rz)) continue;
+                const rIdx = voxelIndex(rx, y, rz, size);
+                if (isMasonryTerrainAt(rIdx) && notDeeplyBuried(rx, y, rz)) {
+                  rescuedArchMask[rIdx] = 1;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Evidence 2: Freestanding 1-thick walls & vertical pillars (>=2 tall, exposed horizontally to air)
+    const wallOrPillarSeed = new Uint8Array(vol);
+    for (let y = 1; y < size.y; y++) {
+      for (let z = 0; z < size.z; z++) {
+        for (let x = 0; x < size.x; x++) {
+          if (sub && !inSub(x, y, z)) continue;
+          const idx = voxelIndex(x, y, z, size);
+          if (!isMasonryTerrainAt(idx) || rescuedArchMask[idx] === 1) continue;
+          const airE = isPassableAirAt(x + 1, y, z);
+          const airW = isPassableAirAt(x - 1, y, z);
+          const airN = isPassableAirAt(x, y, z - 1);
+          const airS = isPassableAirAt(x, y, z + 1);
+          const airSides = (airE ? 1 : 0) + (airW ? 1 : 0) + (airN ? 1 : 0) + (airS ? 1 : 0);
+          const oppositeAir = (airE && airW) || (airN && airS);
+          if (oppositeAir || airSides >= 3) {
+            // Confirm it is not buried deep inside solid natural rock
+            let touchesRescuedAbove = false;
+            for (let uy = y + 1; uy < size.y; uy++) {
+              const ui = voxelIndex(x, uy, z, size);
+              if (rescuedArchMask[ui] === 1 || isArchMask[ui] === 1) {
+                touchesRescuedAbove = true;
+                break;
+              }
+              if (isTerrainMask[ui] !== 1) break;
+            }
+            if (touchesRescuedAbove || notDeeplyBuried(x, y, z)) {
+              wallOrPillarSeed[idx] = 1;
+            }
+          }
+        }
+      }
+    }
+    // Keep wall/pillar seeds that belong to a >=2-tall vertical column or >=3-block contiguous wall segment
+    for (let y = 1; y < size.y; y++) {
+      for (let z = 0; z < size.z; z++) {
+        for (let x = 0; x < size.x; x++) {
+          const idx = voxelIndex(x, y, z, size);
+          if (wallOrPillarSeed[idx] !== 1) continue;
+          const hasVertPartner =
+            (y > 1 && wallOrPillarSeed[voxelIndex(x, y - 1, z, size)] === 1) ||
+            (y + 1 < size.y && (wallOrPillarSeed[voxelIndex(x, y + 1, z, size)] === 1 || rescuedArchMask[voxelIndex(x, y + 1, z, size)] === 1));
+          let horizPartners = 0;
+          for (const { dx, dz } of HORIZ_DIRS) {
+            const nx = x + dx, nz = z + dz;
+            if (nx >= 0 && nx < size.x && nz >= 0 && nz < size.z && wallOrPillarSeed[voxelIndex(nx, y, nz, size)] === 1) {
+              horizPartners++;
+            }
+          }
+          if (hasVertPartner || horizPartners >= 2) {
+            rescuedArchMask[idx] = 1;
+          }
+        }
+      }
+    }
+    // Rescue vertical corner posts joining two rescued walls/pillars at y >= 1
+    for (let y = 1; y < size.y; y++) {
+      for (let z = 0; z < size.z; z++) {
+        for (let x = 0; x < size.x; x++) {
+          if (sub && !inSub(x, y, z)) continue;
+          const idx = voxelIndex(x, y, z, size);
+          if (!isMasonryTerrainAt(idx) || rescuedArchMask[idx] === 1) continue;
+          let adjRescuedWalls = 0;
+          let adjAir = 0;
+          for (const { dx, dz } of HORIZ_DIRS) {
+            const nx = x + dx, nz = z + dz;
+            if (nx < 0 || nx >= size.x || nz < 0 || nz >= size.z) { adjAir++; continue; }
+            const ni = voxelIndex(nx, y, nz, size);
+            if (rescuedArchMask[ni] === 1 || isArchMask[ni] === 1) adjRescuedWalls++;
+            else if (isPassableAirAt(nx, y, nz)) adjAir++;
+          }
+          if (adjRescuedWalls >= 2 && adjAir >= 1) {
+            rescuedArchMask[idx] = 1;
+          }
+        }
+      }
+    }
+
+    // Evidence 3: Floors directly beneath rescued roofs, rescued walls/pillars, or enclosed functional interiors
+    for (let z = 0; z < size.z; z++) {
+      for (let x = 0; x < size.x; x++) {
+        for (let y = 0; y < size.y - 1; y++) {
+          if (sub && !inSub(x, y, z)) continue;
+          const idx = voxelIndex(x, y, z, size);
+          if (isTerrainMask[idx] !== 1 || rescuedArchMask[idx] === 1) continue;
+          const bid = palette[paletteIndices[idx]!]!.blockId;
+          if (!ARCHITECTURAL_RESCUE_CANDIDATE_TERRAIN.has(bid) || UNSAFE_FLOOR_RESCUE_TERRAIN.has(bid)) continue;
+          const aboveIdx = voxelIndex(x, y + 1, z, size);
+          if (rescuedArchMask[aboveIdx] === 1) {
+            rescuedArchMask[idx] = 1;
+            continue;
+          }
+          // Floor directly underneath air that is capped by a rescued roof or non-natural architectural ceiling
+          if (isPassableAirAt(x, y + 1, z)) {
+            const maxCheck = Math.min(size.y - 1, y + 32);
+            for (let uy = y + 2; uy <= maxCheck; uy++) {
+              const ui = voxelIndex(x, uy, z, size);
+              if (rescuedArchMask[ui] === 1) {
+                rescuedArchMask[idx] = 1;
+                break;
+              }
+              if (presence[ui] === VoxelPresence.BLOCK && !isPassableAirAt(x, uy, z)) {
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < vol; i++) {
+      if (rescuedArchMask[i] === 1 && isArchMask[i] === 0) {
+        isArchMask[i] = 1;
+        rescuedNaturalCount++;
+      }
+    }
   }
 
   // Ground-connected DTM(x,z): scan upward from y=0 through terrain/caves, stopping before architectural roof planters!
@@ -628,6 +982,69 @@ export function extractHardFactSkeleton(
     }
   }
 
+  // Codex C2 zero-cluster fallback: if primary clustering yields 0 clusters on a non-empty build,
+  // fall back to the full non-air (non-fluid) bounding region with an explicit `fallbackNote` instead of empty clusters/stories!
+  let fallbackNote: string | undefined;
+  if (clusters.length === 0 && natMasks.totalNonAirCount > 0) {
+    const fbBounds = { minX: 1e9, minY: 1e9, minZ: 1e9, maxX: -1e9, maxY: -1e9, maxZ: -1e9 };
+    const fbCounts = new Map<string, number>();
+    const fbVoxels: number[] = [];
+    let fbDoors = 0;
+    let fbContainers = 0;
+    for (let i = 0; i < vol; i++) {
+      if (presence[i] !== VoxelPresence.BLOCK) continue;
+      const spec = palette[paletteIndices[i]!]!;
+      if (
+        spec.blockId === "minecraft:air" ||
+        spec.blockId === "minecraft:cave_air" ||
+        spec.blockId === "minecraft:void_air" ||
+        spec.blockId === "minecraft:water" ||
+        spec.blockId === "minecraft:lava"
+      ) {
+        continue;
+      }
+      const { x, y, z } = coordsFromIndex(i, size);
+      if (sub && !inSub(x, y, z)) continue;
+      fbVoxels.push(i);
+      updateBounds(fbBounds, x, y, z);
+      fbCounts.set(spec.blockId, (fbCounts.get(spec.blockId) ?? 0) + 1);
+      if (isDoor(spec.blockId) && spec.properties.half !== "upper") fbDoors++;
+      const beC = beByPos.get(posKey(x, y, z)) ?? 0;
+      if (beC > 0) fbContainers += beC;
+      isArchMask[i] = 1;
+    }
+    if (fbVoxels.length > 0) {
+      const fbRawIdx = rawClusters.length;
+      const fbRaw: RawCluster = {
+        voxels: fbVoxels,
+        bounds: fbBounds,
+        blockCounts: fbCounts,
+        doorCount: fbDoors,
+        containerCount: fbContainers,
+        entityCount: ir.sidecar.entities.length,
+        hasSignificantFunctional: fbDoors > 0 || fbContainers > 0,
+      };
+      rawClusters.push(fbRaw);
+      for (const vi of fbVoxels) clusterOfVoxel[vi] = fbRawIdx;
+      rawIdxToClusterId.set(fbRaw, "c1");
+      const fbTopBlocks = [...fbCounts.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, 5)
+        .map(([blockId, count]) => ({ blockId, count }));
+      clusters.push({
+        clusterId: "c1",
+        bounds: toBounds(fbBounds),
+        voxelCount: fbVoxels.length,
+        topBlocks: fbTopBlocks,
+        doorCount: fbDoors,
+        containerCount: fbContainers,
+        entityCount: ir.sidecar.entities.length,
+        isSmallAmbiguous: false,
+      });
+      fallbackNote = `Primary architectural clustering yielded 0 major clusters across ${natMasks.totalNonAirCount} non-air blocks; fell back to full non-air bounding region (${fbVoxels.length} voxels) so structure is not reported empty.`;
+    }
+  }
+
   // Remap clusterOfVoxel from raw index -> major cluster index (0..clusters.length-1) or -1
   const rawToFinalId = new Map<number, string>();
   rawClusters.forEach((rc, oldIdx) => {
@@ -807,9 +1224,12 @@ export function extractHardFactSkeleton(
     }
   }
 
-  // Step F2: 3-Signal Habitable Story Detection + Leak-Proof `trueExteriorAir`
-  // Signal 1: Walkable passable cells with overhead architectural/glass/slab shelter (2 <= headroom <= 24)
-  const shelterHeadroom = new Uint8Array(vol); // 0 = unsheltered, 2..24 = headroom height
+  // Step F2: 3-Signal Habitable Story Detection + Per-Component Skylight Isolation + Tall-Hall Cap (Codex C3)
+  // Signal 1: Walkable passable cells with overhead architectural/glass/slab shelter.
+  // Primary scan checks dy <= 24; if still open above 24, continues scanning up to size.y - 1 and marks `above_scan_cap`!
+  const PRIMARY_CEILING_SCAN_CAP = 24;
+  const shelterHeadroom = new Uint16Array(vol); // 0 = unsheltered, >= 2 = headroom height
+  const shelterAboveCap = new Uint8Array(vol); // 1 = ceiling found strictly above 24-block primary cap
   for (let y = 1; y < size.y - 1; y++) {
     for (let z = 0; z < size.z; z++) {
       for (let x = 0; x < size.x; x++) {
@@ -832,7 +1252,7 @@ export function extractHardFactSkeleton(
         // Scan upward for overhead shelter (includes glass/slabs/stairs, excludes natural leaves!)
         let ceilingDy = 0;
         let ceilIsArch = false;
-        const maxScan = Math.min(24, size.y - 1 - y);
+        const maxScan = size.y - 1 - y;
         for (let dy = 2; dy <= maxScan; dy++) {
           const ci = voxelIndex(x, y + dy, z, size);
           if (presence[ci] !== VoxelPresence.BLOCK) continue;
@@ -846,18 +1266,22 @@ export function extractHardFactSkeleton(
         }
         if (ceilingDy >= 2 && (floorIsArch || ceilIsArch)) {
           shelterHeadroom[idx] = ceilingDy;
+          if (ceilingDy > PRIMARY_CEILING_SCAN_CAP) {
+            shelterAboveCap[idx] = 1;
+          }
         }
       }
     }
   }
 
-  // Signal 2: Per-Y radius-1 2D morphological wall closing (bridges 1-2 block doors without collapsing alleys) + eave filter
+  // Signal 2: Per-Y radius-1 2D morphological wall closing + eave filter + per-component horizontal segmentation (Codex C3)
   const interiorClass = new Uint8Array(vol); // 0=none, 1=SEMI_OPEN_SHELTER, 2=ENCLOSED_INTERIOR
   const sliceArea = size.x * size.z;
   const wall2d = new Uint8Array(sliceArea);
   const dil2d = new Uint8Array(sliceArea);
   const closed2d = new Uint8Array(sliceArea);
   const vis2d = new Uint8Array(sliceArea);
+  const compVis2d = new Uint8Array(sliceArea);
   const q2d = new Int32Array(sliceArea);
 
   interface StoryBin {
@@ -866,9 +1290,12 @@ export function extractHardFactSkeleton(
     semiOpenCount: number;
     minHeadroom: number;
     ceilYs: number[];
+    aboveCapCount: number;
     functionalCount: number;
     glazingFloorCount: number;
     totalFloorCount: number;
+    glazingB: { minX: number; minY: number; minZ: number; maxX: number; maxY: number; maxZ: number };
+    clusterId?: string;
     b: { minX: number; minY: number; minZ: number; maxX: number; maxY: number; maxZ: number };
   }
   const storyBins: StoryBin[] = [];
@@ -956,18 +1383,7 @@ export function extractHardFactSkeleton(
       }
     }
 
-    const bin: StoryBin = {
-      yFloor: y,
-      enclosedCount: 0,
-      semiOpenCount: 0,
-      minHeadroom: 99,
-      ceilYs: [],
-      functionalCount: 0,
-      glazingFloorCount: 0,
-      totalFloorCount: 0,
-      b: { minX: 1e9, minY: y, minZ: 1e9, maxX: -1e9, maxY: y + 2, maxZ: -1e9 },
-    };
-
+    // First classify every sheltered cell at this Y into interiorClass (1=SEMI_OPEN, 2=ENCLOSED)
     for (let z = 0; z < size.z; z++) {
       for (let x = 0; x < size.x; x++) {
         const idx = voxelIndex(x, y, z, size);
@@ -981,7 +1397,6 @@ export function extractHardFactSkeleton(
 
         if (vis2d[c2] === 0) {
           interiorClass[idx] = 2; // ENCLOSED_INTERIOR
-          bin.enclosedCount++;
         } else {
           // Eave shadow filter: check if 1 block from unsheltered sky AND <= 1 cardinal wall hit within 16 blocks
           let adjacentUnsheltered = false;
@@ -1002,81 +1417,181 @@ export function extractHardFactSkeleton(
           }
           if (adjacentUnsheltered && wallHits <= 1 && !hasFuncHere) continue; // exterior roof-eave shadow
           interiorClass[idx] = 1; // SEMI_OPEN_SHELTER (open-air station B11, colonnade, covered deck)
-          bin.semiOpenCount++;
         }
-
-        if (h < bin.minHeadroom) bin.minHeadroom = h;
-        bin.ceilYs.push(Math.min(size.y - 1, y + h));
-        if (hasFuncHere) bin.functionalCount++;
-        const floorIdx = voxelIndex(x, y - 1, z, size);
-        if (presence[floorIdx] === VoxelPresence.BLOCK) {
-          bin.totalFloorCount++;
-          const floorId = palette[paletteIndices[floorIdx]!]!.blockId;
-          if (floorId.includes("glass")) bin.glazingFloorCount++;
-        }
-        updateBounds(bin.b, x, y, z);
       }
     }
 
-    const totalHere = bin.enclosedCount + bin.semiOpenCount;
-    if (totalHere >= 6) {
-      bin.ceilYs.sort((a, b) => a - b);
-      const medCeil = bin.ceilYs[Math.floor(bin.ceilYs.length / 2)] ?? (y + 2);
-      bin.b.maxY = Math.max(y + 2, medCeil);
-      storyBins.push(bin);
+    // Segment horizontal 4-connected floor components at layer y BEFORE computing skylightRatio/story bins!
+    // Prevents adjacent separate buildings/pavilions at the same Y from merging into one false skylight_deck!
+    compVis2d.fill(0);
+    for (let z0 = 0; z0 < size.z; z0++) {
+      for (let x0 = 0; x0 < size.x; x0++) {
+        const startC2 = z0 * size.x + x0;
+        if (compVis2d[startC2] === 1) continue;
+        if (interiorClass[voxelIndex(x0, y, z0, size)] === 0) continue;
+
+        let cqh = 0, cqt = 0;
+        compVis2d[startC2] = 1;
+        q2d[cqt++] = startC2;
+
+        const bin: StoryBin = {
+          yFloor: y,
+          enclosedCount: 0,
+          semiOpenCount: 0,
+          minHeadroom: 65535,
+          ceilYs: [],
+          aboveCapCount: 0,
+          functionalCount: 0,
+          glazingFloorCount: 0,
+          totalFloorCount: 0,
+          glazingB: { minX: 1e9, minY: y - 1, minZ: 1e9, maxX: -1e9, maxY: y - 1, maxZ: -1e9 },
+          b: { minX: 1e9, minY: y, minZ: 1e9, maxX: -1e9, maxY: y + 2, maxZ: -1e9 },
+        };
+        const clusterVotes = new Map<string, number>();
+
+        while (cqh < cqt) {
+          const cur2 = q2d[cqh++]!;
+          const cx = cur2 % size.x;
+          const cz = (cur2 - cx) / size.x;
+          const idx = voxelIndex(cx, y, cz, size);
+          const ic = interiorClass[idx]!;
+          const h = shelterHeadroom[idx]!;
+
+          if (ic === 2) bin.enclosedCount++;
+          else bin.semiOpenCount++;
+
+          if (h < bin.minHeadroom) bin.minHeadroom = h;
+          bin.ceilYs.push(Math.min(size.y - 1, y + h));
+          if (shelterAboveCap[idx] === 1) bin.aboveCapCount++;
+
+          const curSpec = presence[idx] === VoxelPresence.BLOCK ? palette[paletteIndices[idx]!]! : null;
+          const hasFuncHere =
+            (curSpec !== null && (isFunctionalBlock(curSpec.blockId) || isRail(curSpec.blockId) || isDoor(curSpec.blockId))) ||
+            beByPos.has(posKey(cx, y, cz));
+          if (hasFuncHere) bin.functionalCount++;
+
+          const floorIdx = voxelIndex(cx, y - 1, cz, size);
+          if (presence[floorIdx] === VoxelPresence.BLOCK) {
+            bin.totalFloorCount++;
+            const floorId = palette[paletteIndices[floorIdx]!]!.blockId;
+            if (floorId.includes("glass")) {
+              bin.glazingFloorCount++;
+              updateBounds(bin.glazingB, cx, y - 1, cz);
+            }
+            const flRawCid = clusterOfVoxel[floorIdx]!;
+            if (flRawCid !== -1) {
+              const fid = rawToFinalId.get(flRawCid);
+              if (fid) clusterVotes.set(fid, (clusterVotes.get(fid) ?? 0) + 1);
+            }
+          }
+          updateBounds(bin.b, cx, y, cz);
+
+          for (const { dx, dz } of HORIZ_DIRS) {
+            const nx = cx + dx, nz = cz + dz;
+            if (nx < 0 || nx >= size.x || nz < 0 || nz >= size.z) continue;
+            const n2 = nz * size.x + nx;
+            if (compVis2d[n2] === 1) continue;
+            if (interiorClass[voxelIndex(nx, y, nz, size)]! > 0) {
+              compVis2d[n2] = 1;
+              q2d[cqt++] = n2;
+            }
+          }
+        }
+
+        const totalHere = bin.enclosedCount + bin.semiOpenCount;
+        if (totalHere >= 6 || (totalHere >= 4 && bin.functionalCount > 0)) {
+          bin.ceilYs.sort((a, b) => a - b);
+          const medCeil = bin.ceilYs[Math.floor(bin.ceilYs.length / 2)] ?? (y + 2);
+          bin.b.maxY = Math.max(y + 2, medCeil);
+          if (clusterVotes.size > 0) {
+            bin.clusterId = [...clusterVotes.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]![0];
+          }
+          storyBins.push(bin);
+        }
+      }
     }
   }
 
-  // Signal 3: Pick story local peaks (suppressing step-noise within 1 block of a larger floor) -> stories[]
-  const mainFootprint = clusters[0]
-    ? (clusters[0].bounds.max.x - clusters[0].bounds.min.x + 1) * (clusters[0].bounds.max.z - clusters[0].bounds.min.z + 1)
-    : 64;
-  const minStoryArea = Math.max(6, Math.min(24, Math.floor(mainFootprint * 0.06)));
-  const binByY = new Map<number, StoryBin>();
-  for (const sb of storyBins) binByY.set(sb.yFloor, sb);
+  // Signal 3: Pick story local peaks per overlapping XZ footprint (suppressing step-noise within 1 block
+  // ONLY for horizontally overlapping bins, so independent pavilions/wings never swallow each other!)
+  const xzOverlaps = (a: StoryBin["b"], b: StoryBin["b"]): boolean =>
+    a.minX <= b.maxX && a.maxX >= b.minX && a.minZ <= b.maxZ && a.maxZ >= b.minZ;
+  const xzOverlapsBounds = (a: StoryBin["b"], b: Bounds3): boolean =>
+    a.minX <= b.max.x && a.maxX >= b.min.x && a.minZ <= b.max.z && a.maxZ >= b.min.z;
 
-  const stories: HabitableStory[] = [];
+  const stories: SkeletonHabitableStory[] = [];
   for (const sb of storyBins) {
     const area = sb.enclosedCount + sb.semiOpenCount;
-    if (area < minStoryArea && sb.functionalCount === 0) continue;
-    const prevBin = binByY.get(sb.yFloor - 1);
-    const nextBin = binByY.get(sb.yFloor + 1);
-    const prevArea = prevBin ? prevBin.enclosedCount + prevBin.semiOpenCount : 0;
-    const nextArea = nextBin ? nextBin.enclosedCount + nextBin.semiOpenCount : 0;
-    if (prevArea > area || nextArea >= area && nextArea > 0 && nextArea > area) continue;
-    // Avoid duplicate adjacent stories separated by <= 1 block (or tiny balcony/portico ledges within 2 blocks of a dominant story!)
+    if (area < 6 && sb.functionalCount === 0) continue;
+
+    // Suppress only if an overlapping bin at yFloor-1 or yFloor+1 has strictly larger area
+    let suppressedByAdjPeak = false;
+    for (const other of storyBins) {
+      if (other === sb) continue;
+      if (!xzOverlaps(sb.b, other.b)) continue;
+      const otherArea = other.enclosedCount + other.semiOpenCount;
+      if (other.yFloor === sb.yFloor - 1 && otherArea > area) {
+        suppressedByAdjPeak = true;
+        break;
+      }
+      if (other.yFloor === sb.yFloor + 1 && otherArea > area) {
+        suppressedByAdjPeak = true;
+        break;
+      }
+    }
+    if (suppressedByAdjPeak) continue;
+
     const medCeilY = sb.ceilYs.length > 0 ? sb.ceilYs[Math.floor(sb.ceilYs.length / 2)]! : sb.yFloor + 2;
     const skylightRatio = sb.totalFloorCount > 0 ? sb.glazingFloorCount / sb.totalFloorCount : 0;
     const isSkylightDeck = sb.totalFloorCount >= 4 && sb.glazingFloorCount >= 4 && skylightRatio >= 0.40;
     const floorTagMeta = isSkylightDeck
-      ? { floorTag: "skylight_deck" as const, skylightRatio: Number(skylightRatio.toFixed(2)) }
+      ? {
+          floorTag: "skylight_deck" as const,
+          skylightRatio: Number(skylightRatio.toFixed(2)),
+          ...(sb.glazingB.minX <= sb.glazingB.maxX ? { skylightBounds: toBounds(sb.glazingB) } : {}),
+        }
       : {};
-    const last = stories[stories.length - 1];
-    if (last && (sb.yFloor - last.yFloor <= 1 || (sb.yFloor - last.yFloor <= 2 && area < last.area * 0.45 && sb.functionalCount === 0))) {
-      if (area > last.area) {
-        stories[stories.length - 1] = {
-          storyId: last.storyId,
+    const ceilingStatus: "confirmed" | "above_scan_cap" =
+      sb.aboveCapCount > 0 ? "above_scan_cap" : "confirmed";
+
+    // Avoid duplicate adjacent stories ONLY against an overlapping previously accepted story
+    const overlapIdx = stories.findIndex(
+      (prev) =>
+        xzOverlapsBounds(sb.b, prev.bounds) &&
+        (sb.yFloor - prev.yFloor <= 1 ||
+          (sb.yFloor - prev.yFloor <= 2 && area < prev.area * 0.45 && sb.functionalCount === 0)),
+    );
+    if (overlapIdx !== -1) {
+      const prev = stories[overlapIdx]!;
+      if (area > prev.area) {
+        stories[overlapIdx] = {
+          storyId: prev.storyId,
           yFloor: sb.yFloor,
           ceilingY: medCeilY,
-          headroomMin: sb.minHeadroom === 99 ? 2 : sb.minHeadroom,
+          headroomMin: sb.minHeadroom === 65535 ? 2 : sb.minHeadroom,
           bounds: toBounds(sb.b),
           area,
           enclosure: sb.enclosedCount >= sb.semiOpenCount ? "enclosed" : "semi_open",
           functionalCount: sb.functionalCount,
+          ceilingStatus,
+          ...(sb.clusterId ? { clusterId: sb.clusterId } : {}),
           ...floorTagMeta,
         };
       }
       continue;
     }
+
     stories.push({
       storyId: `s${stories.length + 1}`,
       yFloor: sb.yFloor,
       ceilingY: medCeilY,
-      headroomMin: sb.minHeadroom === 99 ? 2 : sb.minHeadroom,
+      headroomMin: sb.minHeadroom === 65535 ? 2 : sb.minHeadroom,
       bounds: toBounds(sb.b),
       area,
       enclosure: sb.enclosedCount >= sb.semiOpenCount ? "enclosed" : "semi_open",
       functionalCount: sb.functionalCount,
+      ceilingStatus,
+      ...(sb.clusterId ? { clusterId: sb.clusterId } : {}),
       ...floorTagMeta,
     });
   }
@@ -1132,7 +1647,7 @@ export function extractHardFactSkeleton(
   }
 
   // Step G: Orthogonal FacadePatch[] for top major clusters (strictly against trueExteriorAir!)
-  const facades: FacadePatch[] = [];
+  const facades: SkeletonFacadePatch[] = [];
   const topologyEdges: TopologyEdge[] = [];
   const doorElevMap = new Map<number, { count: number; facings: Set<HorizontalDir> }>();
 
@@ -1256,13 +1771,22 @@ export function extractHardFactSkeleton(
       }
     }
 
-    const widestUnblocked = faceCandidates
+    const unblockedFaces = faceCandidates
       .filter((f) => !f.blockedOutward)
-      .sort((a, b) => b.wallVoxels - a.wallVoxels)[0]?.facing;
+      .sort((a, b) => b.wallVoxels - a.wallVoxels);
+    const maxWallVoxels = unblockedFaces[0]?.wallVoxels ?? 0;
+    const tiedWidestCount =
+      maxWallVoxels > 0 ? unblockedFaces.filter((f) => f.wallVoxels === maxWallVoxels).length : 0;
+    // Honest heuristic (Codex C4): never crown an arbitrary side "primary" when doorless walls are tied!
+    const widestUnblocked = tiedWidestCount === 1 ? unblockedFaces[0]?.facing : undefined;
+    const facadeGuessBasis: "door_verified" | "largest_unblocked_wall" =
+      doorDirs.size > 0 ? "door_verified" : "largest_unblocked_wall";
 
     for (const fc of faceCandidates) {
+      const isTiedWidestNoDoors =
+        doorDirs.size === 0 && !fc.blockedOutward && tiedWidestCount > 1 && fc.wallVoxels === maxWallVoxels;
       const prominence: FacadeProminence =
-        fc.doorCoords.length > 0 || (doorDirs.size === 0 && fc.facing === widestUnblocked)
+        fc.doorCoords.length > 0 || (doorDirs.size === 0 && widestUnblocked !== undefined && fc.facing === widestUnblocked)
           ? "primary"
           : fc.blockedOutward
             ? "back"
@@ -1277,6 +1801,8 @@ export function extractHardFactSkeleton(
         bounds: fc.bounds,
         innerClearanceMin: fc.innerClearanceMin,
         prominence,
+        facadeGuessBasis,
+        ...(isTiedWidestNoDoors ? { prominenceAmbiguous: true } : {}),
         blockedOutwardFaces,
         attachedFunctionalCount: fc.attachedFunctionalCount,
         doorCoords: fc.doorCoords,
@@ -1322,23 +1848,66 @@ export function extractHardFactSkeleton(
     });
   }
 
-  // Step H: Pure Objective BoundaryContextSummary (ZERO groundY guessing!)
+  // Step H: Pure Objective BoundaryContextSummary (ZERO groundY guessing! Codex C7 lava/path/rail-port precision)
   const croppedEdges: HorizontalDir[] = [];
   if (activeB.minZ === 0) croppedEdges.push("north");
   if (activeB.maxZ === size.z - 1) croppedEdges.push("south");
   if (activeB.maxX === size.x - 1) croppedEdges.push("east");
   if (activeB.minX === 0) croppedEdges.push("west");
 
+  type RawBoundaryCutKind = "rail" | "path_or_road" | "water" | "lava" | "cavity" | "manmade";
+  interface CutAccumulator {
+    edge: HorizontalDir;
+    kind: RawBoundaryCutKind;
+    minY: number;
+    maxY: number;
+    count: number;
+    span: { minX: number; minY: number; minZ: number; maxX: number; maxY: number; maxZ: number };
+    pos?: Vec3;
+    railPort?: SkeletonRailCutPort;
+  }
+
   let natTerrMinY = 1e9, natTerrMaxY = -1e9, natTerrCount = 0;
   const natTerrEdges = new Set<HorizontalDir>();
-  const cutMap = new Map<string, { edge: HorizontalDir; kind: "rail" | "path_or_road" | "water" | "cavity" | "manmade"; minY: number; maxY: number; count: number }>();
-  const addCut = (edge: HorizontalDir, kind: "rail" | "path_or_road" | "water" | "cavity" | "manmade", y: number) => {
-    const k = `${edge}:${kind}`;
-    const cur = cutMap.get(k) ?? { edge, kind, minY: y, maxY: y, count: 0 };
+  const cutMap = new Map<string, CutAccumulator>();
+  const railCutPorts: SkeletonRailCutPort[] = [];
+  const addCut = (
+    edge: HorizontalDir,
+    kind: RawBoundaryCutKind,
+    x: number,
+    y: number,
+    z: number,
+    uniqueKeySuffix?: string,
+    railPort?: SkeletonRailCutPort,
+  ) => {
+    const k = uniqueKeySuffix ? `${edge}:${kind}:${uniqueKeySuffix}` : `${edge}:${kind}`;
+    const cur = cutMap.get(k) ?? {
+      edge,
+      kind,
+      minY: y,
+      maxY: y,
+      count: 0,
+      span: { minX: x, minY: y, minZ: z, maxX: x, maxY: y, maxZ: z },
+      ...(railPort ? { pos: railPort.pos, railPort } : {}),
+    };
     if (y < cur.minY) cur.minY = y;
     if (y > cur.maxY) cur.maxY = y;
+    updateBounds(cur.span, x, y, z);
     cur.count++;
     cutMap.set(k, cur);
+  };
+
+  const oppHorizDir: Readonly<Record<HorizontalDir, HorizontalDir>> = {
+    north: "south",
+    south: "north",
+    east: "west",
+    west: "east",
+  };
+  const classifyRailSlope = (edge: HorizontalDir, shape?: string): "flat" | "ascending" | "descending" => {
+    if (!shape) return "flat";
+    if (shape === `ascending_${edge}`) return "ascending";
+    if (shape === `ascending_${oppHorizDir[edge]}`) return "descending";
+    return "flat";
   };
 
   for (let y = 0; y < size.y; y++) {
@@ -1347,7 +1916,7 @@ export function extractHardFactSkeleton(
         const onN = z === 0, onS = z === size.z - 1, onW = x === 0, onE = x === size.x - 1, onB = y === 0;
         if (!onN && !onS && !onW && !onE && !onB) continue;
         const idx = voxelIndex(x, y, z, size);
-        if (isTerrainMask[idx] === 1) {
+        if (isTerrainMask[idx] === 1 && isArchMask[idx] === 0) {
           natTerrCount++;
           if (y < natTerrMinY) natTerrMinY = y;
           if (y > natTerrMaxY) natTerrMaxY = y;
@@ -1364,37 +1933,104 @@ export function extractHardFactSkeleton(
         if (edgesHere.length === 0) continue;
 
         if (presence[idx] === VoxelPresence.BLOCK) {
-          const bid = palette[paletteIndices[idx]!]!.blockId;
+          const spec = palette[paletteIndices[idx]!]!;
+          const bid = spec.blockId;
           const aboveAir = y + 1 >= size.y || presence[voxelIndex(x, y + 1, z, size)] !== VoxelPresence.BLOCK;
-          if (isRail(bid)) { for (const e of edgesHere) addCut(e, "rail", y); }
-          else if ((bid === "minecraft:dirt_path" || bid === "minecraft:grass_path" || bid === "minecraft:gravel" || bid === "minecraft:coarse_dirt") && aboveAir) {
-            for (const e of edgesHere) addCut(e, "path_or_road", y);
+          if (isRail(bid)) {
+            for (const e of edgesHere) {
+              const shape = spec.properties.shape;
+              const slope = classifyRailSlope(e, shape);
+              const port: SkeletonRailCutPort = {
+                edge: e,
+                pos: { x, y, z },
+                blockId: bid,
+                ...(shape ? { shape } : {}),
+                direction: e,
+                slope,
+                requiredClearanceY: slope === "flat" ? 2 : 3,
+              };
+              railCutPorts.push(port);
+              // Keep distinct parallel rail ports separate instead of collapsing them into count=2!
+              addCut(e, "rail", x, y, z, `${x},${y},${z}`, port);
+            }
+          } else if (
+            (bid === "minecraft:dirt_path" ||
+              bid === "minecraft:grass_path" ||
+              bid === "minecraft:gravel" ||
+              bid === "minecraft:coarse_dirt") &&
+            aboveAir
+          ) {
+            for (const e of edgesHere) addCut(e, "path_or_road", x, y, z);
+          } else if (bid === "minecraft:water") {
+            for (const e of edgesHere) addCut(e, "water", x, y, z);
+          } else if (bid === "minecraft:lava") {
+            // Codex C7: NEVER label lava edges as "water"! Emit "lava" explicitly.
+            for (const e of edgesHere) addCut(e, "lava", x, y, z);
+          } else if (isArchMask[idx] === 1 && !isPassableCavityBlock(bid)) {
+            for (const e of edgesHere) addCut(e, "manmade", x, y, z);
           }
-          else if (bid === "minecraft:water" || bid === "minecraft:lava") { for (const e of edgesHere) addCut(e, "water", y); }
-          else if (isArchMask[idx] === 1 && !isPassableCavityBlock(bid)) { for (const e of edgesHere) addCut(e, "manmade", y); }
         } else if (interiorClass[idx]! > 0 || visitedAir[idx] === 1) {
-          for (const e of edgesHere) addCut(e, "cavity", y);
+          for (const e of edgesHere) addCut(e, "cavity", x, y, z);
         }
       }
     }
   }
 
-  const boundaryContext: BoundaryContextSummary = {
+  const keptCuts = [...cutMap.values()].filter(
+    (c) =>
+      c.kind === "rail" ||
+      (c.kind === "path_or_road" && c.count >= 2) ||
+      (c.kind === "lava" && c.count >= 2) ||
+      c.count >= 4,
+  );
+  const cutKindPriority = (kind: RawBoundaryCutKind): number =>
+    kind === "rail" ? 0 : kind === "lava" ? 1 : kind === "path_or_road" ? 2 : kind === "water" ? 3 : 4;
+  keptCuts.sort(
+    (a, b) =>
+      cutKindPriority(a.kind) - cutKindPriority(b.kind) ||
+      b.count - a.count ||
+      a.edge.localeCompare(b.edge) ||
+      (a.pos?.x ?? a.span.minX) - (b.pos?.x ?? b.span.minX) ||
+      (a.pos?.z ?? a.span.minZ) - (b.pos?.z ?? b.span.minZ),
+  );
+  const fluidCutInterfaces: SkeletonFluidCutInterface[] = keptCuts
+    .filter((c): c is CutAccumulator & { kind: "water" | "lava" } => c.kind === "water" || c.kind === "lava")
+    .map((c) => ({
+      edge: c.edge,
+      medium: c.kind,
+      yRange: [c.minY, c.maxY] as const,
+      count: c.count,
+      span: toBounds(c.span),
+    }));
+
+  const boundaryContext: SkeletonBoundaryContextSummary = {
     croppedEdges,
     ...(natTerrCount > 0 ? { boundaryNaturalTerrain: { yRange: [natTerrMinY, natTerrMaxY] as const, count: natTerrCount, edges: [...natTerrEdges] } } : {}),
     doorElevations: [...doorElevMap.entries()]
       .sort((a, b) => a[0] - b[0])
       .map(([y, v]) => ({ y, count: v.count, facings: [...v.facings] })),
-    boundaryCutInterfaces: [...cutMap.values()]
-      .filter((c) => c.kind === "rail" || c.count >= 4)
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 12)
-      .map((c) => ({ edge: c.edge, kind: c.kind, yRange: [c.minY, c.maxY] as const, count: c.count })),
+    boundaryCutInterfaces: keptCuts
+      .slice(0, 24)
+      .map(
+        (c) =>
+          ({
+            edge: c.edge,
+            kind: c.kind,
+            yRange: [c.minY, c.maxY] as const,
+            count: c.count,
+            span: toBounds(c.span),
+            ...(c.railPort ? { railPort: c.railPort } : {}),
+          }) as unknown as BoundaryContextSummary["boundaryCutInterfaces"][number],
+      ),
+    ...(railCutPorts.length > 0 ? { railCutPorts } : {}),
+    ...(fluidCutInterfaces.length > 0 ? { fluidCutInterfaces } : {}),
   };
 
   const truncatedClusters = Math.max(0, clusters.length - 12);
-  const naturalRatio = Number((natMasks.naturalBlockCount / Math.max(1, natMasks.totalNonAirCount)).toFixed(3));
-  const styleDna = computeStyleDna(ir, natMasks, options);
+  const facadesOmittedClusterIds = clusters.slice(12).map((c) => c.clusterId);
+  const effectiveNaturalBlockCount = Math.max(0, natMasks.naturalBlockCount - rescuedNaturalCount);
+  const naturalRatio = Number((effectiveNaturalBlockCount / Math.max(1, natMasks.totalNonAirCount)).toFixed(3));
+  const styleDna = computeStyleDna(ir, natMasks, options, isArchMask);
 
   return {
     schemaVer: 1,
@@ -1410,7 +2046,11 @@ export function extractHardFactSkeleton(
     stories,
     boundaryContext,
     styleDna,
-    ...(truncatedClusters > 0 ? { truncatedClusters } : {}),
+    ...(truncatedClusters > 0 ? { truncatedClusters, facadesOmittedClusterIds } : {}),
+    truncatedClusterCount: truncatedClusters,
+    ...(fallbackNote ? { fallbackNote } : {}),
+    ...(normalizedDim ? { dimensionId: normalizedDim } : {}),
+    ...(options.dimensionId !== undefined || options.hasSkyLight !== undefined ? { hasSkyLight: effectiveHasSkyLight } : {}),
     naturalRatio,
     containerSummaries: ir.sidecar.blockEntities.map((be) => be.meta),
     entitySummaries: ir.sidecar.entities.map((e) => e.meta),
@@ -1447,6 +2087,7 @@ export function formatCompactAgentSkeleton(skel: TopologySkeletonJSON): string {
     beGroups.set(c.id, g);
   }
 
+  const extSkel = skel as SkeletonTopologyJSON;
   const compact = {
     schemaVer: skel.schemaVer,
     dataVersion: skel.dataVersion,
@@ -1458,9 +2099,9 @@ export function formatCompactAgentSkeleton(skel: TopologySkeletonJSON): string {
         ? `Y${t.yMin}-${t.yMax}(X:${t.bounds.minX}..${t.bounds.maxX},Z:${t.bounds.minZ}..${t.bounds.maxZ},dom:${(t.dominantBlock ?? "").replace(/^minecraft:/, "")})`
         : `Y${t.yMin}-${t.yMax}(area~${t.footprintArea})`,
     ),
-    ...(skel.stories && skel.stories.length > 0
+    ...(extSkel.stories && extSkel.stories.length > 0
       ? {
-          stories: skel.stories.map((s) => ({
+          stories: extSkel.stories.map((s) => ({
             id: s.storyId,
             yFloor: s.yFloor,
             ceilY: s.ceilingY,
@@ -1468,7 +2109,14 @@ export function formatCompactAgentSkeleton(skel: TopologySkeletonJSON): string {
             area: s.area,
             enclosure: s.enclosure,
             bbox: shortB(s.bounds),
-            ...(s.floorTag ? { floorTag: s.floorTag, skylightRatio: s.skylightRatio } : {}),
+            ...(s.ceilingStatus === "above_scan_cap" ? { ceilingStatus: s.ceilingStatus } : {}),
+            ...(s.floorTag
+              ? {
+                  floorTag: s.floorTag,
+                  skylightRatio: s.skylightRatio,
+                  ...(s.skylightBounds ? { skylightBounds: shortB(s.skylightBounds) } : {}),
+                }
+              : {}),
             ...(s.functionalCount > 0 ? { func: s.functionalCount } : {}),
           })),
         }
@@ -1476,6 +2124,15 @@ export function formatCompactAgentSkeleton(skel: TopologySkeletonJSON): string {
     ...(skel.boundaryContext ? { boundaryContext: skel.boundaryContext } : {}),
     ...(skel.styleDna ? { styleDna: skel.styleDna } : {}),
     ...(skel.truncatedClusters ? { truncatedClusters: skel.truncatedClusters } : {}),
+    ...(extSkel.truncatedClusterCount !== undefined && extSkel.truncatedClusterCount > 0
+      ? { truncatedClusterCount: extSkel.truncatedClusterCount }
+      : {}),
+    ...(extSkel.facadesOmittedClusterIds && extSkel.facadesOmittedClusterIds.length > 0
+      ? { facadesOmittedClusterIds: extSkel.facadesOmittedClusterIds }
+      : {}),
+    ...(extSkel.fallbackNote ? { fallbackNote: extSkel.fallbackNote } : {}),
+    ...(extSkel.dimensionId ? { dimensionId: extSkel.dimensionId } : {}),
+    ...(extSkel.hasSkyLight !== undefined ? { hasSkyLight: extSkel.hasSkyLight } : {}),
     ...(skel.naturalRatio !== undefined ? { naturalRatio: skel.naturalRatio } : {}),
     clusters: skel.clusters.map((c) => ({
       id: c.clusterId,
@@ -1499,9 +2156,11 @@ export function formatCompactAgentSkeleton(skel: TopologySkeletonJSON): string {
       cappedCave: u.cappedAtNaturalCave,
       linked: u.linkedClusterIds,
     })),
-    facades: skel.facades.map((f) => ({
+    facades: extSkel.facades.map((f) => ({
       id: f.id,
       prominence: f.prominence,
+      ...(f.facadeGuessBasis ? { facadeGuessBasis: f.facadeGuessBasis } : {}),
+      ...(f.prominenceAmbiguous ? { prominenceAmbiguous: true } : {}),
       bbox: shortB(f.bounds),
       innerClearanceMin: f.innerClearanceMin,
       attachedFunc: f.attachedFunctionalCount,

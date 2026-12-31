@@ -1181,3 +1181,177 @@ test("real-world read-only regression: 890 Jump scan finishes in <2000ms with ze
   assert.equal(scan.corruptRegions.length, 0);
   assert.equal(scan.warnings.length, 0);
 });
+
+test("Wave 4a C6 + B5 + C1: region pagination & spatially_dispersed sampling + railPort metadata / unverifiedRailPortCount + crafter/copper_bulb boundary trace", async () => {
+  const worldDir = makeTempWorldDir("wave4a-c6-b5-c1");
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    await writeSyntheticLevelDat(worldDir, "Wave4aWorld");
+
+    // 1) Create 5 regions: 3 dense core regions (0,0), (0,1), (1,0) + 2 sparse outlying bases (-4,-4) & (4,4)
+    const makeDenseRegion = async (rx: number, rz: number, blockId: string, slotsCount: number) => {
+      const slots: SyntheticChunkSlotInput[] = [];
+      for (let i = 0; i < slotsCount; i++) {
+        const lx = i % 32;
+        const lz = Math.floor(i / 32);
+        slots.push({
+          lx,
+          lz,
+          compressionType: 2,
+          nbt: {
+            DataVersion: new NBT.Int32(4671),
+            Status: "minecraft:full",
+            xPos: new NBT.Int32(rx * 32 + lx),
+            zPos: new NBT.Int32(rz * 32 + lz),
+            sections: [makeSection(4, [{ lx: 1, ly: 0, lz: 1, Name: blockId }])],
+          },
+        });
+      }
+      fs.writeFileSync(
+        path.join(worldDir, "region", `r.${rx}.${rz}.mca`),
+        await buildSyntheticMcaBuffer(slots),
+      );
+    };
+
+    await makeDenseRegion(0, 0, "minecraft:stone_bricks", 8);
+    await makeDenseRegion(0, 1, "minecraft:stone_bricks", 7);
+    await makeDenseRegion(1, 0, "minecraft:stone_bricks", 6);
+    await makeDenseRegion(-4, -4, "minecraft:oak_planks", 1);
+    await makeDenseRegion(4, 4, "minecraft:copper_block", 1);
+
+    // Pagination across all 5 regions with regionOffset & regionLimit + totalRegionCount denominator
+    const p1 = await scanWorldRegionsProgressive(worldDir, { regionOffset: 0, regionLimit: 2 });
+    assert.equal(p1.totalRegionCount, 5);
+    assert.equal(p1.regionCount, 5);
+    assert.equal(p1.sampledRegionCount, 0);
+    assert.equal(p1.regionSummaries.length, 2);
+    assert.equal(p1.hasMoreRegions, true);
+    assert.equal(p1.nextRegionOffset, 2);
+
+    const p2 = await scanWorldRegionsProgressive(worldDir, { regionOffset: 2, regionLimit: 2 });
+    assert.equal(p2.regionSummaries.length, 2);
+    assert.equal(p2.hasMoreRegions, true);
+    assert.equal(p2.nextRegionOffset, 4);
+
+    const p3 = await scanWorldRegionsProgressive(worldDir, { regionOffset: 4, regionLimit: 2 });
+    assert.equal(p3.regionSummaries.length, 1);
+    assert.equal(p3.hasMoreRegions, false);
+    assert.equal(p3.nextRegionOffset, null);
+
+    // Spatially dispersed sampling picks outlying (-4,-4) & (4,4) instead of only core dense regions!
+    const dispersed = await scanWorldRegionsProgressive(worldDir, {
+      maxRegionsToSample: 3,
+      samplingStrategy: "spatially_dispersed",
+    });
+    assert.equal(dispersed.totalRegionCount, 5);
+    assert.equal(dispersed.sampledRegionCount, 3);
+    assert.equal(dispersed.samplingStrategy, "spatially_dispersed");
+    const sampledKeys = new Set(
+      dispersed.regionSummaries.filter((r) => r.sample !== undefined).map((r) => `${r.rx},${r.rz}`),
+    );
+    assert.equal(sampledKeys.size, 3);
+    assert.ok(sampledKeys.has("-4,-4") || sampledKeys.has("4,4"), `Expected outlying base sampled, got: ${[...sampledKeys].join(", ")}`);
+    assert.ok(sampledKeys.has("-4,-4") && sampledKeys.has("4,4"), `Expected BOTH opposite corners sampled, got: ${[...sampledKeys].join(", ")}`);
+
+    // 2) B5 railPort metadata + unverifiedRailPortCount + C1 crafter/copper_bulb boundary trace
+    const b5Dir = makeTempWorldDir("wave4a-b5-c1");
+    try {
+      fs.mkdirSync(path.join(b5Dir, "region"), { recursive: true });
+      await writeSyntheticLevelDat(b5Dir, "RailPortAndCrafterWorld");
+
+      // Box: X[0..15], Y[60..67], Z[0..15] (chunk 0,0)
+      // - Flat east_west rail at (15,62,4) exiting east into 6 rails in chunk (1,0)
+      // - Ascending rail at (8,62,0) with shape="ascending_north" exiting north into (8,63,-1) in chunk (0,-1)
+      // - C1 crafter at (15,62,10) adjacent to copper_bulb outside at (16,62,10) in chunk (1,0)
+      const c00 = {
+        DataVersion: new NBT.Int32(4671),
+        Status: "minecraft:full",
+        xPos: new NBT.Int32(0),
+        zPos: new NBT.Int32(0),
+        sections: [
+          makeSection(3, [
+            { lx: 15, ly: 14, lz: 4, Name: "minecraft:rail", Properties: { shape: "east_west", waterlogged: "false" } },
+            { lx: 8, ly: 14, lz: 0, Name: "minecraft:rail", Properties: { shape: "ascending_north", waterlogged: "false" } },
+            { lx: 15, ly: 14, lz: 10, Name: "minecraft:crafter", Properties: { orientation: "east_up", crafting: "false", triggered: "false" } },
+          ]),
+        ],
+      };
+      const c10 = {
+        DataVersion: new NBT.Int32(4671),
+        Status: "minecraft:full",
+        xPos: new NBT.Int32(1),
+        zPos: new NBT.Int32(0),
+        sections: [
+          makeSection(3, [
+            ...Array.from({ length: 6 }, (_, lx) => ({
+              lx,
+              ly: 14,
+              lz: 4,
+              Name: "minecraft:rail",
+              Properties: { shape: "east_west", waterlogged: "false" },
+            })),
+            { lx: 0, ly: 14, lz: 10, Name: "minecraft:copper_bulb", Properties: { lit: "false", powered: "false" } },
+          ]),
+        ],
+      };
+      // Chunk (0, -1) lives in r.0.-1.mca at slot (0, 31)
+      const c0neg1 = {
+        DataVersion: new NBT.Int32(4671),
+        Status: "minecraft:full",
+        xPos: new NBT.Int32(0),
+        zPos: new NBT.Int32(-1),
+        sections: [
+          makeSection(3, [
+            { lx: 8, ly: 15, lz: 15, Name: "minecraft:rail", Properties: { shape: "north_south", waterlogged: "false" } },
+          ]),
+        ],
+      };
+
+      fs.writeFileSync(
+        path.join(b5Dir, "region", "r.0.0.mca"),
+        await buildSyntheticMcaBuffer([
+          { lx: 0, lz: 0, compressionType: 2, nbt: c00 },
+          { lx: 1, lz: 0, compressionType: 2, nbt: c10 },
+        ]),
+      );
+      fs.writeFileSync(
+        path.join(b5Dir, "region", "r.0.-1.mca"),
+        await buildSyntheticMcaBuffer([{ lx: 0, lz: 31, compressionType: 2, nbt: c0neg1 }]),
+      );
+
+      const bounds: Bounds3 = { min: { x: 0, y: 60, z: 0 }, max: { x: 15, y: 67, z: 15 } };
+      const traceShort = await traceOutOfBoxBoundaryDeps(b5Dir, bounds, { maxTraceDepth: 3 });
+      assert.equal(traceShort.railPortCount, 2);
+      assert.equal(traceShort.unverifiedRailPortCount, 1, "6-block east rail must be counted as unverifiedRailPortCount at maxTraceDepth=3");
+
+      const eastRail = traceShort.dependencies.find((d) => d.kind === "rail_corridor" && d.face === "east");
+      assert.ok(eastRail?.railPort);
+      assert.equal(eastRail.railPort.direction, "east");
+      assert.equal(eastRail.railPort.slope, "flat");
+      assert.equal(eastRail.railPort.requiredClearance.aboveBlocks, 2);
+
+      const northRail = traceShort.dependencies.find((d) => d.kind === "rail_corridor" && d.face === "north");
+      assert.ok(northRail?.railPort);
+      assert.equal(northRail.railPort.direction, "north");
+      assert.equal(northRail.railPort.slope, "ascending");
+      assert.equal(northRail.railPort.requiredClearance.aboveBlocks, 3);
+
+      // C1: crafter -> copper_bulb across boundary must be traced as redstone_circuit!
+      const crafterDep = traceShort.dependencies.find(
+        (d) => d.kind === "redstone_circuit" && d.entryBlockId === "minecraft:crafter",
+      );
+      assert.ok(crafterDep, "Boundary crafter coupled to outside copper_bulb must be detected as redstone_circuit");
+      assert.equal(crafterDep.terminalBlockId, "minecraft:copper_bulb");
+      assert.equal(crafterDep.hasObserverOrRedstoneReceiver, true);
+      assert.equal(crafterDep.terminationReason, "receiver_found");
+
+      const traceDeep = await traceOutOfBoxBoundaryDeps(b5Dir, bounds, { maxTraceDepth: 16 });
+      assert.equal(traceDeep.railPortCount, 2);
+      assert.equal(traceDeep.unverifiedRailPortCount, 0);
+    } finally {
+      fs.rmSync(b5Dir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});

@@ -64,17 +64,51 @@ export function isBlockInFamily(blockId: string, family: string): boolean {
   return s === fam || s.startsWith(`${fam}_`) || s.endsWith(`_${fam}`);
 }
 
+export type PackOklabLookup = (blockId: string) => readonly [number, number, number] | null;
+
+export interface MapBlockToFamilyOptions {
+  /**
+   * Explicit opt-in to allow downgrading non-cube architectural shapes (stairs, slabs, walls, fences, etc.)
+   * into full cubes when `targetFamily` lacks that shape variant. Defaults to `false` (preserves shape!).
+   */
+  readonly allowShapeDowngrade?: boolean;
+  /**
+   * When `true` and `targetFamily` has no matching shape (with `allowShapeDowngrade !== true`),
+   * return `null` instead of keeping `existingBlockId`.
+   */
+  readonly returnNullOnMissingShape?: boolean;
+}
+
+export interface MapBlockToFamilyDetailedResult {
+  readonly matched: boolean;
+  readonly blockId: string | null;
+  readonly fallbackBlockId: string | null;
+  readonly shapePreserved: boolean;
+  readonly sourceShape: string;
+  readonly downgraded: boolean;
+  readonly reason?: string;
+}
+
 /**
- * Maps an existing architectural block (planks/log/stairs/slab/fence/gate/door/trapdoor/wall/full)
- * into the matching variant of `targetFamily`, validated strictly against the 1.21.11 whitelist!
+ * Detailed variant-aware material family mapper with explicit shape-preservation metadata (Codex C8).
+ * Never silently turns stairs/slabs/walls/fences/doors/trapdoors/panes into full cubes unless
+ * `options.allowShapeDowngrade === true`.
  */
-export function mapBlockToFamily(existingBlockId: string, targetFamily: string, mcSnap: McVersionSnapshot): string {
+export function mapBlockToFamilyDetailed(
+  existingBlockId: string,
+  targetFamily: string,
+  mcSnap: McVersionSnapshot,
+  options: { readonly allowShapeDowngrade?: boolean } = {},
+): MapBlockToFamilyDetailedResult {
   const s = stripNs(existingBlockId);
   const fam = targetFamily.toLowerCase().trim();
+  const allowDowngrade = options.allowShapeDowngrade === true;
   const has = (shortId: string) => mcSnap.blocks[`minecraft:${shortId}`] !== undefined;
-  const pick = (...candidates: string[]) => {
-    for (const c of candidates) if (has(c)) return `minecraft:${c}`;
-    return existingBlockId.includes(":") ? existingBlockId : `minecraft:${existingBlockId}`;
+  const firstValid = (candidates: readonly string[]): string | null => {
+    for (const c of candidates) {
+      if (has(c)) return `minecraft:${c}`;
+    }
+    return null;
   };
 
   const isWood = (WOOD_FAMILIES as readonly string[]).includes(fam);
@@ -82,73 +116,219 @@ export function mapBlockToFamily(existingBlockId: string, targetFamily: string, 
   const isBamboo = fam === "bamboo";
   const stone = STONE_FAMILIES.find((st) => st.name === fam);
 
+  const fullCubeCandidates = (): string[] => {
+    if (isWood) return [`${fam}_planks`];
+    if (stone) return [stone.baseBlock];
+    return [`${fam}_concrete`, `${fam}_terracotta`, `${fam}_bricks`, fam];
+  };
+
+  const resolveShaped = (
+    sourceShape: string,
+    sameShapeCandidates: readonly string[],
+    downgradeCandidates: readonly string[] = fullCubeCandidates(),
+  ): MapBlockToFamilyDetailedResult => {
+    const exact = firstValid(sameShapeCandidates);
+    if (exact) {
+      return {
+        matched: true,
+        blockId: exact,
+        fallbackBlockId: exact,
+        shapePreserved: true,
+        sourceShape,
+        downgraded: false,
+      };
+    }
+    if (allowDowngrade) {
+      const downgraded = firstValid(downgradeCandidates);
+      if (downgraded) {
+        return {
+          matched: true,
+          blockId: downgraded,
+          fallbackBlockId: downgraded,
+          shapePreserved: false,
+          sourceShape,
+          downgraded: true,
+          reason: `shape_downgraded_${sourceShape}_to_full_cube_in_${fam}`,
+        };
+      }
+    }
+    return {
+      matched: false,
+      blockId: null,
+      fallbackBlockId: null,
+      shapePreserved: true,
+      sourceShape,
+      downgraded: false,
+      reason: `target_family_${fam}_lacks_matching_${sourceShape}_variant`,
+    };
+  };
+
   // Detect source shape suffix
   if (s.endsWith("_stairs")) {
-    if (isWood) return pick(`${fam}_stairs`, `${fam}_planks`);
-    if (stone) return pick(`${stone.variantStem}_stairs`, `${stone.baseBlock}_stairs`, stone.baseBlock);
-    return pick(`${fam}_stairs`, fam);
+    const sameShape = isWood
+      ? [`${fam}_stairs`]
+      : stone
+        ? [`${stone.variantStem}_stairs`, `${stone.baseBlock}_stairs`]
+        : [`${fam}_stairs`];
+    return resolveShaped("stairs", sameShape);
   }
   if (s.endsWith("_slab")) {
-    if (isWood) return pick(`${fam}_slab`, `${fam}_planks`);
-    if (stone) return pick(`${stone.variantStem}_slab`, `${stone.baseBlock}_slab`, stone.baseBlock);
-    return pick(`${fam}_slab`, fam);
+    const sameShape = isWood
+      ? [`${fam}_slab`]
+      : stone
+        ? [`${stone.variantStem}_slab`, `${stone.baseBlock}_slab`]
+        : [`${fam}_slab`];
+    return resolveShaped("slab", sameShape);
   }
   if (s.endsWith("_wall")) {
-    if (stone) return pick(`${stone.variantStem}_wall`, `${stone.baseBlock}_wall`, stone.baseBlock);
-    if (isWood) return pick(`${fam}_fence`, `${fam}_planks`);
-    return pick(`${fam}_wall`, fam);
+    const sameShape = stone
+      ? [`${stone.variantStem}_wall`, `${stone.baseBlock}_wall`]
+      : isWood
+        ? [`${fam}_fence`]
+        : [`${fam}_wall`];
+    return resolveShaped("wall", sameShape);
   }
   if (s.endsWith("_fence_gate")) {
-    if (isWood) return pick(`${fam}_fence_gate`);
-    return existingBlockId;
+    const sameShape = isWood ? [`${fam}_fence_gate`] : [`${fam}_fence_gate`];
+    return resolveShaped("fence_gate", sameShape, []);
   }
   if (s.endsWith("_fence")) {
-    if (isWood) return pick(`${fam}_fence`);
-    if (stone) return pick(`${stone.variantStem}_wall`, stone.baseBlock);
-    return existingBlockId;
+    const sameShape = isWood
+      ? [`${fam}_fence`]
+      : stone
+        ? [`${stone.variantStem}_wall`, `${stone.baseBlock}_wall`]
+        : [`${fam}_fence`];
+    return resolveShaped("fence", sameShape);
   }
   if (s.endsWith("_trapdoor")) {
-    if (isWood) return pick(`${fam}_trapdoor`);
-    if (fam.includes("copper")) return pick(`${fam.replace("copper", "copper_trapdoor")}`, "waxed_copper_trapdoor");
-    return existingBlockId;
+    const sameShape = isWood
+      ? [`${fam}_trapdoor`]
+      : fam.includes("copper")
+        ? [fam.replace("copper", "copper_trapdoor"), "waxed_copper_trapdoor"]
+        : [`${fam}_trapdoor`];
+    return resolveShaped("trapdoor", sameShape, []);
   }
   if (s.endsWith("_door")) {
-    if (isWood) return pick(`${fam}_door`);
-    return existingBlockId;
-  }
-  if (s.startsWith("stripped_") && (s.endsWith("_log") || s.endsWith("_stem") || s.endsWith("_block"))) {
-    if (isWood) return pick(isBamboo ? "stripped_bamboo_block" : isNetherWood ? `stripped_${fam}_stem` : `stripped_${fam}_log`, `${fam}_planks`);
-    if (stone) return pick(stone.baseBlock);
-  }
-  if (s.startsWith("stripped_") && (s.endsWith("_wood") || s.endsWith("_hyphae"))) {
-    if (isWood) return pick(isBamboo ? "stripped_bamboo_block" : isNetherWood ? `stripped_${fam}_hyphae` : `stripped_${fam}_wood`, `${fam}_planks`);
-    if (stone) return pick(stone.baseBlock);
-  }
-  if (s.endsWith("_log") || s.endsWith("_stem")) {
-    if (isWood) return pick(isBamboo ? "bamboo_block" : isNetherWood ? `${fam}_stem` : `${fam}_log`, `${fam}_planks`);
-    if (stone) return pick(stone.baseBlock);
-  }
-  if (s.endsWith("_wood") || s.endsWith("_hyphae")) {
-    if (isWood) return pick(isBamboo ? "bamboo_block" : isNetherWood ? `${fam}_hyphae` : `${fam}_wood`, `${fam}_planks`);
-    if (stone) return pick(stone.baseBlock);
+    const sameShape = isWood
+      ? [`${fam}_door`]
+      : fam.includes("copper")
+        ? [fam.replace("copper", "copper_door"), "waxed_copper_door"]
+        : [`${fam}_door`];
+    return resolveShaped("door", sameShape, []);
   }
   if (s.endsWith("_button")) {
-    if (isWood) return pick(`${fam}_button`);
-    return existingBlockId;
+    const sameShape = isWood ? [`${fam}_button`] : [`${fam}_button`];
+    return resolveShaped("button", sameShape, []);
   }
   if (s.endsWith("_pressure_plate")) {
-    if (isWood) return pick(`${fam}_pressure_plate`);
-    return existingBlockId;
+    const sameShape = isWood ? [`${fam}_pressure_plate`] : [`${fam}_pressure_plate`];
+    return resolveShaped("pressure_plate", sameShape, []);
   }
   if (s.endsWith("_stained_glass_pane") || s === "glass_pane") {
-    return pick(`${fam}_stained_glass_pane`, "glass_pane");
+    const sameShape =
+      fam === "glass" || fam === "clear"
+        ? ["glass_pane"]
+        : [`${fam}_stained_glass_pane`, `${fam}_glass_pane`];
+    return resolveShaped("glass_pane", sameShape, []);
   }
   if (s.endsWith("_stained_glass") || s === "glass") {
-    return pick(`${fam}_stained_glass`, "glass");
+    const sameShape =
+      fam === "glass" || fam === "clear"
+        ? ["glass"]
+        : [`${fam}_stained_glass`, `${fam}_glass`];
+    return resolveShaped("glass", sameShape);
   }
-  if (isWood) return pick(`${fam}_planks`);
-  if (stone) return pick(stone.baseBlock);
-  return pick(`${fam}_concrete`, `${fam}_terracotta`, `${fam}_bricks`, fam);
+
+  // Full-cube blocks (logs/stems/wood/planks/masonry/concrete/terracotta)
+  let fullCands: string[];
+  if (s.startsWith("stripped_") && (s.endsWith("_log") || s.endsWith("_stem") || s.endsWith("_block"))) {
+    fullCands = isWood
+      ? [isBamboo ? "stripped_bamboo_block" : isNetherWood ? `stripped_${fam}_stem` : `stripped_${fam}_log`, `${fam}_planks`]
+      : fullCubeCandidates();
+  } else if (s.startsWith("stripped_") && (s.endsWith("_wood") || s.endsWith("_hyphae"))) {
+    fullCands = isWood
+      ? [isBamboo ? "stripped_bamboo_block" : isNetherWood ? `stripped_${fam}_hyphae` : `stripped_${fam}_wood`, `${fam}_planks`]
+      : fullCubeCandidates();
+  } else if (s.endsWith("_log") || s.endsWith("_stem")) {
+    fullCands = isWood
+      ? [isBamboo ? "bamboo_block" : isNetherWood ? `${fam}_stem` : `${fam}_log`, `${fam}_planks`]
+      : fullCubeCandidates();
+  } else if (s.endsWith("_wood") || s.endsWith("_hyphae")) {
+    fullCands = isWood
+      ? [isBamboo ? "bamboo_block" : isNetherWood ? `${fam}_hyphae` : `${fam}_wood`, `${fam}_planks`]
+      : fullCubeCandidates();
+  } else {
+    fullCands = fullCubeCandidates();
+  }
+  const hit = firstValid(fullCands);
+  if (hit) {
+    return {
+      matched: true,
+      blockId: hit,
+      fallbackBlockId: hit,
+      shapePreserved: true,
+      sourceShape: "full_cube",
+      downgraded: false,
+    };
+  }
+  return {
+    matched: false,
+    blockId: null,
+    fallbackBlockId: null,
+    shapePreserved: true,
+    sourceShape: "full_cube",
+    downgraded: false,
+    reason: `target_family_${fam}_has_no_valid_full_cube_variant`,
+  };
+}
+
+/**
+ * Maps an existing architectural block (planks/log/stairs/slab/fence/gate/door/trapdoor/wall/full)
+ * into the matching variant of `targetFamily`, validated strictly against the MC whitelist.
+ *
+ * Refuses silent shape downgrade (e.g. `oak_stairs` -> `white_concrete` full cube) unless
+ * `options.allowShapeDowngrade === true`: keeps original blockId by default (or returns `null`
+ * when `options.returnNullOnMissingShape === true`).
+ */
+export function mapBlockToFamily(
+  existingBlockId: string,
+  targetFamily: string,
+  mcSnap: McVersionSnapshot,
+): string;
+export function mapBlockToFamily(
+  existingBlockId: string,
+  targetFamily: string,
+  mcSnap: McVersionSnapshot,
+  options: { readonly allowShapeDowngrade?: boolean; readonly returnNullOnMissingShape: true },
+): string | null;
+export function mapBlockToFamily(
+  existingBlockId: string,
+  targetFamily: string,
+  mcSnap: McVersionSnapshot,
+  options: { readonly allowShapeDowngrade?: boolean; readonly returnNullOnMissingShape?: false },
+): string;
+export function mapBlockToFamily(
+  existingBlockId: string,
+  targetFamily: string,
+  mcSnap: McVersionSnapshot,
+  options?: MapBlockToFamilyOptions,
+): string | null;
+export function mapBlockToFamily(
+  existingBlockId: string,
+  targetFamily: string,
+  mcSnap: McVersionSnapshot,
+  options: MapBlockToFamilyOptions = {},
+): string | null {
+  const detail = mapBlockToFamilyDetailed(existingBlockId, targetFamily, mcSnap, {
+    allowShapeDowngrade: options.allowShapeDowngrade,
+  });
+  if (detail.matched && detail.blockId !== null) {
+    return detail.blockId;
+  }
+  if (options.returnNullOnMissingShape) {
+    return null;
+  }
+  return existingBlockId.includes(":") ? existingBlockId : `minecraft:${existingBlockId}`;
 }
 
 // --- 2. Built-in Representative OKLab Palette Table for colorNear & paletteMatch({ jitter }) ---
@@ -211,32 +391,87 @@ export function getBlockApproxOklab(blockId: string): readonly [number, number, 
   return APPROX_OKLAB[resolveColorBaseKey(blockId)] ?? null;
 }
 
+export interface ResolvedBlockOklab {
+  readonly oklab: readonly [number, number, number] | null;
+  readonly source: "resource_pack" | "vanilla_approx" | "none";
+}
+
+/**
+ * Shared OKLab color resolver combining active resource-pack textures with vanilla approx fallback
+ * so `styleDna.albedoOklab`, script `colorNear`, and `findColorJitterCandidates` always agree (Codex C8).
+ */
+export function getBlockOklabWithPack(
+  blockId: string,
+  packOklabLookup?: PackOklabLookup,
+): ResolvedBlockOklab {
+  const fullId = blockId.includes(":") ? blockId : `minecraft:${blockId}`;
+  if (packOklabLookup) {
+    const packLab = packOklabLookup(fullId) ?? packOklabLookup(stripNs(fullId));
+    if (packLab) {
+      return { oklab: packLab, source: "resource_pack" };
+    }
+  }
+  const approx = getBlockApproxOklab(fullId);
+  if (approx) {
+    return { oklab: approx, source: "vanilla_approx" };
+  }
+  return { oklab: null, source: "none" };
+}
+
 export function oklabDistance(a: readonly [number, number, number], b: readonly [number, number, number]): number {
   const dL = a[0] - b[0], da = a[1] - b[1], db = a[2] - b[2];
   return Math.sqrt(dL * dL + da * da + db * db);
 }
 
 /**
+ * Pack-aware color proximity predicate matching `styleDna.albedoOklab` when a custom resource pack is loaded.
+ */
+export function isColorNearWithPack(
+  refBlockId: string,
+  candidateBlockId: string,
+  maxDeltaE = 0.14,
+  packOklabLookup?: PackOklabLookup,
+): boolean {
+  const fullRef = refBlockId.includes(":") ? refBlockId : `minecraft:${refBlockId}`;
+  const fullCand = candidateBlockId.includes(":") ? candidateBlockId : `minecraft:${candidateBlockId}`;
+  if (fullCand === fullRef) return true;
+  const refLab = getBlockOklabWithPack(fullRef, packOklabLookup).oklab;
+  if (!refLab) return false;
+  const candLab = getBlockOklabWithPack(fullCand, packOklabLookup).oklab;
+  return candLab !== null && oklabDistance(refLab, candLab) <= maxDeltaE;
+}
+
+/**
  * Returns valid vanilla architectural blocks within `maxDeltaE` OKLab distance of `targetBlockId`,
- * matching shape category (full / stairs / slab / wall) when possible for organic jitter!
+ * matching shape category (full / stairs / slab / wall) when possible for organic jitter.
+ * Uses `packOklabLookup` when provided so custom resource-pack colors override vanilla approximations!
  */
 export function findColorJitterCandidates(
   targetBlockId: string,
   maxDeltaE: number,
   mcSnap: McVersionSnapshot,
   maxCount = 5,
+  packOklabLookup?: PackOklabLookup,
 ): string[] {
   const fullTarget = targetBlockId.includes(":") ? targetBlockId : `minecraft:${targetBlockId}`;
-  const ref = getBlockApproxOklab(fullTarget);
+  const ref = getBlockOklabWithPack(fullTarget, packOklabLookup).oklab;
   if (!ref || maxDeltaE <= 0) return [fullTarget];
   const s = stripNs(fullTarget);
   const suffix = s.endsWith("_stairs") ? "_stairs" : s.endsWith("_slab") ? "_slab" : s.endsWith("_wall") ? "_wall" : "";
 
   const cands: Array<{ id: string; dist: number }> = [{ id: fullTarget, dist: 0 }];
   const seen = new Set<string>([fullTarget]);
-  for (const [baseKey, lab] of Object.entries(APPROX_OKLAB)) {
+  const tryAddCandidate = (candFull: string) => {
+    if (seen.has(candFull) || !mcSnap.blocks[candFull]) return;
+    const lab = getBlockOklabWithPack(candFull, packOklabLookup).oklab;
+    if (!lab) return;
     const dist = oklabDistance(ref, lab);
-    if (dist > maxDeltaE) continue;
+    if (dist > maxDeltaE) return;
+    seen.add(candFull);
+    cands.push({ id: candFull, dist });
+  };
+
+  for (const baseKey of Object.keys(APPROX_OKLAB)) {
     let candShort = baseKey;
     if (suffix) {
       const stem = baseKey.replace(/s$/, "").replace(/_planks$/, "").replace(/_block$/, "");
@@ -244,11 +479,44 @@ export function findColorJitterCandidates(
       else if (mcSnap.blocks[`minecraft:${baseKey}${suffix}`]) candShort = `${baseKey}${suffix}`;
       else continue;
     }
-    const candFull = `minecraft:${candShort}`;
-    if (seen.has(candFull) || !mcSnap.blocks[candFull]) continue;
-    seen.add(candFull);
-    cands.push({ id: candFull, dist });
+    tryAddCandidate(`minecraft:${candShort}`);
   }
+
+  // When a custom resource pack lookup is supplied, also scan matching-shape blocks in mcSnap that the pack overrides
+  if (packOklabLookup) {
+    for (const blockId of Object.keys(mcSnap.blocks)) {
+      if (seen.has(blockId)) continue;
+      const shortId = stripNs(blockId);
+      if (suffix) {
+        if (!shortId.endsWith(suffix)) continue;
+      } else if (
+        shortId.endsWith("_stairs") ||
+        shortId.endsWith("_slab") ||
+        shortId.endsWith("_wall") ||
+        shortId.endsWith("_fence") ||
+        shortId.endsWith("_fence_gate") ||
+        shortId.endsWith("_door") ||
+        shortId.endsWith("_trapdoor") ||
+        shortId.endsWith("_pane") ||
+        shortId.endsWith("_button") ||
+        shortId.endsWith("_pressure_plate") ||
+        shortId.endsWith("_carpet") ||
+        shortId.endsWith("_sign") ||
+        shortId.endsWith("_bed") ||
+        shortId.endsWith("_rail") ||
+        shortId === "rail" ||
+        shortId === "air" ||
+        shortId === "cave_air" ||
+        shortId === "void_air"
+      ) {
+        continue;
+      }
+      if (packOklabLookup(blockId) ?? packOklabLookup(shortId)) {
+        tryAddCandidate(blockId);
+      }
+    }
+  }
+
   cands.sort((a, b) => a.dist - b.dist || a.id.localeCompare(b.id));
   return cands.slice(0, maxCount).map((c) => c.id);
 }

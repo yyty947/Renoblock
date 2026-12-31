@@ -1,19 +1,22 @@
 import {
   coordsFromIndex,
+  normalizeDimensionId,
   PermissionCode,
   voxelIndex,
   VoxelPresence,
+  type BlockStateSpec,
   type Bounds3,
   type CanonicalVoxelIR,
   type DesensitizedBlockEntityMeta,
   type DesensitizedEntityMeta,
+  type DimensionId,
   type HorizontalDir,
   type Size3,
   type Vec3,
 } from "@renoblock/contracts";
 import type { SpawnableDarkSpotSet } from "./audit.js";
 import type { LockComputationResult } from "./locks.js";
-import { computeNaturalMasks } from "./skeleton.js";
+import { computeNaturalMasks, dimensionHasSkyLight, isNaturalTerrainBlock } from "./skeleton.js";
 
 export interface ProbeRegionResult {
   readonly bounds: Bounds3;
@@ -33,25 +36,53 @@ export interface ProbeRegionResult {
 }
 
 export type NetworkKind = "auto" | "rail" | "redstone" | "waterway" | "stair_shaft";
+export type ResolvedNetworkKind = Exclude<NetworkKind, "auto"> | "unknown";
 
 export interface TraceNetworkResult {
-  readonly kind: Exclude<NetworkKind, "auto">;
+  readonly kind: ResolvedNetworkKind;
   readonly nodeCount: number;
   readonly capped: boolean;
   readonly bounds: Bounds3;
   readonly endpoints: readonly Vec3[];
   readonly waypoints: readonly Vec3[];
+  readonly startBlockId?: string | null;
+  readonly diagnosticNote?: string;
+}
+
+/**
+ * Unified redstone & functional mechanism classifier (Codex C1).
+ * Always excludes `*_ore` before matching `redstone` and covers 1.21+ mechanisms
+ * (`crafter`, `daylight_detector`, `calibrated_sculk_sensor`, `copper_bulb`, `trial_spawner`, `dispenser`, `dropper`).
+ */
+export function isMechanismOrRedstoneBlock(blockId: string): boolean {
+  if (blockId.endsWith("_ore")) return false;
+  return (
+    blockId.includes("redstone") ||
+    blockId === "minecraft:repeater" ||
+    blockId === "minecraft:comparator" ||
+    blockId === "minecraft:observer" ||
+    blockId.includes("piston") ||
+    blockId === "minecraft:hopper" ||
+    blockId === "minecraft:lever" ||
+    blockId.endsWith("_button") ||
+    blockId.endsWith("_pressure_plate") ||
+    blockId === "minecraft:target" ||
+    blockId.includes("copper_bulb") ||
+    blockId.includes("sculk_sensor") ||
+    blockId === "minecraft:note_block" ||
+    blockId === "minecraft:dropper" ||
+    blockId === "minecraft:dispenser" ||
+    blockId === "minecraft:crafter" ||
+    blockId === "minecraft:daylight_detector" ||
+    blockId === "minecraft:trial_spawner" ||
+    blockId === "minecraft:tripwire_hook" ||
+    blockId === "minecraft:tripwire" ||
+    blockId === "minecraft:tnt"
+  );
 }
 
 function isRedstoneBlock(blockId: string): boolean {
-  if (blockId.endsWith("_ore")) return false;
-  return (
-    blockId.includes("redstone") || blockId === "minecraft:repeater" || blockId === "minecraft:comparator" ||
-    blockId === "minecraft:observer" || blockId.includes("piston") || blockId === "minecraft:hopper" ||
-    blockId === "minecraft:lever" || blockId.endsWith("_button") || blockId.endsWith("_pressure_plate") ||
-    blockId === "minecraft:target" || blockId.includes("copper_bulb") || blockId.includes("sculk_sensor") ||
-    blockId === "minecraft:note_block" || blockId === "minecraft:dropper" || blockId === "minecraft:dispenser"
-  );
+  return isMechanismOrRedstoneBlock(blockId);
 }
 
 const FACING_DELTA: Readonly<Record<string, readonly [number, number, number]>> = {
@@ -200,6 +231,75 @@ function matchesKind(blockId: string, kind: Exclude<NetworkKind, "auto">): boole
   }
 }
 
+interface RailPortSpec {
+  readonly dirs: ReadonlySet<HorizontalDir>;
+  readonly ascendingDir: HorizontalDir | null;
+}
+
+const RAIL_SHAPE_PORTS: Readonly<Record<string, RailPortSpec>> = {
+  north_south: { dirs: new Set<HorizontalDir>(["north", "south"]), ascendingDir: null },
+  east_west: { dirs: new Set<HorizontalDir>(["east", "west"]), ascendingDir: null },
+  ascending_north: { dirs: new Set<HorizontalDir>(["north", "south"]), ascendingDir: "north" },
+  ascending_south: { dirs: new Set<HorizontalDir>(["north", "south"]), ascendingDir: "south" },
+  ascending_east: { dirs: new Set<HorizontalDir>(["east", "west"]), ascendingDir: "east" },
+  ascending_west: { dirs: new Set<HorizontalDir>(["east", "west"]), ascendingDir: "west" },
+  north_east: { dirs: new Set<HorizontalDir>(["north", "east"]), ascendingDir: null },
+  north_west: { dirs: new Set<HorizontalDir>(["north", "west"]), ascendingDir: null },
+  south_east: { dirs: new Set<HorizontalDir>(["south", "east"]), ascendingDir: null },
+  south_west: { dirs: new Set<HorizontalDir>(["south", "west"]), ascendingDir: null },
+};
+
+const OPPOSITE_HORIZ: Readonly<Record<HorizontalDir, HorizontalDir>> = {
+  north: "south",
+  south: "north",
+  east: "west",
+  west: "east",
+};
+
+function deltaToHorizDir(dx: number, dz: number): HorizontalDir | null {
+  if (dx === 1 && dz === 0) return "east";
+  if (dx === -1 && dz === 0) return "west";
+  if (dx === 0 && dz === 1) return "south";
+  if (dx === 0 && dz === -1) return "north";
+  return null;
+}
+
+/**
+ * Exact shape/slope port connectivity between two adjacent rail blocks (Codex C7).
+ * Prevents parallel tracks (e.g. two side-by-side `north_south` lines) from merging by raw proximity.
+ */
+export function areRailsPortConnected(
+  specA: BlockStateSpec,
+  dx: number,
+  dy: number,
+  dz: number,
+  specB: BlockStateSpec,
+): boolean {
+  if (Math.abs(dy) > 1) return false;
+  const dirAB = deltaToHorizDir(dx, dz);
+  if (!dirAB) return false; // Rails NEVER connect diagonally in XZ or purely vertically
+  const dirBA = OPPOSITE_HORIZ[dirAB];
+
+  const portsA = specA.properties.shape ? RAIL_SHAPE_PORTS[specA.properties.shape] : undefined;
+  const portsB = specB.properties.shape ? RAIL_SHAPE_PORTS[specB.properties.shape] : undefined;
+
+  // Validate A's outgoing port toward B
+  if (portsA) {
+    if (!portsA.dirs.has(dirAB)) return false;
+    if (dy === 1 && portsA.ascendingDir !== dirAB) return false;
+    if (dy === 0 && portsA.ascendingDir === dirAB) return false;
+    if (dy === -1 && portsA.ascendingDir === dirAB) return false;
+  }
+  // Validate B's incoming port from A
+  if (portsB) {
+    if (!portsB.dirs.has(dirBA)) return false;
+    if (dy === -1 && portsB.ascendingDir !== dirBA) return false;
+    if (dy === 0 && portsB.ascendingDir === dirBA) return false;
+    if (dy === 1 && portsB.ascendingDir === dirBA) return false;
+  }
+  return true;
+}
+
 export function traceNetwork(
   ir: CanonicalVoxelIR,
   startPos: Vec3,
@@ -208,8 +308,10 @@ export function traceNetwork(
 ): TraceNetworkResult {
   const startIdx = voxelIndex(startPos.x, startPos.y, startPos.z, ir.size);
   const startSpec = ir.presence[startIdx] === VoxelPresence.BLOCK ? ir.palette[ir.paletteIndices[startIdx]!]! : null;
+  const startBlockId = startSpec?.blockId ?? null;
 
-  let resolved: Exclude<NetworkKind, "auto">;
+  let resolved: ResolvedNetworkKind;
+  let diagnosticNote: string | undefined;
   if (kind !== "auto") {
     resolved = kind;
   } else if (startSpec && matchesKind(startSpec.blockId, "rail")) {
@@ -218,50 +320,93 @@ export function traceNetwork(
     resolved = "redstone";
   } else if (startSpec && matchesKind(startSpec.blockId, "waterway")) {
     resolved = "waterway";
-  } else {
+  } else if (startSpec && matchesKind(startSpec.blockId, "stair_shaft")) {
     resolved = "stair_shaft";
+  } else {
+    resolved = "unknown";
+    diagnosticNote = startSpec
+      ? `Unrecognized start block "${startSpec.blockId}" at (${startPos.x},${startPos.y},${startPos.z}); not a rail, redstone/mechanism, waterway, or stair/ladder network.`
+      : `Start position (${startPos.x},${startPos.y},${startPos.z}) is air/unset; cannot auto-detect network kind.`;
+    return {
+      kind: resolved,
+      nodeCount: 0,
+      capped: false,
+      bounds: { min: { ...startPos }, max: { ...startPos } },
+      endpoints: [],
+      waypoints: [],
+      startBlockId,
+      diagnosticNote,
+    };
   }
 
   const visited = new Set<number>();
   const queue: number[] = [];
-  const adjCount = new Map<number, number>();
+  const adjList = new Map<number, number[]>();
   const nodes: number[] = [];
   let capped = false;
 
   if (startSpec && matchesKind(startSpec.blockId, resolved)) {
     visited.add(startIdx);
     queue.push(startIdx);
+  } else {
+    diagnosticNote = startSpec
+      ? `Start block "${startSpec.blockId}" at (${startPos.x},${startPos.y},${startPos.z}) does not match requested networkKind="${resolved}".`
+      : `Start position (${startPos.x},${startPos.y},${startPos.z}) is air/unset for requested networkKind="${resolved}".`;
   }
 
-  const use26 = resolved === "rail" || resolved === "stair_shaft" || resolved === "redstone";
+  const use26 = resolved === "stair_shaft" || resolved === "redstone";
   while (queue.length > 0) {
     const cur = queue.shift()!;
     if (nodes.length >= maxNodes) { capped = true; break; }
     nodes.push(cur);
     const { x, y, z } = coordsFromIndex(cur, ir.size);
-    let deg = 0;
+    const neighbors: number[] = [];
+    const seenNeighbor = new Set<number>();
 
     const curSpec = ir.palette[ir.paletteIndices[cur]!]!;
-    const pushRedstoneNeighbor = (ni: number) => {
-      deg++;
+    const pushNeighbor = (ni: number) => {
+      if (!seenNeighbor.has(ni)) {
+        seenNeighbor.add(ni);
+        neighbors.push(ni);
+      }
       if (!visited.has(ni)) {
         visited.add(ni);
         queue.push(ni);
       }
     };
 
-    for (let dy = -1; dy <= 1; dy++) {
-      for (let dz = -1; dz <= 1; dz++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          if (dx === 0 && dy === 0 && dz === 0) continue;
-          if (!use26 && Math.abs(dx) + Math.abs(dy) + Math.abs(dz) !== 1) continue;
+    if (resolved === "rail") {
+      // Strictly follow rail shape/slope ports (never merge parallel tracks by raw proximity!)
+      const railHoriz: readonly (readonly [number, number])[] = [
+        [1, 0], [-1, 0], [0, 1], [0, -1],
+      ];
+      for (const [dx, dz] of railHoriz) {
+        for (const dy of [0, 1, -1] as const) {
           const nx = x + dx, ny = y + dy, nz = z + dz;
           if (nx < 0 || ny < 0 || nz < 0 || nx >= ir.size.x || ny >= ir.size.y || nz >= ir.size.z) continue;
           const ni = voxelIndex(nx, ny, nz, ir.size);
           if (ir.presence[ni] !== VoxelPresence.BLOCK) continue;
           const ns = ir.palette[ir.paletteIndices[ni]!]!;
-          if (!matchesKind(ns.blockId, resolved)) continue;
-          pushRedstoneNeighbor(ni);
+          if (!matchesKind(ns.blockId, "rail")) continue;
+          if (areRailsPortConnected(curSpec, dx, dy, dz, ns)) {
+            pushNeighbor(ni);
+          }
+        }
+      }
+    } else {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0 && dz === 0) continue;
+            if (!use26 && Math.abs(dx) + Math.abs(dy) + Math.abs(dz) !== 1) continue;
+            const nx = x + dx, ny = y + dy, nz = z + dz;
+            if (nx < 0 || ny < 0 || nz < 0 || nx >= ir.size.x || ny >= ir.size.y || nz >= ir.size.z) continue;
+            const ni = voxelIndex(nx, ny, nz, ir.size);
+            if (ir.presence[ni] !== VoxelPresence.BLOCK) continue;
+            const ns = ir.palette[ir.paletteIndices[ni]!]!;
+            if (!matchesKind(ns.blockId, resolved)) continue;
+            pushNeighbor(ni);
+          }
         }
       }
     }
@@ -285,7 +430,7 @@ export function traceNetwork(
           const ri = voxelIndex(rx, ry, rz, ir.size);
           if (ri === cur || ir.presence[ri] !== VoxelPresence.BLOCK) continue;
           const rSpec = ir.palette[ir.paletteIndices[ri]!]!;
-          if (matchesKind(rSpec.blockId, "redstone")) pushRedstoneNeighbor(ri);
+          if (matchesKind(rSpec.blockId, "redstone")) pushNeighbor(ri);
         }
       }
       // Case B: cur is any redstone block adjacent to a conductive solid block S that hosts a coupled lever/torch/repeater/comparator
@@ -305,25 +450,55 @@ export function traceNetwork(
           if (!matchesKind(rSpec.blockId, "redstone")) continue;
           const backOffsets = getRedstoneCoupledSolidOffsets(rSpec);
           if (backOffsets.some(([bx, by, bz]) => rx + bx === sx && ry + by === sy && rz + bz === sz)) {
-            pushRedstoneNeighbor(ri);
+            pushNeighbor(ri);
           }
         }
       }
     }
-    adjCount.set(cur, deg);
+    adjList.set(cur, neighbors);
   }
 
   let minX = startPos.x, minY = startPos.y, minZ = startPos.z;
   let maxX = startPos.x, maxY = startPos.y, maxZ = startPos.z;
+  const endpointIndices: number[] = [];
   const endpoints: Vec3[] = [];
   const waypoints: Vec3[] = [];
 
   for (let i = 0; i < nodes.length; i++) {
-    const p = coordsFromIndex(nodes[i]!, ir.size);
+    const ni = nodes[i]!;
+    const p = coordsFromIndex(ni, ir.size);
     if (p.x < minX) minX = p.x; if (p.y < minY) minY = p.y; if (p.z < minZ) minZ = p.z;
     if (p.x > maxX) maxX = p.x; if (p.y > maxY) maxY = p.y; if (p.z > maxZ) maxZ = p.z;
-    if ((adjCount.get(nodes[i]!) ?? 0) <= 1 && endpoints.length < 8) endpoints.push(p);
-    if (i % Math.max(1, Math.floor(nodes.length / 8)) === 0 && waypoints.length < 8) waypoints.push(p);
+    if ((adjList.get(ni)?.length ?? 0) <= 1 && endpoints.length < 8) {
+      endpointIndices.push(ni);
+      endpoints.push(p);
+    }
+  }
+
+  // For rail tracks with endpoints, order waypoints cleanly along the path from an endpoint (instead of BFS ripple order!)
+  let orderedForWaypoints = nodes;
+  if (resolved === "rail" && endpointIndices.length >= 1 && nodes.length > 2) {
+    const pathOrdered: number[] = [];
+    const seenPath = new Set<number>();
+    const walkQueue: number[] = [endpointIndices[0]!];
+    seenPath.add(endpointIndices[0]!);
+    while (walkQueue.length > 0) {
+      const cur = walkQueue.shift()!;
+      pathOrdered.push(cur);
+      for (const nb of adjList.get(cur) ?? []) {
+        if (adjList.has(nb) && !seenPath.has(nb)) {
+          seenPath.add(nb);
+          walkQueue.push(nb);
+        }
+      }
+    }
+    if (pathOrdered.length > 0) orderedForWaypoints = pathOrdered;
+  }
+
+  for (let i = 0; i < orderedForWaypoints.length; i++) {
+    if (i % Math.max(1, Math.floor(orderedForWaypoints.length / 8)) === 0 && waypoints.length < 8) {
+      waypoints.push(coordsFromIndex(orderedForWaypoints[i]!, ir.size));
+    }
   }
 
   return {
@@ -333,6 +508,8 @@ export function traceNetwork(
     bounds: { min: { x: minX, y: minY, z: minZ }, max: { x: maxX, y: maxY, z: maxZ } },
     endpoints,
     waypoints,
+    startBlockId,
+    ...(diagnosticNote ? { diagnosticNote } : {}),
   };
 }
 
@@ -1001,14 +1178,11 @@ export function inspectPoints(
   });
 }
 
-const NATURAL_GROUND_IDS = new Set([
-  "minecraft:grass_block", "minecraft:dirt", "minecraft:coarse_dirt", "minecraft:podzol",
-  "minecraft:rooted_dirt", "minecraft:mud", "minecraft:mycelium", "minecraft:sand",
-  "minecraft:red_sand", "minecraft:gravel", "minecraft:clay", "minecraft:snow_block",
-  "minecraft:stone", "minecraft:deepslate", "minecraft:tuff", "minecraft:granite",
-  "minecraft:diorite", "minecraft:andesite", "minecraft:sandstone", "minecraft:red_sandstone",
-  "minecraft:calcite", "minecraft:dripstone_block", "minecraft:dirt_path", "minecraft:grass_path",
-]);
+function isHeightmapNaturalGround(blockId: string, dimensionId?: DimensionId | string): boolean {
+  if (blockId === "minecraft:water" || blockId === "minecraft:lava") return false;
+  if (blockId === "minecraft:dirt_path" || blockId === "minecraft:grass_path") return true;
+  return isNaturalTerrainBlock(blockId, dimensionId);
+}
 
 export interface NaturalHeightmapResult {
   readonly xRange: readonly [number, number];
@@ -1016,13 +1190,14 @@ export interface NaturalHeightmapResult {
   readonly stride: number;
   readonly minGroundY: number | null;
   readonly maxGroundY: number | null;
+  readonly dimensionId?: DimensionId;
   readonly legendNote: string;
   readonly gridText: string;
 }
 
 /**
- * Compact 2D natural terrain heightmap skipping foliage/canopies and optionally manmade structures.
- * Auto-strides when span > 36 so even 150x150 hilly terrains stay compact and legible.
+ * Compact 2D dimension-aware natural terrain heightmap skipping foliage/canopies and optionally manmade structures.
+ * Auto-strides when span > 36 so even 150x150 hilly terrains stay compact and legible (Codex C5).
  */
 export function computeNaturalHeightmap(
   ir: CanonicalVoxelIR,
@@ -1031,12 +1206,21 @@ export function computeNaturalHeightmap(
     readonly skipFoliage?: boolean;
     readonly skipManmade?: boolean;
     readonly coordOffset?: Vec3;
+    readonly dimensionId?: DimensionId | string;
   } = {},
 ): NaturalHeightmapResult {
   const { size, presence, palette, paletteIndices } = ir;
   const off = opts.coordOffset ?? { x: 0, y: 0, z: 0 };
   const skipFoliage = opts.skipFoliage ?? true;
   const skipManmade = opts.skipManmade ?? true;
+  let normalizedDim: DimensionId | undefined;
+  if (opts.dimensionId) {
+    try {
+      normalizedDim = normalizeDimensionId(opts.dimensionId);
+    } catch {
+      normalizedDim = undefined;
+    }
+  }
 
   const minX = opts.bbox ? Math.max(0, opts.bbox.min.x + off.x) : 0;
   const maxX = opts.bbox ? Math.min(size.x - 1, opts.bbox.max.x + off.x) : size.x - 1;
@@ -1062,6 +1246,7 @@ export function computeNaturalHeightmap(
     for (const x of xs) {
       let groundY: number | null = null;
       let hasWater = false;
+      let hasLava = false;
       let hasTrunk = false;
       for (let y = maxY; y >= minY; y--) {
         const idx = voxelIndex(x, y, z, size);
@@ -1069,6 +1254,7 @@ export function computeNaturalHeightmap(
         const bid = palette[paletteIndices[idx]!]!.blockId;
         if (bid === "minecraft:air" || bid === "minecraft:cave_air" || bid === "minecraft:void_air") continue;
         if (bid === "minecraft:water") { hasWater = true; continue; }
+        if (bid === "minecraft:lava") { hasLava = true; continue; }
         if (
           skipFoliage &&
           (bid.endsWith("_leaves") ||
@@ -1085,11 +1271,11 @@ export function computeNaturalHeightmap(
         ) {
           continue;
         }
-        if (bid.endsWith("_log") && !NATURAL_GROUND_IDS.has(bid)) {
+        if (bid.endsWith("_log") && !isHeightmapNaturalGround(bid, normalizedDim)) {
           hasTrunk = true;
           if (skipManmade) continue;
         }
-        if (skipManmade && !NATURAL_GROUND_IDS.has(bid) && !bid.endsWith("_ore")) {
+        if (skipManmade && !isHeightmapNaturalGround(bid, normalizedDim)) {
           continue;
         }
         groundY = y - off.y;
@@ -1098,10 +1284,10 @@ export function computeNaturalHeightmap(
       if (groundY !== null) {
         if (groundY < minGroundY) minGroundY = groundY;
         if (groundY > maxGroundY) maxGroundY = groundY;
-        const suffix = hasWater ? "w" : hasTrunk ? "t" : " ";
+        const suffix = hasLava ? "L" : hasWater ? "w" : hasTrunk ? "t" : " ";
         cells.push(`${String(groundY).padStart(3, " ")}${suffix}`);
       } else {
-        cells.push(hasWater ? "  WW" : "   .");
+        cells.push(hasLava ? "  LL" : hasWater ? "  WW" : "   .");
       }
     }
     rows.push(`z=${String(z - off.z).padStart(3, " ")} |${cells.join(" ")}`);
@@ -1113,7 +1299,8 @@ export function computeNaturalHeightmap(
     stride,
     minGroundY: minGroundY <= maxGroundY ? minGroundY : null,
     maxGroundY: minGroundY <= maxGroundY ? maxGroundY : null,
-    legendNote: "Cell format: <groundY>[w=water above | t=tree trunk above | .=no natural ground]",
+    ...(normalizedDim ? { dimensionId: normalizedDim } : {}),
+    legendNote: "Cell format: <groundY>[w=water above | L=lava above | t=tree trunk above | .=no natural ground]",
     gridText: rows.join("\n"),
   };
 }
@@ -1125,11 +1312,15 @@ export interface QueryDarkSpotsResult {
   readonly nightOnlyMatched: number;
   readonly truncated: boolean;
   readonly coords: readonly (readonly [number, number, number])[];
+  readonly dimensionId?: DimensionId;
+  readonly hasSkyLight?: boolean;
+  readonly skyLightNote?: string;
 }
 
 /**
- * Spatial dark-spot query filter (`bbox` / `minY` / `maxY` / `kind`), returning compact `[x,y,z]` air spawn coords
- * (y+1 above spawnable floor) in base-anchored coordinates.
+ * Spatial dark-spot query filter (`bbox` / `minY` / `maxY` / `kind`), returning compact `[x,y,z]` floor coords
+ * in base-anchored coordinates. Dimension/skylight-aware (Codex C5): when `hasSkyLight === false`
+ * (e.g. `minecraft:the_nether` or `minecraft:the_end`), NEVER reports bogus `"night_only"` dark spots!
  */
 export function queryDarkSpots(
   darkSpots: SpawnableDarkSpotSet,
@@ -1140,11 +1331,22 @@ export function queryDarkSpots(
     readonly kind?: "enclosed" | "night_only" | "all";
     readonly baseOffset?: Vec3;
     readonly limit?: number;
+    readonly dimensionId?: DimensionId | string;
+    readonly hasSkyLight?: boolean;
   } = {},
 ): QueryDarkSpotsResult {
   const off = opts.baseOffset ?? { x: 0, y: 0, z: 0 };
   const kind = opts.kind ?? "all";
   const limit = Math.max(1, Math.min(256, opts.limit ?? 128));
+  let normalizedDim: DimensionId | undefined;
+  if (opts.dimensionId) {
+    try {
+      normalizedDim = normalizeDimensionId(opts.dimensionId);
+    } catch {
+      normalizedDim = undefined;
+    }
+  }
+  const effectiveHasSkyLight = dimensionHasSkyLight(normalizedDim, opts.hasSkyLight);
   const coords: Array<[number, number, number]> = [];
   let totalMatched = 0;
   let enclosedMatched = 0;
@@ -1154,7 +1356,8 @@ export function queryDarkSpots(
     const bx = darkSpots.coords[i * 3]! - off.x;
     const by = darkSpots.coords[i * 3 + 1]! - off.y;
     const bz = darkSpots.coords[i * 3 + 2]! - off.z;
-    const isSky = darkSpots.skyExposed[i]! === 1;
+    // Nether/End (or hasSkyLight=false) has NO sky light: never classify dark spots as night_only!
+    const isSky = effectiveHasSkyLight && darkSpots.skyExposed[i]! === 1;
     if (kind === "enclosed" && isSky) continue;
     if (kind === "night_only" && !isSky) continue;
     if (opts.minY !== undefined && by < opts.minY) continue;
@@ -1181,5 +1384,13 @@ export function queryDarkSpots(
     nightOnlyMatched,
     truncated: totalMatched > coords.length,
     coords,
+    ...(normalizedDim ? { dimensionId: normalizedDim } : {}),
+    ...(opts.dimensionId !== undefined || opts.hasSkyLight !== undefined ? { hasSkyLight: effectiveHasSkyLight } : {}),
+    ...(!effectiveHasSkyLight
+      ? {
+          skyLightNote:
+            "Skylight disabled for this dimension/context (hasSkyLight=false): night_only dark spots are suppressed (0) and all dark spots are counted as block-light enclosed spots.",
+        }
+      : {}),
   };
 }

@@ -73,14 +73,13 @@ const REDSTONE_COMPONENT_IDS: ReadonlySet<string> = new Set([
   "minecraft:lever",
   "minecraft:hopper",
   "minecraft:redstone_block",
-]);
-
-const WALL_SIGNAL_RECEIVER_IDS: ReadonlySet<string> = new Set([
-  ...REDSTONE_COMPONENT_IDS,
-  "minecraft:redstone_lamp",
-  "minecraft:dropper",
+  // Codex C1 unified functional mechanisms
+  "minecraft:crafter",
+  "minecraft:daylight_detector",
   "minecraft:dispenser",
-  "minecraft:note_block",
+  "minecraft:dropper",
+  "minecraft:calibrated_sculk_sensor",
+  "minecraft:sculk_sensor",
   "minecraft:copper_bulb",
   "minecraft:waxed_copper_bulb",
   "minecraft:exposed_copper_bulb",
@@ -89,7 +88,33 @@ const WALL_SIGNAL_RECEIVER_IDS: ReadonlySet<string> = new Set([
   "minecraft:waxed_weathered_copper_bulb",
   "minecraft:oxidized_copper_bulb",
   "minecraft:waxed_oxidized_copper_bulb",
+  "minecraft:trial_spawner",
+  "minecraft:tripwire_hook",
+  "minecraft:tripwire",
+  "minecraft:note_block",
+  "minecraft:tnt",
 ]);
+
+const WALL_SIGNAL_RECEIVER_IDS: ReadonlySet<string> = new Set([
+  ...REDSTONE_COMPONENT_IDS,
+  "minecraft:redstone_lamp",
+]);
+
+export function isMcaRedstoneComponentId(blockId: string): boolean {
+  if (blockId.endsWith("_ore")) return false;
+  return (
+    REDSTONE_COMPONENT_IDS.has(blockId) ||
+    blockId.endsWith("_button") ||
+    blockId.endsWith("_pressure_plate") ||
+    blockId.includes("copper_bulb") ||
+    blockId.includes("sculk_sensor")
+  );
+}
+
+function isMcaWallSignalReceiverId(blockId: string): boolean {
+  if (blockId.endsWith("_ore")) return false;
+  return isMcaRedstoneComponentId(blockId) || WALL_SIGNAL_RECEIVER_IDS.has(blockId);
+}
 
 export interface DimensionSubdirs {
   readonly dimensionId: DimensionId;
@@ -118,6 +143,8 @@ export interface ScanWorldProgressEvent {
   readonly elapsedMs: number;
 }
 
+export type RegionSamplingStrategy = "populated_first" | "spatially_dispersed";
+
 export interface ScanWorldRegionsOptions {
   readonly dimensionId?: DimensionId | string;
   readonly sampleRegionCoords?: readonly RegionCoord[];
@@ -126,6 +153,12 @@ export interface ScanWorldRegionsOptions {
   readonly inspectChunkHeaders?: boolean;
   readonly maxChunkDecompressedBytes?: number;
   readonly onProgress?: (event: ScanWorldProgressEvent) => void;
+  /** Optional 0-based pagination offset into `regionSummaries` (Codex C6). Default: 0. */
+  readonly regionOffset?: number;
+  /** Optional page size cap for `regionSummaries` (omit to return all regions from `regionOffset`). */
+  readonly regionLimit?: number;
+  /** Region selection strategy when `maxRegionsToSample > 0` without explicit `sampleRegionCoords`. Default: `"populated_first"`. */
+  readonly samplingStrategy?: RegionSamplingStrategy;
 }
 
 export type CorruptRegionReason =
@@ -195,6 +228,15 @@ export interface ScanWorldRegionsResult {
   readonly dataVersion?: number;
   readonly versionName?: string;
   readonly regionCount: number;
+  /** Explicit total region denominator (always equal to total `.mca` files in dimension, unaffected by pagination). */
+  readonly totalRegionCount: number;
+  /** Number of regions whose chunk sections were palette-sampled in this call (numerator for `totalRegionCount`). */
+  readonly sampledRegionCount: number;
+  readonly regionOffset: number;
+  readonly regionLimit: number | null;
+  readonly hasMoreRegions: boolean;
+  readonly nextRegionOffset: number | null;
+  readonly samplingStrategy: RegionSamplingStrategy | "explicit_coords";
   readonly validRegionCount: number;
   readonly populatedChunkSlots: number;
   readonly emptyChunkSlots: number;
@@ -241,6 +283,21 @@ export type BoundaryTraceTerminationReason =
   | "budget_exhausted"
   | "missing_chunk";
 
+export interface RailBoundaryPortMetadata {
+  /** Outward tangent direction as the track crosses the selection box boundary. */
+  readonly direction: CardinalDir;
+  /** Track vertical slope across the boundary exit. */
+  readonly slope: "flat" | "ascending" | "descending";
+  /** Exact Minecraft rail `shape` property at the entry block when present. */
+  readonly entryShape?: string;
+  /** Required vertical air clearance above the rail surface (2 blocks flat, 3 blocks sloped). */
+  readonly requiredClearance: {
+    readonly aboveBlocks: number;
+    readonly minClearYWorld: number;
+    readonly maxClearYWorld: number;
+  };
+}
+
 export interface BoundaryDependency {
   readonly kind: BoundaryDependencyKind;
   readonly face: CardinalDir;
@@ -255,6 +312,8 @@ export interface BoundaryDependency {
   readonly truncatedByBudget: boolean;
   readonly terminationReason: BoundaryTraceTerminationReason;
   readonly note: string;
+  /** Populated on every `rail_corridor` dependency (Codex B5). */
+  readonly railPort?: RailBoundaryPortMetadata;
 }
 
 export interface TraceOutOfBoxBoundaryDepsOptions {
@@ -269,6 +328,10 @@ export interface TraceOutOfBoxBoundaryDepsResult {
   readonly outsideChunksLoaded: number;
   readonly truncatedByMissingChunkCount: number;
   readonly truncatedByBudgetCount: number;
+  /** Total `rail_corridor` boundary ports detected across the 6 faces (Codex B5). */
+  readonly railPortCount: number;
+  /** Number of `rail_corridor` boundary ports truncated before confirmed end (`missing_chunk` or `budget_exhausted`). */
+  readonly unverifiedRailPortCount: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -1015,6 +1078,13 @@ export async function scanWorldRegionsProgressive(
       corruptRegionCount: 0,
       elapsedMs,
     });
+    const requestedStrategy: RegionSamplingStrategy | "explicit_coords" =
+      options.sampleRegionCoords && options.sampleRegionCoords.length > 0
+        ? "explicit_coords"
+        : (options.samplingStrategy ?? "populated_first");
+    const pageOffset = Math.max(0, Math.trunc(options.regionOffset ?? 0));
+    const pageLimit =
+      options.regionLimit !== undefined ? Math.max(0, Math.trunc(options.regionLimit)) : null;
     return {
       worldDir: resolvedWorldDir,
       dimensionId,
@@ -1024,6 +1094,13 @@ export async function scanWorldRegionsProgressive(
       ...(levelMeta.dataVersion !== undefined ? { dataVersion: levelMeta.dataVersion } : {}),
       ...(levelMeta.versionName !== undefined ? { versionName: levelMeta.versionName } : {}),
       regionCount: 0,
+      totalRegionCount: 0,
+      sampledRegionCount: 0,
+      regionOffset: pageOffset,
+      regionLimit: pageLimit,
+      hasMoreRegions: false,
+      nextRegionOffset: null,
+      samplingStrategy: requestedStrategy,
       validRegionCount: 0,
       populatedChunkSlots: 0,
       emptyChunkSlots: 0,
@@ -1329,9 +1406,12 @@ export async function scanWorldRegionsProgressive(
     });
   }
 
-  // Phase 2: Optional bounded per-region section-palette sampling
+  // Phase 2: Optional bounded per-region section-palette sampling (supports populated_first & spatially_dispersed, Codex C6)
   const sampleTargets: number[] = [];
+  let effectiveSamplingStrategy: RegionSamplingStrategy | "explicit_coords" =
+    options.samplingStrategy ?? "populated_first";
   if (options.sampleRegionCoords && options.sampleRegionCoords.length > 0) {
+    effectiveSamplingStrategy = "explicit_coords";
     const coordSet = new Set(options.sampleRegionCoords.map((c) => `${c.rx},${c.rz}`));
     const cap = options.maxRegionsToSample ?? options.sampleRegionCoords.length;
     for (let i = 0; i < regionSummariesMutable.length && sampleTargets.length < cap; i++) {
@@ -1342,17 +1422,64 @@ export async function scanWorldRegionsProgressive(
     }
   } else if ((options.maxRegionsToSample ?? 0) > 0) {
     const cap = options.maxRegionsToSample!;
-    const ranked = regionSummariesMutable
+    const candidates = regionSummariesMutable
       .map((item, idx) => ({ item, idx }))
-      .filter(({ item }) => !item.summary.isTruncatedFile && item.summary.populatedChunkSlots > 0)
-      .sort(
+      .filter(({ item }) => !item.summary.isTruncatedFile && item.summary.populatedChunkSlots > 0);
+
+    if (effectiveSamplingStrategy === "spatially_dispersed" && candidates.length > cap) {
+      // Deterministic farthest-point sampling in (rx, rz) region coordinates so sparse outlying bases are never hidden behind dense urban cores!
+      const sortedForSeed = [...candidates].sort(
+        (a, b) =>
+          a.item.summary.rx * a.item.summary.rx +
+            a.item.summary.rz * a.item.summary.rz -
+            (b.item.summary.rx * b.item.summary.rx + b.item.summary.rz * b.item.summary.rz) ||
+          b.item.summary.populatedChunkSlots - a.item.summary.populatedChunkSlots ||
+          a.item.summary.rx - b.item.summary.rx ||
+          a.item.summary.rz - b.item.summary.rz,
+      );
+      const picked: Array<{ item: (typeof regionSummariesMutable)[number]; idx: number }> = [sortedForSeed[0]!];
+      const pickedSet = new Set<number>([sortedForSeed[0]!.idx]);
+      while (picked.length < cap) {
+        let bestCand: (typeof candidates)[number] | null = null;
+        let bestMinDistSq = -1;
+        for (const cand of candidates) {
+          if (pickedSet.has(cand.idx)) continue;
+          let minDistSq = Number.POSITIVE_INFINITY;
+          for (const p of picked) {
+            const dx = cand.item.summary.rx - p.item.summary.rx;
+            const dz = cand.item.summary.rz - p.item.summary.rz;
+            const d2 = dx * dx + dz * dz;
+            if (d2 < minDistSq) minDistSq = d2;
+          }
+          if (
+            minDistSq > bestMinDistSq ||
+            (minDistSq === bestMinDistSq &&
+              bestCand !== null &&
+              (cand.item.summary.populatedChunkSlots > bestCand.item.summary.populatedChunkSlots ||
+                (cand.item.summary.populatedChunkSlots === bestCand.item.summary.populatedChunkSlots &&
+                  (cand.item.summary.rx < bestCand.item.summary.rx ||
+                    (cand.item.summary.rx === bestCand.item.summary.rx &&
+                      cand.item.summary.rz < bestCand.item.summary.rz)))))
+          ) {
+            bestMinDistSq = minDistSq;
+            bestCand = cand;
+          }
+        }
+        if (!bestCand) break;
+        picked.push(bestCand);
+        pickedSet.add(bestCand.idx);
+      }
+      for (const p of picked) sampleTargets.push(p.idx);
+    } else {
+      const ranked = [...candidates].sort(
         (a, b) =>
           b.item.summary.populatedChunkSlots - a.item.summary.populatedChunkSlots ||
           a.item.summary.rx - b.item.summary.rx ||
           a.item.summary.rz - b.item.summary.rz,
       );
-    for (let i = 0; i < ranked.length && sampleTargets.length < cap; i++) {
-      sampleTargets.push(ranked[i]!.idx);
+      for (let i = 0; i < ranked.length && sampleTargets.length < cap; i++) {
+        sampleTargets.push(ranked[i]!.idx);
+      }
     }
   }
 
@@ -1572,6 +1699,19 @@ export async function scanWorldRegionsProgressive(
     elapsedMs,
   });
 
+  const allRegionSummaries = regionSummariesMutable.map((r) => r.summary);
+  const pageOffset = Math.max(0, Math.trunc(options.regionOffset ?? 0));
+  const pageLimit =
+    options.regionLimit !== undefined ? Math.max(0, Math.trunc(options.regionLimit)) : null;
+  const pagedRegionSummaries =
+    pageLimit !== null
+      ? allRegionSummaries.slice(pageOffset, pageOffset + pageLimit)
+      : pageOffset > 0
+        ? allRegionSummaries.slice(pageOffset)
+        : allRegionSummaries;
+  const hasMoreRegions = pageOffset + pagedRegionSummaries.length < allRegionSummaries.length;
+  const nextRegionOffset = hasMoreRegions ? pageOffset + pagedRegionSummaries.length : null;
+
   return {
     worldDir: resolvedWorldDir,
     dimensionId,
@@ -1581,11 +1721,18 @@ export async function scanWorldRegionsProgressive(
     ...(inferredDataVersion !== undefined ? { dataVersion: inferredDataVersion } : {}),
     ...(levelMeta.versionName !== undefined ? { versionName: levelMeta.versionName } : {}),
     regionCount: regionFiles.length,
+    totalRegionCount: regionFiles.length,
+    sampledRegionCount: sampleTargets.length,
+    regionOffset: pageOffset,
+    regionLimit: pageLimit,
+    hasMoreRegions,
+    nextRegionOffset,
+    samplingStrategy: effectiveSamplingStrategy,
     validRegionCount,
     populatedChunkSlots: totalPopulatedSlots,
     emptyChunkSlots: totalEmptySlots,
     corruptRegions,
-    regionSummaries: regionSummariesMutable.map((r) => r.summary),
+    regionSummaries: pagedRegionSummaries,
     coverage,
     elapsedMs,
     warnings,
@@ -2360,7 +2507,7 @@ export async function traceOutOfBoxBoundaryDeps(
       wallPos: Vec3,
       nb: WorldBlockProbe,
     ): ReceiverHit | null => {
-      if (nb.isUnknownOrIncomplete || !WALL_SIGNAL_RECEIVER_IDS.has(nb.blockId)) return current;
+      if (nb.isUnknownOrIncomplete || !isMcaWallSignalReceiverId(nb.blockId)) return current;
       let priority = 1;
       if (nb.blockId === "minecraft:observer") {
         priority = observerFacesToward(nbPos, nb.properties, wallPos) ? 3 : 2;
@@ -2403,7 +2550,7 @@ export async function traceOutOfBoxBoundaryDeps(
       } else {
         const curPos: Vec3 = { x: entryPosWorld.x, y: wy, z: entryPosWorld.z };
         endBlock = { blockId: probe.blockId, pos: curPos };
-        if (WALL_SIGNAL_RECEIVER_IDS.has(probe.blockId)) {
+        if (isMcaWallSignalReceiverId(probe.blockId)) {
           const pri =
             probe.blockId === "minecraft:observer"
               ? observerFacesToward(curPos, probe.properties, lastWallPos ?? entryPosWorld)
@@ -2429,7 +2576,7 @@ export async function traceOutOfBoxBoundaryDeps(
       const beyond = await probeWorldBlock(beyondPos.x, beyondPos.y, beyondPos.z);
       if (beyond.isUnknownOrIncomplete) {
         truncatedByMissingChunk = true;
-      } else if (WALL_SIGNAL_RECEIVER_IDS.has(beyond.blockId)) {
+      } else if (isMcaWallSignalReceiverId(beyond.blockId)) {
         const pri =
           beyond.blockId === "minecraft:observer"
             ? observerFacesToward(beyondPos, beyond.properties, lastWallPos ?? entryPosWorld)
@@ -2504,15 +2651,73 @@ export async function traceOutOfBoxBoundaryDeps(
     };
   };
 
-  // Helper: trace rail corridor crossing a boundary face
+  const RAIL_PORTS_MCA: Readonly<
+    Record<string, { readonly dirs: ReadonlySet<string>; readonly asc: string | null }>
+  > = {
+    north_south: { dirs: new Set(["north", "south"]), asc: null },
+    east_west: { dirs: new Set(["east", "west"]), asc: null },
+    ascending_north: { dirs: new Set(["north", "south"]), asc: "north" },
+    ascending_south: { dirs: new Set(["north", "south"]), asc: "south" },
+    ascending_east: { dirs: new Set(["east", "west"]), asc: "east" },
+    ascending_west: { dirs: new Set(["east", "west"]), asc: "west" },
+    north_east: { dirs: new Set(["north", "east"]), asc: null },
+    north_west: { dirs: new Set(["north", "west"]), asc: null },
+    south_east: { dirs: new Set(["south", "east"]), asc: null },
+    south_west: { dirs: new Set(["south", "west"]), asc: null },
+  };
+  const OPP_CARDINAL: Readonly<Record<string, string>> = {
+    north: "south",
+    south: "north",
+    east: "west",
+    west: "east",
+    up: "down",
+    down: "up",
+  };
+  const railsConnectByShape = (
+    shapeA: string | undefined,
+    dxStep: number,
+    dyStep: number,
+    dzStep: number,
+    shapeB: string | undefined,
+  ): boolean => {
+    const dirAB =
+      dxStep === 1 && dzStep === 0
+        ? "east"
+        : dxStep === -1 && dzStep === 0
+          ? "west"
+          : dxStep === 0 && dzStep === 1
+            ? "south"
+            : dxStep === 0 && dzStep === -1
+              ? "north"
+              : null;
+    if (!dirAB) return false;
+    const dirBA = OPP_CARDINAL[dirAB]!;
+    const pA = shapeA ? RAIL_PORTS_MCA[shapeA] : undefined;
+    const pB = shapeB ? RAIL_PORTS_MCA[shapeB] : undefined;
+    if (pA) {
+      if (!pA.dirs.has(dirAB)) return false;
+      if (dyStep === 1 && pA.asc !== dirAB) return false;
+      if (dyStep <= 0 && pA.asc === dirAB) return false;
+    }
+    if (pB) {
+      if (!pB.dirs.has(dirBA)) return false;
+      if (dyStep === -1 && pB.asc !== dirBA) return false;
+      if (dyStep >= 0 && pB.asc === dirBA) return false;
+    }
+    return true;
+  };
+
+  // Helper: trace rail corridor crossing a boundary face (Codex B5 + C7 rail port metadata & shape connectivity)
   const traceRailCorridor = async (
     face: CardinalDir,
     outDir: readonly [number, number, number],
     entryPosWorld: Vec3,
     entryBlockId: string,
+    entryProps: Readonly<Record<string, string>>,
   ): Promise<BoundaryDependency | null> => {
     const [dx, dy, dz] = outDir;
-    const seeds: Array<{ readonly pos: Vec3; readonly blockId: string; readonly depth: number }> = [];
+    const entryShape = entryProps.shape;
+    const seeds: Array<{ readonly pos: Vec3; readonly blockId: string; readonly shape?: string; readonly depth: number }> = [];
     let truncatedByMissingChunk = false;
     let truncatedByBudget = false;
 
@@ -2531,7 +2736,17 @@ export async function traceOutOfBoxBoundaryDeps(
       if (probe.isUnknownOrIncomplete) {
         truncatedByMissingChunk = true;
       } else if (isRailBlockId(probe.blockId)) {
-        seeds.push({ pos: cPos, blockId: probe.blockId, depth: 1 });
+        const sdx = cPos.x - entryPosWorld.x;
+        const sdy = cPos.y - entryPosWorld.y;
+        const sdz = cPos.z - entryPosWorld.z;
+        if (dy !== 0 || railsConnectByShape(entryShape, sdx, sdy, sdz, probe.properties.shape)) {
+          seeds.push({
+            pos: cPos,
+            blockId: probe.blockId,
+            ...(probe.properties.shape ? { shape: probe.properties.shape } : {}),
+            depth: 1,
+          });
+        }
       }
     }
 
@@ -2539,7 +2754,7 @@ export async function traceOutOfBoxBoundaryDeps(
 
     const maxVisited = maxTraceDepth * 4;
     const visited = new Set<string>();
-    const queue: Array<{ readonly pos: Vec3; readonly blockId: string; readonly depth: number }> = [];
+    const queue: Array<{ readonly pos: Vec3; readonly blockId: string; readonly shape?: string; readonly depth: number }> = [];
     for (const s of seeds) {
       const k = `${s.pos.x},${s.pos.y},${s.pos.z}`;
       if (!visited.has(k)) {
@@ -2590,7 +2805,7 @@ export async function traceOutOfBoxBoundaryDeps(
         const nb = await probeWorldBlock(nx, ny, nz);
         if (nb.isUnknownOrIncomplete) {
           truncatedByMissingChunk = true;
-        } else if (REDSTONE_COMPONENT_IDS.has(nb.blockId)) {
+        } else if (isMcaRedstoneComponentId(nb.blockId)) {
           hasObserverOrRedstoneReceiver = true;
         }
       }
@@ -2614,17 +2829,41 @@ export async function traceOutOfBoxBoundaryDeps(
           const nb = await probeWorldBlock(nx, ny, nz);
           if (nb.isUnknownOrIncomplete) {
             truncatedByMissingChunk = true;
-          } else if (isRailBlockId(nb.blockId)) {
+          } else if (isRailBlockId(nb.blockId) && railsConnectByShape(cur.shape, hx, hy, hz, nb.properties.shape)) {
             if (atDepthCap || visited.size >= maxVisited) {
               truncatedByBudget = true;
             } else {
               visited.add(k);
-              queue.push({ pos: { x: nx, y: ny, z: nz }, blockId: nb.blockId, depth: cur.depth + 1 });
+              queue.push({
+                pos: { x: nx, y: ny, z: nz },
+                blockId: nb.blockId,
+                ...(nb.properties.shape ? { shape: nb.properties.shape } : {}),
+                depth: cur.depth + 1,
+              });
             }
           }
         }
       }
     }
+
+    const firstSeedDy = seeds[0] ? seeds[0].pos.y - entryPosWorld.y : 0;
+    const slope: "flat" | "ascending" | "descending" =
+      firstSeedDy > 0 || entryShape === `ascending_${face}`
+        ? "ascending"
+        : firstSeedDy < 0 || (OPP_CARDINAL[face] !== undefined && entryShape === `ascending_${OPP_CARDINAL[face]}`)
+          ? "descending"
+          : "flat";
+    const clearanceAbove = slope === "flat" ? 2 : 3;
+    const railPort: RailBoundaryPortMetadata = {
+      direction: face,
+      slope,
+      ...(entryShape ? { entryShape } : {}),
+      requiredClearance: {
+        aboveBlocks: clearanceAbove,
+        minClearYWorld: entryPosWorld.y + 1,
+        maxClearYWorld: entryPosWorld.y + clearanceAbove,
+      },
+    };
 
     const terminationReason = resolveBoundaryTerminationReason({
       hasObserverOrRedstoneReceiver,
@@ -2634,10 +2873,10 @@ export async function traceOutOfBoxBoundaryDeps(
 
     const note =
       terminationReason === "missing_chunk"
-        ? `Rail corridor exits ${face} face at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), traced ${maxDepthReached} blocks outside before hitting missing/incomplete chunk.`
+        ? `Rail corridor exits ${face} face (${slope}, clearance=${clearanceAbove}) at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), traced ${maxDepthReached} blocks outside before hitting missing/incomplete chunk.`
         : terminationReason === "budget_exhausted"
-          ? `Rail corridor exits ${face} face at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), exhausted trace budget (maxTraceDepth=${maxTraceDepth}, maxVisited=${maxVisited}) while rails continue past (${terminalPosWorld.x},${terminalPosWorld.y},${terminalPosWorld.z}).`
-          : `Rail corridor exits ${face} face at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), traced ${maxDepthReached} blocks outside to ${terminalBlockId} at (${terminalPosWorld.x},${terminalPosWorld.y},${terminalPosWorld.z}).`;
+          ? `Rail corridor exits ${face} face (${slope}, clearance=${clearanceAbove}) at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), exhausted trace budget (maxTraceDepth=${maxTraceDepth}, maxVisited=${maxVisited}) while rails continue past (${terminalPosWorld.x},${terminalPosWorld.y},${terminalPosWorld.z}).`
+          : `Rail corridor exits ${face} face (${slope}, clearance=${clearanceAbove}) at (${entryPosWorld.x},${entryPosWorld.y},${entryPosWorld.z}), traced ${maxDepthReached} blocks outside to ${terminalBlockId} at (${terminalPosWorld.x},${terminalPosWorld.y},${terminalPosWorld.z}).`;
 
     return {
       kind: "rail_corridor",
@@ -2653,6 +2892,7 @@ export async function traceOutOfBoxBoundaryDeps(
       truncatedByBudget,
       terminationReason,
       note,
+      railPort,
     };
   };
 
@@ -2684,12 +2924,12 @@ export async function traceOutOfBoxBoundaryDeps(
       const probe = await probeWorldBlock(cPos.x, cPos.y, cPos.z);
       if (probe.isUnknownOrIncomplete) {
         truncatedByMissingChunk = true;
-      } else if (REDSTONE_COMPONENT_IDS.has(probe.blockId)) {
+      } else if (isMcaRedstoneComponentId(probe.blockId)) {
         seeds.push({ pos: cPos, blockId: probe.blockId, depth: 1 });
         if (probe.blockId !== "minecraft:redstone_wire") {
           hasObserverOrRedstoneReceiver = true;
         }
-      } else if (WALL_SIGNAL_RECEIVER_IDS.has(probe.blockId)) {
+      } else if (isMcaWallSignalReceiverId(probe.blockId)) {
         hasObserverOrRedstoneReceiver = true;
         if (!immediateReceiver) {
           immediateReceiver = { blockId: probe.blockId, pos: cPos };
@@ -2770,7 +3010,7 @@ export async function traceOutOfBoxBoundaryDeps(
         const nb = await probeWorldBlock(nx, ny, nz);
         if (nb.isUnknownOrIncomplete) {
           truncatedByMissingChunk = true;
-        } else if (REDSTONE_COMPONENT_IDS.has(nb.blockId)) {
+        } else if (isMcaRedstoneComponentId(nb.blockId)) {
           if (nb.blockId !== "minecraft:redstone_wire") {
             hasObserverOrRedstoneReceiver = true;
             receiverTerminal = { blockId: nb.blockId, pos: { x: nx, y: ny, z: nz } };
@@ -2783,7 +3023,7 @@ export async function traceOutOfBoxBoundaryDeps(
           }
         } else if (
           Math.abs(sx) + Math.abs(sy) + Math.abs(sz) === 1 &&
-          WALL_SIGNAL_RECEIVER_IDS.has(nb.blockId)
+          isMcaWallSignalReceiverId(nb.blockId)
         ) {
           hasObserverOrRedstoneReceiver = true;
           receiverTerminal = { blockId: nb.blockId, pos: { x: nx, y: ny, z: nz } };
@@ -2844,11 +3084,11 @@ export async function traceOutOfBoxBoundaryDeps(
       return;
     }
     if (isRailBlockId(probe.blockId)) {
-      const dep = await traceRailCorridor(face, outDir, entryPosWorld, probe.blockId);
+      const dep = await traceRailCorridor(face, outDir, entryPosWorld, probe.blockId, probe.properties);
       if (dep) dependencies.push(dep);
       return;
     }
-    if (REDSTONE_COMPONENT_IDS.has(probe.blockId)) {
+    if (isMcaRedstoneComponentId(probe.blockId)) {
       const dep = await traceRedstoneCircuit(face, outDir, entryPosWorld, probe.blockId);
       if (dep) dependencies.push(dep);
     }
@@ -2893,9 +3133,17 @@ export async function traceOutOfBoxBoundaryDeps(
 
   let truncatedByMissingChunkCount = 0;
   let truncatedByBudgetCount = 0;
+  let railPortCount = 0;
+  let unverifiedRailPortCount = 0;
   for (const dep of dependencies) {
     if (dep.truncatedByMissingChunk) truncatedByMissingChunkCount++;
     if (dep.truncatedByBudget) truncatedByBudgetCount++;
+    if (dep.kind === "rail_corridor") {
+      railPortCount++;
+      if (dep.truncatedByMissingChunk || dep.truncatedByBudget) {
+        unverifiedRailPortCount++;
+      }
+    }
   }
 
   return {
@@ -2904,5 +3152,7 @@ export async function traceOutOfBoxBoundaryDeps(
     outsideChunksLoaded,
     truncatedByMissingChunkCount,
     truncatedByBudgetCount,
+    railPortCount,
+    unverifiedRailPortCount,
   };
 }
