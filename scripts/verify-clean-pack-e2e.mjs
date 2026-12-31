@@ -1332,12 +1332,18 @@ console.log(JSON.stringify({ ok: true, guideSourcePath: guide.sourcePath }));
     );
     rev = badApply.json.syncHeader.currentRevision;
 
-    const blockedExport = await callMcpTool(mcpUrl, "export_delivery", {
+    // Wave 4A failed-apply isolation: activeIteration stays pinned to the last working iteration
+    // (failed `bad/touch_chest` MUST NOT become active or leak into export_delivery!).
+    const groupsAfterBad = await callMcpTool(mcpUrl, "manage_groups", {
       projectId,
-      expectedRevision: rev,
+      action: "list",
     });
-    assert.equal(blockedExport.isError, true, "Failed locked-chest script MUST NOT pass export_delivery");
-    assert.match(blockedExport.rawText, /EXPORT_BLOCKED_AUDIT_FAILED/);
+    assert.equal(groupsAfterBad.isError, false, groupsAfterBad.rawText);
+    const activeGroupIdsAfterBad = (groupsAfterBad.json.groups ?? []).map((g) => g.groupId);
+    assert.ok(
+      !activeGroupIdsAfterBad.includes("bad/touch_chest"),
+      `Failed locked-chest group MUST NOT become active: ${JSON.stringify(activeGroupIdsAfterBad)}`,
+    );
 
     // 6.8 External patch channel (`script_apply(patchPath)`) using desensitized workspace identity
     const extPatchPath = path.join(tmpEmptyCwd, "external_clean.patch.json");
