@@ -1096,6 +1096,11 @@ export class RenoblockDaemonServer {
         return;
       }
 
+      if (sub === "world/freshness" && method === "GET") {
+        sendJson(res, 200, this.store.getWorldFreshness(projectId));
+        return;
+      }
+
       if (sub === "world/writeback/status" && method === "GET") {
         sendJson(res, 200, this.store.getWorldWriteBackStatus(projectId));
         return;

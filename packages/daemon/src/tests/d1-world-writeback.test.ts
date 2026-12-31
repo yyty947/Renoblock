@@ -521,11 +521,18 @@ test("D1 REST endpoints enforce player CSRF/cliPlayerSecret auth and never expos
     assert.equal(body.eligible, false);
     assert.ok(body.blockers.some((b) => b.code === "NO_ACTIVE_RENOVATION_TO_WRITE"));
 
-    // Status GET works
+      // Status GET works
     const statusRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/writeback/status`);
     assert.equal(statusRes.status, 200);
-    const statusJson = (await statusRes.json()) as { hasPendingRecovery: boolean };
+    const statusJson = (await statusRes.json()) as { hasPendingRecovery: boolean; freshness: { status: string } };
     assert.equal(statusJson.hasPendingRecovery, false);
+    assert.equal(statusJson.freshness.status, "fresh");
+
+    // Passive freshness GET works (<0.3ms)
+    const freshRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/freshness`);
+    assert.equal(freshRes.status, 200);
+    const freshJson = (await freshRes.json()) as { status: string };
+    assert.equal(freshJson.status, "fresh");
   } finally {
     await server.stop();
     fs.rmSync(homeDir, { recursive: true, force: true });

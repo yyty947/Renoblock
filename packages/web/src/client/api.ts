@@ -3,6 +3,7 @@ import type {
   BuildProfile,
   CheckFinding,
   DeliveryBom,
+  DimensionId,
   ExportDeliveryReceipt,
   GlobalResourcePackEntry,
   GlobalWorkbenchSettings,
@@ -16,6 +17,10 @@ import type {
   Size3,
   SurvivalPaletteFilter,
   Vec3,
+  WorldWindowFreshnessCheck,
+  WorldWriteBackJournal,
+  WorldWriteBackPreview,
+  WorldWriteBackReceipt,
   ZoneAnnotation,
   ZoneIntentRule,
 } from "@renoblock/contracts";
@@ -261,6 +266,51 @@ export interface SetupHostsResponse {
 }
 
 export type ExportDeliveryResponse = ExportDeliveryReceipt;
+
+export interface WorldWriteBackStatusResponse {
+  readonly projectId: ProjectId;
+  readonly revision: number;
+  readonly worldSource: {
+    readonly worldDir: string;
+    readonly dimensionId: DimensionId;
+    readonly bounds: Bounds3;
+  } | null;
+  readonly freshness: WorldWindowFreshnessCheck | null;
+  readonly journals: readonly WorldWriteBackJournal[];
+  readonly pendingTransactions: readonly WorldWriteBackJournal[];
+  readonly hasPendingRecovery: boolean;
+}
+
+export interface WorldWriteBackRecoverResponse {
+  readonly txId: string;
+  readonly previousPhase: WorldWriteBackJournal["phase"];
+  readonly finalPhase: WorldWriteBackJournal["phase"];
+  readonly targetMcaPath: string;
+  readonly note: string;
+}
+
+export interface WorldWriteBackRollbackResponse {
+  readonly txId: string;
+  readonly projectId: ProjectId;
+  readonly targetMcaPath: string;
+  readonly restoredSha256: string;
+  readonly rolledBackAtIso: string;
+}
+
+export interface WorldLiveReconcileResponse {
+  readonly syncHeader: { readonly projectId: ProjectId; readonly currentRevision: number };
+  readonly liveSourceKind: "litematic" | "world_mca";
+  readonly frameAligned: boolean;
+  readonly canAutoContinue: boolean;
+  readonly liveSiteDigest: string;
+  readonly protectedHandEditPositions: readonly Vec3[];
+  readonly summary: {
+    readonly builtAsPlannedCount: number;
+    readonly playerHandEditedCount: number;
+    readonly unbuiltPendingCount: number;
+    readonly ambiguousConflictCount: number;
+  };
+}
 
 export interface ExportAnnotationsResponse {
   readonly markdown: string;
@@ -586,6 +636,87 @@ export class RenoblockApiClient {
     opts: { outputPath?: string; recycleFirst?: boolean; expectedRevision?: number; allowDiagnosticDraft?: boolean },
   ): Promise<ExportDeliveryResponse> {
     return await this.requestJson(`/api/projects/${projectId}/export`, {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(opts),
+    });
+  }
+
+  async getWorldFreshness(projectId: ProjectId): Promise<WorldWindowFreshnessCheck> {
+    return await this.requestJson<WorldWindowFreshnessCheck>(`/api/projects/${projectId}/world/freshness`);
+  }
+
+  async getWorldWriteBackStatus(projectId: ProjectId): Promise<WorldWriteBackStatusResponse> {
+    return await this.requestJson<WorldWriteBackStatusResponse>(`/api/projects/${projectId}/world/writeback/status`);
+  }
+
+  async previewWorldWriteBack(
+    projectId: ProjectId,
+    expectedRevision?: number,
+  ): Promise<WorldWriteBackPreview> {
+    return await this.requestJson<WorldWriteBackPreview>(`/api/projects/${projectId}/world/writeback/preview`, {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(expectedRevision !== undefined ? { expectedRevision } : {}),
+    });
+  }
+
+  async commitWorldWriteBack(
+    projectId: ProjectId,
+    opts: {
+      readonly expectedRevision: number;
+      readonly expectedPreviewDigest: string;
+      readonly playerConfirmedExternalBackup: boolean;
+    },
+  ): Promise<WorldWriteBackReceipt> {
+    return await this.requestJson<WorldWriteBackReceipt>(`/api/projects/${projectId}/world/writeback/commit`, {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(opts),
+    });
+  }
+
+  async recoverWorldWriteBack(
+    projectId: ProjectId,
+    txId?: string,
+  ): Promise<WorldWriteBackRecoverResponse> {
+    return await this.requestJson<WorldWriteBackRecoverResponse>(`/api/projects/${projectId}/world/writeback/recover`, {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(txId ? { txId } : {}),
+    });
+  }
+
+  async rollbackWorldWriteBack(
+    projectId: ProjectId,
+    txId: string,
+  ): Promise<WorldWriteBackRollbackResponse> {
+    return await this.requestJson<WorldWriteBackRollbackResponse>(`/api/projects/${projectId}/world/writeback/rollback`, {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ txId }),
+    });
+  }
+
+  async reconcileLiveWorld(projectId: ProjectId): Promise<WorldLiveReconcileResponse> {
+    return await this.requestJson<WorldLiveReconcileResponse>(`/api/projects/${projectId}/ledger/reconcile`, {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: "{}",
+    });
+  }
+
+  async acceptLiveWorldEdits(
+    projectId: ProjectId,
+    opts: {
+      readonly expectedRevision?: number;
+      readonly expectedLiveSiteDigest?: string;
+      readonly positions?: readonly Vec3[];
+      readonly protectMode?: "advisory" | "lock";
+      readonly reason?: string;
+    },
+  ): Promise<unknown> {
+    return await this.requestJson(`/api/projects/${projectId}/ledger/accept-live`, {
       method: "POST",
       headers: this.mutHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(opts),

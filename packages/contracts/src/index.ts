@@ -854,6 +854,28 @@ export interface WorldWriteBackJournal {
   readonly recoveryNote?: string;
 }
 
+export interface WorldWindowRegionStamp {
+  readonly regionFile: string;
+  readonly rx: number;
+  readonly rz: number;
+  readonly sizeBytes: number;
+  readonly mtimeMs: number;
+  /** Map of `slotIdx` (chunks overlapping extracted `worldBounds` only) -> 4-byte MCA header timestamp. */
+  readonly chunkTimestamps: Readonly<Record<string, number>>;
+}
+
+export interface WorldWindowFreshnessCheck {
+  readonly checkedAtIso: string;
+  readonly status: "fresh" | "changed" | "missing_region" | "no_stamp";
+  readonly changedChunks: readonly {
+    readonly cx: number;
+    readonly cz: number;
+    readonly prevTs: number;
+    readonly currTs: number;
+  }[];
+  readonly message: string;
+}
+
 export interface WorldWriteBackReceipt {
   readonly txId: string;
   readonly projectId: ProjectId;

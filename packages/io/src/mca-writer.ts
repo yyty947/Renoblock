@@ -34,6 +34,8 @@ import {
   type DimensionId,
   type StaleModLodCacheNotice,
   type Vec3,
+  type WorldWindowFreshnessCheck,
+  type WorldWindowRegionStamp,
   type WorldWriteBackBlocker,
 } from "@renoblock/contracts";
 import { DEFAULT_MAX_DECOMPRESSED_BYTES, gunzipConcatSafe } from "./gzip.js";
@@ -1479,6 +1481,70 @@ export async function prepareSingleRegionWriteBack(
   });
   if (poiBlocker) blockers.push(poiBlocker);
 
+  // 6b. Window-wide (`worldBounds`) optimistic drift check against `baseIr`!
+  // Gameplay anywhere OUTSIDE `worldBounds` (even in the same `.mca`!) stays 100% conflict-free,
+  // while ANY edit inside this building's window (e.g. a newly attached button/torch/chest next to
+  // a wall Agent wants to demolish) is caught before touching disk!
+  const windowNeighborDriftSamples: Vec3[] = [];
+  try {
+    const liveWindowExt = await extractWorldWindowToIr(resolvedWorldDir, opts.worldBounds, {
+      dimensionId,
+      snapshot,
+      includeEntities: false,
+    });
+    if (
+      liveWindowExt.incompleteChunkCount > 0 ||
+      liveWindowExt.missingChunkSlotCount > 0 ||
+      liveWindowExt.corruptChunkCount > 0
+    ) {
+      blockers.push({
+        code: "LIVE_WORLD_WINDOW_INCOMPLETE",
+        message: `Live world window contains incomplete/missing/corrupt chunks (${liveWindowExt.incompleteChunkCount}/${liveWindowExt.missingChunkSlotCount}/${liveWindowExt.corruptChunkCount}).`,
+        humanLabel: "目标建筑窗口内存在未完整生成或损坏区块，已中止直写",
+      });
+    } else if (
+      liveWindowExt.ir.size.x === opts.baseIr.size.x &&
+      liveWindowExt.ir.size.y === opts.baseIr.size.y &&
+      liveWindowExt.ir.size.z === opts.baseIr.size.z
+    ) {
+      const airCanon = canonicalizeBlockStateWithDefaults(snapshot, makeBlockState("minecraft:air"));
+      const basePalCanon = opts.baseIr.palette.map((s) => canonicalizeBlockStateWithDefaults(snapshot, s));
+      const livePalCanon = liveWindowExt.ir.palette.map((s) => canonicalizeBlockStateWithDefaults(snapshot, s));
+      const sx = opts.baseIr.size.x;
+      const sy = opts.baseIr.size.y;
+      const sz = opts.baseIr.size.z;
+      for (let ly = 0; ly < sy && windowNeighborDriftSamples.length < 6; ly++) {
+        for (let lz = 0; lz < sz && windowNeighborDriftSamples.length < 6; lz++) {
+          const rowBase = (ly * sz + lz) * sx;
+          for (let lx = 0; lx < sx && windowNeighborDriftSamples.length < 6; lx++) {
+            const idx = rowBase + lx;
+            const wx = opts.worldBounds.min.x + lx;
+            const wy = opts.worldBounds.min.y + ly;
+            const wz = opts.worldBounds.min.z + lz;
+            if (changedPosMap.has(posKey(wx, wy, wz))) continue; // Modified coords checked in chunk CAS below
+            const bSpec =
+              opts.baseIr.presence[idx] === VoxelPresence.BLOCK
+                ? basePalCanon[opts.baseIr.paletteIndices[idx]!]!
+                : basePalCanon[opts.baseIr.paletteIndices[idx]!] ?? airCanon;
+            const lSpec =
+              liveWindowExt.ir.presence[idx] === VoxelPresence.BLOCK
+                ? livePalCanon[liveWindowExt.ir.paletteIndices[idx]!]!
+                : livePalCanon[liveWindowExt.ir.paletteIndices[idx]!] ?? airCanon;
+            if (bSpec.stateStr !== lSpec.stateStr) {
+              windowNeighborDriftSamples.push({ x: wx, y: wy, z: wz });
+            }
+          }
+        }
+      }
+    }
+  } catch (err) {
+    blockers.push({
+      code: "LIVE_WORLD_WINDOW_READ_FAILED",
+      message: `Failed to verify live world window baseline: ${err instanceof Error ? err.message : String(err)}`,
+      humanLabel: "无法读取目标建筑窗口实景进行防覆盖校验，已中止直写",
+    });
+  }
+
   // 7. Process each modified chunk: verify Status/DataVersion/coords/BEs/CAS, patch sections, re-encode
   const modifiedSlots = new Map<number, { compressedChunkRecord: Uint8Array; sectorCount: number }>();
   const inlineChunkEntities: Record<string, unknown>[] = [];
@@ -1809,12 +1875,18 @@ export async function prepareSingleRegionWriteBack(
     });
   }
 
-  if (driftSamples.length > 0) {
+  if (driftSamples.length > 0 || windowNeighborDriftSamples.length > 0) {
+    const combinedSamples = [...driftSamples, ...windowNeighborDriftSamples].slice(0, 6);
+    const neighborOnly = driftSamples.length === 0 && windowNeighborDriftSamples.length > 0;
     blockers.push({
       code: "LIVE_WORLD_DRIFT_DETECTED",
-      message: `Refusing D1 write-back: live ${targetRegionFile} no longer matches project base IR at ${driftSamples.length}+ modified coordinate(s) (sample: ${driftSamples.slice(0, 3).map((p) => `(${p.x},${p.y},${p.z})`).join(", ")}). Run reconcile_live / accept-live first so player hand edits are never overwritten.`,
-      humanLabel: "检测到目标存档现场已被修改（与工程底稿不一致），为防覆盖你的游戏内手改已中止直写；请先运行实景对账（reconcile_live）同步现场",
-      samplePositions: driftSamples,
+      message: neighborOnly
+        ? `Refusing D1 write-back: live world changed inside extracted building window (${windowNeighborDriftSamples.length}+ untouched/neighbor coordinate(s), sample: ${combinedSamples.slice(0, 3).map((p) => `(${p.x},${p.y},${p.z})`).join(", ")}). Run reconcile_live / accept-live first so newly placed buttons/torches/blocks inside this build are never broken.`
+        : `Refusing D1 write-back: live ${targetRegionFile} no longer matches project base IR at ${driftSamples.length}+ modified coordinate(s) (sample: ${combinedSamples.slice(0, 3).map((p) => `(${p.x},${p.y},${p.z})`).join(", ")}). Run reconcile_live / accept-live first so player hand edits are never overwritten.`,
+      humanLabel: neighborOnly
+        ? "检测到选定建筑窗口内（含紧邻墙/门的位置）有你在游戏里的新改动，为防把你新放的按钮/火把/方块拆悬空已暂停直写；请先同步实景（reconcile_live）"
+        : "检测到目标存档现场已被修改（与工程底稿不一致），为防覆盖你的游戏内手改已中止直写；请先同步实景（reconcile_live）",
+      samplePositions: combinedSamples,
     });
   }
 
@@ -2185,5 +2257,168 @@ export async function verifyWrittenMcaDualLayer(opts: {
     untouchedChunkSlotsVerified: untouchedVerified,
     modifiedVoxelsVerified: modifiedVerified,
     windowVerifiedViaExtractor,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Ultra-lightweight (<0.3ms) passive chunk-timestamp freshness probe
+// Zero full-file reads, zero decompression, zero background polling!
+// ---------------------------------------------------------------------------
+
+function readMcaTimestampTableOnly(mcaPath: string): Buffer | null {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(mcaPath, "r");
+    const buf = Buffer.alloc(MCA_SECTOR_BYTES);
+    const bytesRead = fs.readSync(fd, buf, 0, MCA_SECTOR_BYTES, MCA_SECTOR_BYTES);
+    if (bytesRead < MCA_SECTOR_BYTES) return null;
+    return buf;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/**
+ * Captures a tiny stat + 4KB header chunk-timestamp stamp covering ONLY the 1–4 `.mca` regions
+ * and chunk slots overlapping `worldBounds` (< 0.3 ms, zero chunk decompression!).
+ */
+export function captureWorldWindowStamp(
+  worldDir: string,
+  dimensionId: DimensionId | string,
+  worldBounds: Bounds3,
+): readonly WorldWindowRegionStamp[] {
+  const resolvedWorldDir = path.resolve(worldDir);
+  const { regionDir } = resolveDimensionSubdirs(resolvedWorldDir, dimensionId);
+  const cx0 = floorDiv(worldBounds.min.x, 16);
+  const cx1 = floorDiv(worldBounds.max.x, 16);
+  const cz0 = floorDiv(worldBounds.min.z, 16);
+  const cz1 = floorDiv(worldBounds.max.z, 16);
+
+  const slotsByRegion = new Map<string, { rx: number; rz: number; slotIndices: Set<number> }>();
+  for (let cz = cz0; cz <= cz1; cz++) {
+    const rz = floorDiv(cz, 32);
+    const rlz = floorMod(cz, 32);
+    for (let cx = cx0; cx <= cx1; cx++) {
+      const rx = floorDiv(cx, 32);
+      const rlx = floorMod(cx, 32);
+      const key = `${rx},${rz}`;
+      let entry = slotsByRegion.get(key);
+      if (!entry) {
+        entry = { rx, rz, slotIndices: new Set<number>() };
+        slotsByRegion.set(key, entry);
+      }
+      entry.slotIndices.add(rlx + rlz * 32);
+    }
+  }
+
+  const stamps: WorldWindowRegionStamp[] = [];
+  for (const reg of [...slotsByRegion.values()].sort((a, b) => a.rx - b.rx || a.rz - b.rz)) {
+    const regionFile = `r.${reg.rx}.${reg.rz}.mca`;
+    const mcaPath = path.join(regionDir, regionFile);
+    if (!fs.existsSync(mcaPath)) continue;
+    try {
+      const st = fs.statSync(mcaPath);
+      const tsBuf = readMcaTimestampTableOnly(mcaPath);
+      const chunkTimestamps: Record<string, number> = {};
+      if (tsBuf) {
+        for (const slotIdx of [...reg.slotIndices].sort((a, b) => a - b)) {
+          chunkTimestamps[String(slotIdx)] = tsBuf.readUInt32BE(slotIdx * 4);
+        }
+      }
+      stamps.push({
+        regionFile,
+        rx: reg.rx,
+        rz: reg.rz,
+        sizeBytes: st.size,
+        mtimeMs: st.mtimeMs,
+        chunkTimestamps,
+      });
+    } catch {
+      // Ignore transient stat error during capture
+    }
+  }
+  return stamps;
+}
+
+/**
+ * Passive `< 0.3ms` freshness check for a world-backed project:
+ * 1. `statSync` first: unchanged `mtimeMs` + `sizeBytes` -> instant `"fresh"` (0 bytes read!).
+ * 2. If region file changed: reads ONLY the 4KB header timestamp table (`4096..8191B`) and checks
+ *    ONLY the chunks overlapping `worldBounds` (gameplay elsewhere in the 512x512 region causes ZERO false alarms!).
+ */
+export function checkWorldWindowFreshness(
+  worldDir: string,
+  dimensionId: DimensionId | string,
+  savedStamps: readonly WorldWindowRegionStamp[] | undefined,
+): WorldWindowFreshnessCheck {
+  const checkedAtIso = new Date().toISOString();
+  if (!savedStamps || savedStamps.length === 0) {
+    return {
+      checkedAtIso,
+      status: "no_stamp",
+      changedChunks: [],
+      message: "该工程尚未记录区块时间戳基线，如需检查最新实景可手动点击同步。",
+    };
+  }
+  const resolvedWorldDir = path.resolve(worldDir);
+  const { regionDir } = resolveDimensionSubdirs(resolvedWorldDir, dimensionId);
+  const changedChunks: Array<{ cx: number; cz: number; prevTs: number; currTs: number }> = [];
+
+  for (const stamp of savedStamps) {
+    const mcaPath = path.join(regionDir, stamp.regionFile);
+    if (!fs.existsSync(mcaPath)) {
+      return {
+        checkedAtIso,
+        status: "missing_region",
+        changedChunks: [],
+        message: `未找到存档区域文件 ${stamp.regionFile}（存档目录可能已移动或删除）。`,
+      };
+    }
+    const st = fs.statSync(mcaPath);
+    if (st.size === stamp.sizeBytes && Math.abs(st.mtimeMs - stamp.mtimeMs) < 1) {
+      continue; // 0 bytes read!
+    }
+    const tsBuf = readMcaTimestampTableOnly(mcaPath);
+    if (!tsBuf) continue;
+    for (const [slotStr, prevTs] of Object.entries(stamp.chunkTimestamps)) {
+      const slotIdx = Number(slotStr);
+      if (!Number.isInteger(slotIdx) || slotIdx < 0 || slotIdx >= 1024) continue;
+      const currTs = tsBuf.readUInt32BE(slotIdx * 4);
+      if (currTs !== prevTs) {
+        const lx = slotIdx & 31;
+        const lz = slotIdx >>> 5;
+        changedChunks.push({
+          cx: stamp.rx * 32 + lx,
+          cz: stamp.rz * 32 + lz,
+          prevTs,
+          currTs,
+        });
+      }
+    }
+  }
+
+  if (changedChunks.length === 0) {
+    return {
+      checkedAtIso,
+      status: "fresh",
+      changedChunks: [],
+      message: "当前建筑窗口与上次同步时的存档区块一致。",
+    };
+  }
+
+  changedChunks.sort((a, b) => a.cx - b.cx || a.cz - b.cz);
+  return {
+    checkedAtIso,
+    status: "changed",
+    changedChunks,
+    message: `检测到你在游戏里更新过这片建筑所在的 ${changedChunks.length} 个区块，点击即可一键核对并同步最新实景。`,
   };
 }

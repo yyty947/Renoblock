@@ -150,6 +150,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
     () => (detail?.project.record.buildProfile ?? "survival_base") === "survival_base",
   );
   const [exportPathInput, setExportPathInput] = useState("");
+  const [confirmExternalBackup, setConfirmExternalBackup] = useState(false);
   const [showAllAudit, setShowAllAudit] = useState(false);
   const [showAllAdvisories, setShowAllAdvisories] = useState(false);
   const [showDarkCoords, setShowDarkCoords] = useState(false);
@@ -464,8 +465,108 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
   const builtDarkNight = darkSummary?.builtArea?.nightOnly ?? darkSummary?.nightOnly ?? 0;
   const undergroundDark = darkSummary?.inheritedUnderground ?? 0;
 
+  const freshnessSig = wb.worldFreshness
+    ? `${wb.worldFreshness.status}:${wb.worldFreshness.changedChunks.map((c) => `${c.cx},${c.cz}:${c.currTs}`).join("|")}`
+    : null;
+  const showWorldFreshnessBanner =
+    wb.worldFreshness?.status === "changed" && freshnessSig !== wb.dismissedFreshnessKey;
+  const latestCommittedWriteBack =
+    wb.worldWriteBackStatus?.journals.find((j) => j.phase === "committed") ?? null;
+
   return (
     <aside className="rb-inspector" aria-label="右侧工程检查器">
+      {showWorldFreshnessBanner && (
+        <div
+          role="status"
+          style={{
+            margin: "8px 10px 0",
+            padding: "8px 10px",
+            borderRadius: "var(--borderRadiusMedium)",
+            background: "var(--rb-lock-yellow-bg)",
+            color: "var(--rb-lock-yellow-fg)",
+            border: "1px solid var(--colorPaletteMarigoldBorderActive)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 6,
+            fontSize: 12,
+          }}
+        >
+          <div style={{ fontWeight: 600 }}>检测到你在游戏里更新过这片区域</div>
+          <Caption1 style={{ color: "inherit", opacity: 0.92 }}>
+            {wb.worldFreshness?.message}
+          </Caption1>
+          <div className="rb-row" style={{ gap: 6 }}>
+            <Button
+              size="small"
+              appearance="primary"
+              disabled={isAiBusy}
+              onClick={() => void wb.reconcileLiveWorldSite()}
+            >
+              查看变化并同步实景
+            </Button>
+            <Button
+              size="small"
+              appearance="subtle"
+              onClick={() => wb.dismissWorldFreshnessBanner()}
+            >
+              忽略
+            </Button>
+          </div>
+        </div>
+      )}
+      {wb.worldReconcilePreview && (
+        <div
+          role="status"
+          style={{
+            margin: "8px 10px 0",
+            padding: "8px 10px",
+            borderRadius: "var(--borderRadiusMedium)",
+            background: "var(--colorNeutralBackground2)",
+            border: "1px solid var(--colorNeutralStroke1)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 6,
+            fontSize: 12,
+          }}
+        >
+          <div className="rb-row-between">
+            <strong>存档最新实景对账结果</strong>
+            <Button
+              size="small"
+              appearance="subtle"
+              onClick={() => wb.setWorldReconcilePreview(null)}
+            >
+              关闭
+            </Button>
+          </div>
+          <Caption1>
+            已按方案落位 {wb.worldReconcilePreview.summary.builtAsPlannedCount} 格 · 亲手新改{" "}
+            {wb.worldReconcilePreview.summary.playerHandEditedCount} 格 · 待建{" "}
+            {wb.worldReconcilePreview.summary.unbuiltPendingCount} 格
+            {wb.worldReconcilePreview.summary.ambiguousConflictCount > 0
+              ? ` · 冲突 ${wb.worldReconcilePreview.summary.ambiguousConflictCount} 格`
+              : ""}
+          </Caption1>
+          <div className="rb-row" style={{ gap: 6, flexWrap: "wrap" }}>
+            <Button
+              size="small"
+              appearance="primary"
+              disabled={isAiBusy || wb.worldReconcilePreview.protectedHandEditPositions.length === 0}
+              onClick={() => void wb.acceptLiveWorldSite("advisory")}
+            >
+              并入最新实景（默认提醒 AI）
+            </Button>
+            <Button
+              size="small"
+              appearance="secondary"
+              disabled={isAiBusy || wb.worldReconcilePreview.protectedHandEditPositions.length === 0}
+              onClick={() => void wb.acceptLiveWorldSite("lock")}
+            >
+              并入并给手改加红锁
+            </Button>
+          </div>
+        </div>
+      )}
       <div style={{ padding: "8px 10px 0", borderBottom: "1px solid var(--colorNeutralStroke2)" }}>
         <TabList
           size="small"
@@ -2102,6 +2203,152 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                 </div>
               )}
             </div>
+
+            {wb.worldWriteBackStatus?.worldSource && (
+              <div className="rb-section-card">
+                <div className="rb-row-between">
+                  <strong style={{ fontSize: 13 }}>直接写回原存档（单区域 `.mca`）</strong>
+                  <Badge size="small" appearance="tint" color="brand">
+                    D1 离线直写
+                  </Badge>
+                </div>
+                <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
+                  写回前请先在 Minecraft 内点「保存并退回标题画面」（不用关闭游戏，也不用关 Renoblock）。写回约 1 秒并自动保留该区域局部备份；请确保你已自备完整存档总备份。
+                </Caption1>
+                {wb.worldWriteBackStatus.hasPendingRecovery && (
+                  <div
+                    role="alert"
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: "var(--borderRadiusMedium)",
+                      background: "var(--rb-lock-red-bg)",
+                      color: "var(--rb-lock-red-fg)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                      fontSize: 12,
+                    }}
+                  >
+                    <strong>检测到上次直写未完成事务，需先恢复后再继续写回。</strong>
+                    <Button
+                      size="small"
+                      appearance="primary"
+                      disabled={isAiBusy}
+                      onClick={() => void wb.recoverWorldWriteBack()}
+                    >
+                      恢复上次中断事务
+                    </Button>
+                  </div>
+                )}
+                <div className="rb-row" style={{ gap: 6, flexWrap: "wrap" }}>
+                  <Button
+                    size="small"
+                    appearance="secondary"
+                    disabled={isAiBusy}
+                    onClick={() => {
+                      setConfirmExternalBackup(false);
+                      void wb.previewWorldWriteBack();
+                    }}
+                  >
+                    预览写回检查
+                  </Button>
+                  <Button
+                    size="small"
+                    appearance="subtle"
+                    disabled={isAiBusy}
+                    onClick={() => void wb.reconcileLiveWorldSite()}
+                  >
+                    检查游戏内手改
+                  </Button>
+                </div>
+
+                {wb.worldWriteBackPreview && (
+                  <div
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: "var(--borderRadiusMedium)",
+                      background: wb.worldWriteBackPreview.eligible
+                        ? "var(--rb-lock-green-bg)"
+                        : "var(--rb-lock-yellow-bg)",
+                      color: wb.worldWriteBackPreview.eligible
+                        ? "var(--rb-lock-green-fg)"
+                        : "var(--rb-lock-yellow-fg)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                      fontSize: 12,
+                    }}
+                  >
+                    <strong>
+                      {wb.worldWriteBackPreview.eligible
+                        ? `检查通过：将仅更新 ${wb.worldWriteBackPreview.targetRegionFile}（净改 ${wb.worldWriteBackPreview.netChangedVoxels} 格）`
+                        : "当前不满足直接写回条件（可改用上方「导出原位投影」）"}
+                    </strong>
+                    {wb.worldWriteBackPreview.blockers.map((blk, i) => (
+                      <Caption1 key={`${blk.code}-${i}`} style={{ color: "inherit" }}>
+                        • {blk.humanLabel}
+                      </Caption1>
+                    ))}
+                    {wb.worldWriteBackPreview.crossChunkLightNotice && (
+                      <Caption1 style={{ color: "inherit", opacity: 0.92 }}>
+                        • {wb.worldWriteBackPreview.crossChunkLightNotice}
+                      </Caption1>
+                    )}
+                    {wb.worldWriteBackPreview.staleModLodCaches.map((c, i) => (
+                      <Caption1 key={`lod-${i}`} style={{ color: "inherit", opacity: 0.92 }}>
+                        • {c.notice}
+                      </Caption1>
+                    ))}
+                    {wb.worldWriteBackPreview.eligible && (
+                      <>
+                        <Checkbox
+                          checked={confirmExternalBackup}
+                          onChange={(_, d) => setConfirmExternalBackup(Boolean(d.checked))}
+                          label="我已自备完整存档总备份，且已在游戏内退回标题画面"
+                        />
+                        <Button
+                          size="small"
+                          appearance="primary"
+                          disabled={isAiBusy || !confirmExternalBackup}
+                          onClick={() => void wb.commitWorldWriteBack()}
+                        >
+                          确认写回原存档
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {(wb.lastWorldWriteBackReceipt || latestCommittedWriteBack) && (
+                  <div
+                    className="rb-row-between"
+                    style={{
+                      padding: "6px 8px",
+                      borderRadius: "var(--borderRadiusMedium)",
+                      background: "var(--colorNeutralBackground2)",
+                      fontSize: 12,
+                      gap: 6,
+                    }}
+                  >
+                    <Caption1 style={{ overflowWrap: "anywhere" }}>
+                      最近已写回：{(wb.lastWorldWriteBackReceipt ?? latestCommittedWriteBack)!.targetRegionFile}
+                    </Caption1>
+                    <Button
+                      size="small"
+                      appearance="subtle"
+                      disabled={isAiBusy}
+                      onClick={() =>
+                        void wb.rollbackWorldWriteBack(
+                          (wb.lastWorldWriteBackReceipt ?? latestCommittedWriteBack)!.txId,
+                        )
+                      }
+                    >
+                      回滚此次写回
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
 
             {bom && (
               <div className="rb-section-card">

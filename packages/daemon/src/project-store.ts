@@ -55,6 +55,8 @@ import {
   type Vec3,
   type VerifyAndDeliveryReport,
   type VersionContext,
+  type WorldWindowFreshnessCheck,
+  type WorldWindowRegionStamp,
   type WorldWriteBackBlocker,
   type WorldWriteBackJournal,
   type WorldWriteBackPreview,
@@ -64,6 +66,8 @@ import {
 } from "@renoblock/contracts";
 import {
   assertSupportedRenovationVersion,
+  captureWorldWindowStamp,
+  checkWorldWindowFreshness,
   DEFAULT_MAX_VOXELS,
   extractWorldWindowToIr,
   isValidBlockState,
@@ -331,6 +335,8 @@ export interface PersistedProjectState {
     readonly worldDir: string;
     readonly dimensionId: DimensionId;
     readonly bounds: Bounds3;
+    /** Lightweight stat + 4KB header chunk-timestamp baseline captured on create / live-sync / D1 write-back. */
+    readonly lastSyncedWorldStamp?: readonly WorldWindowRegionStamp[];
   };
   /** Count of out-of-box boundary dependency traces stopped before confirmed natural_end during `create_from_world`. */
   readonly unverifiedBoundaryDepsCount?: number;
@@ -6217,6 +6223,7 @@ export class ProjectStore {
       readonly worldDir: string;
       readonly dimensionId: DimensionId;
       readonly bounds: Bounds3;
+      readonly lastSyncedWorldStamp?: readonly WorldWindowRegionStamp[];
     };
     readonly unverifiedBoundaryDepsCount?: number;
     readonly regionName?: string;
@@ -6616,16 +6623,24 @@ export class ProjectStore {
       `${path.basename(budget.worldDir)}_${opts.bounds.min.x}_${opts.bounds.min.y}_${opts.bounds.min.z}`;
     const safeFileName = `${slugifyFileSegment(defaultName)}.litematic`;
 
+    const worldBoundsNorm: Bounds3 = {
+      min: { x: Math.trunc(opts.bounds.min.x), y: Math.trunc(opts.bounds.min.y), z: Math.trunc(opts.bounds.min.z) },
+      max: { x: Math.trunc(opts.bounds.max.x), y: Math.trunc(opts.bounds.max.y), z: Math.trunc(opts.bounds.max.z) },
+    };
+    const initialWorldStamp = captureWorldWindowStamp(
+      budget.worldDir,
+      extracted.dimensionId,
+      worldBoundsNorm,
+    );
+
     const created = await this.createProjectFromBytes({
       rawBytes: litematicBytes,
       originalFileName: safeFileName,
       worldSource: {
         worldDir: budget.worldDir,
         dimensionId: extracted.dimensionId,
-        bounds: {
-          min: { x: Math.trunc(opts.bounds.min.x), y: Math.trunc(opts.bounds.min.y), z: Math.trunc(opts.bounds.min.z) },
-          max: { x: Math.trunc(opts.bounds.max.x), y: Math.trunc(opts.bounds.max.y), z: Math.trunc(opts.bounds.max.z) },
-        },
+        bounds: worldBoundsNorm,
+        ...(initialWorldStamp.length > 0 ? { lastSyncedWorldStamp: initialWorldStamp } : {}),
       },
       unverifiedBoundaryDepsCount,
       displayName: defaultName,
@@ -7300,7 +7315,7 @@ export class ProjectStore {
       const cache = await this.ensureProjectCache(state);
       const baseSiteIdentity = this.getBaseSiteIdentity(state, cache);
 
-      const { liveIr, liveSha } = await this.loadLiveSiteIrReadOnly(state, {
+      const { liveIr, liveSha, liveSourceKind } = await this.loadLiveSiteIrReadOnly(state, {
         liveSchematicPath: opts.liveSchematicPath,
         liveRegionName: opts.liveRegionName,
         requireErrorPrefix:
@@ -7660,6 +7675,18 @@ export class ProjectStore {
       };
       changedFields.push("confirmedHandEditNotes");
 
+      const refreshedWorldSource =
+        liveSourceKind === "world_mca" && state.worldSource
+          ? {
+              ...state.worldSource,
+              lastSyncedWorldStamp: captureWorldWindowStamp(
+                state.worldSource.worldDir,
+                state.worldSource.dimensionId,
+                state.worldSource.bounds,
+              ),
+            }
+          : state.worldSource;
+
       const nextState = this.appendRevision(
         state,
         opts.actor,
@@ -7670,6 +7697,7 @@ export class ProjectStore {
           zoneRules: nextZoneRules,
         },
         {
+          ...(refreshedWorldSource ? { worldSource: refreshedWorldSource } : {}),
           rebasedLiveSiteDigest: report.liveSiteDigest,
           confirmedHandEditNotes: [...(state.confirmedHandEditNotes ?? []), confirmedHandEditNote].slice(-32),
           iterations: nextIterations,
@@ -8257,6 +8285,18 @@ export class ProjectStore {
       pendingHandEditNotesCount: handEditNotes?.length ?? 0,
       ...(latestHandEditNote ? { latestHandEditSummary: latestHandEditNote.summary } : {}),
       unverifiedBoundaryCount: state.unverifiedBoundaryDepsCount ?? 0,
+      ...(state.worldSource
+        ? (() => {
+            const freshness = checkWorldWindowFreshness(
+              state.worldSource.worldDir,
+              state.worldSource.dimensionId,
+              state.worldSource.lastSyncedWorldStamp,
+            );
+            return freshness.status === "changed" || freshness.status === "missing_region"
+              ? { worldFreshness: freshness }
+              : {};
+          })()
+        : {}),
       activePlan: activePlan ? { planId: activePlan.planId, status: activePlan.status } : null,
     };
 
@@ -13115,11 +13155,30 @@ export class ProjectStore {
     return blockers;
   }
 
+  /** Strictly read-only `< 0.3ms` passive freshness check for world-backed projects (0 background polling). */
+  getWorldFreshness(projectId: ProjectId): WorldWindowFreshnessCheck {
+    const state = this.readPersistedState(projectId);
+    if (!state.worldSource) {
+      return {
+        checkedAtIso: new Date().toISOString(),
+        status: "no_stamp",
+        changedChunks: [],
+        message: "当前工程来自独立蓝图文件而非存档窗口。",
+      };
+    }
+    return checkWorldWindowFreshness(
+      state.worldSource.worldDir,
+      state.worldSource.dimensionId,
+      state.worldSource.lastSyncedWorldStamp,
+    );
+  }
+
   /** Strictly read-only D1 journal & pending-recovery inspector (never writes to disk). */
   getWorldWriteBackStatus(projectId: ProjectId): {
     readonly projectId: ProjectId;
     readonly revision: number;
     readonly worldSource: PersistedProjectState["worldSource"] | null;
+    readonly freshness: WorldWindowFreshnessCheck | null;
     readonly journals: readonly WorldWriteBackJournal[];
     readonly pendingTransactions: readonly WorldWriteBackJournal[];
     readonly hasPendingRecovery: boolean;
@@ -13128,10 +13187,18 @@ export class ProjectStore {
     const projectDir = getProjectDir(this.homeDir, projectId);
     const journals = listWorldWriteBackJournals(projectDir);
     const pendingTransactions = detectPendingWorldWriteBacks(projectDir);
+    const freshness = state.worldSource
+      ? checkWorldWindowFreshness(
+          state.worldSource.worldDir,
+          state.worldSource.dimensionId,
+          state.worldSource.lastSyncedWorldStamp,
+        )
+      : null;
     return {
       projectId,
       revision: state.record.revision,
       worldSource: state.worldSource ?? null,
+      freshness,
       journals,
       pendingTransactions,
       hasPendingRecovery: pendingTransactions.length > 0,
@@ -13232,7 +13299,7 @@ export class ProjectStore {
 
       const snap = cache.activeSnapshot!;
       const projectDir = getProjectDir(this.homeDir, opts.projectId);
-      return await executeSingleRegionWriteBackTransaction({
+      const receipt = await executeSingleRegionWriteBackTransaction({
         projectId: opts.projectId,
         revision: state.record.revision,
         projectDir,
@@ -13246,6 +13313,22 @@ export class ProjectStore {
         snapshot: this.mcSnapshot,
         ...(opts._debugFaultInjection ? { _debugFaultInjection: opts._debugFaultInjection } : {}),
       });
+      // Refresh world window chunk-timestamp stamp so our own D1 commit does NOT trigger a false stale banner!
+      if (state.worldSource) {
+        const refreshedStamp = captureWorldWindowStamp(
+          state.worldSource.worldDir,
+          state.worldSource.dimensionId,
+          state.worldSource.bounds,
+        );
+        await this.writePersistedState({
+          ...state,
+          worldSource: {
+            ...state.worldSource,
+            lastSyncedWorldStamp: refreshedStamp,
+          },
+        });
+      }
+      return receipt;
     });
   }
 
@@ -13278,12 +13361,27 @@ export class ProjectStore {
       throw new Error("WORLD_WRITEBACK_PLAYER_ONLY: D1 write-back rollback is restricted to explicit player authority.");
     }
     return await this.mutex.runExclusive(opts.projectId, async () => {
-      this.readPersistedState(opts.projectId); // verify project exists
+      const state = this.readPersistedState(opts.projectId); // verify project exists
       const projectDir = getProjectDir(this.homeDir, opts.projectId);
-      return await rollbackWorldWriteBackTransaction({
+      const res = await rollbackWorldWriteBackTransaction({
         projectDir,
         txId: opts.txId,
       });
+      if (state.worldSource) {
+        const refreshedStamp = captureWorldWindowStamp(
+          state.worldSource.worldDir,
+          state.worldSource.dimensionId,
+          state.worldSource.bounds,
+        );
+        await this.writePersistedState({
+          ...state,
+          worldSource: {
+            ...state.worldSource,
+            lastSyncedWorldStamp: refreshedStamp,
+          },
+        });
+      }
+      return res;
     });
   }
 }

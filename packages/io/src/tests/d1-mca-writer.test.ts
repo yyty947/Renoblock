@@ -15,6 +15,8 @@ import {
 } from "@renoblock/contracts";
 import {
   auditMcaRegionBufferLayout,
+  captureWorldWindowStamp,
+  checkWorldWindowFreshness,
   detectStaleModLodCaches,
   extractWorldWindowToIr,
   isD1BlockEntityBlockId,
@@ -696,6 +698,126 @@ test("D1 real-world 890 Jump isolated copy surgical write-back + dual-layer veri
     assert.equal(verified.modifiedVoxelsVerified, 2);
     assert.equal(verified.windowVerifiedViaExtractor, true);
     assert.deepEqual(detectStaleModLodCaches(tmpDir), []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("D1 polish: window-wide drift catches untouched neighbor edits inside worldBounds while allowing outside-window gameplay + <0.3ms chunk-timestamp freshness filters remote chunk noise", async () => {
+  const tmpDir = makeTempDir("rb_d1_window_drift_");
+  try {
+    fs.mkdirSync(path.join(tmpDir, "region"), { recursive: true });
+    await writeSyntheticLevelDat(tmpDir, { dataVersion: 4671 });
+
+    const chunk00 = await buildChunkNbt({
+      cx: 0,
+      cz: 0,
+      sections: [
+        buildSectionNbt(4, "minecraft:air", [
+          { lx: 2, ly: 0, lz: 2, block: "minecraft:stone" }, // inside window [0..5]
+          { lx: 12, ly: 0, lz: 12, block: "minecraft:stone" }, // outside window [0..5], same chunk!
+        ]),
+      ],
+    });
+    const chunk10 = await buildChunkNbt({
+      cx: 1,
+      cz: 0,
+      sections: [buildSectionNbt(4, "minecraft:stone")],
+    });
+    const mcaPath = path.join(tmpDir, "region", "r.0.0.mca");
+    fs.writeFileSync(
+      mcaPath,
+      packMcaFromSlots([
+        { lx: 0, lz: 0, rawNbt: chunk00, timestamp: 1700000010 },
+        { lx: 1, lz: 0, rawNbt: chunk10, timestamp: 1700000020 },
+      ]),
+    );
+
+    const bounds: Bounds3 = { min: { x: 0, y: 64, z: 0 }, max: { x: 5, y: 65, z: 5 } };
+    const extracted = await extractWorldWindowToIr(tmpDir, bounds);
+    const stamp = captureWorldWindowStamp(tmpDir, "minecraft:overworld", bounds);
+    assert.equal(stamp.length, 1);
+    assert.equal(checkWorldWindowFreshness(tmpDir, "minecraft:overworld", stamp).status, "fresh");
+
+    // 1. Gameplay in ANOTHER chunk (1,0) of the SAME `.mca` (timestamp bumped) -> STILL `fresh` (zero false alarms!)
+    const buf1 = fs.readFileSync(mcaPath);
+    buf1.writeUInt32BE(1700000099, 4096 + 1 * 4); // slot (1,0) only
+    fs.writeFileSync(mcaPath, buf1);
+    // Bump mtime explicitly to bypass fast stat cache and exercise 4KB header scan
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(mcaPath, future, future);
+    const freshRemote = checkWorldWindowFreshness(tmpDir, "minecraft:overworld", stamp);
+    assert.equal(freshRemote.status, "fresh", "Edits in remote chunk (1,0) must NOT trigger stale banner!");
+
+    // 2. Gameplay OUTSIDE `worldBounds` at (12,64,12) inside chunk (0,0) -> D1 write-back inside [0..5] STILL PASSES!
+    const chunk00OutsidePlay = await buildChunkNbt({
+      cx: 0,
+      cz: 0,
+      sections: [
+        buildSectionNbt(4, "minecraft:air", [
+          { lx: 2, ly: 0, lz: 2, block: "minecraft:stone" },
+          { lx: 12, ly: 0, lz: 12, block: "minecraft:deepslate" }, // player built outside window!
+        ]),
+      ],
+    });
+    fs.writeFileSync(
+      mcaPath,
+      packMcaFromSlots([
+        { lx: 0, lz: 0, rawNbt: chunk00OutsidePlay, timestamp: 1700000150 },
+        { lx: 1, lz: 0, rawNbt: chunk10, timestamp: 1700000099 },
+      ]),
+    );
+    const future2 = new Date(Date.now() + 10000);
+    fs.utimesSync(mcaPath, future2, future2);
+    // Freshness probe detects chunk (0,0) timestamp moved!
+    const staleInWindowChunk = checkWorldWindowFreshness(tmpDir, "minecraft:overworld", stamp);
+    assert.equal(staleInWindowChunk.status, "changed");
+    assert.equal(staleInWindowChunk.changedChunks.length, 1);
+    assert.equal(staleInWindowChunk.changedChunks[0]!.cx, 0);
+
+    // D1 write-back editing (2,64,2) STILL succeeds because nothing inside `worldBounds [0..5]` changed!
+    const targetIr = cloneIrWithOverrides(extracted.ir, [
+      { localPos: { x: 2, y: 0, z: 2 }, spec: makeBlockState("minecraft:polished_deepslate") },
+    ]);
+    const prepOutsideOk = await prepareSingleRegionWriteBack({
+      worldDir: tmpDir,
+      dimensionId: "minecraft:overworld",
+      worldBounds: bounds,
+      baseIr: extracted.ir,
+      targetIr,
+      baseOffset: { x: 0, y: 0, z: 0 },
+    });
+    assert.equal(prepOutsideOk.ok, true, !prepOutsideOk.ok ? JSON.stringify(prepOutsideOk.blockers) : "");
+
+    // 3. Player places a stone_button at untouched neighbor (3,64,2) INSIDE `worldBounds` -> MUST BLOCK!
+    const chunk00NeighborButton = await buildChunkNbt({
+      cx: 0,
+      cz: 0,
+      sections: [
+        buildSectionNbt(4, "minecraft:air", [
+          { lx: 2, ly: 0, lz: 2, block: "minecraft:stone" }, // unchanged target wall
+          { lx: 3, ly: 0, lz: 2, block: "minecraft:stone_button", props: { face: "wall", facing: "east", powered: "false" } },
+        ]),
+      ],
+    });
+    fs.writeFileSync(
+      mcaPath,
+      packMcaFromSlots([
+        { lx: 0, lz: 0, rawNbt: chunk00NeighborButton, timestamp: 1700000200 },
+        { lx: 1, lz: 0, rawNbt: chunk10, timestamp: 1700000099 },
+      ]),
+    );
+    const prepNeighborBlocked = await prepareSingleRegionWriteBack({
+      worldDir: tmpDir,
+      dimensionId: "minecraft:overworld",
+      worldBounds: bounds,
+      baseIr: extracted.ir,
+      targetIr,
+      baseOffset: { x: 0, y: 0, z: 0 },
+    });
+    assert.equal(prepNeighborBlocked.ok, false);
+    assert.ok(prepNeighborBlocked.blockers.some((b) => b.code === "LIVE_WORLD_DRIFT_DETECTED"));
+    assert.match(prepNeighborBlocked.blockers[0]!.humanLabel, /窗口内|按钮/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

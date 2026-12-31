@@ -9,6 +9,9 @@ import type {
   ProjectId,
   SurvivalProgressPreset,
   Vec3,
+  WorldWindowFreshnessCheck,
+  WorldWriteBackPreview,
+  WorldWriteBackReceipt,
   ZoneAnnotation,
   ZoneIntentRule,
 } from "@renoblock/contracts";
@@ -23,6 +26,8 @@ import {
   type ProjectDetailResponse,
   type ProjectListItem,
   type VanillaAssetsStatus,
+  type WorldLiveReconcileResponse,
+  type WorldWriteBackStatusResponse,
 } from "../client/api.js";
 import { browserPlatform } from "../client/platform.js";
 import type { BoxFace, SelectionSubMode, ViewportCameraMode, ViewportToolMode } from "../engine/voxelEngine.js";
@@ -186,10 +191,19 @@ export function useWorkbench() {
   const [themeModalOpen, setThemeModalOpen] = useState(false);
   const [newProjectModalOpen, setNewProjectModalOpen] = useState(false);
   const [lastExport, setLastExport] = useState<ExportDeliveryResponse | null>(null);
+  const [worldWriteBackStatus, setWorldWriteBackStatus] = useState<WorldWriteBackStatusResponse | null>(null);
+  const [worldFreshness, setWorldFreshness] = useState<WorldWindowFreshnessCheck | null>(null);
+  const [dismissedFreshnessKey, setDismissedFreshnessKey] = useState<string | null>(null);
+  const [worldReconcilePreview, setWorldReconcilePreview] = useState<WorldLiveReconcileResponse | null>(null);
+  const [worldWriteBackPreview, setWorldWriteBackPreview] = useState<WorldWriteBackPreview | null>(null);
+  const [lastWorldWriteBackReceipt, setLastWorldWriteBackReceipt] = useState<WorldWriteBackReceipt | null>(null);
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
   const [toasts, setToasts] = useState<readonly ToastNotice[]>([]);
 
   const eulaPromptedOnceRef = useRef(false);
+  const lastFreshnessCheckMsRef = useRef<number>(0);
+  const worldHasSourceRef = useRef<boolean>(false);
+  worldHasSourceRef.current = Boolean(worldWriteBackStatus?.worldSource);
   const activeProjectIdRef = useRef<ProjectId | null>(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
   const detailRef = useRef<ProjectDetailResponse | null>(detail);
@@ -458,6 +472,24 @@ export function useWorkbench() {
           eulaPromptedOnceRef.current = true;
           setEulaModalOpen(true);
         }
+        // Passive read-only world write-back status & <0.3ms freshness check (zero background polling!)
+        void renoblockApi
+          .getWorldWriteBackStatus(pid)
+          .then((wbStatus) => {
+            if (reqId !== detailReqSeqRef.current) return;
+            setWorldWriteBackStatus(wbStatus);
+            setWorldFreshness(wbStatus.freshness);
+            lastFreshnessCheckMsRef.current = Date.now();
+          })
+          .catch(() => {
+            // Non-fatal for blueprint-only projects
+          });
+        if (resetClip) {
+          setWorldWriteBackPreview(null);
+          setWorldReconcilePreview(null);
+          setLastWorldWriteBackReceipt(null);
+          setDismissedFreshnessKey(null);
+        }
       } catch (err) {
         if (reqId === detailReqSeqRef.current) {
           pushToast("error", "加载工程失败", err instanceof Error ? err.message : String(err));
@@ -603,6 +635,30 @@ export function useWorkbench() {
       window.removeEventListener("hashchange", onHash);
     };
   }, [loadProjectDetail, pushToast, refreshProjectsList]);
+
+  // Passive focus-time <0.3ms chunk-timestamp freshness check (ONLY active world-backed project, >=15s debounce, 0 background timers!)
+  useEffect(() => {
+    const onFocus = () => {
+      const pid = activeProjectIdRef.current;
+      if (!pid || !worldHasSourceRef.current) return;
+      if (document.visibilityState && document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (now - lastFreshnessCheckMsRef.current < 15_000) return;
+      lastFreshnessCheckMsRef.current = now;
+      void renoblockApi
+        .getWorldFreshness(pid)
+        .then((fresh) => {
+          if (activeProjectIdRef.current === pid) {
+            setWorldFreshness(fresh);
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+    };
+  }, []);
 
   // Global keyboard shortcuts (P0 F18 fix: NEVER hijacks focused interactive controls or open dialogs!)
   useEffect(() => {
@@ -1312,6 +1368,126 @@ export function useWorkbench() {
     [activeProjectId, detail?.project.record.revision, pushToast, runMutation],
   );
 
+  const dismissWorldFreshnessBanner = useCallback(() => {
+    if (!worldFreshness) return;
+    const key = `${worldFreshness.status}:${worldFreshness.changedChunks.map((c) => `${c.cx},${c.cz}:${c.currTs}`).join("|")}`;
+    setDismissedFreshnessKey(key);
+  }, [worldFreshness]);
+
+  const reconcileLiveWorldSite = useCallback(async () => {
+    if (!activeProjectId) return null;
+    const res = await runMutation("读取存档最新实景对账", () => renoblockApi.reconcileLiveWorld(activeProjectId));
+    if (!res) return null;
+    setWorldReconcilePreview(res);
+    return res;
+  }, [activeProjectId, runMutation]);
+
+  const acceptLiveWorldSite = useCallback(
+    async (protectMode: "advisory" | "lock") => {
+      if (!activeProjectId || !worldReconcilePreview) return false;
+      const res = await runMutation("将游戏内实景并入工程底稿", () =>
+        renoblockApi.acceptLiveWorldEdits(activeProjectId, {
+          expectedRevision: detail?.project.record.revision,
+          expectedLiveSiteDigest: worldReconcilePreview.liveSiteDigest,
+          positions: worldReconcilePreview.protectedHandEditPositions,
+          protectMode,
+        }),
+      );
+      if (!res) return false;
+      setWorldReconcilePreview(null);
+      setWorldWriteBackPreview(null);
+      setDismissedFreshnessKey(null);
+      await loadProjectDetail(activeProjectId, false);
+      setBaseSceneRevisionTick((n) => n + 1);
+      setSceneRevisionTick((n) => n + 1);
+      pushToast(
+        "success",
+        "已同步最新存档实景",
+        protectMode === "lock" ? "已并入底稿并为你的手改加上红锁。" : "已并入底稿，并会在后续提醒 AI 尊重你的手改。",
+      );
+      return true;
+    },
+    [activeProjectId, detail?.project.record.revision, loadProjectDetail, pushToast, runMutation, worldReconcilePreview],
+  );
+
+  const previewWorldWriteBack = useCallback(async () => {
+    if (!activeProjectId) return null;
+    const expectedRevision = detail?.project.record.revision;
+    const res = await runMutation("预检单区域 .mca 直写条件", () =>
+      renoblockApi.previewWorldWriteBack(activeProjectId, expectedRevision),
+    );
+    if (!res) return null;
+    setWorldWriteBackPreview(res);
+    return res;
+  }, [activeProjectId, detail?.project.record.revision, runMutation]);
+
+  const commitWorldWriteBack = useCallback(async () => {
+    if (!activeProjectId || !worldWriteBackPreview?.eligible) return null;
+    setBusyMessage("正在安全写入原存档（持锁约 1 秒）...");
+    try {
+      const receipt = await renoblockApi.commitWorldWriteBack(activeProjectId, {
+        expectedRevision: worldWriteBackPreview.revision,
+        expectedPreviewDigest: worldWriteBackPreview.previewDigest,
+        playerConfirmedExternalBackup: true,
+      });
+      setLastWorldWriteBackReceipt(receipt);
+      setWorldWriteBackPreview(null);
+      const st = await renoblockApi.getWorldWriteBackStatus(activeProjectId);
+      setWorldWriteBackStatus(st);
+      setWorldFreshness(st.freshness);
+      pushToast("success", "已安全写回原存档", `目标区域：${receipt.targetRegionFile}（已校验 ${receipt.untouchedChunkSlotsVerified} 个未改区块无损）`);
+      return receipt;
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      if (rawMsg.includes("WORLD_IN_USE_BY_MINECRAFT")) {
+        pushToast(
+          "warning",
+          "存档正被 Minecraft 占用",
+          "请先在游戏里点「保存并退回标题画面」（无需关闭游戏），再点重试；或直接使用上方导出 .litematic 蓝图。",
+        );
+      } else {
+        pushToast("error", "写回原存档失败", rawMsg);
+      }
+      return null;
+    } finally {
+      setBusyMessage(null);
+    }
+  }, [activeProjectId, pushToast, worldWriteBackPreview]);
+
+  const recoverWorldWriteBack = useCallback(
+    async (txId?: string) => {
+      if (!activeProjectId) return null;
+      const res = await runMutation("恢复中断的存档直写事务", () =>
+        renoblockApi.recoverWorldWriteBack(activeProjectId, txId),
+      );
+      if (!res) return null;
+      const st = await renoblockApi.getWorldWriteBackStatus(activeProjectId);
+      setWorldWriteBackStatus(st);
+      setWorldFreshness(st.freshness);
+      pushToast("info", `事务已收口（${res.finalPhase}）`, res.note);
+      return res;
+    },
+    [activeProjectId, pushToast, runMutation],
+  );
+
+  const rollbackWorldWriteBack = useCallback(
+    async (txId: string) => {
+      if (!activeProjectId) return null;
+      const res = await runMutation("回滚上次存档直写", () =>
+        renoblockApi.rollbackWorldWriteBack(activeProjectId, txId),
+      );
+      if (!res) return null;
+      setLastWorldWriteBackReceipt(null);
+      setWorldWriteBackPreview(null);
+      const st = await renoblockApi.getWorldWriteBackStatus(activeProjectId);
+      setWorldWriteBackStatus(st);
+      setWorldFreshness(st.freshness);
+      pushToast("success", "已完整还原写前区域文件", `已按原始哈希无损还原（${txId}）`);
+      return res;
+    },
+    [activeProjectId, pushToast, runMutation],
+  );
+
   const copyChangePrompt = useCallback(async () => {
     if (!detail) return;
     const r = detail.project.record;
@@ -1529,6 +1705,13 @@ export function useWorkbench() {
     newProjectModalOpen,
     setNewProjectModalOpen,
     lastExport,
+    worldWriteBackStatus,
+    worldFreshness,
+    dismissedFreshnessKey,
+    worldReconcilePreview,
+    setWorldReconcilePreview,
+    worldWriteBackPreview,
+    lastWorldWriteBackReceipt,
     busyMessage,
     toasts,
     pushToast,
@@ -1555,6 +1738,13 @@ export function useWorkbench() {
     removeGlobalPack,
     downloadVanillaAssets,
     exportDelivery,
+    dismissWorldFreshnessBanner,
+    reconcileLiveWorldSite,
+    acceptLiveWorldSite,
+    previewWorldWriteBack,
+    commitWorldWriteBack,
+    recoverWorldWriteBack,
+    rollbackWorldWriteBack,
     copyChangePrompt,
     exportAnnotationsMd,
   };
