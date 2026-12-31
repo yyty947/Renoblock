@@ -232,6 +232,59 @@ test("Wave 4A Task 2: Creative isolated decorative pistons emit zero QC cloud + 
   assert.equal(unlockedSurv.permissionMask[voxelIndex(2, 1, 2, m.ir.size)], PermissionCode.GREEN);
   assert.equal(unlockedSurv.permissionMask[voxelIndex(2, 2, 2, m.ir.size)], PermissionCode.GREEN);
   assert.equal(unlockedSurv.permissionMask[voxelIndex(2, 1, 5, m.ir.size)], PermissionCode.RED);
+
+  // Safety regression (#78): hopper/dispenser/crafter/lectern WITHOUT sidecar BE, entity anchors, READONLY cells,
+  // mod blocks, and unresolved clusterId-only rules must NEVER be unlocked!
+  const s = makeIr({ x: 10, y: 8, z: 8 });
+  for (let x = 0; x < 10; x++) for (let z = 0; z < 8; z++) s.set(x, 0, z, "minecraft:stone");
+  // Cluster 1 (x=1..5): decorative piston + container redstone blocks with ZERO sidecar BE entries + mod block + entity
+  s.set(1, 1, 2, "minecraft:piston", { facing: "up", extended: "false" });
+  s.set(2, 1, 2, "minecraft:hopper", { enabled: "true", facing: "down" }); // NO BE sidecar!
+  s.set(3, 1, 2, "minecraft:dispenser", { facing: "north", triggered: "false" }); // NO BE sidecar!
+  s.set(4, 1, 2, "minecraft:crafter", { orientation: "north_up", crafting: "false", triggered: "false" }); // NO BE sidecar!
+  s.set(5, 1, 2, "minecraft:lectern", { facing: "north", has_book: "false", powered: "false" }); // NO BE sidecar!
+  s.set(2, 1, 4, "create:mechanical_bearing"); // non-vanilla mod block
+  s.set(3, 1, 4, "minecraft:barrier"); // protected special block
+  // Wall-signal column at (4, 1..6, 5) with observer at (4, 7, 5) -> horizontal neighbor (5, 3, 5) is READONLY!
+  for (let y = 1; y <= 6; y++) s.set(4, y, 5, "minecraft:stone_brick_wall", { east: "none", west: "none", north: "none", south: "none", up: "true", waterlogged: "false" });
+  s.set(4, 7, 5, "minecraft:observer", { facing: "down", powered: "false" });
+  // Armor stand entity at (1, 1, 5) next to piston
+  s.entities.push({
+    meta: { id: "minecraft:armor_stand", pos: { x: 1, y: 1, z: 5 }, anchor: { kind: "block_pos", pos: { x: 1, y: 1, z: 5 } } },
+    rawNbt: { id: "minecraft:armor_stand" },
+  });
+  // Cluster 2 (x=8): separate piston outside cluster 1
+  s.set(8, 1, 2, "minecraft:piston", { facing: "up", extended: "false" });
+
+  const sLocks = computeTopologicalPermissionMask(s.ir, mcSnap, { buildProfile: "survival_base" });
+  assert.equal(sLocks.permissionMask[voxelIndex(5, 3, 5, s.ir.size)], PermissionCode.READONLY);
+
+  // 1) Unresolved clusterId-only rule (no bounds, no matching cluster) MUST NOT expand to 0..size-1!
+  const clusterOnlyRule: ZoneIntentRule = {
+    id: "z_cluster_only",
+    clusterId: "cluster_1",
+    intensity: "light_remodel",
+    unlockDecorativeRedstone: true,
+  };
+  const noExpand = applyDecorativeRedstoneUnlock(s.ir, sLocks, [clusterOnlyRule]);
+  assert.equal(noExpand.permissionMask[voxelIndex(1, 1, 2, s.ir.size)], PermissionCode.RED, "Unresolved clusterId-only rule must not unlock cluster 1");
+  assert.equal(noExpand.permissionMask[voxelIndex(8, 1, 2, s.ir.size)], PermissionCode.RED, "Unresolved clusterId-only rule must never leak into other clusters");
+
+  // 2) With explicit cluster bounds lookup, ONLY cluster 1's pure piston unlocks; hopper/dispenser/crafter/lectern (no BE),
+  // mod block, barrier, entity anchor, READONLY neighbor, and cluster 2's piston ALL stay strictly protected!
+  const withClusterBounds = applyDecorativeRedstoneUnlock(s.ir, sLocks, [clusterOnlyRule], [
+    { clusterId: "cluster_1", bounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 6, y: 7, z: 7 } } },
+  ]);
+  assert.equal(withClusterBounds.permissionMask[voxelIndex(1, 1, 2, s.ir.size)], PermissionCode.GREEN, "Pure piston in cluster_1 unlocks cleanly");
+  assert.equal(withClusterBounds.permissionMask[voxelIndex(2, 1, 2, s.ir.size)], PermissionCode.RED, "Hopper without BE must stay RED");
+  assert.equal(withClusterBounds.permissionMask[voxelIndex(3, 1, 2, s.ir.size)], PermissionCode.RED, "Dispenser without BE must stay RED");
+  assert.equal(withClusterBounds.permissionMask[voxelIndex(4, 1, 2, s.ir.size)], PermissionCode.RED, "Crafter without BE must stay RED");
+  assert.equal(withClusterBounds.permissionMask[voxelIndex(5, 1, 2, s.ir.size)], PermissionCode.RED, "Lectern without BE must stay RED");
+  assert.equal(withClusterBounds.permissionMask[voxelIndex(2, 1, 4, s.ir.size)], PermissionCode.RED, "Mod block must stay RED");
+  assert.equal(withClusterBounds.permissionMask[voxelIndex(3, 1, 4, s.ir.size)], PermissionCode.RED, "Barrier must stay RED");
+  assert.equal(withClusterBounds.permissionMask[voxelIndex(1, 1, 5, s.ir.size)], PermissionCode.RED, "Entity anchor must stay RED");
+  assert.equal(withClusterBounds.permissionMask[voxelIndex(5, 3, 5, s.ir.size)], PermissionCode.READONLY, "READONLY cell must stay READONLY");
+  assert.equal(withClusterBounds.permissionMask[voxelIndex(8, 1, 2, s.ir.size)], PermissionCode.RED, "Other cluster piston must stay RED");
 });
 
 test("Wave 4A A1 & A2: Chest lid glass/slabs/stairs, empty farmland crops, and same-shape water-containment/lighting/leaves swaps", () => {

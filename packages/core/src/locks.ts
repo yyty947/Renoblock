@@ -7,6 +7,7 @@ import {
   VoxelPresence,
   type BaseAnalysisSnapshot,
   type BlockStateSpec,
+  type Bounds3,
   type BuildProfile,
   type CanonicalVoxelIR,
   type CardinalDir,
@@ -987,50 +988,104 @@ function isUnlockableDecorativeRedstoneReason(reason: string | undefined): boole
   );
 }
 
+const NON_UNLOCKABLE_CONTAINER_DATA_BLOCKS: ReadonlySet<string> = new Set([
+  "minecraft:hopper",
+  "minecraft:dispenser",
+  "minecraft:dropper",
+  "minecraft:crafter",
+  "minecraft:lectern",
+  "minecraft:jukebox",
+  "minecraft:beehive",
+  "minecraft:bee_nest",
+  "minecraft:chiseled_bookshelf",
+  "minecraft:decorated_pot",
+  "minecraft:spawner",
+  "minecraft:trial_spawner",
+  "minecraft:vault",
+]);
+
 /**
- * Player-only explicit override helper (Wave 4A): downgrades redstone/piston/QC locks inside
- * any `ZoneIntentRule` with `unlockDecorativeRedstone === true` to `PermissionCode.GREEN`
- * (`"player_unlocked_decorative_redstone"`), while strictly preserving containers, entities,
- * special/command blocks, mod blocks, fluids, farmland, and unknown coverage.
+ * Player-only explicit override helper (Wave 4A): downgrades pure redstone/piston/QC locks inside
+ * any `ZoneIntentRule` with `unlockDecorativeRedstone === true` and explicit resolved `bounds` to
+ * `PermissionCode.GREEN` (`"player_unlocked_decorative_redstone"`), while strictly preserving:
+ * - rules lacking explicit bounds (or unresolved `clusterId`-only rules — never silently expands to whole build!),
+ * - `PermissionCode.READONLY` cells & `UNSET`/`SKIP` unknown coverage,
+ * - containers/data blocks (with OR without sidecar BE: hopper/dispenser/dropper/crafter/lectern/jukebox/beehive/chiseled_bookshelf/decorated_pot/spawner/vault),
+ * - `isProtectedFunctionalBlock`, `isProtectedSpecialBlock`, non-vanilla mod blocks, and entity anchors/footprints.
  */
 export function applyDecorativeRedstoneUnlock(
   ir: CanonicalVoxelIR,
   lockResult: LockComputationResult,
   zoneRules: readonly ZoneIntentRule[],
+  clusters?: ReadonlyArray<{ readonly clusterId: string; readonly bounds: Bounds3 }>,
 ): LockComputationResult {
   const unlockRules = zoneRules.filter((r) => r.unlockDecorativeRedstone === true);
   if (unlockRules.length === 0) return lockResult;
 
-  const { size, presence } = ir;
+  const { size, presence, palette, paletteIndices } = ir;
   const vol = size.x * size.y * size.z;
   const mask = new Uint8Array(lockResult.permissionMask);
   const reasons = new Map<number, string>(lockResult.lockReasons);
   const observerWatched = new Set<number>(lockResult.observerWatchedIndices);
 
+  const inBounds = (x: number, y: number, z: number): boolean =>
+    x >= 0 && y >= 0 && z >= 0 && x < size.x && y < size.y && z < size.z;
+
   const beIndices = new Set<number>();
   for (const be of ir.sidecar.blockEntities) {
-    if (
-      be.pos.x >= 0 && be.pos.y >= 0 && be.pos.z >= 0 &&
-      be.pos.x < size.x && be.pos.y < size.y && be.pos.z < size.z
-    ) {
+    if (inBounds(be.pos.x, be.pos.y, be.pos.z)) {
       beIndices.add(voxelIndex(be.pos.x, be.pos.y, be.pos.z, size));
     }
   }
 
+  const entityIndices = new Set<number>();
+  for (const ent of ir.sidecar.entities) {
+    const ap = ent.meta.anchor.pos;
+    if (inBounds(ap.x, ap.y, ap.z)) entityIndices.add(voxelIndex(ap.x, ap.y, ap.z, size));
+    if (ent.meta.id === "minecraft:painting") {
+      for (const fp of getHangingEntityFootprint(ent)) {
+        if (inBounds(fp.x, fp.y, fp.z)) entityIndices.add(voxelIndex(fp.x, fp.y, fp.z, size));
+      }
+    } else if (ent.meta.id !== "minecraft:item_frame" && ent.meta.id !== "minecraft:glow_item_frame") {
+      if (inBounds(ap.x, ap.y + 1, ap.z)) entityIndices.add(voxelIndex(ap.x, ap.y + 1, ap.z, size));
+    }
+  }
+
+  const clusterBoundsById = new Map<string, Bounds3>();
+  if (clusters) {
+    for (const c of clusters) clusterBoundsById.set(c.clusterId, c.bounds);
+  }
+
   let changed = false;
   for (const rule of unlockRules) {
-    const minX = rule.bounds ? Math.max(0, rule.bounds.min.x) : 0;
-    const minY = rule.bounds ? Math.max(0, rule.bounds.min.y) : 0;
-    const minZ = rule.bounds ? Math.max(0, rule.bounds.min.z) : 0;
-    const maxX = rule.bounds ? Math.min(size.x - 1, rule.bounds.max.x) : size.x - 1;
-    const maxY = rule.bounds ? Math.min(size.y - 1, rule.bounds.max.y) : size.y - 1;
-    const maxZ = rule.bounds ? Math.min(size.z - 1, rule.bounds.max.z) : size.z - 1;
+    const resolvedBounds = rule.bounds ?? (rule.clusterId ? clusterBoundsById.get(rule.clusterId) : undefined);
+    // Strict safety: NEVER silently expand a missing-bounds or unresolved clusterId-only rule to 0..size-1!
+    if (!resolvedBounds) continue;
+
+    const minX = Math.max(0, resolvedBounds.min.x);
+    const minY = Math.max(0, resolvedBounds.min.y);
+    const minZ = Math.max(0, resolvedBounds.min.z);
+    const maxX = Math.min(size.x - 1, resolvedBounds.max.x);
+    const maxY = Math.min(size.y - 1, resolvedBounds.max.y);
+    const maxZ = Math.min(size.z - 1, resolvedBounds.max.z);
     for (let y = minY; y <= maxY; y++) {
       for (let z = minZ; z <= maxZ; z++) {
         for (let x = minX; x <= maxX; x++) {
           const idx = voxelIndex(x, y, z, size);
           if (presence[idx] === VoxelPresence.UNSET || presence[idx] === VoxelPresence.SKIP) continue;
-          if (beIndices.has(idx)) continue;
+          if (mask[idx] === PermissionCode.READONLY) continue;
+          if (beIndices.has(idx) || entityIndices.has(idx)) continue;
+          if (presence[idx] === VoxelPresence.BLOCK) {
+            const bid = palette[paletteIndices[idx]!]!.blockId;
+            if (
+              !bid.startsWith("minecraft:") ||
+              isProtectedFunctionalBlock(bid) ||
+              isProtectedSpecialBlock(bid) ||
+              NON_UNLOCKABLE_CONTAINER_DATA_BLOCKS.has(bid)
+            ) {
+              continue;
+            }
+          }
           const reason = reasons.get(idx);
           if (!isUnlockableDecorativeRedstoneReason(reason)) continue;
           mask[idx] = PermissionCode.GREEN;
