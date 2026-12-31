@@ -20,6 +20,7 @@ import {
   type PlayerApprovalBinding,
   type ProjectRecord,
   type SurvivalPaletteFilter,
+  type ZoneAnnotation,
   type ZoneIntentRule,
 } from "../index.js";
 
@@ -257,4 +258,24 @@ test("D-29 Wave 0 contracts: DimensionId normalization, VersionContext, Coverage
     ],
   };
   assert.equal(patch.groups[0]!.ops[0]!.newStateIdx, 0);
+
+  // Wave 4 additive contracts: unlockDecorativeRedstone, ZoneAnnotation, ProjectSettingsOrigin & humanLabel
+  const decorRule: ZoneIntentRule = {
+    id: "z_decor_01",
+    label: "West Computer Desk Pistons",
+    bounds: { min: { x: 50, y: 19, z: 158 }, max: { x: 58, y: 24, z: 196 } },
+    intensity: "light_remodel",
+    unlockDecorativeRedstone: true,
+  };
+  assert.equal(decorRule.unlockDecorativeRedstone, true);
+  const note: ZoneAnnotation = {
+    id: "ann_01",
+    label: "观景窗立面",
+    bounds: { min: { x: 80, y: 19, z: 158 }, max: { x: 86, y: 24, z: 170 } },
+    quickTags: ["收顺轮廓", "增加立体层次"],
+    comment: "保持飞船流线，别做成违章加盖",
+    createdAtIso: "2026-12-31T00:00:00Z",
+    updatedAtIso: "2026-12-31T00:00:00Z",
+  };
+  assert.equal(note.quickTags?.length, 2);
 });

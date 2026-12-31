@@ -305,6 +305,9 @@ export interface CheckFinding {
   readonly ruleId: string; readonly severity: CheckSeverity; readonly pos: Vec3;
   readonly causeSignature: string; readonly fingerprint: DefectFingerprint;
   readonly message: string; readonly advisoryOnly?: boolean;
+  /** Optional concise plain-Chinese label for player-facing summaries (Wave 4). */
+  readonly humanLabel?: string;
+  readonly humanHint?: string;
 }
 
 export interface DeliveryBom {
@@ -378,7 +381,28 @@ export interface ZoneIntentRule {
   readonly landmarkProtection?: LandmarkProtectionLevel;
   readonly allowMove?: boolean;
   readonly allowTerrainEdit?: boolean;
+  /** Player-only explicit override: treat pistons/redstone inside this zone as editable decorative blocks (MCP hosts NEVER allowed to enable!). */
+  readonly unlockDecorativeRedstone?: boolean;
   readonly note?: string;
+}
+
+/** Lightweight player review annotation sticky-note, strictly decoupled from hard lock ZoneIntentRule (Wave 4). */
+export interface ZoneAnnotation {
+  readonly id: string;
+  readonly label?: string;
+  readonly bounds: Bounds3;
+  readonly quickTags?: readonly string[];
+  readonly comment: string;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+}
+
+export type SettingOrigin = "system_default" | "player_confirmed" | "inferred";
+
+export interface ProjectSettingsOrigin {
+  readonly buildProfile?: SettingOrigin;
+  readonly survivalFilter?: SettingOrigin;
+  readonly edgePolicy?: SettingOrigin;
 }
 
 /** Auto-downgrades `strict` landmark protection to `tweakable` when conflicting with `allowMove` / `allowTerrainEdit` (D-16). */
@@ -447,10 +471,13 @@ export interface ProjectRecord {
   readonly revision: number;
   readonly lastWriter?: { readonly client: string; readonly updatedAtIso: string };
   readonly zoneRules: readonly ZoneIntentRule[];
+  /** Lightweight player review annotations (decoupled from hard lock rules). */
+  readonly annotations?: readonly ZoneAnnotation[];
   readonly survivalFilter: SurvivalPaletteFilter;
   readonly maxExpandBlocks?: number;
   readonly requireWebUiApproval?: boolean;
   readonly edgePolicy?: ProjectEdgePolicy;
+  readonly settingsOrigin?: ProjectSettingsOrigin;
 }
 
 export interface PlanProposal {
@@ -639,6 +666,8 @@ export interface IndirectRiskBranch {
   readonly affectedPos: Vec3;
   readonly groupIds: readonly string[];
   readonly reason: string;
+  readonly humanLabel?: string;
+  readonly humanHint?: string;
 }
 
 export interface RejectedOpDetail {
