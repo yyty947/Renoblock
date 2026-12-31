@@ -97,7 +97,7 @@ const RULE_INTENSITY_SHORT: Record<ZoneIntentRule["intensity"], string> = {
 const SUB_MODE_HINTS: Record<SelectionSubMode, string> = {
   screen_box: "按住左键拖出矩形捕获表层方块（Alt+左键可旋转 · 按 Esc 退出）",
   lasso: "按住左键随手圈选建筑立面（Alt+左键可旋转 · 按 Esc 退出）",
-  smart_flood: "轻点一面墙、窗或地板，一键选中整片连通表面（按 Esc 退出）",
+  smart_flood: "点击同类相连方块（如整片窗玻璃/屋顶），或切换「整间舱室」一键框选封闭房间（按 Esc 退出）",
   two_point: "依次点击建筑两个对角方块拉出 3D 选框（按 Esc 退出）",
 };
 
@@ -333,18 +333,56 @@ export function ViewportCanvas({
             if (cur.boxDraft) return;
             const purpose = cur.toolMode === "annotate" ? "annotation" : "rule";
             if (cur.selectionSubMode === "smart_flood") {
-              const flood = engine.floodSelectConnected(pos, hit.normal, 2048, side);
-              if (flood) {
-                cur.applySurfaceSelection(flood.bounds, flood.depthDirs, purpose);
-                const sx = flood.bounds.max.x - flood.bounds.min.x + 1;
-                const sy = flood.bounds.max.y - flood.bounds.min.y + 1;
-                const sz = flood.bounds.max.z - flood.bounds.min.z + 1;
-                cur.pushToast(
-                  "info",
-                  `智能吸选已选中 ${sx}×${sy}×${sz} 格`,
-                  `覆盖连通表层 ${flood.voxelCount} 个方块，可按需加厚深度或直接拖拉选框面`,
-                );
-              }
+              const kind = cur.smartSelectKind;
+              const activeClipBounds: Bounds3 | undefined =
+                cur.clipMin && cur.clipMax ? { min: cur.clipMin, max: cur.clipMax } : undefined;
+              void renoblockApi
+                .smartSelectRegion(cur.activeProjectId, {
+                  x: pos.x,
+                  y: pos.y,
+                  z: pos.z,
+                  normal: hit.normal,
+                  mode: kind,
+                  target: side,
+                  iter: cur.previewIter ?? undefined,
+                  clipBounds: activeClipBounds,
+                })
+                .then((res) => {
+                  const latest = wbRef.current;
+                  if (!res.matched || !res.bounds) {
+                    if (kind === "room") {
+                      latest.pushToast(
+                        "info",
+                        "此处未处于封闭室内",
+                        "点击的是室外或未封顶区域，可切换「同类魔棒」或「屏幕框选」",
+                      );
+                    } else {
+                      latest.pushToast("info", "未命中可吸选方块", "请点击建筑上的实心或玻璃方块");
+                    }
+                    return;
+                  }
+                  latest.applySurfaceSelection(res.bounds, res.depthDirs ?? [], purpose);
+                  const sx = res.bounds.max.x - res.bounds.min.x + 1;
+                  const sy = res.bounds.max.y - res.bounds.min.y + 1;
+                  const sz = res.bounds.max.z - res.bounds.min.z + 1;
+                  if (kind === "room") {
+                    latest.pushToast(
+                      "info",
+                      `已框选整间舱室（${sx}×${sy}×${sz} 格）`,
+                      `含室内空间 ${res.voxelCount ?? 0} 格及四壁地板天花板，可直接拖拉选框面微调`,
+                    );
+                  } else {
+                    const bName = formatMcBlockName(res.blockId ?? null);
+                    latest.pushToast(
+                      "info",
+                      `同类魔棒已选中「${bName}」（${sx}×${sy}×${sz} 格）`,
+                      `连通同类 ${res.voxelCount ?? 0} 格${res.truncated ? "（已达局部上限，可拖拉面微调）" : ""}，可直接拖拉选框面微调`,
+                    );
+                  }
+                })
+                .catch(() => {
+                  wbRef.current.pushToast("error", "智能吸选请求失败", "请确认本地工作台服务正常");
+                });
               return;
             }
             if (cur.selectionSubMode === "two_point") {
@@ -1193,7 +1231,7 @@ export function ViewportCanvas({
                   自由套索
                 </Button>
               </Tooltip>
-              <Tooltip content="智能吸选：点击 1 下自动选中整片连通墙面、窗户或楼板" relationship="description">
+              <Tooltip content="智能吸选：按材质同类相连吸选（如整片玻璃窗/屋顶），或一键框选整间封闭舱室" relationship="description">
                 <Button
                   size="small"
                   appearance={wb.selectionSubMode === "smart_flood" ? "primary" : "subtle"}
@@ -1217,6 +1255,24 @@ export function ViewportCanvas({
                 </Button>
               </Tooltip>
             </div>
+            {wb.selectionSubMode === "smart_flood" && (
+              <div className="rb-hud rb-hud-bar" role="radiogroup" aria-label="智能吸选方式">
+                <Button
+                  size="small"
+                  appearance={wb.smartSelectKind === "same_block" ? "primary" : "subtle"}
+                  onClick={() => wb.setSmartSelectKind("same_block")}
+                >
+                  同类魔棒
+                </Button>
+                <Button
+                  size="small"
+                  appearance={wb.smartSelectKind === "room" ? "primary" : "subtle"}
+                  onClick={() => wb.setSmartSelectKind("room")}
+                >
+                  整间舱室
+                </Button>
+              </div>
+            )}
             {wb.boxCornerA === null && (
               <div className="rb-hud" style={{ padding: "5px 10px", fontSize: 12 }}>
                 <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>

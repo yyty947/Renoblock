@@ -12584,6 +12584,284 @@ export class ProjectStore {
     };
   }
 
+  /**
+   * Backend material-aware Smart Select (`same_block` 3D magic wand OR `room` enclosed compartment BFS).
+   * Replaces blind client-side 1-bit occupancy pancake flooding with exact blockId / enclosed room selection (< 5ms).
+   */
+  async smartSelectRegion(
+    projectId: ProjectId,
+    opts: {
+      readonly x: number;
+      readonly y: number;
+      readonly z: number;
+      readonly normal?: Vec3;
+      readonly mode: "same_block" | "room";
+      readonly target?: "base" | "current";
+      readonly iter?: number;
+      readonly clipBounds?: Bounds3;
+      readonly maxVoxels?: number;
+    },
+  ): Promise<{
+    readonly matched: boolean;
+    readonly mode: "same_block" | "room";
+    readonly reason?: string;
+    readonly blockId?: string;
+    readonly bounds?: Bounds3;
+    readonly voxelCount?: number;
+    readonly truncated?: boolean;
+    readonly depthDirs?: readonly ("+x" | "-x" | "+y" | "-y" | "+z" | "-z")[];
+  }> {
+    const state = this.readPersistedState(projectId);
+    const cache = await this.ensureProjectCache(state);
+    const snap = cache.activeSnapshot;
+
+    let ir = cache.baseIr;
+    let baseOffset: Vec3 = { x: 0, y: 0, z: 0 };
+    if (opts.iter !== undefined && opts.iter > 0 && opts.iter !== state.activeIteration) {
+      const prev = await this.resolveReadOnlyIterationPreview(state, cache, opts.iter);
+      ir = prev.mat.ir;
+      baseOffset = prev.mat.baseOffset;
+    } else if (opts.target !== "base" && snap) {
+      ir = snap.mat.ir;
+      baseOffset = snap.mat.baseOffset;
+    }
+
+    const { size, presence, palette, paletteIndices } = ir;
+    const ax0 = Math.floor(opts.x + baseOffset.x);
+    const ay0 = Math.floor(opts.y + baseOffset.y);
+    const az0 = Math.floor(opts.z + baseOffset.z);
+    const inBounds = (x: number, y: number, z: number) =>
+      x >= 0 && y >= 0 && z >= 0 && x < size.x && y < size.y && z < size.z;
+    if (!inBounds(ax0, ay0, az0)) {
+      return { matched: false, mode: opts.mode, reason: "OUT_OF_BOUNDS" };
+    }
+
+    const cMinX = opts.clipBounds ? Math.max(0, Math.floor(opts.clipBounds.min.x + baseOffset.x)) : 0;
+    const cMinY = opts.clipBounds ? Math.max(0, Math.floor(opts.clipBounds.min.y + baseOffset.y)) : 0;
+    const cMinZ = opts.clipBounds ? Math.max(0, Math.floor(opts.clipBounds.min.z + baseOffset.z)) : 0;
+    const cMaxX = opts.clipBounds ? Math.min(size.x - 1, Math.floor(opts.clipBounds.max.x + baseOffset.x)) : size.x - 1;
+    const cMaxY = opts.clipBounds ? Math.min(size.y - 1, Math.floor(opts.clipBounds.max.y + baseOffset.y)) : size.y - 1;
+    const cMaxZ = opts.clipBounds ? Math.min(size.z - 1, Math.floor(opts.clipBounds.max.z + baseOffset.z)) : size.z - 1;
+    const inClip = (x: number, y: number, z: number) =>
+      x >= cMinX && y >= cMinY && z >= cMinZ && x <= cMaxX && y <= cMaxY && z <= cMaxZ;
+
+    const blockAt = (x: number, y: number, z: number): string | null => {
+      if (!inBounds(x, y, z)) return null;
+      const idx = voxelIndex(x, y, z, size);
+      if (presence[idx] !== VoxelPresence.BLOCK) return null;
+      return palette[paletteIndices[idx]!]!.blockId;
+    };
+
+    const DIRS6: readonly [number, number, number][] = [
+      [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
+    ];
+
+    const depthDirs: ("+x" | "-x" | "+y" | "-y" | "+z" | "-z")[] = [];
+    if (opts.normal) {
+      const nx = Math.round(opts.normal.x);
+      const ny = Math.round(opts.normal.y);
+      const nz = Math.round(opts.normal.z);
+      if (nx === 1) depthDirs.push("-x");
+      else if (nx === -1) depthDirs.push("+x");
+      if (ny === 1) depthDirs.push("-y");
+      else if (ny === -1) depthDirs.push("+y");
+      if (nz === 1) depthDirs.push("-z");
+      else if (nz === -1) depthDirs.push("+z");
+    }
+
+    if (opts.mode === "same_block") {
+      const seedId = blockAt(ax0, ay0, az0);
+      if (!seedId) return { matched: false, mode: "same_block", reason: "EMPTY_VOXEL" };
+      const cap = Math.max(16, Math.min(4096, opts.maxVoxels ?? 2048));
+      const radius = 28;
+      const visited = new Set<number>();
+      const qx: number[] = [ax0];
+      const qy: number[] = [ay0];
+      const qz: number[] = [az0];
+      visited.add(voxelIndex(ax0, ay0, az0, size));
+      let head = 0;
+      let minX = ax0, minY = ay0, minZ = az0, maxX = ax0, maxY = ay0, maxZ = az0;
+      let truncated = false;
+
+      while (head < qx.length) {
+        const cx = qx[head]!, cy = qy[head]!, cz = qz[head]!;
+        head++;
+        if (cx < minX) minX = cx;
+        if (cy < minY) minY = cy;
+        if (cz < minZ) minZ = cz;
+        if (cx > maxX) maxX = cx;
+        if (cy > maxY) maxY = cy;
+        if (cz > maxZ) maxZ = cz;
+
+        for (const [dx, dy, dz] of DIRS6) {
+          const tx = cx + dx, ty = cy + dy, tz = cz + dz;
+          if (!inClip(tx, ty, tz)) continue;
+          if (Math.abs(tx - ax0) > radius || Math.abs(ty - ay0) > radius || Math.abs(tz - az0) > radius) {
+            truncated = true;
+            continue;
+          }
+          if (blockAt(tx, ty, tz) !== seedId) continue;
+          const idx = voxelIndex(tx, ty, tz, size);
+          if (visited.has(idx)) continue;
+          if (visited.size >= cap) {
+            truncated = true;
+            break;
+          }
+          visited.add(idx);
+          qx.push(tx);
+          qy.push(ty);
+          qz.push(tz);
+        }
+      }
+
+      return {
+        matched: true,
+        mode: "same_block",
+        blockId: seedId,
+        bounds: {
+          min: { x: minX - baseOffset.x, y: minY - baseOffset.y, z: minZ - baseOffset.z },
+          max: { x: maxX - baseOffset.x, y: maxY - baseOffset.y, z: maxZ - baseOffset.z },
+        },
+        voxelCount: visited.size,
+        truncated,
+        depthDirs,
+      };
+    }
+
+    // mode === "room": enclosed interior compartment BFS bounded by walls, glass, panes, doors & gates!
+    const isRoomBoundaryBlock = (x: number, y: number, z: number): boolean => {
+      if (!inBounds(x, y, z)) return true;
+      const idx = voxelIndex(x, y, z, size);
+      if (presence[idx] !== VoxelPresence.BLOCK) return false;
+      const bid = palette[paletteIndices[idx]!]!.blockId;
+      // Non-blocking tiny indoor fixtures (torches, buttons, levers, signs, carpets, flowers, pressure plates) stay passable inside a room
+      if (
+        bid.endsWith("_carpet") ||
+        bid.endsWith("_torch") ||
+        bid.endsWith("_wall_torch") ||
+        bid.endsWith("_button") ||
+        bid.endsWith("_pressure_plate") ||
+        bid.endsWith("_sign") ||
+        bid.endsWith("_wall_sign") ||
+        bid.endsWith("_banner") ||
+        bid === "minecraft:lever" ||
+        bid === "minecraft:redstone_wire" ||
+        bid === "minecraft:lantern" ||
+        bid === "minecraft:soul_lantern" ||
+        bid === "minecraft:light"
+      ) {
+        return false;
+      }
+      // Doors, gates, glass, panes, walls, fences, and all solid blocks enclose the room
+      return true;
+    };
+
+    const hasRoofOverhead = (x: number, y: number, z: number): boolean => {
+      const maxUp = Math.min(size.y - 1, y + 20);
+      for (let ry = y + 1; ry <= maxUp; ry++) {
+        if (isRoomBoundaryBlock(x, ry, z)) return true;
+      }
+      return false;
+    };
+
+    // Candidate starting air cells: when the user clicked a specific block face (`opts.normal`),
+    // inspect ONLY the clicked side of that face so clicking an exterior roof/wall NEVER penetrates through into an interior room!
+    const candidates: [number, number, number][] = [];
+    if (opts.normal && (Math.round(opts.normal.x) !== 0 || Math.round(opts.normal.y) !== 0 || Math.round(opts.normal.z) !== 0)) {
+      candidates.push([
+        ax0 + Math.round(opts.normal.x),
+        ay0 + Math.round(opts.normal.y),
+        az0 + Math.round(opts.normal.z),
+      ]);
+    } else {
+      candidates.push([ax0, ay0 + 1, az0]);
+      for (const [dx, dy, dz] of DIRS6) candidates.push([ax0 + dx, ay0 + dy, az0 + dz]);
+    }
+
+    let startAir: [number, number, number] | null = null;
+    for (const [cx, cy, cz] of candidates) {
+      if (inClip(cx, cy, cz) && !isRoomBoundaryBlock(cx, cy, cz) && hasRoofOverhead(cx, cy, cz)) {
+        startAir = [cx, cy, cz];
+        break;
+      }
+    }
+    if (!startAir) {
+      return { matched: false, mode: "room", reason: "OUTDOOR_OR_UNENCLOSED" };
+    }
+
+    const cap = Math.max(64, Math.min(6144, opts.maxVoxels ?? 4096));
+    const radius = 24;
+    const visited = new Set<number>();
+    const qx: number[] = [startAir[0]];
+    const qy: number[] = [startAir[1]];
+    const qz: number[] = [startAir[2]];
+    visited.add(voxelIndex(startAir[0], startAir[1], startAir[2], size));
+    let head = 0;
+    let minX = startAir[0], minY = startAir[1], minZ = startAir[2];
+    let maxX = startAir[0], maxY = startAir[1], maxZ = startAir[2];
+    let openSkyHits = 0;
+    let truncated = false;
+
+    while (head < qx.length) {
+      const cx = qx[head]!, cy = qy[head]!, cz = qz[head]!;
+      head++;
+      if (cx < minX) minX = cx;
+      if (cy < minY) minY = cy;
+      if (cz < minZ) minZ = cz;
+      if (cx > maxX) maxX = cx;
+      if (cy > maxY) maxY = cy;
+      if (cz > maxZ) maxZ = cz;
+
+      for (const [dx, dy, dz] of DIRS6) {
+        const tx = cx + dx, ty = cy + dy, tz = cz + dz;
+        if (!inClip(tx, ty, tz)) continue;
+        if (Math.abs(tx - startAir[0]) > radius || Math.abs(ty - startAir[1]) > 14 || Math.abs(tz - startAir[2]) > radius) {
+          truncated = true;
+          continue;
+        }
+        if (isRoomBoundaryBlock(tx, ty, tz)) continue;
+        if (!hasRoofOverhead(tx, ty, tz)) {
+          openSkyHits++;
+          continue;
+        }
+        const idx = voxelIndex(tx, ty, tz, size);
+        if (visited.has(idx)) continue;
+        if (visited.size >= cap) {
+          truncated = true;
+          break;
+        }
+        visited.add(idx);
+        qx.push(tx);
+        qy.push(ty);
+        qz.push(tz);
+      }
+    }
+
+    if (visited.size < 4 || openSkyHits > Math.max(12, visited.size * 0.2)) {
+      return { matched: false, mode: "room", reason: "OUTDOOR_OR_UNENCLOSED" };
+    }
+
+    // Wrap room's floor, ceiling, and 4 walls (+1 clamped to clip/IR bounds)
+    const bx0 = Math.max(cMinX, minX - 1);
+    const by0 = Math.max(cMinY, minY - 1);
+    const bz0 = Math.max(cMinZ, minZ - 1);
+    const bx1 = Math.min(cMaxX, maxX + 1);
+    const by1 = Math.min(cMaxY, maxY + 1);
+    const bz1 = Math.min(cMaxZ, maxZ + 1);
+
+    return {
+      matched: true,
+      mode: "room",
+      bounds: {
+        min: { x: bx0 - baseOffset.x, y: by0 - baseOffset.y, z: bz0 - baseOffset.z },
+        max: { x: bx1 - baseOffset.x, y: by1 - baseOffset.y, z: bz1 - baseOffset.z },
+      },
+      voxelCount: visited.size,
+      truncated,
+      depthDirs: [],
+    };
+  }
+
   /** Validates and stores an uploaded `.zip` custom resource pack (<= 64 MiB, Zip-Slip safe) and mounts it on the project. */
   async addUploadedResourcePack(opts: {
     readonly projectId: ProjectId;

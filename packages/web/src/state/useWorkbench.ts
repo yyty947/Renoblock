@@ -128,6 +128,7 @@ export function useWorkbench() {
   // Viewport controls
   const [toolMode, setToolModeRaw] = useState<ViewportToolMode>("browse");
   const [selectionSubMode, setSelectionSubMode] = useState<SelectionSubMode>("two_point");
+  const [smartSelectKind, setSmartSelectKind] = useState<"same_block" | "room">("same_block");
   const [draftPurpose, setDraftPurpose] = useState<"rule" | "annotation">("rule");
   const [cameraMode, setCameraMode] = useState<ViewportCameraMode>("orbit");
   const [flyPointerLocked, setFlyPointerLocked] = useState(false);
@@ -1421,6 +1422,8 @@ export function useWorkbench() {
     setToolMode,
     selectionSubMode,
     setSelectionSubMode,
+    smartSelectKind,
+    setSmartSelectKind,
     draftPurpose,
     setDraftPurpose,
     cameraMode,

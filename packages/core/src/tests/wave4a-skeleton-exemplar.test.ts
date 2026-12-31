@@ -655,3 +655,25 @@ test("Wave 4a C8: shape-safe mapBlockToFamily refuses silent stair->cube downgra
   assert.equal(skMixed.styleDna?.albedoOklab.packCoverageRatio, 0.5);
   assert.equal(skMixed.styleDna?.albedoOklab.source, "resource_pack");
 });
+
+test("Wave 4B-fix: multi-room deck aggregation prevents story explosion & filters 1-block wall slits", () => {
+  // Two rooms separated by an interior stone partition on the same deck + a 1-block-wide hollow bulkhead slit
+  const b = makeIr({ x: 20, y: 10, z: 12 });
+  // Ground floor at Y=1, ceiling at Y=5
+  b.fillBox(1, 1, 1, 18, 1, 10, "minecraft:stone_bricks");
+  b.fillBox(1, 5, 1, 18, 5, 10, "minecraft:stone_bricks");
+  // Outer walls
+  b.fillBox(1, 2, 1, 18, 4, 1, "minecraft:stone_bricks");
+  b.fillBox(1, 2, 10, 18, 4, 10, "minecraft:stone_bricks");
+  b.fillBox(1, 2, 1, 1, 4, 10, "minecraft:stone_bricks");
+  b.fillBox(18, 2, 1, 18, 4, 10, "minecraft:stone_bricks");
+  // Solid interior partition splitting deck into Room A (X=2..8) and Room B (X=10..15)
+  b.fillBox(9, 2, 1, 9, 4, 10, "minecraft:stone_bricks");
+  // 1-block-wide hollow wall slit at X=17 (X=16 solid wall, X=17 air slit, X=18 outer wall)
+  b.fillBox(16, 2, 1, 16, 4, 10, "minecraft:stone_bricks");
+
+  const sk = extractHardFactSkeleton(b.ir);
+  const stories = sk.stories ?? [];
+  assert.equal(stories.length, 1, `Two sibling rooms + 1-wide wall slit on same deck MUST aggregate to 1 story, got ${stories.length}`);
+  assert.equal(stories[0]!.yFloor, 2);
+});

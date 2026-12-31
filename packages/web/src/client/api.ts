@@ -221,6 +221,19 @@ export interface ApproveDeliveryResponse {
   readonly syncHeader?: Record<string, unknown>;
 }
 
+export type SmartSelectKind = "same_block" | "room";
+
+export interface SmartSelectResult {
+  readonly matched: boolean;
+  readonly mode: SmartSelectKind;
+  readonly reason?: string;
+  readonly blockId?: string;
+  readonly bounds?: Bounds3;
+  readonly voxelCount?: number;
+  readonly truncated?: boolean;
+  readonly depthDirs?: readonly ("+x" | "-x" | "+y" | "-y" | "+z" | "-z")[];
+}
+
 export interface PickVoxelInfo {
   readonly pos: Vec3;
   readonly blockId: string | null;
@@ -718,6 +731,26 @@ export class RenoblockApiClient {
     });
     if (opts.iter !== undefined) qs.set("iter", String(opts.iter));
     return await this.requestJson<PickVoxelInfo>(`/api/projects/${projectId}/pick-info?${qs.toString()}`);
+  }
+
+  async smartSelectRegion(
+    projectId: ProjectId,
+    opts: {
+      x: number;
+      y: number;
+      z: number;
+      normal?: Vec3;
+      mode: SmartSelectKind;
+      target: "base" | "current";
+      iter?: number;
+      clipBounds?: Bounds3;
+      maxVoxels?: number;
+    },
+  ): Promise<SmartSelectResult> {
+    return await this.requestJson<SmartSelectResult>(`/api/projects/${projectId}/smart-select`, {
+      method: "POST",
+      body: JSON.stringify(opts),
+    });
   }
 
   subscribeEvents(onEvent: (ev: SseEventMessage) => void, onStatus?: (connected: boolean) => void): () => void {

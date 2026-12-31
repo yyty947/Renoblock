@@ -1294,6 +1294,7 @@ export function extractHardFactSkeleton(
     functionalCount: number;
     glazingFloorCount: number;
     totalFloorCount: number;
+    isSkylight: boolean;
     glazingB: { minX: number; minY: number; minZ: number; maxX: number; maxY: number; maxZ: number };
     clusterId?: string;
     b: { minX: number; minY: number; minZ: number; maxX: number; maxY: number; maxZ: number };
@@ -1422,8 +1423,10 @@ export function extractHardFactSkeleton(
     }
 
     // Segment horizontal 4-connected floor components at layer y BEFORE computing skylightRatio/story bins!
-    // Prevents adjacent separate buildings/pavilions at the same Y from merging into one false skylight_deck!
+    // Keeps separate skylight glass decks isolated from wood decks (Codex C3), filters 1-block dead structural wall slits,
+    // and aggregates sibling rooms sharing the same `(clusterId, isSkylight)` on the same Y deck into ONE clean story!
     compVis2d.fill(0);
+    const layerDeckGroups = new Map<string, StoryBin>();
     for (let z0 = 0; z0 < size.z; z0++) {
       for (let x0 = 0; x0 < size.x; x0++) {
         const startC2 = z0 * size.x + x0;
@@ -1444,6 +1447,7 @@ export function extractHardFactSkeleton(
           functionalCount: 0,
           glazingFloorCount: 0,
           totalFloorCount: 0,
+          isSkylight: false,
           glazingB: { minX: 1e9, minY: y - 1, minZ: 1e9, maxX: -1e9, maxY: y - 1, maxZ: -1e9 },
           b: { minX: 1e9, minY: y, minZ: 1e9, maxX: -1e9, maxY: y + 2, maxZ: -1e9 },
         };
@@ -1499,42 +1503,76 @@ export function extractHardFactSkeleton(
         }
 
         const totalHere = bin.enclosedCount + bin.semiOpenCount;
+        const compSpanX = bin.b.maxX - bin.b.minX + 1;
+        const compSpanZ = bin.b.maxZ - bin.b.minZ + 1;
+        // Filter out 1-block-wide dead structural hull/bulkhead slits that contain zero functional blocks or doors
+        if (Math.min(compSpanX, compSpanZ) <= 1 && bin.functionalCount === 0) continue;
+
         if (totalHere >= 6 || (totalHere >= 4 && bin.functionalCount > 0)) {
-          bin.ceilYs.sort((a, b) => a - b);
-          const medCeil = bin.ceilYs[Math.floor(bin.ceilYs.length / 2)] ?? (y + 2);
-          bin.b.maxY = Math.max(y + 2, medCeil);
+          const skylightRatio = bin.totalFloorCount > 0 ? bin.glazingFloorCount / bin.totalFloorCount : 0;
+          bin.isSkylight = bin.totalFloorCount >= 4 && bin.glazingFloorCount >= 4 && skylightRatio >= 0.40;
           if (clusterVotes.size > 0) {
             bin.clusterId = [...clusterVotes.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]![0];
           }
-          storyBins.push(bin);
+          const groupKey = `${bin.clusterId ?? "global"}|${bin.isSkylight ? "sky" : "solid"}`;
+          const existing = layerDeckGroups.get(groupKey);
+          if (!existing) {
+            layerDeckGroups.set(groupKey, bin);
+          } else {
+            existing.enclosedCount += bin.enclosedCount;
+            existing.semiOpenCount += bin.semiOpenCount;
+            if (bin.minHeadroom < existing.minHeadroom) existing.minHeadroom = bin.minHeadroom;
+            for (const cy of bin.ceilYs) existing.ceilYs.push(cy);
+            existing.aboveCapCount += bin.aboveCapCount;
+            existing.functionalCount += bin.functionalCount;
+            existing.glazingFloorCount += bin.glazingFloorCount;
+            existing.totalFloorCount += bin.totalFloorCount;
+            if (bin.glazingB.minX <= bin.glazingB.maxX) {
+              updateBounds(existing.glazingB, bin.glazingB.minX, bin.glazingB.minY, bin.glazingB.minZ);
+              updateBounds(existing.glazingB, bin.glazingB.maxX, bin.glazingB.maxY, bin.glazingB.maxZ);
+            }
+            updateBounds(existing.b, bin.b.minX, bin.b.minY, bin.b.minZ);
+            updateBounds(existing.b, bin.b.maxX, bin.b.maxY, bin.b.maxZ);
+          }
         }
       }
     }
+
+    for (const bin of layerDeckGroups.values()) {
+      bin.ceilYs.sort((a, b) => a - b);
+      const medCeil = bin.ceilYs[Math.floor(bin.ceilYs.length / 2)] ?? (y + 2);
+      bin.b.maxY = Math.max(y + 2, medCeil);
+      storyBins.push(bin);
+    }
   }
 
-  // Signal 3: Pick story local peaks per overlapping XZ footprint (suppressing step-noise within 1 block
-  // ONLY for horizontally overlapping bins, so independent pavilions/wings never swallow each other!)
+  // Signal 3: Pick story local peaks per building deck family (`clusterId + isSkylight`),
+  // absorbing 1-2 block hull ledges/step cavities into the main deck while preserving independent pavilions/wings!
   const xzOverlaps = (a: StoryBin["b"], b: StoryBin["b"]): boolean =>
     a.minX <= b.maxX && a.maxX >= b.minX && a.minZ <= b.maxZ && a.maxZ >= b.minZ;
   const xzOverlapsBounds = (a: StoryBin["b"], b: Bounds3): boolean =>
     a.minX <= b.max.x && a.maxX >= b.min.x && a.minZ <= b.max.z && a.maxZ >= b.min.z;
+  const sameDeckFamily = (a: StoryBin, b: StoryBin): boolean =>
+    a.isSkylight === b.isSkylight &&
+    (a.clusterId && b.clusterId ? a.clusterId === b.clusterId : xzOverlaps(a.b, b.b));
 
   const stories: SkeletonHabitableStory[] = [];
   for (const sb of storyBins) {
     const area = sb.enclosedCount + sb.semiOpenCount;
     if (area < 6 && sb.functionalCount === 0) continue;
 
-    // Suppress only if an overlapping bin at yFloor-1 or yFloor+1 has strictly larger area
+    // Suppress step-noise / hollow hull pockets adjacent to a larger main deck in the same building cluster
     let suppressedByAdjPeak = false;
     for (const other of storyBins) {
       if (other === sb) continue;
-      if (!xzOverlaps(sb.b, other.b)) continue;
+      if (!sameDeckFamily(sb, other)) continue;
       const otherArea = other.enclosedCount + other.semiOpenCount;
-      if (other.yFloor === sb.yFloor - 1 && otherArea > area) {
+      const dy = Math.abs(other.yFloor - sb.yFloor);
+      if (dy === 1 && (otherArea > area || (otherArea === area && other.yFloor < sb.yFloor))) {
         suppressedByAdjPeak = true;
         break;
       }
-      if (other.yFloor === sb.yFloor + 1 && otherArea > area) {
+      if (dy === 2 && sb.functionalCount === 0 && otherArea >= area * 3) {
         suppressedByAdjPeak = true;
         break;
       }
@@ -1543,7 +1581,7 @@ export function extractHardFactSkeleton(
 
     const medCeilY = sb.ceilYs.length > 0 ? sb.ceilYs[Math.floor(sb.ceilYs.length / 2)]! : sb.yFloor + 2;
     const skylightRatio = sb.totalFloorCount > 0 ? sb.glazingFloorCount / sb.totalFloorCount : 0;
-    const isSkylightDeck = sb.totalFloorCount >= 4 && sb.glazingFloorCount >= 4 && skylightRatio >= 0.40;
+    const isSkylightDeck = sb.isSkylight;
     const floorTagMeta = isSkylightDeck
       ? {
           floorTag: "skylight_deck" as const,
@@ -1554,12 +1592,21 @@ export function extractHardFactSkeleton(
     const ceilingStatus: "confirmed" | "above_scan_cap" =
       sb.aboveCapCount > 0 ? "above_scan_cap" : "confirmed";
 
-    // Avoid duplicate adjacent stories ONLY against an overlapping previously accepted story
+    // Avoid duplicate adjacent stories ONLY against the same building deck family,
+    // AND filter tiny empty (`functionalCount === 0, area <= 16`) side-pod pockets nested inside a massive overlapping main deck
     const overlapIdx = stories.findIndex(
       (prev) =>
-        xzOverlapsBounds(sb.b, prev.bounds) &&
-        (sb.yFloor - prev.yFloor <= 1 ||
-          (sb.yFloor - prev.yFloor <= 2 && area < prev.area * 0.45 && sb.functionalCount === 0)),
+        ((prev.floorTag === "skylight_deck") === isSkylightDeck &&
+          (sb.clusterId && prev.clusterId ? sb.clusterId === prev.clusterId : xzOverlapsBounds(sb.b, prev.bounds)) &&
+          (sb.yFloor - prev.yFloor <= 1 ||
+            (sb.yFloor - prev.yFloor <= 2 && area < prev.area * 0.45 && sb.functionalCount === 0))) ||
+        (!isSkylightDeck &&
+          sb.functionalCount === 0 &&
+          area <= 16 &&
+          xzOverlapsBounds(sb.b, prev.bounds) &&
+          sb.yFloor >= prev.yFloor &&
+          sb.yFloor <= prev.ceilingY &&
+          prev.area >= area * 10),
     );
     if (overlapIdx !== -1) {
       const prev = stories[overlapIdx]!;

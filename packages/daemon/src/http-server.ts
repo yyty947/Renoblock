@@ -1192,6 +1192,38 @@ export class RenoblockDaemonServer {
         return;
       }
 
+      if (sub === "smart-select" && method === "POST") {
+        const body = (await readJsonBody(req)) as {
+          x?: number;
+          y?: number;
+          z?: number;
+          normal?: Vec3;
+          mode?: "same_block" | "room";
+          target?: "base" | "current";
+          iter?: number;
+          clipBounds?: Bounds3;
+          maxVoxels?: number;
+        };
+        if (typeof body.x !== "number" || typeof body.y !== "number" || typeof body.z !== "number") {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "numeric x, y, z are required" });
+          return;
+        }
+        const mode = body.mode === "room" ? "room" : "same_block";
+        const result = await this.store.smartSelectRegion(projectId, {
+          x: body.x,
+          y: body.y,
+          z: body.z,
+          normal: body.normal,
+          mode,
+          target: body.target === "base" ? "base" : "current",
+          iter: typeof body.iter === "number" ? body.iter : undefined,
+          clipBounds: body.clipBounds,
+          maxVoxels: typeof body.maxVoxels === "number" ? body.maxVoxels : undefined,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
       if (sub === "annotations/export-md" && method === "POST") {
         const exported = await this.store.exportAnnotationsMarkdown({ projectId });
         sendJson(res, 200, exported);

@@ -1074,3 +1074,102 @@ test("Wave 4A (4): One-click .mca world re-read (reconcile_live & accept-live WI
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test("Wave 4B-fix: Backend smart-select supports same_block magic wand & enclosed room selection", async () => {
+  const tmpHome = makeTempDir("rb-w4b-smart-select-");
+  const daemon = new RenoblockDaemonServer({
+    homeDir: tmpHome,
+    port: 0,
+    writeDaemonInfo: false,
+    disableBrowserRender: true,
+  });
+
+  try {
+    const info = await daemon.start();
+    const mcpUrl = `http://127.0.0.1:${info.port}/mcp?client=agy&images=path`;
+    const boot = (await (await fetch(`${daemon.baseUrl}/api/bootstrap`)).json()) as { csrfToken: string };
+
+    // Build two adjacent rooms separated by a wall + door, with a 3x2 glass window in Room A's front wall
+    const b = makeIrBuilder({ x: 16, y: 7, z: 10 });
+    for (let x = 1; x <= 14; x++) {
+      for (let z = 1; z <= 8; z++) {
+        b.set(x, 0, z, "minecraft:stone_bricks"); // floor
+        b.set(x, 4, z, "minecraft:stone_bricks"); // roof
+      }
+    }
+    for (let y = 1; y <= 3; y++) {
+      for (let x = 1; x <= 14; x++) {
+        b.set(x, y, 1, "minecraft:stone_bricks");
+        b.set(x, y, 8, "minecraft:stone_bricks");
+      }
+      for (let z = 1; z <= 8; z++) {
+        b.set(1, y, z, "minecraft:stone_bricks");
+        b.set(8, y, z, "minecraft:stone_bricks"); // partition between Room A (x=2..7) and Room B (x=9..13)
+        b.set(14, y, z, "minecraft:stone_bricks");
+      }
+    }
+    // Door in partition at (8,1..2,4)
+    b.set(8, 1, 4, "minecraft:oak_door", { facing: "east", half: "lower", hinge: "left", open: "false", powered: "false" });
+    b.set(8, 2, 4, "minecraft:oak_door", { facing: "east", half: "upper", hinge: "left", open: "false", powered: "false" });
+    // 3x2 glass window in Room A north wall at x=3..5, y=2..3, z=1
+    for (let x = 3; x <= 5; x++) {
+      b.set(x, 2, 1, "minecraft:light_blue_stained_glass");
+      b.set(x, 3, 1, "minecraft:light_blue_stained_glass");
+    }
+
+    const schemPath = path.join(tmpHome, "rooms_and_window.litematic");
+    fs.writeFileSync(schemPath, await writeLitematic(b.ir));
+    const created = await callMcpTool(mcpUrl, "projects", {
+      action: "create",
+      schematicPath: schemPath,
+      skipRender: true,
+    });
+    const projectId = String(created.json.projectId) as ProjectId;
+
+    // 1. same_block magic wand on glass (4,2,1) selects ONLY the 3x2 glass window (6 voxels), stopping at stone frame!
+    const wandRes = await fetch(`${daemon.baseUrl}/api/projects/${projectId}/smart-select`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Renoblock-Csrf": boot.csrfToken },
+      body: JSON.stringify({ x: 4, y: 2, z: 1, normal: { x: 0, y: 0, z: -1 }, mode: "same_block", target: "base" }),
+    });
+    assert.equal(wandRes.status, 200);
+    const wandJson = (await wandRes.json()) as {
+      matched: boolean;
+      blockId?: string;
+      voxelCount?: number;
+      bounds?: { min: Vec3; max: Vec3 };
+      depthDirs?: string[];
+    };
+    assert.equal(wandJson.matched, true);
+    assert.equal(wandJson.blockId, "minecraft:light_blue_stained_glass");
+    assert.equal(wandJson.voxelCount, 6);
+    assert.deepEqual(wandJson.bounds, { min: { x: 3, y: 2, z: 1 }, max: { x: 5, y: 3, z: 1 } });
+    assert.deepEqual(wandJson.depthDirs, ["+z"]);
+
+    // 2. room mode clicking Room A floor (4,0,4) selects ONLY Room A (x=1..8, y=0..4, z=1..8), stopping at the door & partition!
+    const roomRes = await fetch(`${daemon.baseUrl}/api/projects/${projectId}/smart-select`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Renoblock-Csrf": boot.csrfToken },
+      body: JSON.stringify({ x: 4, y: 0, z: 4, normal: { x: 0, y: 1, z: 0 }, mode: "room", target: "base" }),
+    });
+    assert.equal(roomRes.status, 200);
+    const roomJson = (await roomRes.json()) as { matched: boolean; bounds?: { min: Vec3; max: Vec3 }; voxelCount?: number };
+    assert.equal(roomJson.matched, true);
+    assert.deepEqual(roomJson.bounds, { min: { x: 1, y: 0, z: 1 }, max: { x: 8, y: 4, z: 8 } });
+    assert.equal(roomJson.voxelCount, 6 * 3 * 6); // 108 interior air voxels in Room A!
+
+    // 3. room mode clicking outdoors on roof top (4,4,4) returns matched=false OUTDOOR_OR_UNENCLOSED
+    const outRes = await fetch(`${daemon.baseUrl}/api/projects/${projectId}/smart-select`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Renoblock-Csrf": boot.csrfToken },
+      body: JSON.stringify({ x: 4, y: 4, z: 4, normal: { x: 0, y: 1, z: 0 }, mode: "room", target: "base" }),
+    });
+    assert.equal(outRes.status, 200);
+    const outJson = (await outRes.json()) as { matched: boolean; reason?: string };
+    assert.equal(outJson.matched, false);
+    assert.equal(outJson.reason, "OUTDOOR_OR_UNENCLOSED");
+  } finally {
+    await daemon.stop();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
