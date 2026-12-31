@@ -12,10 +12,12 @@ import {
 } from "@renoblock/contracts";
 import { extractHardFactSkeleton } from "@renoblock/core";
 import {
+  buildCustomViewPanelSpec,
   buildPackOklabLookup,
   buildSceneMeshes,
   detectLocalBrowserPathOrNull,
   oklabDeltaE,
+  PersistentWebGLRenderer,
   renderCustomViewBatch,
   renderCustomViews,
   resolveClipBoundsIntersection,
@@ -67,6 +69,24 @@ function createSyntheticStack(
           faces: {
             down: { texture: "#all", cullface: "down" },
             up: { texture: "#all" },
+            north: { texture: "#all", cullface: "north" },
+            south: { texture: "#all", cullface: "south" },
+            west: { texture: "#all", cullface: "west" },
+            east: { texture: "#all", cullface: "east" },
+          },
+        },
+      ],
+    }),
+  );
+  const slabTopModel = new TextEncoder().encode(
+    JSON.stringify({
+      elements: [
+        {
+          from: [0, 8, 0],
+          to: [16, 16, 16],
+          faces: {
+            down: { texture: "#all" },
+            up: { texture: "#all", cullface: "up" },
             north: { texture: "#all", cullface: "north" },
             south: { texture: "#all", cullface: "south" },
             west: { texture: "#all", cullface: "west" },
@@ -134,6 +154,7 @@ function createSyntheticStack(
   const vanillaFiles = new Map<string, Uint8Array>([
     ["assets/minecraft/models/block/cube_all.json", cubeAll],
     ["assets/minecraft/models/block/slab_bottom.json", slabBottomModel],
+    ["assets/minecraft/models/block/slab_top.json", slabTopModel],
     ["assets/minecraft/models/block/stair_simple.json", stairModel],
     ["assets/minecraft/models/block/fence_post.json", fencePostModel],
 
@@ -153,8 +174,9 @@ function createSyntheticStack(
     ["assets/minecraft/models/block/blue_stained_glass.json", mkCubeModel("blue_stained_glass")],
     ["assets/minecraft/textures/block/blue_stained_glass.png", makeSolidPng(60, 95, 220, 140)],
 
-    ["assets/minecraft/blockstates/oak_slab.json", new TextEncoder().encode(JSON.stringify({ variants: { "type=bottom": { model: "minecraft:block/oak_slab" }, "type=double": { model: "minecraft:block/oak_planks" } } }))],
+    ["assets/minecraft/blockstates/oak_slab.json", new TextEncoder().encode(JSON.stringify({ variants: { "type=bottom": { model: "minecraft:block/oak_slab" }, "type=top": { model: "minecraft:block/oak_slab_top" }, "type=double": { model: "minecraft:block/oak_planks" } } }))],
     ["assets/minecraft/models/block/oak_slab.json", new TextEncoder().encode(JSON.stringify({ parent: "minecraft:block/slab_bottom", textures: { all: "minecraft:block/oak_planks" } }))],
+    ["assets/minecraft/models/block/oak_slab_top.json", new TextEncoder().encode(JSON.stringify({ parent: "minecraft:block/slab_top", textures: { all: "minecraft:block/oak_planks" } }))],
 
     ["assets/minecraft/blockstates/oak_stairs.json", new TextEncoder().encode(JSON.stringify({ variants: { "": { model: "minecraft:block/oak_stairs" } } }))],
     ["assets/minecraft/models/block/oak_stairs.json", new TextEncoder().encode(JSON.stringify({ parent: "minecraft:block/stair_simple", textures: { all: "minecraft:block/oak_planks" } }))],
@@ -860,5 +882,313 @@ test("Wave 1 & P1-10 cutaway modes: capCutFaces, cutY ∩ target intersection, a
     );
     assert.equal(mixedGrid[0], 0x89);
     assert.equal(mixedGrid[1], 0x50);
+  }
+});
+
+test("Wave 4B native focusBounds vs clipBounds & preset floorplan_cutaway: unclipped framing, explicit clipping, and top-down pitch >= 85", async () => {
+  const stack = createSyntheticStack();
+  const stone = makeBlockState("minecraft:stone");
+  const planks = makeBlockState("minecraft:oak_planks");
+  const glass = makeBlockState("minecraft:blue_stained_glass");
+  const blocks: Array<{ x: number; y: number; z: number; spec: BlockStateSpec }> = [];
+
+  // 20x8x12 build: central oak room at x=8..11, y=1..4, z=4..7 with glass partition & stone ceiling at y=5,
+  // flanked by wide stone wings at x=1..7 and x=12..18 so unclipped focusBounds clearly differs from clipped clipBounds!
+  for (let z = 2; z <= 9; z++) {
+    for (let x = 1; x <= 18; x++) {
+      blocks.push({ x, y: 1, z, spec: x >= 8 && x <= 11 && z >= 4 && z <= 7 ? planks : stone });
+      blocks.push({ x, y: 5, z, spec: stone }); // solid ceiling roof
+    }
+  }
+  for (let y = 2; y <= 4; y++) {
+    for (let z = 4; z <= 7; z++) {
+      blocks.push({ x: 8, y, z, spec: planks });
+      blocks.push({ x: 11, y, z, spec: z === 5 ? glass : planks });
+    }
+    for (let x = 9; x <= 10; x++) {
+      blocks.push({ x, y, z: 4, spec: planks });
+      blocks.push({ x, y, z: 7, spec: glass });
+    }
+    // Flanking wing walls
+    blocks.push({ x: 2, y, z: 3, spec: stone });
+    blocks.push({ x: 17, y, z: 8, spec: stone });
+  }
+
+  const ir = makeIR({ x: 20, y: 8, z: 12 }, blocks);
+  const fullBounds: Bounds3 = { min: { x: 1, y: 1, z: 2 }, max: { x: 19, y: 6, z: 10 } };
+  const focusSub: Bounds3 = { min: { x: 8, y: 1, z: 4 }, max: { x: 11, y: 4, z: 7 } };
+  const wingClip: Bounds3 = { min: { x: 5, y: 1, z: 2 }, max: { x: 14, y: 5, z: 9 } };
+
+  // 1. focusBounds ONLY -> clipBounds MUST remain undefined (surrounding build unclipped), camera frames focusSub tightly!
+  assert.equal(resolveClipBoundsIntersection(ir.size, { focusBounds: focusSub }), undefined);
+  const focusPanel = buildCustomViewPanelSpec(
+    ir,
+    { focusBounds: focusSub, angle: "SE", pitch: 25 },
+    0,
+    () => fullBounds,
+  );
+  assert.equal(focusPanel.clipBounds, undefined, "focusBounds alone must NOT set clipBounds (surrounding build stays unclipped)");
+  assert.deepEqual(focusPanel.bounds, {
+    min: { x: 8, y: 1, z: 4 },
+    max: { x: 12, y: 5, z: 8 },
+  });
+  assert.equal(focusPanel.skipContourProbes, true, "focusBounds panel must skip contour-probe pullback");
+
+  // 2. clipBounds explicit clipping (and precedence over legacy target)
+  assert.deepEqual(resolveClipBoundsIntersection(ir.size, { clipBounds: focusSub }), focusSub);
+  assert.deepEqual(
+    resolveClipBoundsIntersection(ir.size, { clipBounds: focusSub, target: wingClip }),
+    focusSub,
+    "clipBounds must take precedence over legacy target",
+  );
+  assert.deepEqual(
+    resolveClipBoundsIntersection(ir.size, { clipBounds: focusSub, target: "full" }),
+    focusSub,
+    "clipBounds must take precedence over target='full'",
+  );
+  const clipPanel = buildCustomViewPanelSpec(
+    ir,
+    { clipBounds: focusSub, angle: "SE", pitch: 25 },
+    0,
+    () => fullBounds,
+  );
+  assert.deepEqual(clipPanel.clipBounds, focusSub);
+  assert.deepEqual(clipPanel.bounds, {
+    min: { x: 8, y: 1, z: 4 },
+    max: { x: 12, y: 5, z: 8 },
+  });
+  assert.equal(clipPanel.skipContourProbes, undefined);
+
+  // 3. Decoupled focusBounds + clipBounds & focusBounds + cutY (focusBounds never shrinks clipBounds!)
+  const decoupledPanel = buildCustomViewPanelSpec(
+    ir,
+    { focusBounds: focusSub, clipBounds: wingClip, angle: "NW", pitch: 25 },
+    0,
+    () => fullBounds,
+  );
+  assert.deepEqual(decoupledPanel.clipBounds, wingClip, "focusBounds must NOT shrink explicit clipBounds");
+  assert.deepEqual(decoupledPanel.bounds, {
+    min: { x: 8, y: 1, z: 4 },
+    max: { x: 12, y: 5, z: 8 },
+  });
+
+  const focusWithCutY = buildCustomViewPanelSpec(
+    ir,
+    { focusBounds: { min: { x: 8, y: 0, z: 4 }, max: { x: 11, y: 6, z: 7 } }, cutY: { min: 1, max: 3 }, angle: "SE" },
+    0,
+    () => fullBounds,
+  );
+  assert.deepEqual(
+    focusWithCutY.clipBounds,
+    { min: { x: 0, y: 1, z: 0 }, max: { x: 19, y: 3, z: 11 } },
+    "focusBounds + cutY must clip only Y while leaving X/Z unclipped",
+  );
+  assert.deepEqual(focusWithCutY.bounds, {
+    min: { x: 8, y: 1, z: 4 },
+    max: { x: 12, y: 4, z: 8 },
+  });
+
+  // 4. preset: "floorplan_cutaway" produces top-down framing (pitch >= 85) + ceiling cutaway
+  const fpDefault = buildCustomViewPanelSpec(
+    ir,
+    { preset: "floorplan_cutaway" },
+    0,
+    () => fullBounds,
+  );
+  assert.ok(
+    fpDefault.camera.elevationDeg >= 85,
+    `Expected floorplan_cutaway pitch >= 85, got ${fpDefault.camera.elevationDeg}`,
+  );
+  assert.equal(fpDefault.camera.elevationDeg, 89);
+  assert.equal(fpDefault.camera.azimuthDeg, 90);
+  assert.deepEqual(
+    fpDefault.clipBounds,
+    { min: { x: 0, y: 1, z: 0 }, max: { x: 19, y: 2, z: 11 } },
+    "floorplan_cutaway must cleanly clip away ceiling above floorY+1 while leaving X/Z unclipped",
+  );
+
+  const fpFocused = buildCustomViewPanelSpec(
+    ir,
+    { preset: "floorplan_cutaway", focusBounds: focusSub },
+    0,
+    () => fullBounds,
+  );
+  assert.ok(fpFocused.camera.elevationDeg >= 85);
+  assert.deepEqual(
+    fpFocused.clipBounds,
+    { min: { x: 0, y: 1, z: 0 }, max: { x: 19, y: 2, z: 11 } },
+    "floorplan_cutaway + focusBounds must keep X/Z unclipped and clip ceiling above floorY+1",
+  );
+  assert.deepEqual(fpFocused.bounds, {
+    min: { x: 8, y: 1, z: 4 },
+    max: { x: 12, y: 3, z: 8 },
+  });
+
+  const fpClipped = buildCustomViewPanelSpec(
+    ir,
+    { preset: "floorplan_cutaway", clipBounds: focusSub },
+    0,
+    () => fullBounds,
+  );
+  assert.ok(fpClipped.camera.elevationDeg >= 85);
+  assert.deepEqual(fpClipped.clipBounds, {
+    min: { x: 8, y: 1, z: 4 },
+    max: { x: 11, y: 2, z: 7 },
+  });
+
+  // 5. Real WebGL2 render tests across single-view, batch-view, and mixed-view paths
+  if (detectLocalBrowserPathOrNull()) {
+    const focusImg = await renderCustomViews(
+      ir,
+      stack,
+      [{ focusBounds: focusSub, angle: "SE", pitch: 25, mode: "textured" }],
+      { buildName: "w4b_focus_unclipped", format: "jpeg", panelWidth: 320, panelHeight: 240 },
+    );
+    const clipImg = await renderCustomViews(
+      ir,
+      stack,
+      [{ clipBounds: focusSub, angle: "SE", pitch: 25, mode: "textured" }],
+      { buildName: "w4b_clip_explicit", format: "jpeg", panelWidth: 320, panelHeight: 240 },
+    );
+    assert.equal(focusImg[0], 0xff);
+    assert.equal(focusImg[1], 0xd8);
+    assert.equal(clipImg[0], 0xff);
+    assert.equal(clipImg[1], 0xd8);
+    assert.notDeepEqual(
+      focusImg,
+      clipImg,
+      "Unclipped focusBounds render must differ from explicitly clipped clipBounds render (surrounding wings remain visible)",
+    );
+
+    const floorplanImg = await renderCustomViews(
+      ir,
+      stack,
+      [{ preset: "floorplan_cutaway", focusBounds: focusSub }],
+      { buildName: "w4b_floorplan_single", format: "jpeg", panelWidth: 320, panelHeight: 240 },
+    );
+    assert.equal(floorplanImg[0], 0xff);
+    assert.equal(floorplanImg[1], 0xd8);
+
+    // Mixed-view batch combining unclipped focusBounds + explicit clipBounds + floorplan_cutaway
+    const mixedBatch = await renderCustomViewBatch(
+      ir,
+      stack,
+      [
+        { focusBounds: focusSub, angle: "SE", pitch: 25 },
+        { clipBounds: focusSub, angle: "NW", pitch: 25 },
+        { preset: "floorplan_cutaway", focusBounds: focusSub },
+      ],
+      { buildName: "w4b_mixed_batch", layout: "separate", format: "jpeg", panelWidth: 320, panelHeight: 240 },
+    );
+    assert.equal(mixedBatch.images.length, 3);
+    for (const im of mixedBatch.images) {
+      assert.equal(im.bytes[0], 0xff);
+      assert.equal(im.bytes[1], 0xd8);
+    }
+
+    // Mixed-view grid path (exercises renderCustomViews multi-scene renderCamera path)
+    const mixedGrid = await renderCustomViews(
+      ir,
+      stack,
+      [
+        { focusBounds: focusSub, angle: "SE", pitch: 25, mode: "textured" },
+        { clipBounds: focusSub, angle: "NW", pitch: 25, mode: "clay" },
+        { preset: "floorplan_cutaway", focusBounds: focusSub, mode: "textured" },
+      ],
+      { buildName: "w4b_mixed_grid", panelWidth: 320, panelHeight: 240 },
+    );
+    assert.equal(mixedGrid[0], 0x89);
+    assert.equal(mixedGrid[1], 0x50);
+  }
+});
+
+test("Wave 4B WebGL2 Pass 2 POLYGON_OFFSET_FILL: coplanar stained-glass + top-slab + stair renders cleanly with zero WebGL errors", async () => {
+  const stack = createSyntheticStack();
+  const glass = makeBlockState("minecraft:blue_stained_glass");
+  const topSlab = makeBlockState("minecraft:oak_slab", { type: "top", waterlogged: "false" });
+  const stair = makeBlockState("minecraft:oak_stairs", {
+    facing: "north",
+    half: "bottom",
+    shape: "straight",
+    waterlogged: "false",
+  });
+
+  // Coplanar fixture:
+  // - blue_stained_glass at (2,1,2) & (3,1,2) (Pass 2 translucent)
+  // - oak_slab[type=top] at (2,1,3) (Pass 1 opaque, coplanar with glass on plane z=3, y in [1.5..2.0])
+  // - oak_stairs at (3,1,3) & (4,1,2) (Pass 1 opaque, coplanar with glass on planes z=3 and x=4)
+  const ir = makeIR({ x: 6, y: 4, z: 6 }, [
+    { x: 2, y: 1, z: 2, spec: glass },
+    { x: 3, y: 1, z: 2, spec: glass },
+    { x: 2, y: 1, z: 3, spec: topSlab },
+    { x: 3, y: 1, z: 3, spec: stair },
+    { x: 4, y: 1, z: 2, spec: stair },
+  ]);
+
+  const scene = buildSceneMeshes(ir, stack, { mode: "textured", detachOverlays: true });
+  assert.ok(scene.opaque.quadCount > 0, "Top-slab and stair must emit Pass 1 opaque geometry");
+  assert.ok(scene.transparent.quadCount > 0, "Stained glass must emit Pass 2 translucent geometry");
+
+  if (!detectLocalBrowserPathOrNull()) return;
+
+  const renderer = new PersistentWebGLRenderer();
+  try {
+    await renderer.loadScene(scene);
+
+    // 1. Direct north-facing camera looking through stained glass straight onto the coplanar top-slab & stair plane z=3
+    const view = await renderer.renderCamera(
+      { min: { x: 2, y: 1, z: 2 }, max: { x: 5, y: 2, z: 4 } },
+      { label: "Coplanar Glass + Top-Slab + Stair", azimuthDeg: 195, elevationDeg: 12 },
+      320,
+      240,
+      [0.10, 0.13, 0.18],
+    );
+    assert.equal(view.width, 320);
+    assert.equal(view.height, 240);
+    assert.equal(view.pngBytes[0], 0x89);
+    assert.equal(view.pngBytes[1], 0x50);
+
+    // Inspect live WebGL2 state right after Pass 2 draw: zero errors, offset (1,1) configured, and disabled after Pass 2!
+    const glState = await renderer.inspectGlState();
+    assert.equal(glState.error, 0, `Expected gl.NO_ERROR (0) after Pass 2 POLYGON_OFFSET_FILL, got ${glState.error}`);
+    assert.equal(glState.polygonOffsetFactor, 1, "Pass 2 must configure gl.polygonOffset(1.0, 1.0) factor=1");
+    assert.equal(glState.polygonOffsetUnits, 1, "Pass 2 must configure gl.polygonOffset(1.0, 1.0) units=1");
+    assert.equal(
+      glState.polygonOffsetFillEnabled,
+      false,
+      "Pass 2 must disable gl.POLYGON_OFFSET_FILL immediately after drawing transparent geometry",
+    );
+
+    // Verify rendered image contains BOTH warm opaque oak pixels (slab/stair) and blue translucent glass pixels
+    let oakPixels = 0;
+    let blueGlassPixels = 0;
+    for (let i = 0; i < view.rgba.length; i += 4) {
+      const r = view.rgba[i]!, g = view.rgba[i + 1]!, b = view.rgba[i + 2]!;
+      if (r > b + 20 && r > 90) oakPixels++;
+      if (b > r + 25 && b > 80) blueGlassPixels++;
+    }
+    assert.ok(oakPixels > 200, `Expected visible opaque oak top-slab/stair pixels, got ${oakPixels}`);
+    assert.ok(blueGlassPixels > 200, `Expected visible translucent blue stained-glass pixels, got ${blueGlassPixels}`);
+
+    // 2. Also verify fast JPEG card path runs cleanly with zero WebGL errors
+    const card = await renderer.renderFastCardJpeg(
+      [
+        {
+          label: "Coplanar Z-Fix Check",
+          bounds: { min: { x: 2, y: 1, z: 2 }, max: { x: 5, y: 2, z: 4 } },
+          camera: { label: "SE", azimuthDeg: 35, elevationDeg: 24 },
+        },
+      ],
+      "Coplanar Glass + Slab + Stair",
+      "Pass 2 POLYGON_OFFSET_FILL Verification",
+      { panelWidth: 320, panelHeight: 240, format: "jpeg" },
+    );
+    assert.equal(card.bytes[0], 0xff);
+    assert.equal(card.bytes[1], 0xd8);
+    const glStateAfterCard = await renderer.inspectGlState();
+    assert.equal(glStateAfterCard.error, 0);
+    assert.equal(glStateAfterCard.polygonOffsetFillEnabled, false);
+  } finally {
+    await renderer.close();
   }
 });

@@ -61,11 +61,20 @@ export interface RenderDiagnosticOptions {
 export type SemanticViewAngle = "N" | "S" | "E" | "W" | "NE" | "NW" | "SE" | "SW" | "top";
 export type SemanticViewPitch = "eye" | "iso" | "high" | number;
 export type SemanticViewMode = "textured" | "locks" | "clay" | "manmade";
+export type SemanticViewPreset = "floorplan_cutaway";
 
 export interface CustomViewRequest {
   readonly label?: string;
+  /** Legacy physical cutaway & framing box (kept for backwards-compatibility; `clipBounds` takes precedence). */
   readonly target?: "full" | Bounds3;
-  readonly angle: SemanticViewAngle;
+  /** Frames camera tightly onto this inclusive voxel box while keeping surrounding build geometry UNCLIPPED. */
+  readonly focusBounds?: Bounds3;
+  /** Explicit physical voxel cutaway box (decoupled from `focusBounds`; takes precedence over legacy `target`). */
+  readonly clipBounds?: Bounds3;
+  /** Built-in camera/cutaway preset ("floorplan_cutaway": top-down pitch=89 + clean ceiling cutaway). */
+  readonly preset?: SemanticViewPreset;
+  /** Camera compass direction (optional when `preset` or `eye`+`lookAt` is set; defaults to "top" for floorplan_cutaway, else "SE"). */
+  readonly angle?: SemanticViewAngle;
   readonly pitch?: SemanticViewPitch;
   readonly cutY?: { readonly min?: number; readonly max?: number };
   readonly mode?: SemanticViewMode;
@@ -1014,20 +1023,61 @@ export function buildPackOklabLookup(stack: ResolvedResourceStack): PackOklabLoo
   return { lookup, overriddenRatio };
 }
 
+function normalizeBounds3(b: Bounds3): Bounds3 {
+  return {
+    min: {
+      x: Math.floor(Math.min(b.min.x, b.max.x)),
+      y: Math.floor(Math.min(b.min.y, b.max.y)),
+      z: Math.floor(Math.min(b.min.z, b.max.z)),
+    },
+    max: {
+      x: Math.floor(Math.max(b.min.x, b.max.x)),
+      y: Math.floor(Math.max(b.min.y, b.max.y)),
+      z: Math.floor(Math.max(b.min.z, b.max.z)),
+    },
+  };
+}
+
 /**
- * Resolves the exact inclusive voxel intersection of `target` (Bounds3) and `cutY` clamped to `0..irSize-1` (P1-10).
- * Never allows a wider `cutY` to silently expand `target` height, and throws cleanly if the intersection is empty.
+ * Resolves the exact inclusive voxel cutaway box (`clipBounds` / legacy `target`) intersected with `cutY`
+ * (or auto ceiling cutaway for `preset: "floorplan_cutaway"`), clamped to `0..irSize-1` (P1-10 / Wave 4B).
+ * `focusBounds` NEVER shrinks physical `clipBounds` — if only `focusBounds` is provided (without `clipBounds`,
+ * legacy `target` Bounds3, `cutY`, or `preset: "floorplan_cutaway"`), returns `undefined` so surrounding geometry
+ * stays completely unclipped. Throws cleanly if the resolved intersection is empty.
  */
 export function resolveClipBoundsIntersection(
   irSize: { readonly x: number; readonly y: number; readonly z: number },
-  req: Pick<CustomViewRequest, "target" | "cutY">,
+  req: Pick<CustomViewRequest, "target" | "clipBounds" | "focusBounds" | "cutY" | "preset">,
+  fallbackFloorY?: number,
 ): Bounds3 | undefined {
-  const hasTarget = Boolean(req.target && req.target !== "full");
-  const cutMinRaw = req.cutY?.min;
-  const cutMaxRaw = req.cutY?.max;
-  if (!hasTarget && cutMinRaw === undefined && cutMaxRaw === undefined) return undefined;
+  const effectiveClipBox: Bounds3 | undefined =
+    req.clipBounds ?? (req.target && req.target !== "full" ? req.target : undefined);
+  const hasExplicitClipBox = effectiveClipBox !== undefined;
+  let cutMinRaw = req.cutY?.min;
+  let cutMaxRaw = req.cutY?.max;
 
-  const t = hasTarget ? (req.target as Bounds3) : null;
+  if (req.preset === "floorplan_cutaway" && cutMinRaw === undefined && cutMaxRaw === undefined) {
+    const refBox = req.focusBounds ?? effectiveClipBox;
+    let floorY = refBox
+      ? Math.floor(Math.min(refBox.min.y, refBox.max.y))
+      : fallbackFloorY !== undefined
+        ? Math.floor(fallbackFloorY)
+        : 0;
+    floorY = Math.max(0, Math.min(irSize.y - 1, floorY));
+    if (effectiveClipBox) {
+      const clipMinY = Math.max(0, Math.floor(effectiveClipBox.min.y));
+      const clipMaxY = Math.min(irSize.y - 1, Math.floor(effectiveClipBox.max.y));
+      if (clipMinY <= clipMaxY) {
+        floorY = Math.max(clipMinY, Math.min(clipMaxY, floorY));
+      }
+    }
+    cutMinRaw = floorY;
+    cutMaxRaw = Math.min(irSize.y - 1, floorY + 1);
+  }
+
+  if (!hasExplicitClipBox && cutMinRaw === undefined && cutMaxRaw === undefined) return undefined;
+
+  const t = effectiveClipBox ?? null;
   const minX = Math.max(0, t ? Math.floor(t.min.x) : 0);
   const maxX = Math.min(irSize.x - 1, t ? Math.floor(t.max.x) : irSize.x - 1);
   const minZ = Math.max(0, t ? Math.floor(t.min.z) : 0);
@@ -1053,23 +1103,57 @@ export function resolveClipBoundsIntersection(
   };
 }
 
-function resolveRequestClipBounds(ir: CanonicalVoxelIR, req: CustomViewRequest): Bounds3 | undefined {
-  return resolveClipBoundsIntersection(ir.size, req);
+function resolveRequestClipBounds(
+  ir: CanonicalVoxelIR,
+  req: CustomViewRequest,
+  getFloorplanDefaultFloorY?: () => number,
+): Bounds3 | undefined {
+  const needsFallbackFloorY =
+    req.preset === "floorplan_cutaway" &&
+    req.cutY?.min === undefined &&
+    req.cutY?.max === undefined &&
+    !req.focusBounds &&
+    !req.clipBounds &&
+    !(req.target && req.target !== "full");
+  const fallbackFloorY = needsFallbackFloorY && getFloorplanDefaultFloorY ? getFloorplanDefaultFloorY() : undefined;
+  return resolveClipBoundsIntersection(ir.size, req, fallbackFloorY);
 }
 
-function buildCustomViewPanelSpec(
+export function buildCustomViewPanelSpec(
   ir: CanonicalVoxelIR,
   req: CustomViewRequest,
   index: number,
   getFullBounds: () => Bounds3,
-  options: RenderCustomViewsOptions,
-  hasDarkOverlay: boolean,
+  options: Pick<RenderCustomViewsOptions, "nightMix" | "showDarkSpots" | "spectatorCut" | "skeleton"> = {},
+  hasDarkOverlay = false,
+  getFloorplanDefaultFloorY?: () => number,
 ): FastCardPanelSpec {
   const mode = req.mode ?? "textured";
-  const clipBounds = resolveRequestClipBounds(ir, req);
-  const hasExplicitTarget = Boolean(req.target && req.target !== "full");
+  const isFloorplan = req.preset === "floorplan_cutaway";
+  const resolvedFallbackFloorY =
+    getFloorplanDefaultFloorY ??
+    (() => options.skeleton?.stories?.[0]?.yFloor ?? Math.floor(getFullBounds().min.y));
+  const clipBounds = resolveRequestClipBounds(ir, req, resolvedFallbackFloorY);
+  const hasFocusBounds = Boolean(req.focusBounds);
+  const hasExplicitClipBox = Boolean(req.clipBounds || (req.target && req.target !== "full"));
   let frameBounds: Bounds3;
-  if (hasExplicitTarget && clipBounds) {
+  if (req.focusBounds) {
+    const fb = normalizeBounds3(req.focusBounds);
+    let yMin = fb.min.y;
+    let yMax = fb.max.y;
+    if (clipBounds) {
+      const clampedMin = Math.max(fb.min.y, clipBounds.min.y);
+      const clampedMax = Math.min(fb.max.y, clipBounds.max.y);
+      if (clampedMin <= clampedMax) {
+        yMin = clampedMin;
+        yMax = clampedMax;
+      }
+    }
+    frameBounds = {
+      min: { x: fb.min.x, y: yMin, z: fb.min.z },
+      max: { x: fb.max.x + 1, y: yMax + 1, z: fb.max.z + 1 },
+    };
+  } else if (hasExplicitClipBox && clipBounds) {
     frameBounds = {
       min: { x: clipBounds.min.x, y: clipBounds.min.y, z: clipBounds.min.z },
       max: { x: clipBounds.max.x + 1, y: clipBounds.max.y + 1, z: clipBounds.max.z + 1 },
@@ -1087,11 +1171,15 @@ function buildCustomViewPanelSpec(
       frameBounds = fullBounds;
     }
   }
-  const hasCutY = req.cutY?.min !== undefined || req.cutY?.max !== undefined;
+  const hasCutY = isFloorplan || req.cutY?.min !== undefined || req.cutY?.max !== undefined;
   const yTag =
     hasCutY && clipBounds ? ` Y=${clipBounds.min.y}..${clipBounds.max.y}` : "";
-  const angle = req.angle ? normalizeViewAngle(String(req.angle)) : "SE";
-  const pitch = normalizeViewPitch(req.pitch);
+  const angle: SemanticViewAngle = isFloorplan
+    ? "top"
+    : req.angle
+      ? normalizeViewAngle(String(req.angle))
+      : "SE";
+  const pitch: SemanticViewPitch = isFloorplan ? 89 : normalizeViewPitch(req.pitch);
   const az = ANGLE_AZIMUTH[angle];
   const elev =
     typeof pitch === "number"
@@ -1107,7 +1195,11 @@ function buildCustomViewPanelSpec(
     req.label ??
     (req.eye && req.lookAt
       ? `${index + 1}. FreeCam [${mode}]${yTag}`
-      : `${index + 1}. ${angle} ${typeof pitch === "number" ? `${pitch}deg` : pitch} [${mode}]${yTag}`);
+      : isFloorplan
+        ? `${index + 1}. Floorplan Cutaway [${mode}]${yTag}`
+        : hasFocusBounds
+          ? `${index + 1}. Focus ${angle} ${typeof pitch === "number" ? `${pitch}deg` : pitch} [${mode}]${yTag}`
+          : `${index + 1}. ${angle} ${typeof pitch === "number" ? `${pitch}deg` : pitch} [${mode}]${yTag}`);
   const nm = req.nightMix ?? options.nightMix ?? 0;
   const isSpec = Boolean(req.spectatorCut ?? options.spectatorCut);
   return {
@@ -1128,14 +1220,19 @@ function buildCustomViewPanelSpec(
     showEntities: true,
     showDarkSpots: Boolean((req.showDarkSpots ?? options.showDarkSpots) && hasDarkOverlay),
     ...(isSpec ? { spectatorCull: true } : {}),
+    ...(hasFocusBounds ? { skipContourProbes: true } : {}),
   };
 }
 
-function computeUnionMeshBounds(ir: CanonicalVoxelIR, reqs: readonly CustomViewRequest[]): Bounds3 | undefined {
+function computeUnionMeshBounds(
+  ir: CanonicalVoxelIR,
+  reqs: readonly CustomViewRequest[],
+  getFloorplanDefaultFloorY?: () => number,
+): Bounds3 | undefined {
   let minX = ir.size.x, minY = ir.size.y, minZ = ir.size.z;
   let maxX = -1, maxY = -1, maxZ = -1;
   for (const req of reqs) {
-    const b = resolveRequestClipBounds(ir, req);
+    const b = resolveRequestClipBounds(ir, req, getFloorplanDefaultFloorY);
     if (!b) return undefined; // At least one view needs the full volume
     if (b.min.x < minX) minX = b.min.x;
     if (b.min.y < minY) minY = b.min.y;
@@ -1201,8 +1298,6 @@ export async function renderCustomViewBatch(
   }
   const capped = requests.slice(0, 4);
   if (capped.length === 0) throw new Error("renderCustomViewBatch requires 1..4 view requests");
-  // Validate cutY ∩ target intersections upfront before launching browser or fallback
-  for (const req of capped) resolveRequestClipBounds(ir, req);
 
   let cachedSkel: TopologySkeletonJSON | undefined = options.skeleton;
   const getSkel = (): TopologySkeletonJSON => {
@@ -1220,6 +1315,13 @@ export async function renderCustomViewBatch(
     }
     return cachedFullBounds;
   };
+  const getFloorplanDefaultFloorY = (): number => {
+    const skel = getSkel();
+    return skel.stories?.[0]?.yFloor ?? skel.activeBuiltBounds.min.y;
+  };
+
+  // Validate cutY ∩ clipBounds/target intersections upfront before launching browser or fallback
+  for (const req of capped) resolveRequestClipBounds(ir, req, getFloorplanDefaultFloorY);
 
   if (options.forceCpuFallback) {
     const fb = renderCpu2dFallbackCard(ir, stack, { buildName: options.buildName, skeleton: getSkel() });
@@ -1232,7 +1334,7 @@ export async function renderCustomViewBatch(
   const renderer = options.renderer ?? new PersistentWebGLRenderer();
   try {
     const clipKeyOf = (r: CustomViewRequest): string => {
-      const b = resolveRequestClipBounds(ir, r);
+      const b = resolveRequestClipBounds(ir, r, getFloorplanDefaultFloorY);
       return b ? `${b.min.x},${b.min.y},${b.min.z}:${b.max.x},${b.max.y},${b.max.z}` : "full";
     };
     const isSpecOf = (r: CustomViewRequest): boolean => Boolean(r.spectatorCut ?? options.spectatorCut);
@@ -1246,7 +1348,7 @@ export async function renderCustomViewBatch(
     const ph = options.panelHeight ?? 960;
 
     const toFastPanel = (req: CustomViewRequest, i: number, hasDarkOverlay: boolean): FastCardPanelSpec =>
-      buildCustomViewPanelSpec(ir, req, i, getFullBounds, options, hasDarkOverlay);
+      buildCustomViewPanelSpec(ir, req, i, getFullBounds, options, hasDarkOverlay, getFloorplanDefaultFloorY);
 
     const sub = `${options.buildName} (${ir.size.x}×${ir.size.y}×${ir.size.z})`;
     if (uniqueBaseModes.size === 1) {
@@ -1254,7 +1356,7 @@ export async function renderCustomViewBatch(
       const anyLocks = capped.some((r) => (r.mode ?? "textured") === "locks");
       const anyHideFluids = fluidTag === "nf";
       const isBatchSpec = isSpecOf(capped[0]!);
-      const batchMeshBounds = computeUnionMeshBounds(ir, capped);
+      const batchMeshBounds = computeUnionMeshBounds(ir, capped, getFloorplanDefaultFloorY);
       const scene = buildSceneMeshes(ir, stack, {
         mode: onlyBase === "clay" ? "semantic_clay" : "textured",
         stripNatural: onlyBase === "manmade",
@@ -1292,7 +1394,7 @@ export async function renderCustomViewBatch(
     for (let i = 0; i < capped.length; i++) {
       const req = capped[i]!;
       const mode = req.mode ?? "textured";
-      const reqMeshBounds = resolveRequestClipBounds(ir, req);
+      const reqMeshBounds = resolveRequestClipBounds(ir, req, getFloorplanDefaultFloorY);
       const reqSpec = isSpecOf(req);
       const scene = buildSceneMeshes(ir, stack, {
         mode: mode === "clay" ? "semantic_clay" : "textured",
@@ -1360,8 +1462,6 @@ export async function renderCustomViews(
 ): Promise<Uint8Array> {
   const capped = requests.slice(0, 4);
   if (capped.length === 0) throw new Error("renderCustomViews requires 1..4 view requests");
-  // Validate cutY ∩ target intersections upfront before launching browser or fallback
-  for (const req of capped) resolveRequestClipBounds(ir, req);
 
   let cachedSkel: TopologySkeletonJSON | undefined = options.skeleton;
   const getSkel = (): TopologySkeletonJSON => {
@@ -1379,6 +1479,13 @@ export async function renderCustomViews(
     }
     return cachedFullBounds;
   };
+  const getFloorplanDefaultFloorY = (): number => {
+    const skel = getSkel();
+    return skel.stories?.[0]?.yFloor ?? skel.activeBuiltBounds.min.y;
+  };
+
+  // Validate cutY ∩ clipBounds/target intersections upfront before launching browser or fallback
+  for (const req of capped) resolveRequestClipBounds(ir, req, getFloorplanDefaultFloorY);
 
   if (options.forceCpuFallback) {
     return renderCpu2dFallbackCard(ir, stack, { buildName: options.buildName, skeleton: getSkel() }).pngBytes;
@@ -1388,7 +1495,7 @@ export async function renderCustomViews(
 
   try {
     const clipKeyOf = (r: CustomViewRequest): string => {
-      const b = resolveRequestClipBounds(ir, r);
+      const b = resolveRequestClipBounds(ir, r, getFloorplanDefaultFloorY);
       return b ? `${b.min.x},${b.min.y},${b.min.z}:${b.max.x},${b.max.y},${b.max.z}` : "full";
     };
     const isSpecOf = (r: CustomViewRequest): boolean => Boolean(r.spectatorCut ?? options.spectatorCut);
@@ -1406,7 +1513,7 @@ export async function renderCustomViews(
       const anyLocks = capped.some((r) => (r.mode ?? "textured") === "locks");
       const anyHideFluids = fluidTag === "nf";
       const isBatchSpec = isSpecOf(capped[0]!);
-      const batchMeshBounds = computeUnionMeshBounds(ir, capped);
+      const batchMeshBounds = computeUnionMeshBounds(ir, capped, getFloorplanDefaultFloorY);
       const scene = buildSceneMeshes(ir, stack, {
         mode: onlyBase === "clay" ? "semantic_clay" : "textured",
         stripNatural: onlyBase === "manmade",
@@ -1424,7 +1531,7 @@ export async function renderCustomViews(
       const pw = options.panelWidth ?? (capped.length === 1 ? 1280 : wantsFastJpeg ? 800 : 960);
       const ph = options.panelHeight ?? (capped.length === 1 ? 960 : wantsFastJpeg ? 600 : 720);
       const fastPanels: FastCardPanelSpec[] = capped.map((req, i) =>
-        buildCustomViewPanelSpec(ir, req, i, getFullBounds, options, Boolean(scene.darkSpotsOverlay)),
+        buildCustomViewPanelSpec(ir, req, i, getFullBounds, options, Boolean(scene.darkSpotsOverlay), getFloorplanDefaultFloorY),
       );
 
       const out = await renderer.renderFastCardJpeg(
@@ -1451,7 +1558,7 @@ export async function renderCustomViews(
     for (let i = 0; i < capped.length; i++) {
       const req = capped[i]!;
       const mode = req.mode ?? "textured";
-      const reqMeshBounds = resolveRequestClipBounds(ir, req);
+      const reqMeshBounds = resolveRequestClipBounds(ir, req, getFloorplanDefaultFloorY);
       const reqSpec = isSpecOf(req);
       const scene = buildSceneMeshes(ir, stack, {
         mode: mode === "clay" ? "semantic_clay" : "textured",
@@ -1467,7 +1574,7 @@ export async function renderCustomViews(
       });
       await renderer.loadScene(scene);
 
-      const panel = buildCustomViewPanelSpec(ir, req, i, getFullBounds, options, Boolean(scene.darkSpotsOverlay));
+      const panel = buildCustomViewPanelSpec(ir, req, i, getFullBounds, options, Boolean(scene.darkSpotsOverlay), getFloorplanDefaultFloorY);
       const view = await renderer.renderCamera(
         panel.bounds,
         panel.camera,
@@ -1481,6 +1588,7 @@ export async function renderCustomViews(
           showDarkSpots: panel.showDarkSpots,
           ...(panel.clipBounds ? { clipBounds: panel.clipBounds } : {}),
           ...(panel.spectatorCull ? { spectatorCull: true } : {}),
+          ...(panel.skipContourProbes ? { skipContourProbes: true } : {}),
         },
       );
       rendered.push(view);

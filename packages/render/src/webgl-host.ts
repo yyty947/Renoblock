@@ -42,6 +42,8 @@ export interface RenderShotOptions {
   readonly showEntities?: boolean;
   readonly showDarkSpots?: boolean;
   readonly spectatorCull?: boolean;
+  /** When true, skips iterative contour-probe framing pullback (keeps unclipped focusBounds framed tightly!). */
+  readonly skipContourProbes?: boolean;
 }
 
 export interface FastCardPanelSpec {
@@ -56,6 +58,8 @@ export interface FastCardPanelSpec {
   readonly showEntities?: boolean;
   readonly showDarkSpots?: boolean;
   readonly spectatorCull?: boolean;
+  /** When true, skips iterative contour-probe framing pullback (keeps unclipped focusBounds framed tightly!). */
+  readonly skipContourProbes?: boolean;
 }
 
 export interface FastCardRenderOptions {
@@ -425,15 +429,20 @@ function drawScenePass(opts) {
   }
 
   // Pass 2: Semi-transparent blocks (stained glass, water, ice)
+  // Positive polygon offset pushes coplanar translucent faces slightly behind opaque Pass 1 faces
+  // (eliminates diagonal triangle z-fighting against coplanar slabs, stairs, trapdoors, and pistons).
   gl.disable(gl.CULL_FACE);
   if (sceneBuffers.transparent) {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(false);
+    gl.enable(gl.POLYGON_OFFSET_FILL);
+    gl.polygonOffset(1.0, 1.0);
     gl.uniform1f(uAlphaLoc, 0.02);
     gl.uniform1f(uNightMixLoc, nightMix);
     gl.bindVertexArray(sceneBuffers.transparent.vao);
     gl.drawElements(gl.TRIANGLES, sceneBuffers.transparent.indexCount, gl.UNSIGNED_INT, 0);
+    gl.disable(gl.POLYGON_OFFSET_FILL);
   }
 
   // Pass 3: Detached dynamic overlays (uNightMix = 0.0 so locks/darkspots/entities stay vivid at night!)
@@ -496,6 +505,13 @@ function probeViewportPixels(width, height, bg) {
   return { fillRatio: Math.max(spanX, spanY), nonBg, touchesEdge, cxNorm, cyNorm };
 }
 
+window.__inspectGlState = () => ({
+  error: gl.getError(),
+  polygonOffsetFillEnabled: gl.isEnabled(gl.POLYGON_OFFSET_FILL),
+  polygonOffsetFactor: Number(gl.getParameter(gl.POLYGON_OFFSET_FACTOR)),
+  polygonOffsetUnits: Number(gl.getParameter(gl.POLYGON_OFFSET_UNITS)),
+});
+
 window.__renderShot = (opts) => {
   drawScenePass(opts);
   gl.finish();
@@ -526,10 +542,15 @@ function bMat4Persp(fovRad, aspect, near, far) {
 }
 function bMat4LookAt(eye, center) {
   let zx = eye.x - center.x, zy = eye.y - center.y, zz = eye.z - center.z;
-  const zLen = Math.hypot(zx, zy, zz) || 1;
+  let zLen = Math.hypot(zx, zy, zz);
+  if (zLen < 1e-5) { zz = 1; zLen = 1; }
   zx /= zLen; zy /= zLen; zz /= zLen;
   let xx = zz, xy = 0, xz = -zx;
-  const xLen = Math.hypot(xx, xy, xz) || 1;
+  let xLen = Math.hypot(xx, xy, xz);
+  if (xLen < 1e-5) {
+    xx = -zy; xy = zx; xz = 0;
+    xLen = Math.hypot(xx, xy, xz) || 1;
+  }
   xx /= xLen; xy /= xLen; xz /= xLen;
   const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
   return [
@@ -554,6 +575,7 @@ function bComputeCameraBasis(p) {
 }
 function bRefineFraming(p, rounds) {
   if (p.fixedMvp) return p.fixedMvp;
+  if (p.skipContourProbes || !rounds) return bBuildMvp(p, p.initialDist);
   let dist = p.initialDist;
   let pulledBack = false;
   const center = { x: p.center.x, y: p.center.y, z: p.center.z };
@@ -1000,13 +1022,13 @@ function compute8CornerDistance(bounds: Bounds3, camDir: Vec3, fovRad: number, a
   const dz = bounds.max.z - bounds.min.z;
   const radius = Math.max(1, Math.hypot(dx, dy, dz) / 2);
 
-  // Build camera basis (right, up, forward = -camDir)
+  // Build camera basis (right, up = cross(camDir, right), forward = -camDir)
   let rx = camDir.z, rz = -camDir.x;
   const rLen = Math.hypot(rx, rz) || 1;
   rx /= rLen; rz /= rLen;
-  const ux = -camDir.y * rx;
+  const ux = camDir.y * rz;
   const uy = camDir.z * rx - camDir.x * rz;
-  const uz = -camDir.y * rz;
+  const uz = -camDir.y * rx;
 
   const tanV = Math.tan(fovRad / 2);
   const tanH = tanV * aspect;
@@ -1239,7 +1261,7 @@ export class PersistentWebGLRenderer {
       return mat4Mul(proj, view);
     };
 
-    // 2–6 round low-res contour probe refinement (bypassed cleanly for explicit 1st-person free camera eye+lookAt!)
+    // 2–6 round low-res contour probe refinement (bypassed cleanly for explicit 1st-person free camera eye+lookAt or unclipped focusBounds!)
     let dist = initialDist;
     let fillRatio = 0;
     let mvpFinal: number[];
@@ -1247,6 +1269,8 @@ export class PersistentWebGLRenderer {
       const freeFov = (Math.max(20, Math.min(110, camera.fovDeg ?? 62)) * Math.PI) / 180;
       const far = Math.max(256, radius * 6 + 64);
       mvpFinal = mat4Mul(mat4Perspective(freeFov, aspect, 0.12, far), mat4LookAt(camera.eye, camera.lookAt));
+    } else if (shotOpts.skipContourProbes) {
+      mvpFinal = buildMvp(dist);
     } else {
       for (let round = 0; round < 6; round++) {
         const mvpProbe = buildMvp(dist);
@@ -1386,6 +1410,7 @@ export class PersistentWebGLRenderer {
         showEntities: p.showEntities ?? true,
         showDarkSpots: p.showDarkSpots ?? false,
         spectatorCull: p.spectatorCull === true,
+        skipContourProbes: p.skipContourProbes === true,
       };
     });
 
@@ -1496,6 +1521,7 @@ export class PersistentWebGLRenderer {
         showEntities: p.showEntities ?? true,
         showDarkSpots: p.showDarkSpots ?? false,
         spectatorCull: p.spectatorCull === true,
+        skipContourProbes: p.skipContourProbes === true,
       };
     });
 
@@ -1605,6 +1631,25 @@ export class PersistentWebGLRenderer {
       opts,
     )) as string;
     return new Uint8Array(Buffer.from(dataUrl.replace(/^data:image\/png;base64,/, ""), "base64"));
+  }
+
+  async inspectGlState(): Promise<{
+    readonly error: number;
+    readonly polygonOffsetFillEnabled: boolean;
+    readonly polygonOffsetFactor: number;
+    readonly polygonOffsetUnits: number;
+  }> {
+    await this.init();
+    return (await this.page!.evaluate(() =>
+      (globalThis as unknown as {
+        __inspectGlState(): {
+          error: number;
+          polygonOffsetFillEnabled: boolean;
+          polygonOffsetFactor: number;
+          polygonOffsetUnits: number;
+        };
+      }).__inspectGlState(),
+    ));
   }
 
   async close(): Promise<void> {
