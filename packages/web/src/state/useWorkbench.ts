@@ -9,6 +9,7 @@ import type {
   ProjectId,
   SurvivalProgressPreset,
   Vec3,
+  ZoneAnnotation,
   ZoneIntentRule,
 } from "@renoblock/contracts";
 import {
@@ -24,7 +25,7 @@ import {
   type VanillaAssetsStatus,
 } from "../client/api.js";
 import { browserPlatform } from "../client/platform.js";
-import type { BoxFace, ViewportCameraMode, ViewportToolMode } from "../engine/voxelEngine.js";
+import type { BoxFace, SelectionSubMode, ViewportCameraMode, ViewportToolMode } from "../engine/voxelEngine.js";
 import { formatMcBlockName } from "../i18n/mcLabels.js";
 
 export type InspectorTabId = "review" | "rules" | "export";
@@ -51,6 +52,21 @@ function writeHashProjectId(id: ProjectId | null): void {
   if (window.location.hash !== nextHash) {
     window.history.replaceState(null, "", nextHash || window.location.pathname);
   }
+}
+
+function applyDepthPadToBounds(base: Bounds3, dirs: readonly BoxFace[], pad: number): Bounds3 {
+  if (pad <= 0 || dirs.length === 0) return base;
+  let minX = base.min.x, minY = base.min.y, minZ = base.min.z;
+  let maxX = base.max.x, maxY = base.max.y, maxZ = base.max.z;
+  for (const d of dirs) {
+    if (d === "+x") maxX += pad;
+    else if (d === "-x") minX -= pad;
+    else if (d === "+y") maxY += pad;
+    else if (d === "-y") minY -= pad;
+    else if (d === "+z") maxZ += pad;
+    else if (d === "-z") minZ -= pad;
+  }
+  return { min: { x: minX, y: minY, z: minZ }, max: { x: maxX, y: maxY, z: maxZ } };
 }
 
 function formatUserFacingError(raw: string): string {
@@ -110,7 +126,9 @@ export function useWorkbench() {
   const [baseSceneRevisionTick, setBaseSceneRevisionTick] = useState(0);
 
   // Viewport controls
-  const [toolMode, setToolMode] = useState<ViewportToolMode>("browse");
+  const [toolMode, setToolModeRaw] = useState<ViewportToolMode>("browse");
+  const [selectionSubMode, setSelectionSubMode] = useState<SelectionSubMode>("two_point");
+  const [draftPurpose, setDraftPurpose] = useState<"rule" | "annotation">("rule");
   const [cameraMode, setCameraMode] = useState<ViewportCameraMode>("orbit");
   const [flyPointerLocked, setFlyPointerLocked] = useState(false);
   const [flySpeed, setFlySpeed] = useState(16);
@@ -127,6 +145,7 @@ export function useWorkbench() {
   const [showDarkSpots, setShowDarkSpots] = useState(false);
   const [showEntities, setShowEntities] = useState(true);
   const [showZoneRules, setShowZoneRules] = useState(true);
+  const [showAnnotations, setShowAnnotations] = useState(true);
   const [previewIter, setPreviewIter] = useState<number | null>(null);
   const [clipMin, setClipMin] = useState<Vec3>({ x: 0, y: 0, z: 0 });
   const [clipMax, setClipMax] = useState<Vec3>({ x: 64, y: 64, z: 64 });
@@ -135,15 +154,21 @@ export function useWorkbench() {
     max: { x: 64, y: 64, z: 64 },
   });
 
-  // Selection, rules, X-Ray Focus (Decision 3A) & Group highlight interaction
+  // Selection, rules, annotations, X-Ray Focus (Decision 3A) & Group highlight interaction
   const [boxCornerA, setBoxCornerA] = useState<Vec3 | null>(null);
   const [boxDraft, setBoxDraft] = useState<Bounds3 | null>(null);
+  const [surfaceBaseBounds, setSurfaceBaseBounds] = useState<Bounds3 | null>(null);
+  const [surfaceDepthDirs, setSurfaceDepthDirs] = useState<readonly BoxFace[]>([]);
+  const [surfaceDepthPad, setSurfaceDepthPad] = useState<0 | 2 | 4 | null>(null);
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
+  const [editingAnnotationId, setEditingAnnotationId] = useState<string | null>(null);
   const [lockedBoxFace, setLockedBoxFace] = useState<BoxFace | null>(null);
   const [hoveredBoxFace, setHoveredBoxFace] = useState<BoxFace | null>(null);
   const [pickedInfo, setPickedInfo] = useState<PickVoxelInfo | null>(null);
   const [hoveredRuleId, setHoveredRuleId] = useState<string | null>(null);
   const [selectedRuleId, setSelectedRuleId] = useState<string | null>(null);
+  const [hoveredAnnotationId, setHoveredAnnotationId] = useState<string | null>(null);
+  const [selectedAnnotationId, setSelectedAnnotationId] = useState<string | null>(null);
   const [focusBounds, setFocusBounds] = useState<Bounds3 | null>(null);
   const [focusLabel, setFocusLabel] = useState<string | null>(null);
   const [highlightedGroupId, setHighlightedGroupId] = useState<string | null>(null);
@@ -179,6 +204,81 @@ export function useWorkbench() {
   boxDraftRef.current = boxDraft;
   const boxCornerARef = useRef<Vec3 | null>(boxCornerA);
   boxCornerARef.current = boxCornerA;
+  const toolModeRef = useRef<ViewportToolMode>(toolMode);
+  toolModeRef.current = toolMode;
+  const editingRuleIdRef = useRef<string | null>(editingRuleId);
+  editingRuleIdRef.current = editingRuleId;
+  const editingAnnotationIdRef = useRef<string | null>(editingAnnotationId);
+  editingAnnotationIdRef.current = editingAnnotationId;
+  const surfaceBaseBoundsRef = useRef<Bounds3 | null>(surfaceBaseBounds);
+  surfaceBaseBoundsRef.current = surfaceBaseBounds;
+  const surfaceDepthDirsRef = useRef<readonly BoxFace[]>(surfaceDepthDirs);
+  surfaceDepthDirsRef.current = surfaceDepthDirs;
+
+  const setToolMode = useCallback(
+    (next: ViewportToolMode | ((prev: ViewportToolMode) => ViewportToolMode)) => {
+      setToolModeRaw((prev) => {
+        const resolved = typeof next === "function" ? next(prev) : next;
+        if (resolved !== prev) {
+          setBoxCornerA(null);
+          if (resolved === "annotate") {
+            setSelectionSubMode("screen_box");
+            if (editingRuleIdRef.current === null && editingAnnotationIdRef.current === null) {
+              setDraftPurpose("annotation");
+            }
+          } else if (resolved === "box") {
+            if (editingRuleIdRef.current === null && editingAnnotationIdRef.current === null) {
+              setDraftPurpose("rule");
+            }
+          }
+        }
+        return resolved;
+      });
+    },
+    [],
+  );
+
+  const clearSelectionDraft = useCallback((exitToBrowse = false) => {
+    setBoxDraft(null);
+    setBoxCornerA(null);
+    setSurfaceBaseBounds(null);
+    setSurfaceDepthDirs([]);
+    setSurfaceDepthPad(null);
+    setEditingRuleId(null);
+    setEditingAnnotationId(null);
+    setLockedBoxFace(null);
+    if (exitToBrowse) setToolModeRaw("browse");
+  }, []);
+
+  const applySurfaceSelection = useCallback(
+    (bounds: Bounds3, depthDirs: readonly BoxFace[], purpose: "rule" | "annotation") => {
+      setDraftPurpose(purpose);
+      setEditingRuleId(null);
+      setEditingAnnotationId(null);
+      setBoxCornerA(null);
+      setLockedBoxFace(null);
+      setSurfaceBaseBounds(bounds);
+      setSurfaceDepthDirs(depthDirs);
+      setSurfaceDepthPad(0);
+      setBoxDraft(bounds);
+      setInspectorOpen(true);
+      setInspectorTab("rules");
+    },
+    [],
+  );
+
+  const applySurfaceDepth = useCallback((pad: 0 | 2 | 4) => {
+    const base = surfaceBaseBoundsRef.current;
+    if (!base) return;
+    const dirs = surfaceDepthDirsRef.current;
+    setSurfaceDepthPad(pad);
+    setBoxDraft(applyDepthPadToBounds(base, dirs, pad));
+  }, []);
+
+  const setBoxDraftDirect = useCallback((bounds: Bounds3) => {
+    setSurfaceDepthPad(null);
+    setBoxDraft(bounds);
+  }, []);
   const toastSeqRef = useRef(1);
   const toastTimersRef = useRef<Map<number, number>>(new Map());
   const flyToastIdRef = useRef<number | null>(null);
@@ -332,9 +432,15 @@ export function useWorkbench() {
           setPreviewIter(null);
           setBoxCornerA(null);
           setBoxDraft(null);
+          setSurfaceBaseBounds(null);
+          setSurfaceDepthDirs([]);
+          setSurfaceDepthPad(null);
           setEditingRuleId(null);
+          setEditingAnnotationId(null);
           setLockedBoxFace(null);
           setHoveredBoxFace(null);
+          setHoveredAnnotationId(null);
+          setSelectedAnnotationId(null);
           setPickedInfo(null);
           setFocusBounds(null);
           setFocusLabel(null);
@@ -524,10 +630,10 @@ export function useWorkbench() {
           return;
         }
         if (boxDraftRef.current || boxCornerARef.current) {
-          setBoxCornerA(null);
-          setBoxDraft(null);
-          setEditingRuleId(null);
-          setLockedBoxFace(null);
+          clearSelectionDraft(true);
+          return;
+        }
+        if (toolModeRef.current !== "browse") {
           setToolMode("browse");
           return;
         }
@@ -562,6 +668,8 @@ export function useWorkbench() {
         setToolMode("box");
       } else if (e.key === "3") {
         setToolMode("eyedropper");
+      } else if (e.key === "4") {
+        setToolMode("annotate");
       } else if (key === "f" && activeProjectIdRef.current) {
         changeCameraMode((m) => (m === "fly" ? "orbit" : "fly"));
       } else if (e.key === "?" || (e.shiftKey && key === "/")) {
@@ -599,9 +707,10 @@ export function useWorkbench() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [changeCameraMode, detail?.detail.hasActiveIteration, previewIter]);
+  }, [changeCameraMode, clearSelectionDraft, detail?.detail.hasActiveIteration, previewIter, setToolMode]);
 
   const nudgeBoxDraftFace = useCallback((face: BoxFace, outwardDelta: number) => {
+    setSurfaceDepthPad(null);
     setBoxDraft((prev) => {
       if (!prev) return prev;
       let { x: minX, y: minY, z: minZ } = prev.min;
@@ -779,6 +888,97 @@ export function useWorkbench() {
       });
     }
   }, [patchActiveProject, pushToast]);
+
+  const createAnnotation = useCallback(
+    async (opts: {
+      readonly label?: string;
+      readonly bounds: Bounds3;
+      readonly quickTags?: readonly string[];
+      readonly comment: string;
+    }): Promise<ZoneAnnotation | null> => {
+      const pid = activeProjectIdRef.current;
+      const curDetail = detailRef.current;
+      if (!pid || !curDetail) return null;
+      const res = await runMutation("保存审阅批注", () =>
+        renoblockApi.createAnnotation(pid, {
+          ...(opts.label?.trim() ? { label: opts.label.trim() } : {}),
+          bounds: opts.bounds,
+          ...(opts.quickTags && opts.quickTags.length > 0 ? { quickTags: opts.quickTags } : {}),
+          comment: opts.comment.trim(),
+          expectedRevision: curDetail.project.record.revision,
+        }),
+      );
+      if (!res) return null;
+      await Promise.all([refreshProjectsList(), loadProjectDetail(pid, false)]);
+      pushToast("success", "已保存审阅批注", res.annotation.label ?? res.annotation.comment.slice(0, 36));
+      return res.annotation;
+    },
+    [loadProjectDetail, pushToast, refreshProjectsList, runMutation],
+  );
+
+  const updateAnnotation = useCallback(
+    async (
+      annotationId: string,
+      opts: {
+        readonly label?: string | null;
+        readonly bounds?: Bounds3;
+        readonly quickTags?: readonly string[] | null;
+        readonly comment?: string;
+      },
+    ): Promise<ZoneAnnotation | null> => {
+      const pid = activeProjectIdRef.current;
+      const curDetail = detailRef.current;
+      if (!pid || !curDetail) return null;
+      const res = await runMutation("更新审阅批注", () =>
+        renoblockApi.updateAnnotation(pid, annotationId, {
+          ...opts,
+          expectedRevision: curDetail.project.record.revision,
+        }),
+      );
+      if (!res) return null;
+      await Promise.all([refreshProjectsList(), loadProjectDetail(pid, false)]);
+      pushToast("success", "已更新审阅批注", res.annotation.label ?? res.annotation.comment.slice(0, 36));
+      return res.annotation;
+    },
+    [loadProjectDetail, pushToast, refreshProjectsList, runMutation],
+  );
+
+  const deleteAnnotation = useCallback(
+    async (annotationId: string): Promise<boolean> => {
+      const originPid = activeProjectIdRef.current;
+      const curDetail = detailRef.current;
+      if (!originPid || !curDetail) return false;
+      const currentAnns = curDetail.annotations ?? curDetail.project.record.annotations ?? [];
+      const removed = currentAnns.find((a) => a.id === annotationId);
+      const res = await runMutation("删除审阅批注", () =>
+        renoblockApi.deleteAnnotation(originPid, annotationId, curDetail.project.record.revision),
+      );
+      if (!res) return false;
+      if (editingAnnotationIdRef.current === annotationId) {
+        clearSelectionDraft(true);
+      }
+      await Promise.all([refreshProjectsList(), loadProjectDetail(originPid, false)]);
+      if (removed) {
+        pushToast("info", `已删除批注「${removed.label ?? removed.comment.slice(0, 18)}」`, undefined, {
+          label: "撤销",
+          onClick: () => {
+            if (activeProjectIdRef.current !== originPid) {
+              pushToast("warning", "已切换工程，请切回原工程再撤销");
+              return;
+            }
+            void createAnnotation({
+              label: removed.label,
+              bounds: removed.bounds,
+              quickTags: removed.quickTags,
+              comment: removed.comment,
+            });
+          },
+        });
+      }
+      return true;
+    },
+    [clearSelectionDraft, createAnnotation, loadProjectDetail, pushToast, refreshProjectsList, runMutation],
+  );
 
   const toggleGroupEnabled = useCallback(
     async (groupId: string, enabled: boolean) => {
@@ -1130,7 +1330,17 @@ export function useWorkbench() {
         const box = z.bounds
           ? `[${z.bounds.min.x}..${z.bounds.max.x}, Y=${z.bounds.min.y}..${z.bounds.max.y}, ${z.bounds.min.z}..${z.bounds.max.z}]`
           : z.clusterId ?? "全区";
-        lines.push(`  * [${z.intensity}] ${z.label} ${box}${z.note ? ` — ${z.note}` : ""}`);
+        const unlockTag = z.unlockDecorativeRedstone ? " [已解锁装饰红石/活塞]" : "";
+        lines.push(`  * [${z.intensity}] ${z.label ?? z.id} ${box}${unlockTag}${z.note ? ` — ${z.note}` : ""}`);
+      }
+    }
+    const anns = detail.annotations ?? r.annotations ?? [];
+    if (anns.length > 0) {
+      lines.push(`- 审阅批注便签（共 ${anns.length} 条）：`);
+      for (const ann of anns) {
+        const box = `[${ann.bounds.min.x}..${ann.bounds.max.x}, Y=${ann.bounds.min.y}..${ann.bounds.max.y}, ${ann.bounds.min.z}..${ann.bounds.max.z}]`;
+        const tags = ann.quickTags && ann.quickTags.length > 0 ? ` [${ann.quickTags.join(" / ")}]` : "";
+        lines.push(`  * ${ann.label ? `${ann.label} ` : ""}${box}${tags}：${ann.comment}`);
       }
     }
     const ok = await browserPlatform.copyText(lines.join("\n"));
@@ -1178,6 +1388,7 @@ export function useWorkbench() {
           (id) => !rejectedGroupIds.includes(id) && !deferredGroupIds.includes(id),
         );
   const approvalBindingStatus: ApprovalBindingStatus | null = detail?.approvalBindingStatus ?? null;
+  const annotations: readonly ZoneAnnotation[] = detail?.annotations ?? detail?.project.record.annotations ?? [];
 
   return {
     bootLoading,
@@ -1199,6 +1410,7 @@ export function useWorkbench() {
     temporarilyHiddenGroupIds,
     deferredGroupIds,
     approvalBindingStatus,
+    annotations,
     projects,
     activeProjectId,
     detail,
@@ -1207,6 +1419,10 @@ export function useWorkbench() {
     baseSceneRevisionTick,
     toolMode,
     setToolMode,
+    selectionSubMode,
+    setSelectionSubMode,
+    draftPurpose,
+    setDraftPurpose,
     cameraMode,
     setCameraMode: changeCameraMode,
     flyPointerLocked,
@@ -1239,6 +1455,8 @@ export function useWorkbench() {
     setShowEntities,
     showZoneRules,
     setShowZoneRules,
+    showAnnotations,
+    setShowAnnotations,
     previewIter,
     setPreviewIter,
     clipMin,
@@ -1250,8 +1468,17 @@ export function useWorkbench() {
     setBoxCornerA,
     boxDraft,
     setBoxDraft,
+    setBoxDraftDirect,
+    surfaceBaseBounds,
+    surfaceDepthDirs,
+    surfaceDepthPad,
+    applySurfaceSelection,
+    applySurfaceDepth,
+    clearSelectionDraft,
     editingRuleId,
     setEditingRuleId,
+    editingAnnotationId,
+    setEditingAnnotationId,
     lockedBoxFace,
     setLockedBoxFace,
     hoveredBoxFace,
@@ -1264,6 +1491,10 @@ export function useWorkbench() {
     setHoveredRuleId,
     selectedRuleId,
     setSelectedRuleId,
+    hoveredAnnotationId,
+    setHoveredAnnotationId,
+    selectedAnnotationId,
+    setSelectedAnnotationId,
     focusBounds,
     focusLabel,
     enterXrayFocus,
@@ -1273,6 +1504,9 @@ export function useWorkbench() {
     highlightedGroupBounds,
     setHighlightedGroupBounds,
     clearAllZoneRules,
+    createAnnotation,
+    updateAnnotation,
+    deleteAnnotation,
     inspectorOpen,
     setInspectorOpen,
     inspectorTab,

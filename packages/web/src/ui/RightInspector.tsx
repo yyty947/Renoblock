@@ -23,6 +23,7 @@ import {
   ChevronDownRegular,
   ChevronRightRegular,
   ClipboardTextLtrRegular,
+  CommentNoteRegular,
   CopyRegular,
   DeleteRegular,
   DocumentTextRegular,
@@ -32,6 +33,7 @@ import {
   FolderOpenRegular,
   HistoryRegular,
   LocationRegular,
+  LockOpenRegular,
   ProhibitedRegular,
   SelectObjectRegular,
   SparkleRegular,
@@ -45,6 +47,7 @@ import type {
   LandmarkProtectionLevel,
   ProjectEdgePolicy,
   SurvivalProgressPreset,
+  ZoneAnnotation,
   ZoneIntentRule,
 } from "@renoblock/contracts";
 import { browserPlatform } from "../client/platform.js";
@@ -112,6 +115,15 @@ const PROFILE_LABELS: Record<BuildProfile, string> = {
 
 const FACE_ORDER: readonly BoxFace[] = ["-x", "+x", "-y", "+y", "-z", "+z"];
 
+const ANNOTATION_QUICK_TAGS: readonly string[] = [
+  "收顺轮廓/去违章感",
+  "增加立体层次",
+  "保留原风格别大改",
+  "补可用内饰",
+  "别乱铺灯阵",
+  "把活塞当装饰重做",
+];
+
 function onCardKey(e: KeyboardEvent<HTMLElement>, action: () => void) {
   if (e.key === "Enter" || e.key === " ") {
     e.preventDefault();
@@ -126,8 +138,13 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
   const [draftLabel, setDraftLabel] = useState("重点区域");
   const [draftIntensity, setDraftIntensity] = useState<ZoneIntentRule["intensity"]>("light_remodel");
   const [draftLandmark, setDraftLandmark] = useState<LandmarkProtectionLevel>("none");
+  const [draftUnlockDecorativeRedstone, setDraftUnlockDecorativeRedstone] = useState(false);
   const [draftNote, setDraftNote] = useState("");
   const [editingAiOriginalNote, setEditingAiOriginalNote] = useState<string | null>(null);
+  const [annLabel, setAnnLabel] = useState("");
+  const [annQuickTags, setAnnQuickTags] = useState<readonly string[]>([]);
+  const [annComment, setAnnComment] = useState("");
+  const [annCommentErr, setAnnCommentErr] = useState<string | null>(null);
   const [banInput, setBanInput] = useState("");
   const [recycleFirst, setRecycleFirst] = useState(
     () => (detail?.project.record.buildProfile ?? "survival_base") === "survival_base",
@@ -157,6 +174,27 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
   useEffect(() => {
     setRecycleFirst(profile === "survival_base");
   }, [profile]);
+
+  // Reset form fields cleanly whenever a fresh draft (not editing an existing item) is started or cleared
+  useEffect(() => {
+    if (wb.boxDraft === null) {
+      setAnnCommentErr(null);
+      return;
+    }
+    if (wb.draftPurpose === "annotation" && wb.editingAnnotationId === null) {
+      setAnnLabel("");
+      setAnnQuickTags([]);
+      setAnnComment("");
+      setAnnCommentErr(null);
+    } else if (wb.draftPurpose === "rule" && wb.editingRuleId === null) {
+      setDraftLabel("重点区域");
+      setDraftIntensity("light_remodel");
+      setDraftLandmark("none");
+      setDraftUnlockDecorativeRedstone(false);
+      setDraftNote("");
+      setEditingAiOriginalNote(null);
+    }
+  }, [wb.boxDraft === null, wb.draftPurpose, wb.editingAnnotationId, wb.editingRuleId]);
 
   const advisories = detail?.detail.activeAudit?.advisories ?? [];
   const groupedAdvisories = useMemo(() => {
@@ -218,6 +256,8 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
 
   const startEditRule = (z: ZoneIntentRule) => {
     if (!z.bounds) return;
+    wb.clearSelectionDraft(false);
+    wb.setDraftPurpose("rule");
     wb.setEditingRuleId(z.id);
     wb.setBoxDraft(z.bounds);
     wb.setSelectedRuleId(z.id);
@@ -226,21 +266,69 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
     setDraftLabel(z.label ?? "重点区域");
     setDraftIntensity(z.intensity);
     setDraftLandmark(z.landmarkProtection ?? "none");
+    setDraftUnlockDecorativeRedstone(Boolean(z.unlockDecorativeRedstone));
     const isAi = isAiRegisteredRule(z.note);
     setEditingAiOriginalNote(isAi ? (z.note ?? null) : null);
     setDraftNote(isAi ? "" : formatRuleNote(z.note));
     viewportApiRef.current?.flyToBounds(z.bounds);
   };
 
-  const cancelDraft = () => {
-    wb.setBoxDraft(null);
-    wb.setBoxCornerA(null);
-    wb.setEditingRuleId(null);
+  const startEditAnnotation = (ann: ZoneAnnotation) => {
+    wb.clearSelectionDraft(false);
+    wb.setDraftPurpose("annotation");
+    wb.setEditingAnnotationId(ann.id);
+    wb.setBoxDraft(ann.bounds);
+    wb.setSelectedAnnotationId(ann.id);
     wb.setLockedBoxFace(null);
-    wb.setToolMode("browse"); // Always exit box mode cleanly so next click won't start an accidental box!
+    wb.setToolMode("annotate");
+    setAnnLabel(ann.label ?? "");
+    setAnnQuickTags(ann.quickTags ? [...ann.quickTags] : []);
+    setAnnComment(ann.comment);
+    setAnnCommentErr(null);
+    viewportApiRef.current?.flyToBounds(ann.bounds);
+  };
+
+  const cancelDraft = () => {
+    wb.clearSelectionDraft(true);
     setDraftLabel("重点区域");
+    setDraftUnlockDecorativeRedstone(false);
     setDraftNote("");
     setEditingAiOriginalNote(null);
+    setAnnLabel("");
+    setAnnQuickTags([]);
+    setAnnComment("");
+    setAnnCommentErr(null);
+  };
+
+  const toggleQuickTag = (tag: string) => {
+    setAnnQuickTags((prev) => (prev.includes(tag) ? prev.filter((item) => item !== tag) : [...prev, tag]));
+    if (annCommentErr) setAnnCommentErr(null);
+  };
+
+  const saveAnnotationDraft = async () => {
+    if (!wb.boxDraft) return;
+    const effectiveComment = annComment.trim() || annQuickTags.join("；");
+    if (!effectiveComment) {
+      setAnnCommentErr("请点选至少一个快捷标签，或输入批注说明后再保存。");
+      return;
+    }
+    if (wb.editingAnnotationId) {
+      const updated = await wb.updateAnnotation(wb.editingAnnotationId, {
+        label: annLabel.trim() ? annLabel.trim() : null,
+        bounds: wb.boxDraft,
+        quickTags: annQuickTags.length > 0 ? annQuickTags : null,
+        comment: effectiveComment,
+      });
+      if (updated) cancelDraft();
+    } else {
+      const created = await wb.createAnnotation({
+        ...(annLabel.trim() ? { label: annLabel.trim() } : {}),
+        bounds: wb.boxDraft,
+        ...(annQuickTags.length > 0 ? { quickTags: annQuickTags } : {}),
+        comment: effectiveComment,
+      });
+      if (created) cancelDraft();
+    }
   };
 
   const saveBoxRule = async () => {
@@ -248,12 +336,14 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
     const isEditing = wb.editingRuleId !== null;
     const prevRule = isEditing ? record.zoneRules.find((r) => r.id === wb.editingRuleId) : undefined;
     const finalNote = draftNote.trim() || editingAiOriginalNote || undefined;
+    const unlockRedstone = draftIntensity !== "locked" && draftUnlockDecorativeRedstone;
     const rule: ZoneIntentRule = {
       id: wb.editingRuleId ?? `z_${Date.now().toString(36)}`,
       label: draftLabel.trim() || "未命名区域",
       bounds: wb.boxDraft,
       intensity: draftIntensity,
       ...(draftIntensity !== "locked" && draftLandmark !== "none" ? { landmarkProtection: draftLandmark } : {}),
+      ...(unlockRedstone ? { unlockDecorativeRedstone: true } : {}),
       ...(finalNote ? { note: finalNote } : {}),
     };
     const nextRules = isEditing
@@ -261,10 +351,12 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
       : [...record.zoneRules, rule];
     const wasHardLocked = Boolean(prevRule && (prevRule.intensity === "locked" || prevRule.landmarkProtection === "strict"));
     const isHardLocked = rule.intensity === "locked" || rule.landmarkProtection === "strict";
+    const wasDecoUnlock = Boolean(prevRule?.unlockDecorativeRedstone);
+    const isDecoUnlock = Boolean(rule.unlockDecorativeRedstone);
     const ok = await wb.patchActiveProject(
       { zoneRules: nextRules },
-      isEditing ? `已更新规则「${rule.label}」` : `已保存规则「${rule.label}」（锁定即时生效，改建要求下次 AI 施工生效）`,
-      wasHardLocked || isHardLocked,
+      isEditing ? `已更新规则「${rule.label}」` : `已保存规则「${rule.label}」（锁定与解锁即时生效，改建要求下次施工生效）`,
+      wasHardLocked || isHardLocked || wasDecoUnlock || isDecoUnlock,
     );
     if (ok) {
       cancelDraft();
@@ -951,10 +1043,181 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
         {/* TAB 2: 规则与配置 */}
         {wb.inspectorTab === "rules" && (
           <div key="rules" className="rb-tab-pane">
-            {/* Smooth collapsible 3D Box Draft / In-Place Rule Editor (zero jump of list below!) */}
-            <div className={`rb-strip-collapse ${wb.boxDraft !== null ? "open" : ""}`}>
+            {/* Smooth collapsible Lightweight Review Annotation Sticky-Note Editor */}
+            <div className={`rb-strip-collapse ${wb.boxDraft !== null && wb.draftPurpose === "annotation" ? "open" : ""}`}>
               <div>
-                {wb.boxDraft && (
+                {wb.boxDraft && wb.draftPurpose === "annotation" && (
+                  <div className="rb-section-card rb-ann-draft-card" style={{ marginBottom: 2 }}>
+                    <div className="rb-row-between">
+                      <div className="rb-row" style={{ gap: 5 }}>
+                        <CommentNoteRegular fontSize={15} style={{ color: "var(--colorPaletteMarigoldForeground2)" }} />
+                        <strong style={{ fontSize: 13 }}>
+                          {wb.editingAnnotationId ? "编辑审阅批注" : "新建审阅批注便签"}
+                        </strong>
+                      </div>
+                      <Badge size="small" appearance="tint" color="warning" className="rb-mono">
+                        {wb.boxDraft.max.x - wb.boxDraft.min.x + 1}×{wb.boxDraft.max.y - wb.boxDraft.min.y + 1}×
+                        {wb.boxDraft.max.z - wb.boxDraft.min.z + 1} 格
+                      </Badge>
+                    </div>
+                    <span className="rb-ann-tag-badge" style={{ alignSelf: "flex-start" }}>
+                      轻量审阅便签 · 不改保护锁 · 下次施工给 AI 参考
+                    </span>
+
+                    {wb.surfaceBaseBounds !== null && (
+                      <div className="rb-draft-depth-row">
+                        <Caption1 style={{ fontWeight: 600, color: "var(--colorNeutralForeground2)" }}>穿透深度：</Caption1>
+                        {(
+                          [
+                            [0, "表层"],
+                            [2, "+2 格"],
+                            [4, "+4 格"],
+                          ] as const
+                        ).map(([pad, lbl]) => (
+                          <Button
+                            key={pad}
+                            size="small"
+                            appearance={wb.surfaceDepthPad === pad ? "primary" : "outline"}
+                            style={{ minWidth: 44, padding: "0 7px" }}
+                            onClick={() => wb.applySurfaceDepth(pad)}
+                          >
+                            {lbl}
+                          </Button>
+                        ))}
+                      </div>
+                    )}
+
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
+                      {FACE_ORDER.map((face) => {
+                        const isLocked = wb.lockedBoxFace === face;
+                        const shortFace = BOX_FACE_LABELS[face].replace("面 ", "");
+                        return (
+                          <div
+                            key={face}
+                            className="rb-row-between"
+                            style={{
+                              fontSize: 12,
+                              padding: "2px 4px",
+                              borderRadius: "var(--borderRadiusMedium)",
+                              minWidth: 0,
+                              background: isLocked ? "var(--colorNeutralBackground1)" : "transparent",
+                            }}
+                            onMouseEnter={() => wb.setHoveredBoxFace(face)}
+                            onMouseLeave={() => wb.setHoveredBoxFace(null)}
+                          >
+                            <button
+                              type="button"
+                              className="rb-focusable"
+                              style={{
+                                border: "none",
+                                background: "transparent",
+                                padding: "2px 4px",
+                                fontFamily: "inherit",
+                                fontSize: 12,
+                                cursor: "pointer",
+                                whiteSpace: "nowrap",
+                                fontWeight: isLocked ? 700 : 500,
+                                color: isLocked ? "var(--colorPaletteMarigoldForeground2)" : "var(--colorNeutralForeground1)",
+                              }}
+                              onClick={() => wb.setLockedBoxFace((prev) => (prev === face ? null : face))}
+                              title={`点击锁定${BOX_FACE_LABELS[face]}，也可直接拖拉 3D 选框面`}
+                            >
+                              {shortFace}
+                            </button>
+                            <div className="rb-row" style={{ gap: 2, flexShrink: 0 }}>
+                              <Tooltip content="向内收 1 格" relationship="label">
+                                <Button
+                                  size="small"
+                                  appearance="subtle"
+                                  icon={<SubtractRegular />}
+                                  aria-label={`${BOX_FACE_LABELS[face]}向内收 1 格`}
+                                  onClick={() => wb.nudgeBoxDraftFace(face, -1)}
+                                />
+                              </Tooltip>
+                              <Tooltip content="向外扩 1 格" relationship="label">
+                                <Button
+                                  size="small"
+                                  appearance="subtle"
+                                  icon={<AddRegular />}
+                                  aria-label={`${BOX_FACE_LABELS[face]}向外扩 1 格`}
+                                  onClick={() => wb.nudgeBoxDraftFace(face, 1)}
+                                />
+                              </Tooltip>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    <Input
+                      size="small"
+                      aria-label="部位名称（选填）"
+                      value={annLabel}
+                      onChange={(_, d) => setAnnLabel(d.value)}
+                      placeholder="部位名称（选填，如：正面山墙 / 东侧窗户）"
+                    />
+
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <Caption1 style={{ fontWeight: 600, color: "var(--colorNeutralForeground2)" }}>
+                        一键快捷意见（可多选）：
+                      </Caption1>
+                      <div className="rb-row" style={{ flexWrap: "wrap", gap: 5 }}>
+                        {ANNOTATION_QUICK_TAGS.map((tag) => {
+                          const active = annQuickTags.includes(tag);
+                          return (
+                            <button
+                              key={tag}
+                              type="button"
+                              className={`rb-quick-tag-pill ${active ? "active" : ""}`}
+                              aria-pressed={active}
+                              onClick={() => toggleQuickTag(tag)}
+                            >
+                              {tag}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <Field
+                      validationState={annCommentErr ? "error" : "none"}
+                      validationMessage={annCommentErr ?? undefined}
+                    >
+                      <Textarea
+                        size="small"
+                        rows={2}
+                        aria-label="批注说明"
+                        value={annComment}
+                        onChange={(_, d) => {
+                          setAnnComment(d.value);
+                          if (annCommentErr) setAnnCommentErr(null);
+                        }}
+                        placeholder="写下想让 AI 调整或留意的地方（也可只点上方快捷意见直接保存）"
+                      />
+                    </Field>
+
+                    <div className="rb-row">
+                      <Button
+                        size="small"
+                        appearance="primary"
+                        disabled={isAiBusy}
+                        onClick={() => void saveAnnotationDraft()}
+                      >
+                        {wb.editingAnnotationId ? "保存修改" : "保存批注"}
+                      </Button>
+                      <Button size="small" appearance="secondary" onClick={cancelDraft}>
+                        清除选区
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Smooth collapsible 3D Box Draft / In-Place Rule Editor (zero jump of list below!) */}
+            <div className={`rb-strip-collapse ${wb.boxDraft !== null && wb.draftPurpose === "rule" ? "open" : ""}`}>
+              <div>
+                {wb.boxDraft && wb.draftPurpose === "rule" && (
                   <div
                     className="rb-section-card"
                     style={{ borderColor: "var(--colorBrandStroke1)", background: "var(--colorBrandBackground2)", marginBottom: 2 }}
@@ -977,6 +1240,29 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                     <span className="rb-timing-tag ai" style={{ alignSelf: "flex-start" }}>
                       草稿未保存 · 点下方保存后 AI 才可见
                     </span>
+
+                    {wb.surfaceBaseBounds !== null && (
+                      <div className="rb-draft-depth-row">
+                        <Caption1 style={{ fontWeight: 600, color: "var(--colorNeutralForeground2)" }}>穿透深度：</Caption1>
+                        {(
+                          [
+                            [0, "表层"],
+                            [2, "+2 格"],
+                            [4, "+4 格"],
+                          ] as const
+                        ).map(([pad, lbl]) => (
+                          <Button
+                            key={pad}
+                            size="small"
+                            appearance={wb.surfaceDepthPad === pad ? "primary" : "outline"}
+                            style={{ minWidth: 44, padding: "0 7px" }}
+                            onClick={() => wb.applySurfaceDepth(pad)}
+                          >
+                            {lbl}
+                          </Button>
+                        ))}
+                      </div>
+                    )}
 
                     <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
                       {FACE_ORDER.map((face) => {
@@ -1011,7 +1297,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                                 color: isLocked ? "var(--colorBrandForeground1)" : "var(--colorNeutralForeground1)",
                               }}
                               onClick={() => wb.setLockedBoxFace((prev) => (prev === face ? null : face))}
-                              title={`点击锁定${BOX_FACE_LABELS[face]}，用 Alt+滚轮 快捷推拉`}
+                              title={`点击锁定${BOX_FACE_LABELS[face]}，也可直接拖拉 3D 选框面`}
                             >
                               {shortFace}
                             </button>
@@ -1052,7 +1338,11 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                       aria-label="改造强度"
                       value={INTENSITY_LABELS[draftIntensity]}
                       selectedOptions={[draftIntensity]}
-                      onOptionSelect={(_, d) => setDraftIntensity(d.optionValue as ZoneIntentRule["intensity"])}
+                      onOptionSelect={(_, d) => {
+                        const nextInt = d.optionValue as ZoneIntentRule["intensity"];
+                        setDraftIntensity(nextInt);
+                        if (nextInt === "locked") setDraftUnlockDecorativeRedstone(false);
+                      }}
                     >
                       {(Object.keys(INTENSITY_LABELS) as ZoneIntentRule["intensity"][]).map((k) => (
                         <Option key={k} value={k}>
@@ -1079,6 +1369,19 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                         <Option value="strict">地标保护：严格原样</Option>
                       </Dropdown>
                     )}
+                    {draftIntensity !== "locked" && (
+                      <div className={`rb-unlock-redstone-box ${draftUnlockDecorativeRedstone ? "active" : ""}`}>
+                        <Checkbox
+                          disabled={isAiBusy}
+                          checked={draftUnlockDecorativeRedstone}
+                          onChange={(_, d) => setDraftUnlockDecorativeRedstone(Boolean(d.checked))}
+                          label="将此区红石/活塞视为装饰解锁"
+                        />
+                        <Caption1 style={{ color: "var(--colorNeutralForeground2)", paddingLeft: 28, lineHeight: 1.4 }}>
+                          仅解锁此框内红石与活塞供 AI 改造，箱子、实体与功能块仍保持保护。
+                        </Caption1>
+                      </div>
+                    )}
                     <Textarea
                       size="small"
                       rows={2}
@@ -1100,43 +1403,170 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
               </div>
             </div>
 
-            {/* Zone rules list (unified naming with Top-Left [2 3D 框选] + Clear All!) */}
+            {/* Dedicated Review Annotations Section (decoupled from hard lock ZoneIntentRules!) */}
             <div className="rb-section-card">
               <div className="rb-row-between">
-                <strong style={{ fontSize: 13 }}>
-                  {t("rules.zones")}
+                <div className="rb-row" style={{ gap: 5 }}>
+                  <CommentNoteRegular fontSize={15} style={{ color: "var(--colorPaletteMarigoldForeground2)" }} />
+                  <strong style={{ fontSize: 13 }}>
+                    审阅批注便签
+                    {wb.annotations.length > 0 ? `（${wb.annotations.length}）` : ""}
+                  </strong>
+                </div>
+                <Button
+                  size="small"
+                  appearance={wb.toolMode === "annotate" ? "primary" : "outline"}
+                  icon={<CommentNoteRegular />}
+                  onClick={() => {
+                    if (wb.toolMode === "annotate") {
+                      cancelDraft();
+                    } else {
+                      wb.clearSelectionDraft(false);
+                      wb.setDraftPurpose("annotation");
+                      setAnnLabel("");
+                      setAnnQuickTags([]);
+                      setAnnComment("");
+                      setAnnCommentErr(null);
+                      wb.setToolMode("annotate");
+                    }
+                  }}
+                >
+                  {wb.toolMode === "annotate" ? "退出批注" : "新建批注 (4)"}
+                </Button>
+              </div>
+
+              {wb.annotations.length === 0 ? (
+                <Caption1 style={{ color: "var(--colorNeutralForeground3)", lineHeight: 1.45 }}>
+                  按快捷键 4 或点上方按钮，用屏幕框选、套索或智能吸选圈出局部立面，贴上轻便修改意见（琥珀色框显示，不改动保护锁）。
+                </Caption1>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {wb.annotations.map((ann) => {
+                    const loc = formatSpatialLocation(ann.bounds.min, stories, builtBounds);
+                    const focusAnn = () => {
+                      wb.setSelectedAnnotationId(ann.id);
+                      focusBox(ann.bounds, `批注：${ann.label ?? loc}`);
+                    };
+                    return (
+                      <div
+                        key={ann.id}
+                        role="button"
+                        tabIndex={0}
+                        className={`rb-ann-card ${wb.selectedAnnotationId === ann.id || wb.editingAnnotationId === ann.id ? "selected" : ""}`}
+                        onMouseEnter={() => wb.setHoveredAnnotationId(ann.id)}
+                        onMouseLeave={() => wb.setHoveredAnnotationId(null)}
+                        onClick={focusAnn}
+                        onKeyDown={(e) => onCardKey(e, focusAnn)}
+                      >
+                        <div className="rb-row-between">
+                          <strong
+                            style={{
+                              fontSize: 12.5,
+                              minWidth: 0,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                            title={ann.label ?? loc}
+                          >
+                            {ann.label ?? loc}
+                          </strong>
+                          <div className="rb-row" style={{ gap: 2, flexShrink: 0 }}>
+                            <Tooltip content="编辑此批注选区与说明" relationship="label">
+                              <Button
+                                size="small"
+                                appearance="subtle"
+                                icon={<EditRegular />}
+                                aria-label={`编辑批注 ${ann.label ?? loc}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  startEditAnnotation(ann);
+                                }}
+                              />
+                            </Tooltip>
+                            <Tooltip content="删除此批注（支持 7 秒内撤销）" relationship="label">
+                              <Button
+                                size="small"
+                                appearance="subtle"
+                                disabled={isAiBusy}
+                                icon={<DeleteRegular />}
+                                aria-label={`删除批注 ${ann.label ?? loc}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void wb.deleteAnnotation(ann.id);
+                                }}
+                              />
+                            </Tooltip>
+                          </div>
+                        </div>
+                        <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+                          {loc} · {ann.bounds.max.x - ann.bounds.min.x + 1}×{ann.bounds.max.y - ann.bounds.min.y + 1}×
+                          {ann.bounds.max.z - ann.bounds.min.z + 1} 格
+                        </Caption1>
+                        {ann.quickTags && ann.quickTags.length > 0 && (
+                          <div className="rb-row" style={{ flexWrap: "wrap", gap: 4 }}>
+                            {ann.quickTags.map((tag) => (
+                              <span key={tag} className="rb-ann-tag-badge">
+                                {tag}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        <Caption1 style={{ color: "var(--colorNeutralForeground1)", lineHeight: 1.45 }}>
+                          {ann.comment}
+                        </Caption1>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Zone rules list (unified naming with Top-Left [2 区域规则] + Clear All!) */}
+            <div className="rb-section-card">
+              <div className="rb-row-between" style={{ gap: 6 }}>
+                <strong style={{ fontSize: 13, whiteSpace: "nowrap" }}>
+                  3D 区域规则
                   {record.zoneRules.length > 0 ? `（${record.zoneRules.length}）` : ""}
                 </strong>
-                <div className="rb-row" style={{ gap: 4 }}>
+                <div className="rb-row" style={{ gap: 4, flexShrink: 0 }}>
                   {record.zoneRules.length > 0 && (
                     <Tooltip content="清空全部已保存的 3D 区域规则（支持 7 秒内一键撤销）" relationship="label">
-                      <Button size="small" appearance="subtle" disabled={isAiBusy} onClick={() => void wb.clearAllZoneRules()}>
-                        清空全部
+                      <Button
+                        size="small"
+                        appearance="subtle"
+                        style={{ whiteSpace: "nowrap", minWidth: "auto" }}
+                        disabled={isAiBusy}
+                        onClick={() => void wb.clearAllZoneRules()}
+                      >
+                        清空
                       </Button>
                     </Tooltip>
                   )}
                   <Button
                     size="small"
                     appearance={wb.toolMode === "box" ? "primary" : "outline"}
+                    style={{ whiteSpace: "nowrap" }}
                     icon={<SelectObjectRegular />}
                     onClick={() => {
                       if (wb.toolMode === "box") {
                         cancelDraft();
                       } else {
-                        wb.setBoxDraft(null);
-                        wb.setEditingRuleId(null);
+                        wb.clearSelectionDraft(false);
+                        wb.setDraftPurpose("rule");
+                        setDraftUnlockDecorativeRedstone(false);
                         wb.setToolMode("box");
                       }
                     }}
                   >
-                    {wb.toolMode === "box" ? "退出框选" : "使用 3D 框选 (2)"}
+                    {wb.toolMode === "box" ? "退出框选" : "新建规则 (2)"}
                   </Button>
                 </div>
               </div>
 
               {record.zoneRules.length === 0 ? (
-                <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
-                  按快捷键 2 或点上方按钮，在建筑上点两角拉出 3D 选框，即可加保护锁或给 AI 留修改说明。
+                <Caption1 style={{ color: "var(--colorNeutralForeground3)", lineHeight: 1.45 }}>
+                  按快捷键 2 或点上方按钮框选 3D 区域，即可设置保护锁定、改造强度或解锁此区装饰红石/活塞。
                 </Caption1>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -1216,7 +1646,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                             </Tooltip>
                           </div>
                         </div>
-                        <div className="rb-row-between">
+                        <div className="rb-row-between" style={{ flexWrap: "wrap", gap: 4 }}>
                           {z.bounds && (
                             <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
                               {formatSpatialLocation(z.bounds.min, stories, builtBounds)} ·{" "}
@@ -1224,7 +1654,17 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                               {z.bounds.max.z - z.bounds.min.z + 1} 格
                             </Caption1>
                           )}
-                          {isAi && <span className="rb-timing-tag ai">AI 自动保护</span>}
+                          <div className="rb-row" style={{ gap: 4 }}>
+                            {z.unlockDecorativeRedstone && (
+                              <Tooltip content="玩家已允许 AI 改造此框内红石与活塞（箱子/实体/功能块仍受保护）" relationship="description">
+                                <span className="rb-ann-tag-badge" style={{ gap: 3 }}>
+                                  <LockOpenRegular fontSize={11} />
+                                  已解锁装饰红石/活塞
+                                </span>
+                              </Tooltip>
+                            )}
+                            {isAi && <span className="rb-timing-tag ai">AI 自动保护</span>}
+                          </div>
                         </div>
                         {z.note && <Caption1>{formatRuleNote(z.note)}</Caption1>}
                       </div>

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import {
+  Badge,
   Button,
   Caption1,
   Divider,
@@ -17,6 +18,7 @@ import {
   BoxMultipleRegular,
   ChevronDownRegular,
   ChevronUpRegular,
+  CommentNoteRegular,
   CursorRegular,
   CutRegular,
   DismissRegular,
@@ -24,6 +26,7 @@ import {
   EyeRegular,
   EyedropperRegular,
   FlashlightRegular,
+  LassoRegular,
   LockClosedRegular,
   NavigationRegular,
   OptionsRegular,
@@ -31,6 +34,8 @@ import {
   ProhibitedRegular,
   SelectObjectRegular,
   SplitVerticalRegular,
+  SquareHintRegular,
+  WandRegular,
   WeatherMoonRegular,
   WeatherSunnyRegular,
   ZoomInRegular,
@@ -39,7 +44,12 @@ import {
 import type { Bounds3, Vec3, ZoneIntentRule } from "@renoblock/contracts";
 import type { PickHit } from "@renoblock/render/browser";
 import { renoblockApi } from "../client/api.js";
-import { VoxelViewportEngine, type BoxFace, type ViewportRenderSettings } from "../engine/voxelEngine.js";
+import {
+  VoxelViewportEngine,
+  type BoxFace,
+  type SelectionSubMode,
+  type ViewportRenderSettings,
+} from "../engine/voxelEngine.js";
 import { t } from "../i18n/index.js";
 import {
   formatLockLevel,
@@ -84,6 +94,17 @@ const RULE_INTENSITY_SHORT: Record<ZoneIntentRule["intensity"], string> = {
   deep_rebuild: "深度翻新·可重塑轮廓",
 };
 
+const SUB_MODE_HINTS: Record<SelectionSubMode, string> = {
+  screen_box: "按住左键拖出矩形捕获表层方块（Alt+左键可旋转 · 按 Esc 退出）",
+  lasso: "按住左键随手圈选建筑立面（Alt+左键可旋转 · 按 Esc 退出）",
+  smart_flood: "轻点一面墙、窗或地板，一键选中整片连通表面（按 Esc 退出）",
+  two_point: "依次点击建筑两个对角方块拉出 3D 选框（按 Esc 退出）",
+};
+
+type Overlay2DStroke =
+  | { readonly kind: "rect"; readonly x0: number; readonly y0: number; readonly x1: number; readonly y1: number }
+  | { readonly kind: "lasso"; readonly points: readonly { readonly x: number; readonly y: number }[] };
+
 export function ViewportCanvas({
   wb,
   themeConfig,
@@ -103,17 +124,28 @@ export function ViewportCanvas({
   const lastBoxCornerARef = useRef(wb.boxCornerA);
   const lastBoxDraftRef = useRef(wb.boxDraft);
   const lastEditingRuleIdRef = useRef(wb.editingRuleId);
+  const lastEditingAnnotationIdRef = useRef(wb.editingAnnotationId);
+  const lastDraftPurposeRef = useRef(wb.draftPurpose);
+  const lastHasSurfaceBaseRef = useRef(wb.surfaceBaseBounds !== null);
   if (wb.focusLabel) lastFocusLabelRef.current = wb.focusLabel;
   if (wb.pickedInfo) lastPickedInfoRef.current = wb.pickedInfo;
   if (wb.boxCornerA) lastBoxCornerARef.current = wb.boxCornerA;
   if (wb.boxDraft) {
     lastBoxDraftRef.current = wb.boxDraft;
     lastEditingRuleIdRef.current = wb.editingRuleId;
+    lastEditingAnnotationIdRef.current = wb.editingAnnotationId;
+    lastDraftPurposeRef.current = wb.draftPurpose;
+    lastHasSurfaceBaseRef.current = wb.surfaceBaseBounds !== null;
   }
   const [sceneStats, setSceneStats] = useState<{ changed: number; removed: number } | null>(null);
   const [draggingCurtain, setDraggingCurtain] = useState(false);
+  const [draggingBoxFace, setDraggingBoxFace] = useState(false);
   const [camAngles, setCamAngles] = useState<{ yaw: number; pitch: number }>({ yaw: Math.PI * 0.25, pitch: 0.48 });
   const [ruleHoverTip, setRuleHoverTip] = useState<{ ruleId: string; x: number; y: number } | null>(null);
+  const [annHoverTip, setAnnHoverTip] = useState<{ annotationId: string; x: number; y: number } | null>(null);
+  const [stroke2D, setStroke2D] = useState<Overlay2DStroke | null>(null);
+  const stroke2DRef = useRef<Overlay2DStroke | null>(null);
+  const stroke2DCleanupRef = useRef<(() => void) | null>(null);
 
   const wbRef = useRef(wb);
   wbRef.current = wb;
@@ -127,15 +159,44 @@ export function ViewportCanvas({
   const projectId = wb.activeProjectId;
   const isCreative = wb.detail?.project.record.buildProfile === "creative_landmark";
   const zoneRules = wb.detail?.project.record.zoneRules ?? [];
+  const annotations = wb.annotations;
   const hoveredRuleObj = useMemo(
     () => (ruleHoverTip ? zoneRules.find((r) => r.id === ruleHoverTip.ruleId) ?? null : null),
     [ruleHoverTip, zoneRules],
   );
+  const hoveredAnnObj = useMemo(
+    () => (annHoverTip ? annotations.find((a) => a.id === annHoverTip.annotationId) ?? null : null),
+    [annHoverTip, annotations],
+  );
+
+  const isRegionTool = wb.toolMode === "box" || wb.toolMode === "annotate";
+  const is2DSelectReady =
+    wb.cameraMode === "orbit" &&
+    wb.boxDraft === null &&
+    isRegionTool &&
+    (wb.selectionSubMode === "screen_box" || wb.selectionSubMode === "lasso");
+
+  useEffect(() => {
+    if (!is2DSelectReady) {
+      stroke2DCleanupRef.current?.();
+      stroke2DCleanupRef.current = null;
+      stroke2DRef.current = null;
+      setStroke2D(null);
+    }
+  }, [is2DSelectReady]);
+
+  useEffect(() => {
+    return () => {
+      stroke2DCleanupRef.current?.();
+    };
+  }, []);
 
   const buildSettings = (): ViewportRenderSettings => ({
     colorMode: effectiveColorMode,
     reducedMotion,
     toolMode: wb.toolMode,
+    selectionSubMode: wb.selectionSubMode,
+    draftPurpose: wb.draftPurpose,
     cameraMode: wb.cameraMode,
     showBaseOnly: wb.showBaseOnly || !hasCurrent,
     curtainEnabled: wb.curtainEnabled && hasCurrent,
@@ -151,11 +212,15 @@ export function ViewportCanvas({
     showDarkSpots: wb.showDarkSpots,
     showEntities: wb.showEntities,
     showZoneRules: wb.showZoneRules,
+    showAnnotations: wb.showAnnotations,
     clipMin: wb.clipMin,
     clipMax: wb.clipMax,
     zoneRules,
+    annotations,
     hoveredRuleId: wb.hoveredRuleId,
     selectedRuleId: wb.selectedRuleId,
+    hoveredAnnotationId: wb.hoveredAnnotationId,
+    selectedAnnotationId: wb.selectedAnnotationId,
     focusBounds: wb.focusBounds,
     highlightedGroupBounds: wb.highlightedGroupBounds,
     boxCornerA: wb.boxCornerA,
@@ -203,6 +268,12 @@ export function ViewportCanvas({
         onBoxFaceNudge: (face, outwardDelta) => {
           wbRef.current.nudgeBoxDraftFace(face, outwardDelta);
         },
+        onBoxDraftChange: (bounds) => {
+          wbRef.current.setBoxDraftDirect(bounds);
+        },
+        onBoxFaceDragChange: (dragging) => {
+          setDraggingBoxFace(dragging);
+        },
         onRuleHover: (ruleId, clientPos) => {
           if (ruleId && clientPos) {
             setRuleHoverTip({ ruleId, x: clientPos.x, y: clientPos.y });
@@ -219,6 +290,24 @@ export function ViewportCanvas({
           if (rule?.bounds) {
             cur.ensureBoundsVisible(rule.bounds);
             engine.flyToBounds(rule.bounds);
+          }
+        },
+        onAnnotationHover: (annotationId, clientPos) => {
+          if (annotationId && clientPos) {
+            setAnnHoverTip({ annotationId, x: clientPos.x, y: clientPos.y });
+          } else {
+            setAnnHoverTip(null);
+          }
+        },
+        onAnnotationClick: (annotationId) => {
+          const cur = wbRef.current;
+          cur.setSelectedAnnotationId(annotationId);
+          cur.setInspectorOpen(true);
+          cur.setInspectorTab("rules");
+          const ann = cur.annotations.find((a) => a.id === annotationId);
+          if (ann) {
+            cur.ensureBoundsVisible(ann.bounds);
+            engine.flyToBounds(ann.bounds);
           }
         },
         onCameraModeChange: (mode) => {
@@ -240,23 +329,43 @@ export function ViewportCanvas({
           const cur = wbRef.current;
           if (!cur.activeProjectId) return;
           const pos = hit.baseCoord;
-          if (cur.toolMode === "box") {
+          if (cur.toolMode === "box" || cur.toolMode === "annotate") {
             if (cur.boxDraft) return;
-            if (!cur.boxCornerA) {
-              cur.setBoxCornerA(pos);
-              cur.pushToast("info", "已设框选起点", `(${pos.x}, ${pos.y}, ${pos.z}) — 请再点击对角方块生成 3D 区域框`);
-            } else {
-              const a = cur.boxCornerA;
-              const draft: Bounds3 = {
-                min: { x: Math.min(a.x, pos.x), y: Math.min(a.y, pos.y), z: Math.min(a.z, pos.z) },
-                max: { x: Math.max(a.x, pos.x), y: Math.max(a.y, pos.y), z: Math.max(a.z, pos.z) },
-              };
-              cur.setBoxDraft(draft);
-              cur.setEditingRuleId(null);
-              cur.setLockedBoxFace(null);
-              cur.setBoxCornerA(null);
-              cur.setInspectorOpen(true);
-              cur.setInspectorTab("rules");
+            const purpose = cur.toolMode === "annotate" ? "annotation" : "rule";
+            if (cur.selectionSubMode === "smart_flood") {
+              const flood = engine.floodSelectConnected(pos, hit.normal, 2048, side);
+              if (flood) {
+                cur.applySurfaceSelection(flood.bounds, flood.depthDirs, purpose);
+                const sx = flood.bounds.max.x - flood.bounds.min.x + 1;
+                const sy = flood.bounds.max.y - flood.bounds.min.y + 1;
+                const sz = flood.bounds.max.z - flood.bounds.min.z + 1;
+                cur.pushToast(
+                  "info",
+                  `智能吸选已选中 ${sx}×${sy}×${sz} 格`,
+                  `覆盖连通表层 ${flood.voxelCount} 个方块，可按需加厚深度或直接拖拉选框面`,
+                );
+              }
+              return;
+            }
+            if (cur.selectionSubMode === "two_point") {
+              if (!cur.boxCornerA) {
+                cur.setBoxCornerA(pos);
+                cur.pushToast("info", "已设框选起点", `(${pos.x}, ${pos.y}, ${pos.z}) — 请再点击对角方块生成 3D 选框`);
+              } else {
+                const a = cur.boxCornerA;
+                const draft: Bounds3 = {
+                  min: { x: Math.min(a.x, pos.x), y: Math.min(a.y, pos.y), z: Math.min(a.z, pos.z) },
+                  max: { x: Math.max(a.x, pos.x), y: Math.max(a.y, pos.y), z: Math.max(a.z, pos.z) },
+                };
+                cur.setDraftPurpose(purpose);
+                cur.setBoxDraft(draft);
+                cur.setEditingRuleId(null);
+                cur.setEditingAnnotationId(null);
+                cur.setLockedBoxFace(null);
+                cur.setBoxCornerA(null);
+                cur.setInspectorOpen(true);
+                cur.setInspectorTab("rules");
+              }
             }
             return;
           }
@@ -316,6 +425,8 @@ export function ViewportCanvas({
     themeConfig.skyGradient,
     themeConfig.smoothDayLight,
     wb.toolMode,
+    wb.selectionSubMode,
+    wb.draftPurpose,
     wb.cameraMode,
     wb.showBaseOnly,
     hasCurrent,
@@ -328,11 +439,15 @@ export function ViewportCanvas({
     wb.showDarkSpots,
     wb.showEntities,
     wb.showZoneRules,
+    wb.showAnnotations,
     wb.clipMin,
     wb.clipMax,
     zoneRules,
+    annotations,
     wb.hoveredRuleId,
     wb.selectedRuleId,
+    wb.hoveredAnnotationId,
+    wb.selectedAnnotationId,
     wb.focusBounds,
     wb.highlightedGroupBounds,
     wb.boxCornerA,
@@ -428,6 +543,139 @@ export function ViewportCanvas({
       ac.abort();
     };
   }, [projectId, hasCurrent, wb.renderMode, wb.hideFluids, wb.previewIter, wb.sceneRevisionTick]);
+
+  // 2D Screen Box & Freehand Lasso pointer drag handlers (Mode A — zero camera rotations!)
+  const onViewportPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!is2DSelectReady) return;
+    if (e.button !== 0 || e.shiftKey || e.altKey) return;
+    if (e.target !== canvasRef.current) return;
+    const wrap = wrapRef.current;
+    if (!wrap) return;
+    const rect = wrap.getBoundingClientRect();
+    const startX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+    const startY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
+    const mode = wbRef.current.selectionSubMode;
+    const initial: Overlay2DStroke =
+      mode === "lasso"
+        ? { kind: "lasso", points: [{ x: startX, y: startY }] }
+        : { kind: "rect", x0: startX, y0: startY, x1: startX, y1: startY };
+
+    stroke2DCleanupRef.current?.();
+    stroke2DRef.current = initial;
+    setStroke2D(initial);
+
+    const onMove = (mv: PointerEvent) => {
+      const r = wrap.getBoundingClientRect();
+      const lx = Math.max(0, Math.min(r.width, mv.clientX - r.left));
+      const ly = Math.max(0, Math.min(r.height, mv.clientY - r.top));
+      const prev = stroke2DRef.current;
+      if (!prev) return;
+      if (prev.kind === "rect") {
+        const next: Overlay2DStroke = { kind: "rect", x0: prev.x0, y0: prev.y0, x1: lx, y1: ly };
+        stroke2DRef.current = next;
+        setStroke2D(next);
+      } else {
+        const last = prev.points[prev.points.length - 1];
+        if (!last || Math.hypot(lx - last.x, ly - last.y) >= 4) {
+          const next: Overlay2DStroke = { kind: "lasso", points: [...prev.points, { x: lx, y: ly }] };
+          stroke2DRef.current = next;
+          setStroke2D(next);
+        }
+      }
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      stroke2DCleanupRef.current = null;
+    };
+
+    const onCancel = () => {
+      cleanup();
+      stroke2DRef.current = null;
+      setStroke2D(null);
+    };
+
+    const onUp = (up: PointerEvent) => {
+      cleanup();
+      const finished = stroke2DRef.current;
+      stroke2DRef.current = null;
+      setStroke2D(null);
+      const eng = engineRef.current;
+      const cur = wbRef.current;
+      if (!finished || !eng) return;
+      const r = wrap.getBoundingClientRect();
+      const purpose: "rule" | "annotation" = cur.toolMode === "annotate" ? "annotation" : "rule";
+
+      if (finished.kind === "rect") {
+        const spanW = Math.abs(finished.x1 - finished.x0);
+        const spanH = Math.abs(finished.y1 - finished.y0);
+        if (spanW < 6 && spanH < 6) {
+          const single = eng.pickVoxelAtScreen(up.clientX, up.clientY);
+          if (single) {
+            const p = single.hit.baseCoord;
+            const b: Bounds3 = { min: { ...p }, max: { ...p } };
+            const dirs: BoxFace[] = [];
+            if (single.hit.normal.x > 0.5) dirs.push("-x");
+            else if (single.hit.normal.x < -0.5) dirs.push("+x");
+            else if (single.hit.normal.y > 0.5) dirs.push("-y");
+            else if (single.hit.normal.y < -0.5) dirs.push("+y");
+            else if (single.hit.normal.z > 0.5) dirs.push("-z");
+            else if (single.hit.normal.z < -0.5) dirs.push("+z");
+            cur.applySurfaceSelection(b, dirs, purpose);
+          } else {
+            cur.pushToast("info", "按住左键在建筑表面拖出矩形即可快速选区");
+          }
+          return;
+        }
+        const sampled = eng.sampleScreenRectVoxels({
+          x0: r.left + finished.x0,
+          y0: r.top + finished.y0,
+          x1: r.left + finished.x1,
+          y1: r.top + finished.y1,
+        });
+        if (!sampled) {
+          cur.pushToast("info", "框选范围内未命中建筑方块", "请拖动框选建筑表面重试（按住 Alt+左键 可旋转视角）");
+          return;
+        }
+        cur.applySurfaceSelection(sampled.bounds, sampled.depthDirs, purpose);
+        const sx = sampled.bounds.max.x - sampled.bounds.min.x + 1;
+        const sy = sampled.bounds.max.y - sampled.bounds.min.y + 1;
+        const sz = sampled.bounds.max.z - sampled.bounds.min.z + 1;
+        cur.pushToast(
+          "info",
+          `已捕获 ${sx}×${sy}×${sz} 格区域`,
+          `命中表层 ${sampled.hitCount} 处方块，可点「+2 格 / +4 格」加厚或直接拖拉选框面`,
+        );
+      } else {
+        if (finished.points.length < 3) {
+          cur.pushToast("info", "按住左键在建筑表面画圈即可套索选区");
+          return;
+        }
+        const clientPts = finished.points.map((pt) => ({ x: r.left + pt.x, y: r.top + pt.y }));
+        const sampled = eng.sampleScreenLassoVoxels(clientPts);
+        if (!sampled) {
+          cur.pushToast("info", "套索范围内未命中建筑方块", "请圈选建筑表面重试（按住 Alt+左键 可旋转视角）");
+          return;
+        }
+        cur.applySurfaceSelection(sampled.bounds, sampled.depthDirs, purpose);
+        const sx = sampled.bounds.max.x - sampled.bounds.min.x + 1;
+        const sy = sampled.bounds.max.y - sampled.bounds.min.y + 1;
+        const sz = sampled.bounds.max.z - sampled.bounds.min.z + 1;
+        cur.pushToast(
+          "info",
+          `套索已捕获 ${sx}×${sy}×${sz} 格区域`,
+          `命中表层 ${sampled.hitCount} 处方块，可点「+2 格 / +4 格」加厚或直接拖拉选框面`,
+        );
+      }
+    };
+
+    stroke2DCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+  };
 
   // Curtain drag + keyboard slider handler
   const onCurtainPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -622,6 +870,18 @@ export function ViewportCanvas({
           </Button>
         </Tooltip>
       )}
+      {annotations.length > 0 && (
+        <Tooltip content="显示或隐藏 3D 琥珀色审阅批注框（点击可直接查看或编辑批注）" relationship="description">
+          <Button
+            size="small"
+            appearance={wb.showAnnotations ? "primary" : "subtle"}
+            icon={<CommentNoteRegular />}
+            onClick={() => wb.setShowAnnotations((v) => !v)}
+          >
+            批注 ({annotations.length})
+          </Button>
+        </Tooltip>
+      )}
     </>
   );
 
@@ -661,6 +921,9 @@ export function ViewportCanvas({
   const displayBoxCornerA = wb.boxCornerA ?? lastBoxCornerARef.current;
   const displayBoxDraft = wb.boxDraft ?? lastBoxDraftRef.current;
   const displayEditingRuleId = wb.boxDraft ? wb.editingRuleId : lastEditingRuleIdRef.current;
+  const displayEditingAnnotationId = wb.boxDraft ? wb.editingAnnotationId : lastEditingAnnotationIdRef.current;
+  const displayDraftPurpose = wb.boxDraft ? wb.draftPurpose : lastDraftPurposeRef.current;
+  const displayHasSurfaceBase = wb.boxDraft ? wb.surfaceBaseBounds !== null : lastHasSurfaceBaseRef.current;
   const pickedLockInfo = displayPickedInfo ? formatLockLevel(displayPickedInfo.lock.level) : null;
   const nonDefaultLayersCount =
     (wb.hideFluids ? 1 : 0) +
@@ -669,6 +932,7 @@ export function ViewportCanvas({
     (wb.nightMixTarget > 0.5 ? 1 : 0) +
     (!wb.showEntities ? 1 : 0) +
     (zoneRules.length > 0 && !wb.showZoneRules ? 1 : 0) +
+    (annotations.length > 0 && !wb.showAnnotations ? 1 : 0) +
     (wb.renderMode !== "textured" ? 1 : 0);
 
   const canvasCursor =
@@ -676,26 +940,64 @@ export function ViewportCanvas({
       ? wb.flyPointerLocked
         ? "none"
         : "crosshair"
-      : wb.boxDraft && wb.hoveredBoxFace
-        ? wb.hoveredBoxFace === "+y" || wb.hoveredBoxFace === "-y"
-          ? "ns-resize"
-          : "ew-resize"
-        : hoveredRuleObj
-          ? "pointer"
-          : wb.toolMode === "box" && !wb.boxDraft
-            ? "crosshair"
-            : wb.toolMode === "eyedropper"
-              ? "cell"
-              : "grab";
+      : draggingBoxFace
+        ? "grabbing"
+        : wb.boxDraft && wb.hoveredBoxFace
+          ? wb.hoveredBoxFace === "+y" || wb.hoveredBoxFace === "-y"
+            ? "ns-resize"
+            : "ew-resize"
+          : hoveredRuleObj || hoveredAnnObj
+            ? "pointer"
+            : isRegionTool && !wb.boxDraft
+              ? "crosshair"
+              : wb.toolMode === "eyedropper"
+                ? "cell"
+                : "grab";
+
+  const isAmberStroke = wb.toolMode === "annotate";
+  const strokeColor = isAmberStroke ? "#d97706" : "#0f6cbd";
+  const strokeFill = isAmberStroke ? "rgba(245, 158, 11, 0.16)" : "rgba(15, 108, 189, 0.14)";
 
   return (
-    <div ref={wrapRef} className="rb-viewport-wrap">
+    <div ref={wrapRef} className="rb-viewport-wrap" onPointerDown={onViewportPointerDown}>
       <canvas
         ref={canvasRef}
         className="rb-canvas"
         aria-label="3D 建筑交互画布：轨道态左键旋转右键平移；按 F 切换游戏内 WASD 自由漫游"
         style={{ cursor: canvasCursor }}
       />
+
+      {/* Mode A: Translucent 2D SVG Screen-Box / Freehand Lasso Overlay */}
+      {stroke2D && (
+        <svg className="rb-select-overlay" aria-hidden="true">
+          {stroke2D.kind === "rect" ? (
+            <>
+              <rect
+                x={Math.min(stroke2D.x0, stroke2D.x1)}
+                y={Math.min(stroke2D.y0, stroke2D.y1)}
+                width={Math.abs(stroke2D.x1 - stroke2D.x0)}
+                height={Math.abs(stroke2D.y1 - stroke2D.y0)}
+                rx={3}
+                fill={strokeFill}
+                stroke={strokeColor}
+                strokeWidth={2}
+                strokeDasharray="6 3"
+              />
+            </>
+          ) : (
+            stroke2D.points.length >= 2 && (
+              <polygon
+                points={stroke2D.points.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ")}
+                fill={strokeFill}
+                stroke={strokeColor}
+                strokeWidth={2}
+                strokeLinejoin="round"
+                strokeDasharray="6 3"
+              />
+            )
+          )}
+        </svg>
+      )}
 
       {/* Free-Fly center crosshair when Pointer Lock is active */}
       {wb.cameraMode === "fly" && wb.flyPointerLocked && <div className="rb-fly-crosshair" aria-hidden="true" />}
@@ -747,6 +1049,36 @@ export function ViewportCanvas({
         </div>
       )}
 
+      {/* Floating hover tag when pointing at any 3D ZoneAnnotation sticky-note box in browse mode! */}
+      {hoveredAnnObj && annHoverTip && !wb.boxDraft && !hoveredRuleObj && (
+        <div
+          className="rb-hud rb-rule-float-tag"
+          style={{
+            borderColor: "var(--colorPaletteMarigoldBorderActive)",
+            left: Math.min(window.innerWidth - 275, annHoverTip.x + 14),
+            top: Math.max(54, Math.min(window.innerHeight - 150, annHoverTip.y - 12)),
+          }}
+        >
+          <div className="rb-row-between" style={{ gap: 6 }}>
+            <strong style={{ fontSize: 12.5 }}>{hoveredAnnObj.label ?? "审阅批注"}</strong>
+            <span className="rb-ann-tag-badge">批注便签</span>
+          </div>
+          {hoveredAnnObj.quickTags && hoveredAnnObj.quickTags.length > 0 && (
+            <div className="rb-row" style={{ flexWrap: "wrap", gap: 3 }}>
+              {hoveredAnnObj.quickTags.slice(0, 3).map((tag) => (
+                <span key={tag} className="rb-ann-tag-badge">
+                  {tag}
+                </span>
+              ))}
+            </div>
+          )}
+          <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>{hoveredAnnObj.comment}</Caption1>
+          <Caption1 style={{ color: "var(--colorPaletteMarigoldForeground2)", fontWeight: 600 }}>
+            点击此框查看或编辑批注
+          </Caption1>
+        </div>
+      )}
+
       {/* Split Curtain interactive divider (z-index 8/9: cleanly BELOW all corner HUDs at z-index 14!) */}
       {wb.curtainEnabled && hasCurrent && (
         <>
@@ -786,27 +1118,27 @@ export function ViewportCanvas({
         </>
       )}
 
-      {/* TOP-LEFT HUD: [1/2/3] Tool Mode Capsule + Draft Actions + Picked Block Card */}
+      {/* TOP-LEFT HUD: [1/2/3/4] Tool Mode Capsule + Sub-Mode Pills + Draft Card + Picked Block Card */}
       <div className="rb-hud-top-left">
         <div className="rb-hud rb-hud-bar" role="toolbar" aria-label="3D 交互工具模式">
-          <Tooltip content="浏览模式（快捷键 1）：点击方块查名称与保护锁；点击 3D 区域框直接编辑" relationship="description">
+          <Tooltip content="浏览模式（快捷键 1）：点击方块查名称与保护锁；点击 3D 框直接编辑" relationship="description">
             <Button
               size="small"
               appearance={wb.toolMode === "browse" ? "primary" : "subtle"}
               icon={<CursorRegular />}
               onClick={() => wb.setToolMode("browse")}
             >
-              1 {t("mode.browse")}
+              1 浏览
             </Button>
           </Tooltip>
-          <Tooltip content="3D 框选模式（快捷键 2）：依次点两角生成 3D 区域选框，添加保护锁或给 AI 写修改要求" relationship="description">
+          <Tooltip content="区域规则模式（快捷键 2）：框选 3D 区域添加锁定、改造强度或解锁装饰红石" relationship="description">
             <Button
               size="small"
               appearance={wb.toolMode === "box" ? "primary" : "subtle"}
               icon={<SelectObjectRegular />}
               onClick={() => wb.setToolMode("box")}
             >
-              2 {t("mode.box")}
+              2 区域规则
             </Button>
           </Tooltip>
           <Tooltip content="吸管禁材模式（快捷键 3）：点击建筑上任意方块，禁止 AI 在翻新中使用它" relationship="description">
@@ -816,19 +1148,85 @@ export function ViewportCanvas({
               icon={<EyedropperRegular />}
               onClick={() => wb.setToolMode("eyedropper")}
             >
-              3 {t("mode.eyedropper")}
+              3 吸管禁材
+            </Button>
+          </Tooltip>
+          <Tooltip content="批注模式（快捷键 4）：一笔框选立面或构件，贴上轻便中文审阅意见（不影响保护锁）" relationship="description">
+            <Button
+              size="small"
+              appearance={wb.toolMode === "annotate" ? "primary" : "subtle"}
+              icon={<CommentNoteRegular />}
+              onClick={() => wb.setToolMode("annotate")}
+            >
+              4 批注
             </Button>
           </Tooltip>
         </div>
 
-        {/* Idle cue when user enters 3D Box or Eyedropper mode before first click */}
-        <HudPop visible={wb.toolMode === "box" && wb.boxCornerA === null && wb.boxDraft === null} unmountOnExit>
-          <div className="rb-hud" style={{ padding: "5px 10px", fontSize: 12 }}>
-            <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
-              依次点建筑两个对角方块拉出 3D 选框（按 Esc 退出）
-            </Caption1>
+        {/* Selection Sub-Mode Pills for BOTH 2 区域规则 and 4 批注 */}
+        <HudPop visible={isRegionTool && wb.boxDraft === null} unmountOnExit>
+          <div style={{ display: "flex", flexDirection: "column", gap: 5, maxWidth: "100%" }}>
+            <div className="rb-hud rb-hud-bar" role="toolbar" aria-label="区域选区方式">
+              <Tooltip content="屏幕框选：像 Photoshop 一样直接拖矩形抓取可见表层，无需转视角" relationship="description">
+                <Button
+                  size="small"
+                  appearance={wb.selectionSubMode === "screen_box" ? "primary" : "subtle"}
+                  icon={<SquareHintRegular />}
+                  onClick={() => {
+                    wb.setBoxCornerA(null);
+                    wb.setSelectionSubMode("screen_box");
+                  }}
+                >
+                  屏幕框选
+                </Button>
+              </Tooltip>
+              <Tooltip content="自由套索：按住左键随手勾画轮廓，精准套取斜屋顶或不规则立面" relationship="description">
+                <Button
+                  size="small"
+                  appearance={wb.selectionSubMode === "lasso" ? "primary" : "subtle"}
+                  icon={<LassoRegular />}
+                  onClick={() => {
+                    wb.setBoxCornerA(null);
+                    wb.setSelectionSubMode("lasso");
+                  }}
+                >
+                  自由套索
+                </Button>
+              </Tooltip>
+              <Tooltip content="智能吸选：点击 1 下自动选中整片连通墙面、窗户或楼板" relationship="description">
+                <Button
+                  size="small"
+                  appearance={wb.selectionSubMode === "smart_flood" ? "primary" : "subtle"}
+                  icon={<WandRegular />}
+                  onClick={() => {
+                    wb.setBoxCornerA(null);
+                    wb.setSelectionSubMode("smart_flood");
+                  }}
+                >
+                  智能吸选
+                </Button>
+              </Tooltip>
+              <Tooltip content="两点盒选：依次点击两个对角方块精确定位 3D 立方体" relationship="description">
+                <Button
+                  size="small"
+                  appearance={wb.selectionSubMode === "two_point" ? "primary" : "subtle"}
+                  icon={<SelectObjectRegular />}
+                  onClick={() => wb.setSelectionSubMode("two_point")}
+                >
+                  两点盒选
+                </Button>
+              </Tooltip>
+            </div>
+            {wb.boxCornerA === null && (
+              <div className="rb-hud" style={{ padding: "5px 10px", fontSize: 12 }}>
+                <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
+                  {SUB_MODE_HINTS[wb.selectionSubMode]}
+                </Caption1>
+              </div>
+            )}
           </div>
         </HudPop>
+
         <HudPop visible={wb.toolMode === "eyedropper" && wb.pickedInfo === null} unmountOnExit>
           <div className="rb-hud" style={{ padding: "5px 10px", fontSize: 12 }}>
             <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
@@ -862,45 +1260,79 @@ export function ViewportCanvas({
           </div>
         </HudPop>
 
-        {/* Active draft box bar with explicit Re-pick AND Clear actions */}
+        {/* Active draft box bar: clean 2-row layout, NEVER clips or scrolls horizontally! */}
         <HudPop visible={wb.boxDraft !== null} unmountOnExit>
-          <div className="rb-hud" style={{ padding: "5px 10px", fontSize: 12 }}>
-            <div className="rb-row" style={{ gap: 6 }}>
-              <strong>
-                {displayEditingRuleId ? "编辑区域选框" : "草稿未保存"}
-                {displayBoxDraft
-                  ? ` · ${displayBoxDraft.max.x - displayBoxDraft.min.x + 1}×${displayBoxDraft.max.y - displayBoxDraft.min.y + 1}×${displayBoxDraft.max.z - displayBoxDraft.min.z + 1}`
-                  : ""}
-              </strong>
-              <Caption1 style={{ color: "var(--colorBrandForeground1)", whiteSpace: "nowrap" }}>
-                点右侧保存后 AI 才可见
-              </Caption1>
-              <Button
-                size="small"
-                appearance="subtle"
-                onClick={() => {
-                  wb.setBoxDraft(null);
-                  wb.setEditingRuleId(null);
-                  wb.setLockedBoxFace(null);
-                  wb.setToolMode("box");
-                }}
-              >
-                重选
-              </Button>
-              <Button
-                size="small"
-                appearance="subtle"
-                onClick={() => {
-                  wb.setBoxDraft(null);
-                  wb.setBoxCornerA(null);
-                  wb.setEditingRuleId(null);
-                  wb.setLockedBoxFace(null);
-                  wb.setToolMode("browse");
-                }}
-              >
-                清除
-              </Button>
+          <div className={`rb-hud rb-draft-card ${displayDraftPurpose === "annotation" ? "annotate" : ""}`}>
+            <div className="rb-draft-header">
+              <div className="rb-draft-title">
+                <strong>
+                  {displayDraftPurpose === "annotation"
+                    ? displayEditingAnnotationId
+                      ? "编辑批注选区"
+                      : "批注选区草稿"
+                    : displayEditingRuleId
+                      ? "编辑区域选框"
+                      : "规则选区草稿"}
+                </strong>
+                {displayBoxDraft && (
+                  <Badge
+                    size="small"
+                    appearance="tint"
+                    color={displayDraftPurpose === "annotation" ? "warning" : "brand"}
+                    className="rb-mono"
+                  >
+                    {displayBoxDraft.max.x - displayBoxDraft.min.x + 1}×
+                    {displayBoxDraft.max.y - displayBoxDraft.min.y + 1}×
+                    {displayBoxDraft.max.z - displayBoxDraft.min.z + 1}
+                  </Badge>
+                )}
+              </div>
+              <div className="rb-draft-actions">
+                <Button
+                  size="small"
+                  appearance="subtle"
+                  onClick={() => {
+                    const keepMode = displayDraftPurpose === "annotation" ? "annotate" : "box";
+                    wb.clearSelectionDraft(false);
+                    wb.setToolMode(keepMode);
+                  }}
+                >
+                  重选
+                </Button>
+                <Button
+                  size="small"
+                  appearance="subtle"
+                  onClick={() => wb.clearSelectionDraft(true)}
+                >
+                  清除
+                </Button>
+              </div>
             </div>
+            <Caption1 style={{ color: "var(--colorNeutralForeground2)", lineHeight: 1.4 }}>
+              点右侧保存后 AI 才可见 · 直接左键拖拉选框六面可推拉调大小
+            </Caption1>
+            {displayHasSurfaceBase && (
+              <div className="rb-draft-depth-row">
+                <Caption1 style={{ fontWeight: 600, color: "var(--colorNeutralForeground2)" }}>穿透深度：</Caption1>
+                {(
+                  [
+                    [0, "表层"],
+                    [2, "+2 格"],
+                    [4, "+4 格"],
+                  ] as const
+                ).map(([pad, lbl]) => (
+                  <Button
+                    key={pad}
+                    size="small"
+                    appearance={wb.surfaceDepthPad === pad ? "primary" : "outline"}
+                    style={{ minWidth: 44, padding: "0 7px" }}
+                    onClick={() => wb.applySurfaceDepth(pad)}
+                  >
+                    {lbl}
+                  </Button>
+                ))}
+              </div>
+            )}
           </div>
         </HudPop>
 

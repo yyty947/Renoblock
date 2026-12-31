@@ -351,10 +351,14 @@ body,
   align-items: flex-start;
   gap: 7px;
   z-index: 14;
-  max-width: min(320px, calc(44cqi - 14px));
+  max-width: min(380px, calc(46cqi - 14px));
   max-height: calc(100% - 76px);
   overflow-y: auto;
-  overflow-x: visible;
+  overflow-x: hidden;
+}
+
+.rb-hud-top-left > * {
+  max-width: 100%;
 }
 
 .rb-hud-top-right {
@@ -366,7 +370,7 @@ body,
   align-items: flex-end;
   gap: 6px;
   z-index: 14;
-  max-width: min(680px, calc(56cqi - 14px));
+  max-width: min(680px, calc(54cqi - 14px));
 }
 
 .rb-hud-bottom-left {
@@ -411,6 +415,70 @@ body,
   flex-shrink: 0;
 }
 
+.rb-hud-top-left .rb-hud-bar {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.rb-draft-card {
+  width: 100%;
+  max-width: 100%;
+  padding: 7px 10px;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  box-sizing: border-box;
+}
+
+.rb-draft-card.annotate {
+  border-color: var(--colorPaletteMarigoldBorderActive);
+}
+
+.rb-draft-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rb-draft-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.rb-draft-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.rb-draft-actions button {
+  white-space: nowrap;
+}
+
+.rb-draft-depth-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.rb-select-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 10;
+  pointer-events: none;
+  overflow: visible;
+}
+
 .rb-hud-wide-only {
   display: inline-flex;
 }
@@ -428,7 +496,7 @@ body,
     display: inline-flex;
   }
   .rb-hud-top-left {
-    max-width: min(330px, calc(66cqi - 12px));
+    max-width: min(380px, calc(65cqi - 12px));
   }
   .rb-hud-top-right {
     max-width: calc(34cqi - 12px);
@@ -1151,6 +1219,95 @@ body,
 .rb-rule-card.selected {
   border-color: var(--colorBrandStroke1);
   background: var(--colorBrandBackground2);
+}
+
+/* Warm amber review sticky-note annotation cards & quick-comment pills */
+.rb-ann-draft-card {
+  border-color: var(--colorPaletteMarigoldBorderActive);
+  background: var(--colorPaletteMarigoldBackground2);
+}
+
+.rb-ann-card {
+  padding: 8px 10px;
+  border-radius: var(--borderRadiusMedium);
+  border: 1px solid var(--colorPaletteMarigoldBorderActive);
+  background: color-mix(in srgb, var(--colorPaletteMarigoldBackground2) 48%, var(--colorNeutralBackground1));
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition:
+    border-color 140ms var(--rb-ease-std),
+    background-color 140ms var(--rb-ease-std),
+    box-shadow 140ms var(--rb-ease-std);
+}
+
+.rb-ann-card:hover {
+  background: color-mix(in srgb, var(--colorPaletteMarigoldBackground2) 72%, var(--colorNeutralBackground1));
+}
+
+.rb-ann-card.selected {
+  border-color: var(--colorPaletteMarigoldForeground2);
+  background: var(--colorPaletteMarigoldBackground2);
+  box-shadow: var(--shadow4);
+}
+
+.rb-quick-tag-pill {
+  font-family: inherit;
+  border: 1px solid var(--colorNeutralStroke1);
+  border-radius: 999px;
+  background: var(--colorNeutralBackground1);
+  color: var(--colorNeutralForeground1);
+  padding: 3px 9px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--rb-dur-micro) var(--rb-ease-std),
+    border-color var(--rb-dur-micro) var(--rb-ease-std),
+    color var(--rb-dur-micro) var(--rb-ease-std);
+}
+
+.rb-quick-tag-pill:hover {
+  border-color: var(--colorPaletteMarigoldForeground2);
+  background: var(--colorPaletteMarigoldBackground2);
+}
+
+.rb-quick-tag-pill.active {
+  border-color: var(--colorPaletteMarigoldForeground2);
+  background: var(--colorPaletteMarigoldForeground2);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.rb-ann-tag-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  background: var(--rb-lock-yellow-bg);
+  color: var(--rb-lock-yellow-fg);
+  white-space: nowrap;
+}
+
+.rb-unlock-redstone-box {
+  padding: 7px 9px;
+  border-radius: var(--borderRadiusMedium);
+  border: 1px solid var(--colorNeutralStroke2);
+  background: var(--colorNeutralBackground1);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.rb-unlock-redstone-box.active {
+  border-color: var(--colorPaletteMarigoldBorderActive);
+  background: var(--colorPaletteMarigoldBackground2);
 }
 
 /* True semantic 4-tier lock pills (fixes gray "橙换皮" and boosts badge font size to 12px!) */

@@ -1,4 +1,4 @@
-import type { Bounds3, Vec3, ZoneIntentRule } from "@renoblock/contracts";
+import type { Bounds3, Vec3, ZoneAnnotation, ZoneIntentRule } from "@renoblock/contracts";
 import {
   DEFAULT_DAY_BG,
   DEFAULT_LIGHT_STUDIO_BG,
@@ -18,14 +18,29 @@ import {
 } from "@renoblock/render/browser";
 import { easeOutCubic, lerp, lerpRgb, mat4Invert, mat4LookAt, mat4Mul, mat4Perspective, unprojectRay } from "./math.js";
 
-export type ViewportToolMode = "browse" | "box" | "eyedropper";
+export type ViewportToolMode = "browse" | "box" | "eyedropper" | "annotate";
+export type SelectionSubMode = "screen_box" | "lasso" | "smart_flood" | "two_point";
 export type ViewportCameraMode = "orbit" | "fly";
 export type BoxFace = "+x" | "-x" | "+y" | "-y" | "+z" | "-z";
+
+export interface SurfaceSelectionResult {
+  readonly bounds: Bounds3;
+  readonly hitCount: number;
+  readonly depthDirs: readonly BoxFace[];
+}
+
+export interface FloodSelectionResult {
+  readonly bounds: Bounds3;
+  readonly voxelCount: number;
+  readonly depthDirs: readonly BoxFace[];
+}
 
 export interface ViewportRenderSettings {
   readonly colorMode: "light" | "dark";
   readonly reducedMotion: boolean;
   readonly toolMode: ViewportToolMode;
+  readonly selectionSubMode?: SelectionSubMode;
+  readonly draftPurpose?: "rule" | "annotation";
   readonly cameraMode?: ViewportCameraMode;
   readonly showBaseOnly: boolean;
   readonly curtainEnabled: boolean;
@@ -41,11 +56,15 @@ export interface ViewportRenderSettings {
   readonly showDarkSpots: boolean;
   readonly showEntities: boolean;
   readonly showZoneRules?: boolean;
+  readonly showAnnotations?: boolean;
   readonly clipMin: Vec3;
   readonly clipMax: Vec3; // inclusive voxel max
   readonly zoneRules: readonly ZoneIntentRule[];
+  readonly annotations?: readonly ZoneAnnotation[];
   readonly hoveredRuleId: string | null;
   readonly selectedRuleId: string | null;
+  readonly hoveredAnnotationId?: string | null;
+  readonly selectedAnnotationId?: string | null;
   readonly focusBounds?: Bounds3 | null;
   readonly highlightedGroupBounds?: Bounds3 | null;
   readonly boxCornerA: Vec3 | null;
@@ -104,8 +123,12 @@ export interface VoxelViewportCallbacks {
   onBoxFaceHover?: (face: BoxFace | null) => void;
   onBoxFaceClick?: (face: BoxFace) => void;
   onBoxFaceNudge?: (face: BoxFace, outwardDelta: number) => void;
+  onBoxDraftChange?: (bounds: Bounds3) => void;
+  onBoxFaceDragChange?: (dragging: boolean) => void;
   onRuleHover?: (ruleId: string | null, clientPos?: { x: number; y: number }) => void;
   onRuleClick?: (ruleId: string) => void;
+  onAnnotationHover?: (annotationId: string | null, clientPos?: { x: number; y: number }) => void;
+  onAnnotationClick?: (annotationId: string) => void;
   onCameraModeChange?: (mode: ViewportCameraMode) => void;
   onFlyPointerLockChange?: (locked: boolean) => void;
   onFlySpeedChange?: (speed: number) => void;
@@ -340,8 +363,72 @@ function ruleWireColor(intensity: ZoneIntentRule["intensity"], emphasized: boole
     case "light_remodel":
       return [0.10, 0.72, 0.68, a];
     case "deep_rebuild":
-      return [0.96, 0.64, 0.14, a];
+      return [0.92, 0.44, 0.16, a];
   }
+}
+
+function faceToNormal(face: BoxFace): Vec3 {
+  switch (face) {
+    case "+x": return { x: 1, y: 0, z: 0 };
+    case "-x": return { x: -1, y: 0, z: 0 };
+    case "+y": return { x: 0, y: 1, z: 0 };
+    case "-y": return { x: 0, y: -1, z: 0 };
+    case "+z": return { x: 0, y: 0, z: 1 };
+    case "-z": return { x: 0, y: 0, z: -1 };
+  }
+}
+
+function normalToInwardFace(n: Vec3): BoxFace | null {
+  if (n.x > 0.5) return "-x";
+  if (n.x < -0.5) return "+x";
+  if (n.y > 0.5) return "-y";
+  if (n.y < -0.5) return "+y";
+  if (n.z > 0.5) return "-z";
+  if (n.z < -0.5) return "+z";
+  return null;
+}
+
+function applyFaceOffset(base: Bounds3, face: BoxFace, outwardDelta: number): Bounds3 {
+  let minX = base.min.x, minY = base.min.y, minZ = base.min.z;
+  let maxX = base.max.x, maxY = base.max.y, maxZ = base.max.z;
+  if (face === "+x") maxX = Math.max(minX, maxX + outwardDelta);
+  else if (face === "-x") minX = Math.min(maxX, minX - outwardDelta);
+  else if (face === "+y") maxY = Math.max(minY, maxY + outwardDelta);
+  else if (face === "-y") minY = Math.min(maxY, minY - outwardDelta);
+  else if (face === "+z") maxZ = Math.max(minZ, maxZ + outwardDelta);
+  else if (face === "-z") minZ = Math.min(maxZ, minZ - outwardDelta);
+  return {
+    min: { x: minX, y: minY, z: minZ },
+    max: { x: maxX, y: maxY, z: maxZ },
+  };
+}
+
+function projectWorldToScreen(
+  p: Vec3,
+  mvp: Float32Array,
+  rect: DOMRect,
+): { x: number; y: number } | null {
+  const cx = mvp[0]! * p.x + mvp[4]! * p.y + mvp[8]! * p.z + mvp[12]!;
+  const cy = mvp[1]! * p.x + mvp[5]! * p.y + mvp[9]! * p.z + mvp[13]!;
+  const cw = mvp[3]! * p.x + mvp[7]! * p.y + mvp[11]! * p.z + mvp[15]!;
+  if (cw <= 1e-4) return null;
+  const ndcX = cx / cw;
+  const ndcY = cy / cw;
+  return {
+    x: rect.left + (ndcX * 0.5 + 0.5) * rect.width,
+    y: rect.top + (0.5 - ndcY * 0.5) * rect.height,
+  };
+}
+
+function pointInPolygon(px: number, py: number, poly: readonly { x: number; y: number }[]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i]!.x, yi = poly[i]!.y;
+    const xj = poly[j]!.x, yj = poly[j]!.y;
+    const intersect = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
 }
 
 export class VoxelViewportEngine {
@@ -407,6 +494,7 @@ export class VoxelViewportEngine {
   private hoverHit: PickHit | null = null;
   private hoveredBoxFace: BoxFace | null = null;
   private hoveredRuleIdInternal: string | null = null;
+  private hoveredAnnotationIdInternal: string | null = null;
   private altWheelAccum = 0;
   private lastReportedYaw = Number.NaN;
   private lastReportedPitch = Number.NaN;
@@ -421,12 +509,16 @@ export class VoxelViewportEngine {
   private disposed = false;
   private hasFittedOnce = false;
 
-  private dragMode: "none" | "orbit" | "pan" | "fly_look" = "none";
+  private dragMode: "none" | "orbit" | "pan" | "fly_look" | "face_drag" = "none";
   private dragStartX = 0;
   private dragStartY = 0;
   private dragLastX = 0;
   private dragLastY = 0;
   private dragMoved = false;
+  private faceDragFace: BoxFace | null = null;
+  private faceDragInitialBounds: Bounds3 | null = null;
+  private faceDragAnchorWorld: Vec3 | null = null;
+  private faceDragLastDelta = 0;
 
   private readonly resizeObserver: ResizeObserver;
   private lastMvp: Float32Array = new Float32Array(16);
@@ -1258,11 +1350,14 @@ export class VoxelViewportEngine {
       // Pass 2: Transparent geometry inside focus core, then faint ghost outside
       gl.disable(gl.CULL_FACE);
       gl.uniform1f(this.uAlphaCutoff, 0.01);
+      gl.enable(gl.POLYGON_OFFSET_FILL);
+      gl.polygonOffset(1.0, 1.0);
       gl.uniform1i(this.uFocusMode, 1);
       drawMeshTwoPass(slot.transparent, h.transparentUnchangedIdxCount);
       gl.uniform1i(this.uFocusMode, 2);
       gl.uniform1f(this.uFocusGhostAlpha, lerp(0.92, 0.12, focusEased));
       drawMeshTwoPass(slot.transparent, h.transparentUnchangedIdxCount);
+      gl.disable(gl.POLYGON_OFFSET_FILL);
       gl.uniform1i(this.uFocusMode, 0);
     } else {
       gl.uniform1i(this.uFocusMode, 0);
@@ -1281,7 +1376,10 @@ export class VoxelViewportEngine {
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false);
+      gl.enable(gl.POLYGON_OFFSET_FILL);
+      gl.polygonOffset(1.0, 1.0);
       drawMeshTwoPass(slot.transparent, h.transparentUnchangedIdxCount);
+      gl.disable(gl.POLYGON_OFFSET_FILL);
     }
 
     // Pass 3: Detached overlays (0ms toggles; CULL_FACE on solid lock/entity shells prevents double-blended backfaces)
@@ -1430,13 +1528,75 @@ export class VoxelViewportEngine {
       );
     }
 
+    // Saved player review ZoneAnnotation boxes (distinct warm golden amber wireframe + subtle tint!)
+    if (this.settings.showAnnotations !== false && this.settings.annotations && this.settings.annotations.length > 0) {
+      for (const ann of this.settings.annotations) {
+        if (!ann.bounds) continue;
+        const emph =
+          ann.id === this.settings.hoveredAnnotationId ||
+          ann.id === this.settings.selectedAnnotationId ||
+          ann.id === this.hoveredAnnotationIdInternal;
+        const pad = emph ? 0.065 : 0.032;
+        const amberEdge: readonly [number, number, number, number] = emph
+          ? [1.0, 0.84, 0.22, 1.0]
+          : [0.98, 0.76, 0.14, 0.92];
+        const minX = ann.bounds.min.x - pad;
+        const minY = ann.bounds.min.y - pad;
+        const minZ = ann.bounds.min.z - pad;
+        const maxX = ann.bounds.max.x + 1 + pad;
+        const maxY = ann.bounds.max.y + 1 + pad;
+        const maxZ = ann.bounds.max.z + 1 + pad;
+        pushThickBoxFrame(
+          beamPos,
+          beamCol,
+          facePos,
+          faceCol,
+          minX, minY, minZ,
+          maxX, maxY, maxZ,
+          emph ? beamR * 1.16 : beamR * 0.76,
+          amberEdge,
+          null,
+          emph ? 0.16 : 0.075,
+        );
+        // Subtle golden corner pins on top 4 corners so review sticky-notes read distinctly from hard rule cages
+        const pinR = (emph ? beamR * 2.2 : beamR * 1.65);
+        const pinCol: readonly [number, number, number, number] = [1.0, 0.88, 0.34, emph ? 1.0 : 0.95];
+        for (const cx of [minX, maxX]) {
+          for (const cz of [minZ, maxZ]) {
+            pushTriBox(beamPos, beamCol, cx - pinR, maxY - pinR, cz - pinR, cx + pinR, maxY + pinR, cz + pinR, pinCol);
+          }
+        }
+        if (emph) {
+          pushThickBoxFrame(
+            xrayBeamPos,
+            xrayBeamCol,
+            null,
+            null,
+            minX, minY, minZ,
+            maxX, maxY, maxZ,
+            beamR * 0.85,
+            [0.98, 0.76, 0.16, 0.34],
+            null,
+            0,
+          );
+        }
+      }
+    }
+
     // Active 3D box selection draft or live 2-corner preview (with vivid highlighted active face & through-wall x-ray!)
     const activeBoxFace = this.settings.lockedBoxFace ?? this.hoveredBoxFace;
+    const isAnnotateDraft =
+      this.settings.draftPurpose === "annotation" ||
+      (this.settings.draftPurpose === undefined && this.settings.toolMode === "annotate");
     if (this.settings.boxDraft) {
       const b = this.settings.boxDraft;
       const pad = 0.03;
-      const mainEdge: readonly [number, number, number, number] = [0.06, 0.56, 0.96, 0.98];
-      const xrayEdge: readonly [number, number, number, number] = [0.08, 0.62, 0.98, 0.28];
+      const mainEdge: readonly [number, number, number, number] = isAnnotateDraft
+        ? [0.98, 0.74, 0.14, 0.98]
+        : [0.06, 0.56, 0.96, 0.98];
+      const xrayEdge: readonly [number, number, number, number] = isAnnotateDraft
+        ? [0.98, 0.76, 0.18, 0.30]
+        : [0.08, 0.62, 0.98, 0.28];
       pushThickBoxFrame(
         beamPos,
         beamCol,
@@ -1465,7 +1625,9 @@ export class VoxelViewportEngine {
       const a = this.settings.boxCornerA;
       const b = this.hoverHit?.baseCoord ?? a;
       const pad = 0.03;
-      const col: readonly [number, number, number, number] = [0.08, 0.76, 0.88, 0.96];
+      const col: readonly [number, number, number, number] = isAnnotateDraft
+        ? [0.98, 0.78, 0.16, 0.96]
+        : [0.08, 0.76, 0.88, 0.96];
       pushThickBoxFrame(
         beamPos,
         beamCol,
@@ -1497,11 +1659,15 @@ export class VoxelViewportEngine {
       );
     }
 
-    // Hover outline in box (picking corners) / eyedropper mode
+    // Hover outline in box / annotate (picking corners or smart-flood seed) / eyedropper mode
     if (this.hoverHit && this.settings.toolMode !== "browse" && !this.settings.boxDraft) {
       const h = this.hoverHit.baseCoord;
       const hCol: readonly [number, number, number, number] =
-        this.settings.toolMode === "eyedropper" ? [0.98, 0.36, 0.22, 0.96] : [0.10, 0.82, 0.86, 0.95];
+        this.settings.toolMode === "eyedropper"
+          ? [0.98, 0.36, 0.22, 0.96]
+          : this.settings.toolMode === "annotate"
+            ? [0.98, 0.78, 0.16, 0.96]
+            : [0.10, 0.82, 0.86, 0.95];
       pushThickBoxFrame(
         beamPos,
         beamCol,
@@ -1598,7 +1764,7 @@ export class VoxelViewportEngine {
 
     const eye = this.computeEye();
     const lookTarget = this.computeLookTarget(eye);
-    const fovRad = ((46 + easeOutCubic(this.animSprintMix) * 7.5) * Math.PI) / 180;
+    const fovRad = ((68 + easeOutCubic(this.animSprintMix) * 7.5) * Math.PI) / 180;
     const aspect = w / Math.max(1, h);
     // Dynamically tighten near/far planes from camera distance & scene radius to maximize Z-buffer precision!
     const refSlot = this.currentSlot ?? this.baseSlot;
@@ -1762,6 +1928,421 @@ export class VoxelViewportEngine {
     return best;
   }
 
+  /** Public screen-space DDA voxel picker (client pixel coordinates). */
+  pickVoxelAtScreen(clientX: number, clientY: number): { hit: PickHit; side: "base" | "current" } | null {
+    return this.pickAtClientPos(clientX, clientY);
+  }
+
+  /** Normalized camera forward look direction in world space. */
+  getCameraForwardDir(): Vec3 {
+    const eye = this.computeEye();
+    const target = this.computeLookTarget(eye);
+    const dx = target.x - eye.x;
+    const dy = target.y - eye.y;
+    const dz = target.z - eye.z;
+    const len = Math.hypot(dx, dy, dz) || 1;
+    return { x: dx / len, y: dy / len, z: dz / len };
+  }
+
+  private computeDepthDirsFromHits(hits: readonly PickHit[]): readonly BoxFace[] {
+    const fwd = this.getCameraForwardDir();
+    const counts: Record<BoxFace, number> = { "+x": 0, "-x": 0, "+y": 0, "-y": 0, "+z": 0, "-z": 0 };
+    for (const h of hits) {
+      const inward = normalToInwardFace(h.normal);
+      if (!inward) continue;
+      const nv = faceToNormal(inward);
+      // Only accept inward directions broadly aligned with camera view direction
+      if (nv.x * fwd.x + nv.y * fwd.y + nv.z * fwd.z > 0.08) {
+        counts[inward]++;
+      }
+    }
+    const entries = (Object.entries(counts) as [BoxFace, number][])
+      .filter(([, c]) => c > 0)
+      .sort((a, b) => b[1] - a[1]);
+    if (entries.length > 0) {
+      const top = entries[0]!;
+      const chosen: BoxFace[] = [top[0]];
+      // Include a second orthogonal horizontal wall if user dragged across a corner bay (>=30% of top count)
+      for (let i = 1; i < entries.length && chosen.length < 2; i++) {
+        const cur = entries[i]!;
+        if (cur[1] >= top[1] * 0.32 && cur[0] !== "+y" && cur[0] !== "-y") {
+          chosen.push(cur[0]);
+        }
+      }
+      return chosen;
+    }
+    // Fallback to dominant camera forward axis
+    const ax = Math.abs(fwd.x), ay = Math.abs(fwd.y), az = Math.abs(fwd.z);
+    if (ay >= ax && ay >= az) return [fwd.y >= 0 ? "+y" : "-y"];
+    if (ax >= az) return [fwd.x >= 0 ? "+x" : "-x"];
+    return [fwd.z >= 0 ? "+z" : "-z"];
+  }
+
+  /**
+   * Deterministic 2D screen-space rectangle surface pick (Photoshop-style, zero camera rotation).
+   * Samples a uniform deterministic ray grid via CPU DDA and returns tight 3D Bounds3 + inward depth directions.
+   */
+  sampleScreenRectVoxels(rect: { x0: number; y0: number; x1: number; y1: number }): SurfaceSelectionResult | null {
+    const minX = Math.min(rect.x0, rect.x1);
+    const maxX = Math.max(rect.x0, rect.x1);
+    const minY = Math.min(rect.y0, rect.y1);
+    const maxY = Math.max(rect.y0, rect.y1);
+    const spanW = Math.max(1, maxX - minX);
+    const spanH = Math.max(1, maxY - minY);
+    const step = Math.max(4, Math.ceil(Math.sqrt((spanW * spanH) / 1400)));
+
+    const hits: PickHit[] = [];
+    const seen = new Set<string>();
+    const sample = (cx: number, cy: number) => {
+      const picked = this.pickAtClientPos(cx, cy);
+      if (!picked) return;
+      const p = picked.hit.baseCoord;
+      const key = `${p.x},${p.y},${p.z}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        hits.push(picked.hit);
+      }
+    };
+
+    for (let y = minY + step * 0.5; y <= maxY; y += step) {
+      for (let x = minX + step * 0.5; x <= maxX; x += step) {
+        sample(x, y);
+      }
+    }
+    sample((minX + maxX) * 0.5, (minY + maxY) * 0.5);
+    sample(minX + 1, minY + 1);
+    sample(maxX - 1, minY + 1);
+    sample(minX + 1, maxY - 1);
+    sample(maxX - 1, maxY - 1);
+
+    if (hits.length === 0) return null;
+    let bx0 = Infinity, by0 = Infinity, bz0 = Infinity;
+    let bx1 = -Infinity, by1 = -Infinity, bz1 = -Infinity;
+    for (const h of hits) {
+      const p = h.baseCoord;
+      if (p.x < bx0) bx0 = p.x;
+      if (p.y < by0) by0 = p.y;
+      if (p.z < bz0) bz0 = p.z;
+      if (p.x > bx1) bx1 = p.x;
+      if (p.y > by1) by1 = p.y;
+      if (p.z > bz1) bz1 = p.z;
+    }
+    return {
+      bounds: { min: { x: bx0, y: by0, z: bz0 }, max: { x: bx1, y: by1, z: bz1 } },
+      hitCount: hits.length,
+      depthDirs: this.computeDepthDirsFromHits(hits),
+    };
+  }
+
+  /**
+   * Deterministic 2D freehand polygon lasso surface pick.
+   * Tests a uniform ray grid against the closed 2D polygon and returns tight 3D Bounds3 + inward depth directions.
+   */
+  sampleScreenLassoVoxels(points: readonly { x: number; y: number }[]): SurfaceSelectionResult | null {
+    if (points.length < 3) return null;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const pt of points) {
+      if (pt.x < minX) minX = pt.x;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.y > maxY) maxY = pt.y;
+    }
+    const spanW = Math.max(1, maxX - minX);
+    const spanH = Math.max(1, maxY - minY);
+    const step = Math.max(4, Math.ceil(Math.sqrt((spanW * spanH) / 1400)));
+
+    const hits: PickHit[] = [];
+    const seen = new Set<string>();
+    const sample = (cx: number, cy: number) => {
+      const picked = this.pickAtClientPos(cx, cy);
+      if (!picked) return;
+      const p = picked.hit.baseCoord;
+      const key = `${p.x},${p.y},${p.z}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        hits.push(picked.hit);
+      }
+    };
+
+    for (let y = minY + step * 0.5; y <= maxY; y += step) {
+      for (let x = minX + step * 0.5; x <= maxX; x += step) {
+        if (pointInPolygon(x, y, points)) {
+          sample(x, y);
+        }
+      }
+    }
+    // Also sample polygon perimeter vertices sparsely so thin strokes never miss
+    const vStride = Math.max(1, Math.floor(points.length / 40));
+    for (let i = 0; i < points.length; i += vStride) {
+      sample(points[i]!.x, points[i]!.y);
+    }
+
+    if (hits.length === 0) return null;
+    let bx0 = Infinity, by0 = Infinity, bz0 = Infinity;
+    let bx1 = -Infinity, by1 = -Infinity, bz1 = -Infinity;
+    for (const h of hits) {
+      const p = h.baseCoord;
+      if (p.x < bx0) bx0 = p.x;
+      if (p.y < by0) by0 = p.y;
+      if (p.z < bz0) bz0 = p.z;
+      if (p.x > bx1) bx1 = p.x;
+      if (p.y > by1) by1 = p.y;
+      if (p.z > bz1) bz1 = p.z;
+    }
+    return {
+      bounds: { min: { x: bx0, y: by0, z: bz0 }, max: { x: bx1, y: by1, z: bz1 } },
+      hitCount: hits.length,
+      depthDirs: this.computeDepthDirsFromHits(hits),
+    };
+  }
+
+  /**
+   * Client-side bounded surface-plane flood fill over the loaded RBS3 1-bit occupancy grid.
+   * Selects a contiguous exposed wall / window / floor plane cleanly in 1 click without server round-trips,
+   * preserving manmade vs natural separation (using `occNaturalBits`) and active cutaway clip bounds.
+   */
+  floodSelectConnected(
+    seedPos: Vec3,
+    hitNormal?: Vec3,
+    maxVoxels = 2048,
+    side?: "base" | "current",
+  ): FloodSelectionResult | null {
+    const slot =
+      side === "base"
+        ? (this.baseSlot ?? this.currentSlot)
+        : side === "current"
+          ? (this.currentSlot ?? this.baseSlot)
+          : this.settings.showBaseOnly
+            ? (this.baseSlot ?? this.currentSlot)
+            : (this.currentSlot ?? this.baseSlot);
+    if (!slot) return null;
+
+    const hdr = slot.scene.header;
+    const { x: sxSize, y: sySize, z: szSize } = hdr.size;
+    const layer = sxSize * szSize;
+    const occBits = slot.scene.occBits;
+    const natBits = slot.scene.occNaturalBits;
+    const skipNatInManmade = hdr.mode === "manmade" && Boolean(natBits);
+
+    const seedX = Math.floor(seedPos.x + hdr.baseOffset.x);
+    const seedY = Math.floor(seedPos.y + hdr.baseOffset.y);
+    const seedZ = Math.floor(seedPos.z + hdr.baseOffset.z);
+    if (seedX < 0 || seedY < 0 || seedZ < 0 || seedX >= sxSize || seedY >= sySize || seedZ >= szSize) {
+      return null;
+    }
+
+    const cMinX = Math.max(0, Math.floor(this.settings.clipMin.x + hdr.baseOffset.x));
+    const cMinY = Math.max(0, Math.floor(this.settings.clipMin.y + hdr.baseOffset.y));
+    const cMinZ = Math.max(0, Math.floor(this.settings.clipMin.z + hdr.baseOffset.z));
+    const cMaxX = Math.min(sxSize - 1, Math.floor(this.settings.clipMax.x + hdr.baseOffset.x));
+    const cMaxY = Math.min(sySize - 1, Math.floor(this.settings.clipMax.y + hdr.baseOffset.y));
+    const cMaxZ = Math.min(szSize - 1, Math.floor(this.settings.clipMax.z + hdr.baseOffset.z));
+
+    const toIdx = (x: number, y: number, z: number) => (y * szSize + z) * sxSize + x;
+    const isSolid = (x: number, y: number, z: number): boolean => {
+      if (x < cMinX || y < cMinY || z < cMinZ || x > cMaxX || y > cMaxY || z > cMaxZ) return false;
+      const idx = toIdx(x, y, z);
+      if (!isOccupancyBitSet(occBits, idx)) return false;
+      if (skipNatInManmade && natBits && isOccupancyBitSet(natBits, idx)) return false;
+      return true;
+    };
+
+    if (!isSolid(seedX, seedY, seedZ)) return null;
+    const seedIsNat = natBits ? isOccupancyBitSet(natBits, toIdx(seedX, seedY, seedZ)) : false;
+    const matchesSeedClass = (x: number, y: number, z: number): boolean => {
+      if (!isSolid(x, y, z)) return false;
+      if (natBits && !skipNatInManmade) {
+        return isOccupancyBitSet(natBits, toIdx(x, y, z)) === seedIsNat;
+      }
+      return true;
+    };
+
+    const nx = hitNormal ? Math.round(hitNormal.x) : 0;
+    const ny = hitNormal ? Math.round(hitNormal.y) : 0;
+    const nz = hitNormal ? Math.round(hitNormal.z) : 0;
+    const hasCardinalNormal = Math.abs(nx) + Math.abs(ny) + Math.abs(nz) === 1;
+
+    const runPlaneBfs = (radiusLimit: number, cap: number): { minX: number; minY: number; minZ: number; maxX: number; maxY: number; maxZ: number; count: number } => {
+      const dirs: readonly [number, number, number][] =
+        nx !== 0
+          ? [[0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]
+          : ny !== 0
+            ? [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]]
+            : [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]];
+      const visited = new Set<number>();
+      const queueX: number[] = [seedX];
+      const queueY: number[] = [seedY];
+      const queueZ: number[] = [seedZ];
+      visited.add(toIdx(seedX, seedY, seedZ));
+      let head = 0;
+      let minX = seedX, minY = seedY, minZ = seedZ;
+      let maxX = seedX, maxY = seedY, maxZ = seedZ;
+
+      while (head < queueX.length && visited.size < cap) {
+        const cx = queueX[head]!, cy = queueY[head]!, cz = queueZ[head]!;
+        head++;
+        if (cx < minX) minX = cx;
+        if (cy < minY) minY = cy;
+        if (cz < minZ) minZ = cz;
+        if (cx > maxX) maxX = cx;
+        if (cy > maxY) maxY = cy;
+        if (cz > maxZ) maxZ = cz;
+
+        for (const [dx, dy, dz] of dirs) {
+          const tx = cx + dx, ty = cy + dy, tz = cz + dz;
+          if (
+            Math.abs(tx - seedX) > radiusLimit ||
+            Math.abs(ty - seedY) > radiusLimit ||
+            Math.abs(tz - seedZ) > radiusLimit
+          ) continue;
+          if (!matchesSeedClass(tx, ty, tz)) continue;
+          // Must remain exposed on the same surface face `N` (prevents leaking deep behind interior walls!)
+          if (isSolid(tx + nx, ty + ny, tz + nz)) continue;
+          const idx = tx + tz * sxSize + ty * layer;
+          if (visited.has(idx)) continue;
+          visited.add(idx);
+          queueX.push(tx);
+          queueY.push(ty);
+          queueZ.push(tz);
+          if (visited.size >= cap) break;
+        }
+      }
+      return { minX, minY, minZ, maxX, maxY, maxZ, count: visited.size };
+    };
+
+    const runExposed3dBfs = (radiusLimit: number, cap: number): { minX: number; minY: number; minZ: number; maxX: number; maxY: number; maxZ: number; count: number } => {
+      const dirs: readonly [number, number, number][] = [
+        [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
+      ];
+      const isExposedAny = (x: number, y: number, z: number): boolean =>
+        !isSolid(x + 1, y, z) || !isSolid(x - 1, y, z) ||
+        !isSolid(x, y + 1, z) || !isSolid(x, y - 1, z) ||
+        !isSolid(x, y, z + 1) || !isSolid(x, y, z - 1);
+
+      const visited = new Set<number>();
+      const queueX: number[] = [seedX];
+      const queueY: number[] = [seedY];
+      const queueZ: number[] = [seedZ];
+      visited.add(toIdx(seedX, seedY, seedZ));
+      let head = 0;
+      let minX = seedX, minY = seedY, minZ = seedZ;
+      let maxX = seedX, maxY = seedY, maxZ = seedZ;
+
+      while (head < queueX.length && visited.size < cap) {
+        const cx = queueX[head]!, cy = queueY[head]!, cz = queueZ[head]!;
+        head++;
+        if (cx < minX) minX = cx;
+        if (cy < minY) minY = cy;
+        if (cz < minZ) minZ = cz;
+        if (cx > maxX) maxX = cx;
+        if (cy > maxY) maxY = cy;
+        if (cz > maxZ) maxZ = cz;
+
+        for (const [dx, dy, dz] of dirs) {
+          const tx = cx + dx, ty = cy + dy, tz = cz + dz;
+          if (
+            Math.abs(tx - seedX) > radiusLimit ||
+            Math.abs(ty - seedY) > radiusLimit ||
+            Math.abs(tz - seedZ) > radiusLimit
+          ) continue;
+          if (!matchesSeedClass(tx, ty, tz) || !isExposedAny(tx, ty, tz)) continue;
+          const idx = tx + tz * sxSize + ty * layer;
+          if (visited.has(idx)) continue;
+          visited.add(idx);
+          queueX.push(tx);
+          queueY.push(ty);
+          queueZ.push(tz);
+          if (visited.size >= cap) break;
+        }
+      }
+      return { minX, minY, minZ, maxX, maxY, maxZ, count: visited.size };
+    };
+
+    const res = hasCardinalNormal
+      ? (() => {
+          const planeRes = runPlaneBfs(28, maxVoxels);
+          // For thin pillars / detached chimneys / single-block ornaments (<=1 coplanar block), grow a tight 3D feature cluster
+          if (planeRes.count <= 1) {
+            return runExposed3dBfs(6, Math.min(256, maxVoxels));
+          }
+          return planeRes;
+        })()
+      : runExposed3dBfs(12, maxVoxels);
+
+    const inwardFace = hasCardinalNormal ? normalToInwardFace({ x: nx, y: ny, z: nz }) : null;
+    return {
+      bounds: {
+        min: {
+          x: res.minX - hdr.baseOffset.x,
+          y: res.minY - hdr.baseOffset.y,
+          z: res.minZ - hdr.baseOffset.z,
+        },
+        max: {
+          x: res.maxX - hdr.baseOffset.x,
+          y: res.maxY - hdr.baseOffset.y,
+          z: res.maxZ - hdr.baseOffset.z,
+        },
+      },
+      voxelCount: res.count,
+      depthDirs: inwardFace ? [inwardFace] : this.computeDepthDirsFromHits([]),
+    };
+  }
+
+  private pickAnnotationAtClientPos(clientX: number, clientY: number): { annotationId: string; t: number } | null {
+    if (this.settings.showAnnotations === false || !this.settings.annotations || this.settings.annotations.length === 0) {
+      return null;
+    }
+    const ray = this.rayAtClientPos(clientX, clientY);
+    if (!ray) return null;
+    const voxelPicked = this.pickAtClientPos(clientX, clientY);
+    const maxAllowedT = voxelPicked ? voxelPicked.hit.t + 0.08 : Infinity;
+    const cMin = this.settings.clipMin;
+    const cMax = this.settings.clipMax;
+    const edgeTol = Math.max(0.45, Math.min(1.6, this.cam.distance * 0.022));
+
+    let best: { annotationId: string; t: number } | null = null;
+    for (const ann of this.settings.annotations) {
+      if (!ann.bounds) continue;
+      const bMinX = Math.max(ann.bounds.min.x, cMin.x);
+      const bMinY = Math.max(ann.bounds.min.y, cMin.y);
+      const bMinZ = Math.max(ann.bounds.min.z, cMin.z);
+      const bMaxX = Math.min(ann.bounds.max.x, cMax.x);
+      const bMaxY = Math.min(ann.bounds.max.y, cMax.y);
+      const bMaxZ = Math.min(ann.bounds.max.z, cMax.z);
+      if (bMinX > bMaxX || bMinY > bMaxY || bMinZ > bMaxZ) continue;
+
+      const clippedBox: Bounds3 = {
+        min: { x: bMinX, y: bMinY, z: bMinZ },
+        max: { x: bMaxX, y: bMaxY, z: bMaxZ },
+      };
+      const hit = intersectRayBoxHit(ray.origin, ray.dir, clippedBox);
+      if (!hit || hit.t <= 0.01 || hit.t > maxAllowedT) continue;
+
+      const hx = ray.origin.x + ray.dir.x * hit.t;
+      const hy = ray.origin.y + ray.dir.y * hit.t;
+      const hz = ray.origin.z + ray.dir.z * hit.t;
+      const dxEdge = Math.min(Math.abs(hx - bMinX), Math.abs(hx - (bMaxX + 1)));
+      const dyEdge = Math.min(Math.abs(hy - bMinY), Math.abs(hy - (bMaxY + 1)));
+      const dzEdge = Math.min(Math.abs(hz - bMinZ), Math.abs(hz - (bMaxZ + 1)));
+      const nearCount = (dxEdge <= edgeTol ? 1 : 0) + (dyEdge <= edgeTol ? 1 : 0) + (dzEdge <= edgeTol ? 1 : 0);
+      if (nearCount < 2) continue;
+
+      if (!best || hit.t < best.t) {
+        best = { annotationId: ann.id, t: hit.t };
+      }
+    }
+    return best;
+  }
+
+  private is2DSelectOverlayActive(): boolean {
+    return (
+      this.cameraMode === "orbit" &&
+      !this.settings.boxDraft &&
+      (this.settings.toolMode === "box" || this.settings.toolMode === "annotate") &&
+      (this.settings.selectionSubMode === "screen_box" || this.settings.selectionSubMode === "lasso")
+    );
+  }
+
   private readonly onPointerDown = (e: PointerEvent): void => {
     this.camAnim = null;
     if (this.cameraMode === "fly") {
@@ -1778,9 +2359,56 @@ export class VoxelViewportEngine {
       }
       return;
     }
+
+    // Mode A (2D Screen Box / Lasso): plain left-drag belongs to the 2D selection overlay; Alt+left-drag still orbits!
+    if (e.button === 0 && !e.shiftKey && !e.altKey && this.is2DSelectOverlayActive()) {
+      return;
+    }
+
     this.dragStartX = this.dragLastX = e.clientX;
     this.dragStartY = this.dragLastY = e.clientY;
     this.dragMoved = false;
+
+    // Mode C (SketchUp / Axiom style): direct left-drag on any highlighted face of `boxDraft` pushes/pulls it!
+    if (e.button === 0 && !e.shiftKey && !e.altKey && this.settings.boxDraft) {
+      const ray = this.rayAtClientPos(e.clientX, e.clientY);
+      const faceHit = ray ? intersectRayBoxHit(ray.origin, ray.dir, this.settings.boxDraft) : null;
+      if (ray && faceHit) {
+        const b = this.settings.boxDraft;
+        this.dragMode = "face_drag";
+        this.faceDragFace = faceHit.face;
+        this.faceDragInitialBounds = {
+          min: { ...b.min },
+          max: { ...b.max },
+        };
+        if (faceHit.t > 0.25) {
+          this.faceDragAnchorWorld = {
+            x: ray.origin.x + ray.dir.x * faceHit.t,
+            y: ray.origin.y + ray.dir.y * faceHit.t,
+            z: ray.origin.z + ray.dir.z * faceHit.t,
+          };
+        } else {
+          // Camera is inside the box: anchor on the center of the grabbed face
+          const cx = (b.min.x + b.max.x + 1) * 0.5;
+          const cy = (b.min.y + b.max.y + 1) * 0.5;
+          const cz = (b.min.z + b.max.z + 1) * 0.5;
+          this.faceDragAnchorWorld = {
+            x: faceHit.face === "+x" ? b.max.x + 1 : faceHit.face === "-x" ? b.min.x : cx,
+            y: faceHit.face === "+y" ? b.max.y + 1 : faceHit.face === "-y" ? b.min.y : cy,
+            z: faceHit.face === "+z" ? b.max.z + 1 : faceHit.face === "-z" ? b.min.z : cz,
+          };
+        }
+        this.faceDragLastDelta = 0;
+        if (this.hoveredBoxFace !== faceHit.face) {
+          this.hoveredBoxFace = faceHit.face;
+          this.callbacks.onBoxFaceHover?.(faceHit.face);
+          this.requestRender();
+        }
+        this.canvas.setPointerCapture(e.pointerId);
+        return;
+      }
+    }
+
     if (e.button === 2 || e.button === 1 || (e.button === 0 && e.shiftKey)) {
       this.dragMode = "pan";
     } else if (e.button === 0) {
@@ -1794,6 +2422,49 @@ export class VoxelViewportEngine {
       this.flyYaw -= e.movementX * 0.0024;
       this.flyPitch = Math.max(-1.50, Math.min(1.50, this.flyPitch + e.movementY * 0.0024));
       this.requestRender();
+      return;
+    }
+    if (this.dragMode === "face_drag" && this.faceDragFace && this.faceDragInitialBounds && this.faceDragAnchorWorld) {
+      const distMoved = Math.hypot(e.clientX - this.dragStartX, e.clientY - this.dragStartY);
+      if (!this.dragMoved && distMoved > 4) {
+        this.dragMoved = true;
+        this.callbacks.onBoxFaceDragChange?.(true);
+      }
+      if (this.dragMoved) {
+        const rect = this.canvas.getBoundingClientRect();
+        const normal = faceToNormal(this.faceDragFace);
+        const p0 = this.faceDragAnchorWorld;
+        const p1: Vec3 = { x: p0.x + normal.x, y: p0.y + normal.y, z: p0.z + normal.z };
+        const s0 = projectWorldToScreen(p0, this.lastMvp, rect);
+        const s1 = projectWorldToScreen(p1, this.lastMvp, rect);
+        const mouseDx = e.clientX - this.dragStartX;
+        const mouseDy = e.clientY - this.dragStartY;
+        let voxelsFloat = 0;
+        if (s0 && s1) {
+          const ax = s1.x - s0.x;
+          const ay = s1.y - s0.y;
+          const axisLenSq = ax * ax + ay * ay;
+          if (axisLenSq >= 16) {
+            voxelsFloat = (mouseDx * ax + mouseDy * ay) / axisLenSq;
+          } else {
+            // Camera looking nearly dead-on at the face: vertical drag smoothly pushes/pulls
+            voxelsFloat = -mouseDy / 14;
+          }
+        } else {
+          voxelsFloat = -mouseDy / 14;
+        }
+        const nextDelta = Math.round(voxelsFloat);
+        if (nextDelta !== this.faceDragLastDelta) {
+          const deltaStep = nextDelta - this.faceDragLastDelta;
+          this.faceDragLastDelta = nextDelta;
+          const nextBounds = applyFaceOffset(this.faceDragInitialBounds, this.faceDragFace, nextDelta);
+          if (this.callbacks.onBoxDraftChange) {
+            this.callbacks.onBoxDraftChange(nextBounds);
+          } else {
+            this.callbacks.onBoxFaceNudge?.(this.faceDragFace, deltaStep);
+          }
+        }
+      }
       return;
     }
     if (this.dragMode !== "none") {
@@ -1839,24 +2510,43 @@ export class VoxelViewportEngine {
       this.requestRender();
     }
 
-    // Direct 3D Rule Box edge hover in browse mode (depth-occluded & clip-aware!)
-    if (this.settings.toolMode === "browse" && !this.settings.boxDraft && this.settings.showZoneRules !== false && this.settings.zoneRules.length > 0) {
+    // Direct 3D Rule & Annotation Box edge hover in browse mode (depth-occluded & clip-aware!)
+    if (this.settings.toolMode === "browse" && !this.settings.boxDraft) {
       const ruleHit = this.pickRuleAtClientPos(e.clientX, e.clientY);
-      const nextId = ruleHit?.ruleId ?? null;
-      if (nextId !== this.hoveredRuleIdInternal) {
-        this.hoveredRuleIdInternal = nextId;
-        this.callbacks.onRuleHover?.(nextId, nextId ? { x: e.clientX, y: e.clientY } : undefined);
+      const annHit = this.pickAnnotationAtClientPos(e.clientX, e.clientY);
+      const preferAnn = Boolean(annHit && (!ruleHit || annHit.t < ruleHit.t));
+      const nextRuleId = !preferAnn ? (ruleHit?.ruleId ?? null) : null;
+      const nextAnnId = preferAnn ? (annHit?.annotationId ?? null) : null;
+
+      if (nextRuleId !== this.hoveredRuleIdInternal) {
+        this.hoveredRuleIdInternal = nextRuleId;
+        this.callbacks.onRuleHover?.(nextRuleId, nextRuleId ? { x: e.clientX, y: e.clientY } : undefined);
         this.requestRender();
-      } else if (nextId) {
-        this.callbacks.onRuleHover?.(nextId, { x: e.clientX, y: e.clientY });
+      } else if (nextRuleId) {
+        this.callbacks.onRuleHover?.(nextRuleId, { x: e.clientX, y: e.clientY });
       }
-    } else if (this.hoveredRuleIdInternal !== null) {
-      this.hoveredRuleIdInternal = null;
-      this.callbacks.onRuleHover?.(null);
-      this.requestRender();
+
+      if (nextAnnId !== this.hoveredAnnotationIdInternal) {
+        this.hoveredAnnotationIdInternal = nextAnnId;
+        this.callbacks.onAnnotationHover?.(nextAnnId, nextAnnId ? { x: e.clientX, y: e.clientY } : undefined);
+        this.requestRender();
+      } else if (nextAnnId) {
+        this.callbacks.onAnnotationHover?.(nextAnnId, { x: e.clientX, y: e.clientY });
+      }
+    } else {
+      if (this.hoveredRuleIdInternal !== null) {
+        this.hoveredRuleIdInternal = null;
+        this.callbacks.onRuleHover?.(null);
+        this.requestRender();
+      }
+      if (this.hoveredAnnotationIdInternal !== null) {
+        this.hoveredAnnotationIdInternal = null;
+        this.callbacks.onAnnotationHover?.(null);
+        this.requestRender();
+      }
     }
 
-    if (this.settings.toolMode !== "browse" && !this.settings.boxDraft) {
+    if (this.settings.toolMode !== "browse" && !this.settings.boxDraft && !this.is2DSelectOverlayActive()) {
       const picked = this.pickAtClientPos(e.clientX, e.clientY);
       const next = picked?.hit ?? null;
       const prev = this.hoverHit;
@@ -1877,13 +2567,29 @@ export class VoxelViewportEngine {
 
   private readonly onPointerUp = (e: PointerEvent): void => {
     const wasMoved = this.dragMoved;
-    const wasLeft = e.button === 0 && !e.shiftKey;
+    const wasLeft = e.button === 0 && !e.shiftKey && !e.altKey;
     const prevMode = this.dragMode;
+    const draggedFace = this.faceDragFace;
     this.dragMode = "none";
+    this.faceDragFace = null;
+    this.faceDragInitialBounds = null;
+    this.faceDragAnchorWorld = null;
+    this.faceDragLastDelta = 0;
+    if (prevMode === "face_drag" && wasMoved) {
+      this.callbacks.onBoxFaceDragChange?.(false);
+    }
     if (this.canvas.hasPointerCapture(e.pointerId)) {
       this.canvas.releasePointerCapture(e.pointerId);
     }
+    if (prevMode === "none" && this.is2DSelectOverlayActive()) return;
     if (prevMode === "fly_look" || (this.cameraMode === "fly" && this.pointerLocked)) return;
+    if (prevMode === "face_drag") {
+      // Short click without drag toggles face lock cleanly; drag already updated boxDraft!
+      if (!wasMoved && draggedFace) {
+        this.callbacks.onBoxFaceClick?.(draggedFace);
+      }
+      return;
+    }
     if (!wasMoved && wasLeft) {
       // If a boxDraft is open, clicking a box face locks/toggles that face (NEVER wipes boxDraft on stray clicks!)
       if (this.settings.boxDraft) {
@@ -1893,11 +2599,16 @@ export class VoxelViewportEngine {
           this.callbacks.onBoxFaceClick?.(face);
           return;
         }
-        if (this.settings.toolMode === "box") return;
+        if (this.settings.toolMode === "box" || this.settings.toolMode === "annotate") return;
       }
-      // In browse mode, clicking a visible 3D ZoneIntentRule box edge selects & inspects it directly!
-      if (this.settings.toolMode === "browse" && !this.settings.boxDraft && this.settings.showZoneRules !== false && this.settings.zoneRules.length > 0) {
+      // In browse mode, clicking a visible 3D ZoneIntentRule or ZoneAnnotation box edge selects & inspects it directly!
+      if (this.settings.toolMode === "browse" && !this.settings.boxDraft) {
         const ruleHit = this.pickRuleAtClientPos(e.clientX, e.clientY);
+        const annHit = this.pickAnnotationAtClientPos(e.clientX, e.clientY);
+        if (annHit && (!ruleHit || annHit.t < ruleHit.t)) {
+          this.callbacks.onAnnotationClick?.(annHit.annotationId);
+          return;
+        }
         if (ruleHit) {
           this.callbacks.onRuleClick?.(ruleHit.ruleId);
           return;

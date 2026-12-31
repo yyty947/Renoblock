@@ -16,6 +16,7 @@ import type {
   Size3,
   SurvivalPaletteFilter,
   Vec3,
+  ZoneAnnotation,
   ZoneIntentRule,
 } from "@renoblock/contracts";
 import { decodeBinaryScene, type DecodedBinaryScene } from "@renoblock/render/browser";
@@ -178,6 +179,7 @@ export interface AiSyncStatus {
 export interface ProjectDetailResponse {
   readonly project: PersistedProjectState;
   readonly activePlan?: PlanProposal;
+  readonly annotations?: readonly ZoneAnnotation[];
   readonly approvalBinding?: PlayerApprovalBinding | null;
   readonly approvalBindingStatus?: ApprovalBindingStatus;
   readonly vanillaAssetsMissing: boolean;
@@ -252,6 +254,24 @@ export interface ExportAnnotationsResponse {
   readonly filePath: string;
   readonly projectCount: number;
   readonly ruleCount: number;
+}
+
+export interface AnnotationListResponse {
+  readonly annotations: readonly ZoneAnnotation[];
+  readonly syncHeader?: Record<string, unknown>;
+}
+
+export interface AnnotationMutationResponse {
+  readonly annotation: ZoneAnnotation;
+  readonly annotations: readonly ZoneAnnotation[];
+  readonly syncHeader?: Record<string, unknown>;
+}
+
+export interface AnnotationDeleteResponse {
+  readonly deleted: true;
+  readonly annotationId: string;
+  readonly annotations: readonly ZoneAnnotation[];
+  readonly syncHeader?: Record<string, unknown>;
 }
 
 export interface SseEventMessage {
@@ -564,6 +584,63 @@ export class RenoblockApiClient {
       method: "POST",
       headers: this.mutHeaders(),
     });
+  }
+
+  async listAnnotations(projectId: ProjectId): Promise<AnnotationListResponse> {
+    return await this.requestJson<AnnotationListResponse>(`/api/projects/${projectId}/annotations`);
+  }
+
+  async createAnnotation(
+    projectId: ProjectId,
+    opts: {
+      readonly label?: string;
+      readonly bounds: Bounds3;
+      readonly quickTags?: readonly string[];
+      readonly comment: string;
+      readonly expectedRevision?: number;
+    },
+  ): Promise<AnnotationMutationResponse> {
+    return await this.requestJson<AnnotationMutationResponse>(`/api/projects/${projectId}/annotations`, {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(opts),
+    });
+  }
+
+  async updateAnnotation(
+    projectId: ProjectId,
+    annotationId: string,
+    opts: {
+      readonly label?: string | null;
+      readonly bounds?: Bounds3;
+      readonly quickTags?: readonly string[] | null;
+      readonly comment?: string;
+      readonly expectedRevision?: number;
+    },
+  ): Promise<AnnotationMutationResponse> {
+    return await this.requestJson<AnnotationMutationResponse>(
+      `/api/projects/${projectId}/annotations/${encodeURIComponent(annotationId)}`,
+      {
+        method: "PUT",
+        headers: this.mutHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(opts),
+      },
+    );
+  }
+
+  async deleteAnnotation(
+    projectId: ProjectId,
+    annotationId: string,
+    expectedRevision?: number,
+  ): Promise<AnnotationDeleteResponse> {
+    const qs = expectedRevision !== undefined ? `?expectedRevision=${encodeURIComponent(String(expectedRevision))}` : "";
+    return await this.requestJson<AnnotationDeleteResponse>(
+      `/api/projects/${projectId}/annotations/${encodeURIComponent(annotationId)}${qs}`,
+      {
+        method: "DELETE",
+        headers: this.mutHeaders(),
+      },
+    );
   }
 
   async exportAllAnnotationsMd(): Promise<ExportAnnotationsResponse> {
