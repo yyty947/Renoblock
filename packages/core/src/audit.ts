@@ -22,7 +22,17 @@ import {
   loadMc12111Snapshot,
   type McVersionSnapshot,
 } from "@renoblock/io";
-import { getHangingEntityFootprint, isProtectedFunctionalBlock, isRedstoneComponent } from "./locks.js";
+import {
+  areRailsPortConnected,
+  getAttachmentSupportRequirement,
+  getHangingEntityFootprint,
+  getHumanLabelForRule,
+  isActiveRailBlockId,
+  isAnyRailBlockId,
+  isFullGlassBlock,
+  isProtectedFunctionalBlock,
+  isRedstoneComponent,
+} from "./locks.js";
 
 const DIRS6: readonly [number, number, number][] = [
   [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
@@ -458,6 +468,19 @@ export function auditSurvival(
   const toBase = (p: Vec3): Vec3 => ({ x: p.x - ox, y: p.y - oy, z: p.z - oz });
   const isUnsetPresence = (p: number): boolean => p === VoxelPresence.UNSET || p === VoxelPresence.SKIP;
 
+  // Wave 4A A3: Position-based floating inheritance lookup (supports both new `|floating` and legacy `|<blockId>` baseFps!)
+  const baseFloatingPosKeys = new Set<string>();
+  const baseLavaPosKeys = new Set<string>();
+  for (const fp of baseFps) {
+    if (fp.startsWith("FLOATING_26ADJ|")) {
+      const parts = fp.split("|");
+      if (parts[1]) baseFloatingPosKeys.add(parts[1]);
+    } else if (fp.startsWith("LAVA_FIRE_HAZARD|")) {
+      const parts = fp.split("|");
+      if (parts[1] && parts[2]) baseLavaPosKeys.add(`${parts[1]}|${parts[2].split(":")[0]}`);
+    }
+  }
+
   // P0-10: Translate EVERY detected array coordinate back by baseOffset ONCE BEFORE generating its
   // DefectFingerprint or testing baseDefectFingerprints (eliminates negative-expand raw-vs-base collisions!).
   const translateToBaseFinding = (
@@ -471,6 +494,9 @@ export function auditSurvival(
       (ox !== 0 || oy !== 0 || oz !== 0) && raw.message.includes(oldCoordStr)
         ? raw.message.replace(oldCoordStr, newCoordStr)
         : raw.message;
+    const h = getHumanLabelForRule(raw.ruleId);
+    const humanLabel = raw.humanLabel ?? h.humanLabel;
+    const humanHint = raw.humanHint ?? h.humanHint;
     return {
       ruleId: raw.ruleId,
       severity: raw.severity,
@@ -479,10 +505,22 @@ export function auditSurvival(
       fingerprint: makeFingerprint(raw.ruleId, bp, fpCause),
       message,
       ...(raw.advisoryOnly !== undefined ? { advisoryOnly: raw.advisoryOnly } : {}),
+      humanLabel,
+      ...(humanHint ? { humanHint } : {}),
     };
   };
 
-  const isInheritedBaseDefect = (baseFinding: CheckFinding): boolean => baseFps.has(baseFinding.fingerprint);
+  const isInheritedBaseDefect = (baseFinding: CheckFinding): boolean => {
+    if (baseFps.has(baseFinding.fingerprint)) return true;
+    if (baseFinding.ruleId === "FLOATING_26ADJ") {
+      return baseFloatingPosKeys.has(posKey(baseFinding.pos.x, baseFinding.pos.y, baseFinding.pos.z));
+    }
+    if (baseFinding.ruleId === "LAVA_FIRE_HAZARD") {
+      const srcPrefix = baseFinding.causeSignature.split(":")[0] ?? "";
+      return baseLavaPosKeys.has(`${posKey(baseFinding.pos.x, baseFinding.pos.y, baseFinding.pos.z)}|${srcPrefix}`);
+    }
+    return false;
+  };
 
   const pushBaseFinding = (
     baseFinding: CheckFinding,
@@ -662,6 +700,61 @@ export function auditSurvival(
       }
     }
 
+    // Wave 4A A3: Lazily compute baseIr 26-adj anchoring if unanchored voxels exist and baseIr !== editedIr
+    // so reskinning a pre-existing floating block inherits cleanly even when caller didn't pre-pass baseFps!
+    let baseAnchoredLazy: Uint8Array | null = null;
+    const isAlreadyFloatingInBase = (bp: Vec3): boolean => {
+      if (baseIr === editedIr) return false;
+      if (
+        bp.x < 0 || bp.y < 0 || bp.z < 0 ||
+        bp.x >= baseIr.size.x || bp.y >= baseIr.size.y || bp.z >= baseIr.size.z
+      ) {
+        return false;
+      }
+      const bi = voxelIndex(bp.x, bp.y, bp.z, baseIr.size);
+      if (baseIr.presence[bi] !== VoxelPresence.BLOCK) return false;
+      if (!baseAnchoredLazy) {
+        const bVol = baseIr.size.x * baseIr.size.y * baseIr.size.z;
+        const bIsNatLeaf = baseIr.palette.map(
+          (spec) => spec.blockId.endsWith("_leaves") && spec.properties.persistent !== "true",
+        );
+        baseAnchoredLazy = new Uint8Array(bVol);
+        const bq = new Int32Array(bVol);
+        let bqh = 0, bqt = 0;
+        for (let i = 0; i < bVol; i++) {
+          if (baseIr.presence[i] !== VoxelPresence.BLOCK) continue;
+          if (coordsFromIndex(i, baseIr.size).y === 0) {
+            baseAnchoredLazy[i] = bIsNatLeaf[baseIr.paletteIndices[i]!] ? 2 : 1;
+            bq[bqt++] = i;
+          }
+        }
+        while (bqh < bqt) {
+          const cur = bq[bqh++]!;
+          const curS = baseAnchoredLazy[cur]!;
+          const { x, y, z } = coordsFromIndex(cur, baseIr.size);
+          for (let dy = -1; dy <= 1; dy++) {
+            for (let dz = -1; dz <= 1; dz++) {
+              for (let dx = -1; dx <= 1; dx++) {
+                if (dx === 0 && dy === 0 && dz === 0) continue;
+                const nx = x + dx, ny = y + dy, nz = z + dz;
+                if (nx < 0 || ny < 0 || nz < 0 || nx >= baseIr.size.x || ny >= baseIr.size.y || nz >= baseIr.size.z) continue;
+                const ni = voxelIndex(nx, ny, nz, baseIr.size);
+                if (baseIr.presence[ni] !== VoxelPresence.BLOCK) continue;
+                const nbLeaf = bIsNatLeaf[baseIr.paletteIndices[ni]!]!;
+                if (curS === 2 && !nbLeaf) continue;
+                const nextS = nbLeaf ? 2 : 1;
+                if (baseAnchoredLazy[ni] === 0 || (baseAnchoredLazy[ni] === 2 && nextS === 1)) {
+                  baseAnchoredLazy[ni] = nextS;
+                  bq[bqt++] = ni;
+                }
+              }
+            }
+          }
+        }
+      }
+      return baseAnchoredLazy[bi] === 0;
+    };
+
     // Always evaluate EVERY unanchored voxel against baseDefectFingerprints (never break early on inherited defects!).
     // Display truncation applies only to output lists when !opts.scanAllFloating, never to evaluation or new regressions.
     const maxInheritedFloatDisplay = opts.scanAllFloating ? Number.POSITIVE_INFINITY : 64;
@@ -686,18 +779,92 @@ export function auditSurvival(
               severity: "ERROR",
               pos,
               causeSignature: id,
+              fingerprintCause: "floating",
               message: `Floating disconnected ${id} at (${bp.x},${bp.y},${bp.z}) (26-adjacency check)`,
             });
-        const inherited = isInheritedBaseDefect(baseFinding);
+        const inherited =
+          isInheritedBaseDefect(baseFinding) ||
+          (baseFinding.ruleId === "FLOATING_26ADJ" && isAlreadyFloatingInBase(bp));
         if (inherited) {
           const suppress = inheritedFloatDisplay >= maxInheritedFloatDisplay;
           if (!suppress) inheritedFloatDisplay++;
-          pushBaseFinding(baseFinding, suppress);
+          if (!suppress) inheritedWarnings.push({ ...baseFinding, severity: "WARNING" });
         } else {
           const suppress = newFloatDisplay >= maxNewFloatDisplay;
           if (!suppress) newFloatDisplay++;
           pushBaseFinding(baseFinding, suppress);
         }
+      }
+    }
+
+    // --- CHECK 1b (Wave 4A B8): Gravity blocks require direct y-1 support (NOT 26-adj diagonal!) ---
+    const isGravityBlockId = (bid: string): boolean =>
+      bid === "minecraft:sand" ||
+      bid === "minecraft:red_sand" ||
+      bid === "minecraft:gravel" ||
+      bid === "minecraft:anvil" ||
+      bid === "minecraft:chipped_anvil" ||
+      bid === "minecraft:damaged_anvil" ||
+      bid === "minecraft:dragon_egg" ||
+      bid === "minecraft:suspicious_sand" ||
+      bid === "minecraft:suspicious_gravel" ||
+      bid.endsWith("_concrete_powder");
+
+    const isGravityUnsupportedInIr = (irObj: CanonicalVoxelIR, gx: number, gy: number, gz: number, groundY: number): boolean => {
+      if (gy <= 0 || gy === groundY) return false;
+      const bi = voxelIndex(gx, gy - 1, gz, irObj.size);
+      const bPres = irObj.presence[bi]!;
+      if (bPres === VoxelPresence.AIR) return true;
+      if (bPres !== VoxelPresence.BLOCK) return false; // UNSET handled separately
+      const bPhys = getBlockPhysics(snapshot, irObj.palette[irObj.paletteIndices[bi]!]!);
+      return bPhys.isAir || bPhys.isFluid;
+    };
+
+    for (let i = 0; i < vol; i++) {
+      if (presence[i] !== VoxelPresence.BLOCK) continue;
+      const id = palette[paletteIndices[i]!]!.blockId;
+      if (!isGravityBlockId(id)) continue;
+      const pos = coordsFromIndex(i, size);
+      if (pos.y <= 0 || pos.y === oy) continue;
+      const belowIdx = voxelIndex(pos.x, pos.y - 1, pos.z, size);
+      if (isUnsetPresence(presence[belowIdx]!)) {
+        if (editedIndices.has(i) || editedIndices.has(belowIdx)) {
+          const bp = toBase(pos);
+          pushFinding({
+            ruleId: "UNVERIFIED_UNSET_COVERAGE",
+            severity: "ERROR",
+            pos,
+            causeSignature: `gravity_below_unset:${id}`,
+            message: `Gravity block ${id} at (${bp.x},${bp.y},${bp.z}) rests above UNSET/SKIP unknown coverage`,
+          });
+        }
+        continue;
+      }
+      if (!isGravityUnsupportedInIr(editedIr, pos.x, pos.y, pos.z, oy)) continue;
+      const bp = toBase(pos);
+      const baseFinding = translateToBaseFinding({
+        ruleId: "GRAVITY_NO_SUPPORT",
+        severity: "ERROR",
+        pos,
+        causeSignature: id,
+        fingerprintCause: "gravity",
+        message: `Gravity block ${id} at (${bp.x},${bp.y},${bp.z}) has no direct support at y-1 and will fall`,
+      });
+      let inheritedInBase = isInheritedBaseDefect(baseFinding);
+      if (!inheritedInBase && baseIr !== editedIr && bp.x >= 0 && bp.y >= 0 && bp.z >= 0 && bp.x < baseIr.size.x && bp.y < baseIr.size.y && bp.z < baseIr.size.z) {
+        const bSelfIdx = voxelIndex(bp.x, bp.y, bp.z, baseIr.size);
+        if (
+          baseIr.presence[bSelfIdx] === VoxelPresence.BLOCK &&
+          isGravityBlockId(baseIr.palette[baseIr.paletteIndices[bSelfIdx]!]!.blockId) &&
+          isGravityUnsupportedInIr(baseIr, bp.x, bp.y, bp.z, 0)
+        ) {
+          inheritedInBase = true;
+        }
+      }
+      if (inheritedInBase) {
+        inheritedWarnings.push({ ...baseFinding, severity: "WARNING" });
+      } else {
+        pushBaseFinding(baseFinding);
       }
     }
   }
@@ -882,32 +1049,98 @@ export function auditSurvival(
     }
   }
 
-  // --- CHECK 3b: Strict Vertical Attachment Support for Lanterns, Standing Torches & Rails ---
+  // --- CHECK 3b (Wave 4A B3): Unified Attachment Face & Vertical Support Validation ---
+  // Covers rails, lanterns, torches, wall_torches, wall_signs, hanging_signs, standing signs,
+  // banners, carpets, pressure_plates, levers, buttons, tripwire_hooks, and chains!
   const RAIL_SLOPE_BACKING: Readonly<Record<string, readonly [number, number]>> = {
     ascending_north: [0, -1],
     ascending_south: [0, 1],
     ascending_east: [1, 0],
     ascending_west: [-1, 0],
   };
-  // In MC Java `BaseRailBlock`, both floor support and sloped rail backing test `canSupportRigidBlock` (isFaceSturdyUp, plus hoppers!)
   const canSupportRailTop = (spec: { readonly blockId: string; readonly properties: Readonly<Record<string, string>>; readonly stateStr: string }): boolean =>
     spec.blockId === "minecraft:hopper" || getBlockPhysics(snapshot, spec).isFaceSturdyUp;
+
+  const isChainBlockId = (bid: string): boolean => bid === "minecraft:chain" || bid === "minecraft:iron_chain";
+  const canSupportCeilingAttach = (spec: BlockStateSpec, strictDownOnly = false): boolean => {
+    const p = getBlockPhysics(snapshot, spec);
+    if (p.isFaceSturdyDown) return true;
+    if (strictDownOnly) return false;
+    return (
+      isChainBlockId(spec.blockId) ||
+      spec.blockId.endsWith("_fence") ||
+      spec.blockId.endsWith("_wall") ||
+      spec.blockId === "minecraft:iron_bars" ||
+      spec.blockId.endsWith("_pane")
+    );
+  };
+  const canSupportFloorCenter = (spec: BlockStateSpec): boolean => {
+    const p = getBlockPhysics(snapshot, spec);
+    return (
+      p.isFaceSturdyUp ||
+      spec.blockId.endsWith("_fence") ||
+      spec.blockId.endsWith("_wall") ||
+      isChainBlockId(spec.blockId)
+    );
+  };
+
+  const baseStateAtEdited = (ex: number, ey: number, ez: number): string => {
+    const bx = ex - ox, by = ey - oy, bz = ez - oz;
+    if (bx < 0 || by < 0 || bz < 0 || bx >= baseIr.size.x || by >= baseIr.size.y || bz >= baseIr.size.z) return "AIR";
+    const bi = voxelIndex(bx, by, bz, baseIr.size);
+    return baseIr.presence[bi] === VoxelPresence.BLOCK
+      ? baseIr.palette[baseIr.paletteIndices[bi]!]!.stateStr
+      : baseIr.presence[bi] === VoxelPresence.AIR
+        ? "AIR"
+        : "UNSET";
+  };
+  const editedStateAt = (ex: number, ey: number, ez: number): string => {
+    if (ex < 0 || ey < 0 || ez < 0 || ex >= size.x || ey >= size.y || ez >= size.z) return "OOB";
+    const ei = voxelIndex(ex, ey, ez, size);
+    return presence[ei] === VoxelPresence.BLOCK
+      ? palette[paletteIndices[ei]!]!.stateStr
+      : presence[ei] === VoxelPresence.AIR
+        ? "AIR"
+        : "UNSET";
+  };
+  const emitAttachmentIssue = (
+    pos: Vec3,
+    causeSignature: string,
+    message: string,
+    supportCoords: readonly Vec3[],
+  ): void => {
+    const baseFinding = translateToBaseFinding({
+      ruleId: "UNSUPPORTED_ATTACHMENT",
+      severity: "ERROR",
+      pos,
+      causeSignature,
+      message,
+    });
+    if (isInheritedBaseDefect(baseFinding)) {
+      inheritedWarnings.push({ ...baseFinding, severity: "WARNING" });
+      return;
+    }
+    // If neither the attachment block nor any of its support cells changed from baseIr, treat as inherited warning
+    if (baseIr !== editedIr && baseStateAtEdited(pos.x, pos.y, pos.z) === editedStateAt(pos.x, pos.y, pos.z)) {
+      const anySupportChanged = supportCoords.some(
+        (sc) => baseStateAtEdited(sc.x, sc.y, sc.z) !== editedStateAt(sc.x, sc.y, sc.z),
+      );
+      if (!anySupportChanged) {
+        inheritedWarnings.push({ ...baseFinding, severity: "WARNING" });
+        return;
+      }
+    }
+    pushBaseFinding(baseFinding);
+  };
 
   for (let i = 0; i < vol; i++) {
     if (presence[i] !== VoxelPresence.BLOCK) continue;
     const spec = palette[paletteIndices[i]!]!;
     const id = spec.blockId;
-    const isLantern = id === "minecraft:lantern" || id === "minecraft:soul_lantern";
-    const isStandingTorch = id === "minecraft:torch" || id === "minecraft:soul_torch" || id === "minecraft:redstone_torch";
-    const isAnyRail =
-      id === "minecraft:rail" ||
-      id === "minecraft:powered_rail" ||
-      id === "minecraft:detector_rail" ||
-      id === "minecraft:activator_rail";
-    if (!isLantern && !isStandingTorch && !isAnyRail) continue;
     const { x, y, z } = coordsFromIndex(i, size);
     const pos = { x, y, z };
-    if (isAnyRail) {
+
+    if (isAnyRailBlockId(id)) {
       let hasSturdyFloor = y === 0;
       let floorUnset = false;
       if (!hasSturdyFloor) {
@@ -928,13 +1161,12 @@ export function auditSurvival(
           message: `Rail ${id} at (${x - ox},${y - oy},${z - oz}) rests above UNSET/SKIP unknown coverage (support unverified)`,
         });
       } else if (!hasSturdyFloor) {
-        pushFinding({
-          ruleId: "UNSUPPORTED_ATTACHMENT",
-          severity: "ERROR",
+        emitAttachmentIssue(
           pos,
-          causeSignature: `${id}:floor`,
-          message: `Rail ${id} at (${x},${y},${z}) lacks a sturdy supporting top face at y-1`,
-        });
+          `${id}:floor`,
+          `Rail ${id} at (${x},${y},${z}) lacks a sturdy supporting top face at y-1`,
+          [{ x, y: y - 1, z }],
+        );
       }
       const backDir = spec.properties.shape ? RAIL_SLOPE_BACKING[spec.properties.shape] : undefined;
       if (backDir) {
@@ -960,54 +1192,225 @@ export function auditSurvival(
             message: `Sloped rail ${id} (${spec.properties.shape}) at (${x - ox},${y - oy},${z - oz}) has UNSET/SKIP backing at (${bx - ox},${y - oy},${bz - oz})`,
           });
         } else if (!hasSturdyBack) {
-          pushFinding({
-            ruleId: "UNSUPPORTED_ATTACHMENT",
-            severity: "ERROR",
+          emitAttachmentIssue(
             pos,
-            causeSignature: `${id}:slope_backing`,
-            message: `Sloped rail ${id} (${spec.properties.shape}) at (${x},${y},${z}) lacks a sturdy backing block at (${bx - ox},${y - oy},${bz - oz})`,
-          });
+            `${id}:slope_backing`,
+            `Sloped rail ${id} (${spec.properties.shape}) at (${x},${y},${z}) lacks a sturdy backing block at (${bx - ox},${y - oy},${bz - oz})`,
+            [{ x: bx, y, z: bz }],
+          );
         }
       }
       continue;
     }
-    if (isLantern && spec.properties.hanging === "true") {
+
+    const req = getAttachmentSupportRequirement(spec);
+    if (!req) continue;
+
+    if (req.kind === "wall_back") {
+      const sx = x + req.dx, sy = y, sz = z + req.dz;
+      if (sx < 0 || sz < 0 || sx >= size.x || sz >= size.z) continue;
+      const sIdx = voxelIndex(sx, sy, sz, size);
+      if (isUnsetPresence(presence[sIdx]!)) {
+        if (editedIndices.size === 0 || editedIndices.has(i) || editedIndices.has(sIdx)) {
+          pushFinding({
+            ruleId: "UNVERIFIED_UNSET_COVERAGE",
+            severity: "ERROR",
+            pos,
+            causeSignature: `${id}:wall_unset`,
+            message: `Wall-mounted ${id} at (${x - ox},${y - oy},${z - oz}) has UNSET/SKIP backing cell at (${sx - ox},${sy - oy},${sz - oz})`,
+          });
+        }
+      } else {
+        const ok =
+          presence[sIdx] === VoxelPresence.BLOCK &&
+          getBlockPhysics(snapshot, palette[paletteIndices[sIdx]!]!).isFaceSturdySide;
+        if (!ok) {
+          emitAttachmentIssue(
+            pos,
+            `${id}:wall_back`,
+            `Wall-mounted ${id} at (${x},${y},${z}) lacks a sturdy support wall at (${sx - ox},${sy - oy},${sz - oz})`,
+            [{ x: sx, y: sy, z: sz }],
+          );
+        }
+      }
+    } else if (req.kind === "wall_side_any") {
+      let ok = false;
+      let anyUnset = false;
+      const sCoords: Vec3[] = [];
+      for (const [dx, dz] of req.dirs) {
+        const sx = x + dx, sz = z + dz;
+        if (sx < 0 || sz < 0 || sx >= size.x || sz >= size.z) {
+          ok = true;
+          break;
+        }
+        sCoords.push({ x: sx, y, z: sz });
+        const sIdx = voxelIndex(sx, y, sz, size);
+        if (isUnsetPresence(presence[sIdx]!)) {
+          anyUnset = true;
+        } else if (
+          presence[sIdx] === VoxelPresence.BLOCK &&
+          getBlockPhysics(snapshot, palette[paletteIndices[sIdx]!]!).isFaceSturdySide
+        ) {
+          ok = true;
+          break;
+        }
+      }
+      if (!ok) {
+        if (anyUnset) {
+          if (editedIndices.size === 0 || editedIndices.has(i)) {
+            pushFinding({
+              ruleId: "UNVERIFIED_UNSET_COVERAGE",
+              severity: "ERROR",
+              pos,
+              causeSignature: `${id}:wall_side_unset`,
+              message: `Wall hanging ${id} at (${x - ox},${y - oy},${z - oz}) borders UNSET/SKIP side support`,
+            });
+          }
+        } else {
+          emitAttachmentIssue(
+            pos,
+            `${id}:wall_side`,
+            `Wall hanging ${id} at (${x},${y},${z}) lacks sturdy perpendicular wall support`,
+            sCoords,
+          );
+        }
+      }
+    } else if (req.kind === "ceiling") {
       const ceilIdx = y + 1 < size.y ? voxelIndex(x, y + 1, z, size) : -1;
       if (ceilIdx >= 0 && isUnsetPresence(presence[ceilIdx]!)) {
-        pushFinding({
-          ruleId: "UNVERIFIED_UNSET_COVERAGE",
-          severity: "ERROR",
-          pos,
-          causeSignature: `${id}:hanging_unset`,
-          message: `Hanging ${id} at (${x - ox},${y - oy},${z - oz}) has UNSET/SKIP ceiling cell above it (support unverified)`,
-        });
-      } else if (ceilIdx < 0 || presence[ceilIdx] !== VoxelPresence.BLOCK) {
-        pushFinding({
-          ruleId: "UNSUPPORTED_ATTACHMENT",
-          severity: "ERROR",
-          pos,
-          causeSignature: `${id}:hanging`,
-          message: `Hanging ${id} at (${x},${y},${z}) has empty air directly above it (must attach to a ceiling block at y+1)`,
-        });
+        if (editedIndices.size === 0 || editedIndices.has(i) || editedIndices.has(ceilIdx)) {
+          pushFinding({
+            ruleId: "UNVERIFIED_UNSET_COVERAGE",
+            severity: "ERROR",
+            pos,
+            causeSignature: `${id}:hanging_unset`,
+            message: `Hanging ${id} at (${x - ox},${y - oy},${z - oz}) has UNSET/SKIP ceiling cell above it (support unverified)`,
+          });
+        }
+      } else {
+        const ok =
+          ceilIdx >= 0 &&
+          presence[ceilIdx] === VoxelPresence.BLOCK &&
+          canSupportCeilingAttach(palette[paletteIndices[ceilIdx]!]!, req.strictDownOnly === true);
+        if (!ok) {
+          emitAttachmentIssue(
+            pos,
+            `${id}:hanging`,
+            `Hanging ${id} at (${x},${y},${z}) lacks sturdy ceiling support at y+1`,
+            ceilIdx >= 0 ? [{ x, y: y + 1, z }] : [],
+          );
+        }
       }
-    } else {
-      const floorIdx = y > 0 ? voxelIndex(x, y - 1, z, size) : -1;
-      if (floorIdx >= 0 && isUnsetPresence(presence[floorIdx]!)) {
-        pushFinding({
-          ruleId: "UNVERIFIED_UNSET_COVERAGE",
-          severity: "ERROR",
-          pos,
-          causeSignature: `${id}:standing_unset`,
-          message: `Standing ${id} at (${x - ox},${y - oy},${z - oz}) rests on UNSET/SKIP unknown coverage (support unverified)`,
-        });
-      } else if (y > 0 && presence[floorIdx] !== VoxelPresence.BLOCK) {
-        pushFinding({
-          ruleId: "UNSUPPORTED_ATTACHMENT",
-          severity: "ERROR",
-          pos,
-          causeSignature: `${id}:standing`,
-          message: `Standing ${id} at (${x},${y},${z}) has empty air directly below it (must rest on a support block at y-1)`,
-        });
+    } else if (req.kind === "floor_sturdy" || req.kind === "floor_solid" || req.kind === "floor_center" || req.kind === "floor_any_non_fluid") {
+      if (y === 0) continue;
+      const floorIdx = voxelIndex(x, y - 1, z, size);
+      if (isUnsetPresence(presence[floorIdx]!)) {
+        if (editedIndices.size === 0 || editedIndices.has(i) || editedIndices.has(floorIdx)) {
+          pushFinding({
+            ruleId: "UNVERIFIED_UNSET_COVERAGE",
+            severity: "ERROR",
+            pos,
+            causeSignature: `${id}:standing_unset`,
+            message: `Standing ${id} at (${x - ox},${y - oy},${z - oz}) rests on UNSET/SKIP unknown coverage (support unverified)`,
+          });
+        }
+      } else {
+        let ok = false;
+        if (presence[floorIdx] === VoxelPresence.BLOCK) {
+          const fSpec = palette[paletteIndices[floorIdx]!]!;
+          const fPhys = getBlockPhysics(snapshot, fSpec);
+          if (req.kind === "floor_sturdy") ok = fPhys.isFaceSturdyUp;
+          else if (req.kind === "floor_solid") ok = fPhys.isFaceSturdyUp || fPhys.occludes;
+          else if (req.kind === "floor_center") ok = canSupportFloorCenter(fSpec);
+          else ok = !fPhys.isAir && !fPhys.isFluid;
+        }
+        if (!ok) {
+          emitAttachmentIssue(
+            pos,
+            `${id}:standing`,
+            `Standing ${id} at (${x},${y},${z}) lacks valid support directly below at y-1`,
+            [{ x, y: y - 1, z }],
+          );
+        }
+      }
+    } else if (req.kind === "chain") {
+      if (req.axis === "y") {
+        let yTop = y;
+        while (
+          yTop + 1 < size.y &&
+          presence[voxelIndex(x, yTop + 1, z, size)] === VoxelPresence.BLOCK &&
+          isChainBlockId(palette[paletteIndices[voxelIndex(x, yTop + 1, z, size)]!]!.blockId)
+        ) {
+          yTop++;
+        }
+        let yBot = y;
+        while (
+          yBot - 1 >= 0 &&
+          presence[voxelIndex(x, yBot - 1, z, size)] === VoxelPresence.BLOCK &&
+          isChainBlockId(palette[paletteIndices[voxelIndex(x, yBot - 1, z, size)]!]!.blockId)
+        ) {
+          yBot--;
+        }
+        let topSupported = yTop + 1 >= size.y;
+        if (!topSupported) {
+          const ti = voxelIndex(x, yTop + 1, z, size);
+          topSupported =
+            isUnsetPresence(presence[ti]!) ||
+            (presence[ti] === VoxelPresence.BLOCK && canSupportCeilingAttach(palette[paletteIndices[ti]!]!, false));
+        }
+        let botSupported = yBot === 0;
+        if (!botSupported) {
+          const bi = voxelIndex(x, yBot - 1, z, size);
+          botSupported =
+            isUnsetPresence(presence[bi]!) ||
+            (presence[bi] === VoxelPresence.BLOCK && canSupportFloorCenter(palette[paletteIndices[bi]!]!));
+        }
+        if (!topSupported && !botSupported) {
+          emitAttachmentIssue(
+            pos,
+            `${id}:chain_y`,
+            `Vertical ${id} at (${x},${y},${z}) is unanchored at both top and bottom`,
+            [
+              ...(yTop + 1 < size.y ? [{ x, y: yTop + 1, z }] : []),
+              ...(yBot - 1 >= 0 ? [{ x, y: yBot - 1, z }] : []),
+            ],
+          );
+        }
+      } else {
+        const [dx, dz] = req.axis === "x" ? [1, 0] : [0, 1];
+        let aX = x, aZ = z;
+        while (
+          aX - dx >= 0 && aZ - dz >= 0 &&
+          presence[voxelIndex(aX - dx, y, aZ - dz, size)] === VoxelPresence.BLOCK &&
+          isChainBlockId(palette[paletteIndices[voxelIndex(aX - dx, y, aZ - dz, size)]!]!.blockId)
+        ) {
+          aX -= dx; aZ -= dz;
+        }
+        let bX = x, bZ = z;
+        while (
+          bX + dx < size.x && bZ + dz < size.z &&
+          presence[voxelIndex(bX + dx, y, bZ + dz, size)] === VoxelPresence.BLOCK &&
+          isChainBlockId(palette[paletteIndices[voxelIndex(bX + dx, y, bZ + dz, size)]!]!.blockId)
+        ) {
+          bX += dx; bZ += dz;
+        }
+        const checkEnd = (ex: number, ez: number): boolean => {
+          if (ex < 0 || ez < 0 || ex >= size.x || ez >= size.z) return true;
+          const ei = voxelIndex(ex, y, ez, size);
+          if (isUnsetPresence(presence[ei]!)) return true;
+          return presence[ei] === VoxelPresence.BLOCK && getBlockPhysics(snapshot, palette[paletteIndices[ei]!]!).isFaceSturdySide;
+        };
+        if (!checkEnd(aX - dx, aZ - dz) && !checkEnd(bX + dx, bZ + dz)) {
+          emitAttachmentIssue(
+            pos,
+            `${id}:chain_${req.axis}`,
+            `Horizontal ${id} (axis=${req.axis}) at (${x},${y},${z}) lacks side wall anchor at either end`,
+            [
+              { x: aX - dx, y, z: aZ - dz },
+              { x: bX + dx, y, z: bZ + dz },
+            ],
+          );
+        }
       }
     }
   }
@@ -1083,15 +1486,29 @@ export function auditSurvival(
       }
     }
 
-    // --- CHECK 5b: Door Removal/Half-Breakage (`DOOR_REMOVED_OR_BROKEN`, P0-12) & 2-Tall Headroom Clearance (`DOOR_HEADROOM_BLOCKED`) ---
-    const isDoorApproachCellClear = (irObj: CanonicalVoxelIR, x: number, y: number, z: number, dyOffset: 0 | 1): boolean => {
+    // --- CHECK 5b: Door Removal/Half-Breakage (`DOOR_REMOVED_OR_BROKEN`, P0-12 + Wave 4A A3 relocation) & 2-Tall Headroom Clearance (`DOOR_HEADROOM_BLOCKED` + B7 trapdoor direction & open/powered consistency) ---
+    const isDoorApproachCellClear = (
+      irObj: CanonicalVoxelIR,
+      x: number,
+      y: number,
+      z: number,
+      dyOffset: 0 | 1,
+      approachDx = 0,
+      approachDz = 0,
+    ): boolean => {
       const idx = voxelIndex(x, y, z, irObj.size);
       const pres = irObj.presence[idx]!;
       if (pres === VoxelPresence.AIR) return true;
       if (pres !== VoxelPresence.BLOCK) return false; // P0-01: UNSET/SKIP is NEVER verified clear!
       const cellSpec = irObj.palette[irObj.paletteIndices[idx]!]!;
       if (cellSpec.blockId.endsWith("_trapdoor")) {
-        if (cellSpec.properties.open === "true") return true;
+        if (cellSpec.properties.open === "true") {
+          const tf = cellSpec.properties.facing;
+          // Wave 4A B7: An open trapdoor stands vertically along its wall face; if it spans perpendicular to the doorway walk axis, it blocks passage!
+          if (approachDz !== 0 && (tf === "north" || tf === "south")) return false;
+          if (approachDx !== 0 && (tf === "east" || tf === "west")) return false;
+          return true;
+        }
         if (dyOffset === 1) return false; // closed trapdoor at head height blocks passage
       }
       return isPassableAirOrDoor(irObj, idx, snapshot);
@@ -1101,6 +1518,51 @@ export function auditSurvival(
       x >= 0 && y >= 0 && z >= 0 && x < baseIr.size.x && y < baseIr.size.y && z < baseIr.size.z;
     const inEdited = (x: number, y: number, z: number) =>
       x >= 0 && y >= 0 && z >= 0 && x < size.x && y < size.y && z < size.z;
+
+    const getDoorApproachDirs = (facing: HorizontalDir | undefined): readonly (readonly [number, number])[] => {
+      if (facing === "north" || facing === "south") return [[0, -1], [0, 1]];
+      if (facing === "east" || facing === "west") return [[1, 0], [-1, 0]];
+      return [[0, -1], [0, 1], [1, 0], [-1, 0]];
+    };
+
+    // Wave 4A A3: Pre-collect newly added complete valid 2-half doors with intact headroom for clean door relocation matching
+    const newlyAddedCompleteDoors: Array<{ readonly x: number; readonly y: number; readonly z: number; claimed: boolean }> = [];
+    for (const idx of editedIndices) {
+      if (presence[idx] !== VoxelPresence.BLOCK) continue;
+      const spec = palette[paletteIndices[idx]!]!;
+      if (!spec.blockId.endsWith("_door") || spec.properties.half === "upper") continue;
+      const { x: ex, y: ey, z: ez } = coordsFromIndex(idx, size);
+      const bx = ex - ox, by = ey - oy, bz = ez - oz;
+      const wasBaseDoor =
+        inBase(bx, by, bz) &&
+        baseIr.presence[voxelIndex(bx, by, bz, baseIr.size)] === VoxelPresence.BLOCK &&
+        baseIr.palette[baseIr.paletteIndices[voxelIndex(bx, by, bz, baseIr.size)]!]!.blockId.endsWith("_door") &&
+        baseIr.palette[baseIr.paletteIndices[voxelIndex(bx, by, bz, baseIr.size)]!]!.properties.half !== "upper";
+      if (wasBaseDoor) continue;
+      if (!inEdited(ex, ey + 1, ez)) continue;
+      const eui = voxelIndex(ex, ey + 1, ez, size);
+      if (presence[eui] !== VoxelPresence.BLOCK) continue;
+      const upSpec = palette[paletteIndices[eui]!]!;
+      const validPair =
+        upSpec.blockId === spec.blockId &&
+        upSpec.properties.half === "upper" &&
+        (upSpec.properties.facing ?? "") === (spec.properties.facing ?? "") &&
+        (upSpec.properties.hinge ?? "") === (spec.properties.hinge ?? "") &&
+        (upSpec.properties.open ?? "false") === (spec.properties.open ?? "false") &&
+        (upSpec.properties.powered ?? "false") === (spec.properties.powered ?? "false");
+      if (!validPair) continue;
+      const dirs = getDoorApproachDirs(spec.properties.facing as HorizontalDir | undefined);
+      const hasClearApproach = dirs.every(([dx, dz]) => {
+        if (!inEdited(ex + dx, ey, ez + dz) || !inEdited(ex + dx, ey + 1, ez + dz)) return true;
+        return (
+          isDoorApproachCellClear(editedIr, ex + dx, ey, ez + dz, 0, dx, dz) &&
+          isDoorApproachCellClear(editedIr, ex + dx, ey + 1, ez + dz, 1, dx, dz)
+        );
+      });
+      if (hasClearApproach) {
+        newlyAddedCompleteDoors.push({ x: ex, y: ey, z: ez, claimed: false });
+      }
+    }
 
     const checkedBaseDoorLowerIndices = new Set<number>();
     const baseVol = baseIr.size.x * baseIr.size.y * baseIr.size.z;
@@ -1138,19 +1600,39 @@ export function auditSurvival(
             : presence[ei] === VoxelPresence.AIR
               ? "minecraft:air"
               : "UNSET";
-        pushFinding({
-          ruleId: "DOOR_REMOVED_OR_BROKEN",
-          severity: "ERROR",
-          pos: { x: ex, y: ey, z: ez },
-          causeSignature: `${baseSpec.blockId}:removed:${replacementLabel}`,
-          message: `Base door ${baseSpec.blockId} at (${bx},${by},${bz}) was removed or replaced by ${replacementLabel}`,
-        });
+        // Wave 4A A3: Clean door relocation within 2 horizontal blocks on the same floor downgrades old slot to advisory
+        const relocated = newlyAddedCompleteDoors.find(
+          (cand) =>
+            !cand.claimed &&
+            cand.y === ey &&
+            Math.abs(cand.x - ex) + Math.abs(cand.z - ez) <= 2,
+        );
+        if (relocated) {
+          relocated.claimed = true;
+          pushFinding({
+            ruleId: "DOOR_REMOVED_OR_BROKEN",
+            severity: "WARNING",
+            pos: { x: ex, y: ey, z: ez },
+            causeSignature: `${baseSpec.blockId}:relocated`,
+            message: `Base door ${baseSpec.blockId} at (${bx},${by},${bz}) was cleanly relocated to (${relocated.x - ox},${relocated.y - oy},${relocated.z - oz})`,
+            advisoryOnly: true,
+          });
+        } else {
+          pushFinding({
+            ruleId: "DOOR_REMOVED_OR_BROKEN",
+            severity: "ERROR",
+            pos: { x: ex, y: ey, z: ez },
+            causeSignature: `${baseSpec.blockId}:removed:${replacementLabel}`,
+            message: `Base door ${baseSpec.blockId} at (${bx},${by},${bz}) was removed or replaced by ${replacementLabel}`,
+          });
+        }
         continue;
       }
 
       const editedSpec = palette[paletteIndices[ei]!]!;
       if (baseHadUpper) {
         let upperValid = false;
+        let upperStateMismatch = false;
         if (inEdited(ex, ey + 1, ez)) {
           const eui = voxelIndex(ex, ey + 1, ez, size);
           if (presence[eui] === VoxelPresence.BLOCK) {
@@ -1162,6 +1644,12 @@ export function auditSurvival(
               (eUpSpec.properties.hinge ?? "") === (editedSpec.properties.hinge ?? "")
             ) {
               upperValid = true;
+              if (
+                (eUpSpec.properties.open ?? "false") !== (editedSpec.properties.open ?? "false") ||
+                (eUpSpec.properties.powered ?? "false") !== (editedSpec.properties.powered ?? "false")
+              ) {
+                upperStateMismatch = true;
+              }
             }
           }
         }
@@ -1175,23 +1663,25 @@ export function auditSurvival(
           });
           continue;
         }
+        if (upperStateMismatch) {
+          pushFinding({
+            ruleId: "DOOR_STATE_MISMATCH",
+            severity: "ERROR",
+            pos: { x: ex, y: ey, z: ez },
+            causeSignature: `${editedSpec.blockId}:open_powered_mismatch`,
+            message: `Door ${editedSpec.blockId} at (${bx},${by},${bz}) has mismatched open/powered state between lower and upper halves`,
+          });
+        }
       }
 
       const facing = (editedSpec.properties.facing ?? baseSpec.properties.facing) as HorizontalDir | undefined;
-      let approachDirs: readonly (readonly [number, number])[];
-      if (facing === "north" || facing === "south") {
-        approachDirs = [[0, -1], [0, 1]];
-      } else if (facing === "east" || facing === "west") {
-        approachDirs = [[1, 0], [-1, 0]];
-      } else {
-        approachDirs = [[0, -1], [0, 1], [1, 0], [-1, 0]];
-      }
+      let approachDirs: readonly (readonly [number, number])[] = getDoorApproachDirs(facing);
 
       const isBaseSideClear = (dx: number, dz: number): boolean => {
         if (inBase(bx + dx, by, bz + dz) && inBase(bx + dx, by + 1, bz + dz)) {
           return (
-            isDoorApproachCellClear(baseIr, bx + dx, by, bz + dz, 0) &&
-            isDoorApproachCellClear(baseIr, bx + dx, by + 1, bz + dz, 1)
+            isDoorApproachCellClear(baseIr, bx + dx, by, bz + dz, 0, dx, dz) &&
+            isDoorApproachCellClear(baseIr, bx + dx, by + 1, bz + dz, 1, dx, dz)
           );
         }
         // Edge-flush door: outside baseIr horizontally counts as clear only when expanded & explicitly edited in candidate
@@ -1229,7 +1719,7 @@ export function auditSurvival(
             });
             continue;
           }
-          if (isDoorApproachCellClear(editedIr, ax, ay, az, dy)) continue;
+          if (isDoorApproachCellClear(editedIr, ax, ay, az, dy, dx, dz)) continue;
           const blockerId = presence[aIdx] === VoxelPresence.BLOCK
             ? palette[paletteIndices[aIdx]!]!.blockId
             : "minecraft:unknown";
@@ -1246,7 +1736,8 @@ export function auditSurvival(
       }
     }
 
-    // Also catch any newly created orphan single half-door among edited voxels (P0-12 / P1-12)
+    // Also catch any newly created orphan single half-door OR open/powered mismatch among edited voxels (P0-12 / P1-12 / Wave 4A B7)
+    const checkedNewDoorMismatch = new Set<number>();
     for (const idx of editedIndices) {
       if (presence[idx] !== VoxelPresence.BLOCK) continue;
       const spec = palette[paletteIndices[idx]!]!;
@@ -1255,6 +1746,7 @@ export function auditSurvival(
       const isUpper = spec.properties.half === "upper";
       const mateY = isUpper ? ey - 1 : ey + 1;
       let hasMatchingMate = false;
+      let mateStateMismatch = false;
       if (inEdited(ex, mateY, ez)) {
         const mi = voxelIndex(ex, mateY, ez, size);
         if (presence[mi] === VoxelPresence.BLOCK) {
@@ -1266,12 +1758,17 @@ export function auditSurvival(
             (mate.properties.hinge ?? "") === (spec.properties.hinge ?? "")
           ) {
             hasMatchingMate = true;
+            if (
+              (mate.properties.open ?? "false") !== (spec.properties.open ?? "false") ||
+              (mate.properties.powered ?? "false") !== (spec.properties.powered ?? "false")
+            ) {
+              mateStateMismatch = true;
+            }
           }
         }
       }
       if (!hasMatchingMate) {
         if (!isUpper && checkedBaseDoorLowerIndices.has(idx)) {
-          // Already emitted half_broken above if base had upper; only skip if base itself was already an orphan lower door
           const bx = ex - ox, by = ey - oy, bz = ez - oz;
           const baseAlreadyOrphan =
             inBase(bx, by, bz) &&
@@ -1289,11 +1786,24 @@ export function auditSurvival(
           causeSignature: `${spec.blockId}:${isUpper ? "orphan_upper" : "orphan_lower"}`,
           message: `Broken single half-door (${spec.blockId}, half=${spec.properties.half ?? "lower"}) at (${ex - ox},${ey - oy},${ez - oz}) lacks its matching ${isUpper ? "lower" : "upper"} half`,
         });
+      } else if (mateStateMismatch) {
+        const lowerIdx = isUpper ? voxelIndex(ex, ey - 1, ez, size) : idx;
+        if (!checkedBaseDoorLowerIndices.has(lowerIdx) && !checkedNewDoorMismatch.has(lowerIdx)) {
+          checkedNewDoorMismatch.add(lowerIdx);
+          const lowerY = isUpper ? ey - 1 : ey;
+          pushFinding({
+            ruleId: "DOOR_STATE_MISMATCH",
+            severity: "ERROR",
+            pos: { x: ex, y: lowerY, z: ez },
+            causeSignature: `${spec.blockId}:open_powered_mismatch`,
+            message: `Newly placed door ${spec.blockId} at (${ex - ox},${lowerY - oy},${ez - oz}) has mismatched open/powered state between lower and upper halves`,
+          });
+        }
       }
     }
   }
 
-  // --- CHECK 6: Deterministic Construction Defect — 45° Diagonal Glass Pane / Iron Bars Unsealed Wall Gap ---
+  // --- CHECK 6: Deterministic Construction Defect — 45° Diagonal Glass Pane / Iron Bars Unsealed Wall Gap (Wave 4A B8: also re-checks panes adjacent to removed corner pillars!) ---
   if (editedIndices.size > 0) {
     const seenPairs = new Set<string>();
     let gapCount = 0;
@@ -1303,7 +1813,22 @@ export function auditSurvival(
       const idx = voxelIndex(x, y, z, size);
       return presence[idx] === VoxelPresence.BLOCK ? palette[paletteIndices[idx]!]!.blockId : null;
     };
+    const paneCandidates = new Set<number>();
     for (const idx of editedIndices) {
+      if (presence[idx] === VoxelPresence.BLOCK && isThinPane(palette[paletteIndices[idx]!]!.blockId)) {
+        paneCandidates.add(idx);
+      }
+      const { x, y, z } = coordsFromIndex(idx, size);
+      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+        const nx = x + dx, nz = z + dz;
+        if (nx < 0 || nz < 0 || nx >= size.x || nz >= size.z) continue;
+        const ni = voxelIndex(nx, y, nz, size);
+        if (presence[ni] === VoxelPresence.BLOCK && isThinPane(palette[paletteIndices[ni]!]!.blockId)) {
+          paneCandidates.add(ni);
+        }
+      }
+    }
+    for (const idx of paneCandidates) {
       if (gapCount >= 24) break;
       if (presence[idx] !== VoxelPresence.BLOCK) continue;
       const id = palette[paletteIndices[idx]!]!.blockId;
@@ -1437,6 +1962,7 @@ export function auditSurvival(
     const expPosZ = Math.max(0, size.z - oz - baseIr.size.z);
     const maxHorizExp = Math.max(expNegX, expPosX, expNegZ, expPosZ);
     if (maxHorizExp > 3) {
+      const h = getHumanLabelForRule("OUTWARD_EXPANSION_OVERLAP_HINT");
       advisories.push({
         ruleId: "OUTWARD_EXPANSION_OVERLAP_HINT",
         severity: "INFO",
@@ -1445,6 +1971,8 @@ export function auditSurvival(
         fingerprint: `OUTWARD_EXPANSION_OVERLAP_HINT:${maxHorizExp}`,
         message: `Advisory: horizontal outward expansion reached ${maxHorizExp} blocks (negX=${expNegX}, posX=${expPosX}, negZ=${expNegZ}, posZ=${expPosZ}). Verify clearance against adjacent builds when pasting back into a survival world.`,
         advisoryOnly: true,
+        humanLabel: h.humanLabel,
+        ...(h.humanHint ? { humanHint: h.humanHint } : {}),
       });
     }
   }
@@ -1482,14 +2010,48 @@ export function auditSurvival(
           severity: profile === "survival_base" ? "ERROR" : "WARNING",
           pos,
           causeSignature: `${srcId}:${fSpec.blockId}`,
+          fingerprintCause: `${srcId}:flammable`,
           message: `Fire hazard: flammable ${fSpec.blockId} at (${fx - ox},${fy - oy},${fz - oz}) can ignite from ${srcId} at (${srcPos.x - ox},${srcPos.y - oy},${srcPos.z - oz}) via air cell (${ax - ox},${ay - oy},${az - oz})`,
           advisoryOnly: profile === "creative_landmark",
         });
-        const inherited = !baseFinding.advisoryOnly && isInheritedBaseDefect(baseFinding);
+        // Wave 4A A4: Inherit pre-existing exposure position when swapping flammable materials (e.g. oak -> birch)
+        let inherited = !baseFinding.advisoryOnly && isInheritedBaseDefect(baseFinding);
+        if (!inherited && !baseFinding.advisoryOnly && baseIr !== editedIr) {
+          const bfx = fx - ox, bfy = fy - oy, bfz = fz - oz;
+          const bsx = srcPos.x - ox, bsy = srcPos.y - oy, bsz = srcPos.z - oz;
+          const bax = ax - ox, bay = ay - oy, baz = az - oz;
+          const inB = (tx: number, ty: number, tz: number) =>
+            tx >= 0 && ty >= 0 && tz >= 0 && tx < baseIr.size.x && ty < baseIr.size.y && tz < baseIr.size.z;
+          if (inB(bfx, bfy, bfz) && inB(bsx, bsy, bsz) && inB(bax, bay, baz)) {
+            const bfIdx = voxelIndex(bfx, bfy, bfz, baseIr.size);
+            const bsIdx = voxelIndex(bsx, bsy, bsz, baseIr.size);
+            const baIdx = voxelIndex(bax, bay, baz, baseIr.size);
+            const baseWasFlammable =
+              baseIr.presence[bfIdx] === VoxelPresence.BLOCK &&
+              getBlockPhysics(snapshot, baseIr.palette[baseIr.paletteIndices[bfIdx]!]!).flammable;
+            const baseHadSameSrc =
+              baseIr.presence[bsIdx] === VoxelPresence.BLOCK &&
+              baseIr.palette[baseIr.paletteIndices[bsIdx]!]!.blockId === srcId;
+            const baseAirOpen = baseIr.presence[baIdx] === VoxelPresence.AIR;
+            let baseDy2Unsealed = true;
+            if (srcId === "minecraft:lava" && bay - bsy === 2 && inB(bax, bsy + 1, baz)) {
+              const bmIdx = voxelIndex(bax, bsy + 1, baz, baseIr.size);
+              if (
+                baseIr.presence[bmIdx] === VoxelPresence.BLOCK &&
+                getBlockPhysics(snapshot, baseIr.palette[baseIr.paletteIndices[bmIdx]!]!).occludes
+              ) {
+                baseDy2Unsealed = false;
+              }
+            }
+            if (baseWasFlammable && baseHadSameSrc && baseAirOpen && baseDy2Unsealed) {
+              inherited = true;
+            }
+          }
+        }
         if (inherited) {
           const suppress = inheritedHazardDisplay >= maxInheritedHazardDisplay;
           if (!suppress) inheritedHazardDisplay++;
-          pushBaseFinding(baseFinding, suppress);
+          if (!suppress) inheritedWarnings.push({ ...baseFinding, severity: "WARNING" });
         } else {
           const suppress = newHazardDisplay >= maxNewHazardDisplay;
           if (!suppress) newHazardDisplay++;
@@ -1680,6 +2242,761 @@ export function auditSurvival(
             message: `Placed user-banned block ${newId} at (${bx},${by},${bz})`,
           }, suppress);
         }
+      }
+    }
+  }
+
+  // --- CHECK 11–15 (Wave 4A): Partition Bypass/Glass Seam, Enchanting Air-Gap & Sealed Containers (B1),
+  // Redstone Power Env (B4), Rail/Waterway Clearance & Continuity (B5), and New Indoor Dark Spots (B9) ---
+  if (editedIndices.size > 0) {
+    let chMinX = size.x, chMinY = size.y, chMinZ = size.z;
+    let chMaxX = -1, chMaxY = -1, chMaxZ = -1;
+    for (const idx of editedIndices) {
+      const p = coordsFromIndex(idx, size);
+      if (p.x < chMinX) chMinX = p.x; if (p.x > chMaxX) chMaxX = p.x;
+      if (p.y < chMinY) chMinY = p.y; if (p.y > chMaxY) chMaxY = p.y;
+      if (p.z < chMinZ) chMinZ = p.z; if (p.z > chMaxZ) chMaxZ = p.z;
+    }
+
+    const inBaseBox = (x: number, y: number, z: number) =>
+      x >= 0 && y >= 0 && z >= 0 && x < baseIr.size.x && y < baseIr.size.y && z < baseIr.size.z;
+    const inEdBox = (x: number, y: number, z: number) =>
+      x >= 0 && y >= 0 && z >= 0 && x < size.x && y < size.y && z < size.z;
+
+    const isGlassAny = (bid: string): boolean =>
+      isFullGlassBlock(bid) || bid === "minecraft:tinted_glass" || bid.endsWith("_pane");
+
+    // --- CHECK 11a: ROOM_PARTITION_BYPASSED (2-block walkable interior air BFS, not passing through doors/glass!) ---
+    {
+      const roiMinX = Math.max(0, chMinX - 4), roiMaxX = Math.min(size.x - 1, chMaxX + 4);
+      const roiMinY = Math.max(0, chMinY - 4), roiMaxY = Math.min(size.y - 1, chMaxY + 4);
+      const roiMinZ = Math.max(0, chMinZ - 4), roiMaxZ = Math.min(size.z - 1, chMaxZ + 4);
+
+      const isPassableInteriorNoDoor = (irObj: CanonicalVoxelIR, idx: number): boolean => {
+        const pres = irObj.presence[idx]!;
+        if (pres === VoxelPresence.AIR) return true;
+        if (pres !== VoxelPresence.BLOCK) return false;
+        const bid = irObj.palette[irObj.paletteIndices[idx]!]!.blockId;
+        if (isThinBarrierBlock(bid) || bid.endsWith("_door") || bid.endsWith("_fence_gate") || bid.endsWith("_trapdoor")) {
+          return false;
+        }
+        const phys = getBlockPhysics(snapshot, irObj.palette[irObj.paletteIndices[idx]!]!);
+        return phys.isAir || (!phys.occludes && !phys.isFaceSturdyUp && !phys.isFluid);
+      };
+
+      const hasIndoorCeiling = (irObj: CanonicalVoxelIR, x: number, y: number, z: number): boolean => {
+        const topY = Math.min(irObj.size.y - 1, y + 16);
+        for (let cy = y + 2; cy <= topY; cy++) {
+          const ci = voxelIndex(x, cy, z, irObj.size);
+          if (irObj.presence[ci] !== VoxelPresence.BLOCK) continue;
+          const cid = irObj.palette[irObj.paletteIndices[ci]!]!.blockId;
+          if (cid.endsWith("_leaves")) continue;
+          if (isGlassAny(cid) || getBlockPhysics(snapshot, irObj.palette[irObj.paletteIndices[ci]!]!).occludes) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      const isWalkableInteriorCell = (irObj: CanonicalVoxelIR, x: number, y: number, z: number): boolean => {
+        if (x < 0 || y < 1 || z < 0 || x >= irObj.size.x || y + 1 >= irObj.size.y || z >= irObj.size.z) return false;
+        const floorIdx = voxelIndex(x, y - 1, z, irObj.size);
+        if (irObj.presence[floorIdx] !== VoxelPresence.BLOCK) return false;
+        const fPhys = getBlockPhysics(snapshot, irObj.palette[irObj.paletteIndices[floorIdx]!]!);
+        if (fPhys.isAir || fPhys.isFluid) return false;
+        const footIdx = voxelIndex(x, y, z, irObj.size);
+        const headIdx = voxelIndex(x, y + 1, z, irObj.size);
+        if (!isPassableInteriorNoDoor(irObj, footIdx) || !isPassableInteriorNoDoor(irObj, headIdx)) return false;
+        return hasIndoorCeiling(irObj, x, y, z);
+      };
+
+      // Base interior walkable components over wide box (prevents ROI crop from artificially splitting one U-shaped room!)
+      const bVol = baseIr.size.x * baseIr.size.y * baseIr.size.z;
+      const bPad = bVol <= 250_000 ? Math.max(baseIr.size.x, baseIr.size.y, baseIr.size.z) : 16;
+      const bMinX = Math.max(0, chMinX - ox - bPad), bMaxX = Math.min(baseIr.size.x - 1, chMaxX - ox + bPad);
+      const bMinY = Math.max(1, chMinY - oy - bPad), bMaxY = Math.min(baseIr.size.y - 2, chMaxY - oy + bPad);
+      const bMinZ = Math.max(0, chMinZ - oz - bPad), bMaxZ = Math.min(baseIr.size.z - 1, chMaxZ - oz + bPad);
+
+      const baseWalkable = new Uint8Array(bVol);
+      for (let y = bMinY; y <= bMaxY; y++) {
+        for (let z = bMinZ; z <= bMaxZ; z++) {
+          for (let x = bMinX; x <= bMaxX; x++) {
+            if (isWalkableInteriorCell(baseIr, x, y, z)) {
+              baseWalkable[voxelIndex(x, y, z, baseIr.size)] = 1;
+            }
+          }
+        }
+      }
+      const baseComp = new Int32Array(bVol);
+      const baseCompSize = new Map<number, number>();
+      let nextBaseComp = 0;
+      const bq: number[] = [];
+      for (let y = bMinY; y <= bMaxY; y++) {
+        for (let z = bMinZ; z <= bMaxZ; z++) {
+          for (let x = bMinX; x <= bMaxX; x++) {
+            const bi = voxelIndex(x, y, z, baseIr.size);
+            if (!baseWalkable[bi] || baseComp[bi] !== 0) continue;
+            const cid = ++nextBaseComp;
+            let cnt = 0;
+            baseComp[bi] = cid;
+            bq.length = 0;
+            bq.push(bi);
+            let qh = 0;
+            while (qh < bq.length) {
+              const cur = bq[qh++]!;
+              cnt++;
+              const cp = coordsFromIndex(cur, baseIr.size);
+              for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+                for (const dy of [0, 1, -1] as const) {
+                  const nx = cp.x + dx, ny = cp.y + dy, nz = cp.z + dz;
+                  if (nx < bMinX || ny < bMinY || nz < bMinZ || nx > bMaxX || ny > bMaxY || nz > bMaxZ) continue;
+                  const ni = voxelIndex(nx, ny, nz, baseIr.size);
+                  if (baseWalkable[ni] && baseComp[ni] === 0) {
+                    baseComp[ni] = cid;
+                    bq.push(ni);
+                  }
+                }
+              }
+            }
+            baseCompSize.set(cid, cnt);
+          }
+        }
+      }
+
+      if (nextBaseComp >= 2) {
+        // Compute after-IR interior walkable components inside ROI ± 4
+        const rSx = roiMaxX - roiMinX + 1;
+        const rSy = roiMaxY - roiMinY + 1;
+        const rSz = roiMaxZ - roiMinZ + 1;
+        const rVol = rSx * rSy * rSz;
+        const rIdx = (x: number, y: number, z: number) => ((y - roiMinY) * rSz + (z - roiMinZ)) * rSx + (x - roiMinX);
+        const rCoords = (ri: number): Vec3 => {
+          const lay = rSx * rSz;
+          const ry = Math.floor(ri / lay);
+          const rem = ri - ry * lay;
+          const rz = Math.floor(rem / rSx);
+          return { x: rem - rz * rSx + roiMinX, y: ry + roiMinY, z: rz + roiMinZ };
+        };
+
+        const afterWalk = new Uint8Array(rVol);
+        for (let y = Math.max(1, roiMinY); y <= Math.min(size.y - 2, roiMaxY); y++) {
+          for (let z = roiMinZ; z <= roiMaxZ; z++) {
+            for (let x = roiMinX; x <= roiMaxX; x++) {
+              if (isWalkableInteriorCell(editedIr, x, y, z)) {
+                afterWalk[rIdx(x, y, z)] = 1;
+              }
+            }
+          }
+        }
+
+        const afterComp = new Int32Array(rVol);
+        const afterToBaseComps = new Map<number, Map<number, number[]>>(); // afterCid -> (baseCid -> list of rIdx)
+        let nextAfterComp = 0;
+        const aq: number[] = [];
+        for (let ri = 0; ri < rVol; ri++) {
+          if (!afterWalk[ri] || afterComp[ri] !== 0) continue;
+          const aid = ++nextAfterComp;
+          afterComp[ri] = aid;
+          aq.length = 0;
+          aq.push(ri);
+          let qh = 0;
+          const bMap = new Map<number, number[]>();
+          while (qh < aq.length) {
+            const cur = aq[qh++]!;
+            const cp = rCoords(cur);
+            const bx = cp.x - ox, by = cp.y - oy, bz = cp.z - oz;
+            if (inBaseBox(bx, by, bz)) {
+              const bc = baseComp[voxelIndex(bx, by, bz, baseIr.size)]!;
+              if (bc > 0 && (baseCompSize.get(bc) ?? 0) >= 2) {
+                let list = bMap.get(bc);
+                if (!list) {
+                  list = [];
+                  bMap.set(bc, list);
+                }
+                list.push(cur);
+              }
+            }
+            for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+              for (const dy of [0, 1, -1] as const) {
+                const nx = cp.x + dx, ny = cp.y + dy, nz = cp.z + dz;
+                if (nx < roiMinX || ny < roiMinY || nz < roiMinZ || nx > roiMaxX || ny > roiMaxY || nz > roiMaxZ) continue;
+                const nri = rIdx(nx, ny, nz);
+                if (afterWalk[nri] && afterComp[nri] === 0) {
+                  afterComp[nri] = aid;
+                  aq.push(nri);
+                }
+              }
+            }
+          }
+          if (bMap.size >= 2) {
+            afterToBaseComps.set(aid, bMap);
+          }
+        }
+
+        const reportedMergedPairs = new Set<string>();
+        for (const [aid, bMap] of afterToBaseComps.entries()) {
+          const baseCids = [...bMap.keys()].sort((a, b) => a - b);
+          for (let ci = 0; ci < baseCids.length; ci++) {
+            for (let cj = ci + 1; cj < baseCids.length; cj++) {
+              const cidA = baseCids[ci]!;
+              const cidB = baseCids[cj]!;
+              const pairKey = `${cidA}|${cidB}`;
+              if (reportedMergedPairs.has(pairKey)) continue;
+              reportedMergedPairs.add(pairKey);
+
+              // Shortest-path BFS from cidA cells to cidB cells within afterComp === aid to pinpoint the exact bypass coord!
+              const parent = new Int32Array(rVol).fill(-1);
+              const visited = new Uint8Array(rVol);
+              const targetSet = new Set<number>(bMap.get(cidB)!);
+              const pq: number[] = [];
+              for (const startRi of bMap.get(cidA)!) {
+                visited[startRi] = 1;
+                pq.push(startRi);
+              }
+              let hitRi = -1;
+              let pqh = 0;
+              while (pqh < pq.length && hitRi === -1) {
+                const cur = pq[pqh++]!;
+                const cp = rCoords(cur);
+                for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+                  for (const dy of [0, 1, -1] as const) {
+                    const nx = cp.x + dx, ny = cp.y + dy, nz = cp.z + dz;
+                    if (nx < roiMinX || ny < roiMinY || nz < roiMinZ || nx > roiMaxX || ny > roiMaxY || nz > roiMaxZ) continue;
+                    const nri = rIdx(nx, ny, nz);
+                    if (afterComp[nri] !== aid || visited[nri]) continue;
+                    visited[nri] = 1;
+                    parent[nri] = cur;
+                    if (targetSet.has(nri)) {
+                      hitRi = nri;
+                      break;
+                    }
+                    pq.push(nri);
+                  }
+                  if (hitRi !== -1) break;
+                }
+              }
+
+              // Walk path and find the newly walkable bridge cell (prefer cell directly abutting a base partition wall!)
+              const pathCoords: Vec3[] = [];
+              for (let cur = hitRi; cur !== -1; cur = parent[cur]!) {
+                pathCoords.push(rCoords(cur));
+              }
+              const bridgeCoords = pathCoords.filter((p) => {
+                const bx = p.x - ox, by = p.y - oy, bz = p.z - oz;
+                if (!inBaseBox(bx, by, bz)) return true;
+                return baseWalkable[voxelIndex(bx, by, bz, baseIr.size)] === 0;
+              });
+              let bypassPos: Vec3 = bridgeCoords[Math.floor(bridgeCoords.length / 2)] ?? pathCoords[Math.floor(pathCoords.length / 2)] ?? rCoords(bMap.get(cidA)![0]!);
+              // Prefer a bridge cell orthogonally adjacent to a surviving base solid wall (e.g. (52,20,183) next to partition wall at (53,20,183))
+              for (const cand of bridgeCoords) {
+                let adjSolidWall = false;
+                for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+                  const nx = cand.x + dx, nz = cand.z + dz;
+                  if (!inEdBox(nx, cand.y, nz)) continue;
+                  const ni = voxelIndex(nx, cand.y, nz, size);
+                  if (presence[ni] !== VoxelPresence.BLOCK) continue;
+                  const nSpec = palette[paletteIndices[ni]!]!;
+                  if (isGlassAny(nSpec.blockId) || !getBlockPhysics(snapshot, nSpec).occludes) continue;
+                  const bnx = nx - ox, bny = cand.y - oy, bnz = nz - oz;
+                  if (inBaseBox(bnx, bny, bnz) && baseIr.presence[voxelIndex(bnx, bny, bnz, baseIr.size)] === VoxelPresence.BLOCK) {
+                    adjSolidWall = true;
+                    break;
+                  }
+                }
+                if (adjSolidWall) {
+                  bypassPos = cand;
+                  break;
+                }
+              }
+
+              const bbp = toBase(bypassPos);
+              pushFinding({
+                ruleId: "ROOM_PARTITION_BYPASSED",
+                severity: "ERROR",
+                pos: bypassPos,
+                causeSignature: `partition_bypass:${cidA}_${cidB}`,
+                message: `Interior room partition bypassed at (${bbp.x},${bbp.y},${bbp.z}): two previously separate indoor rooms merged without a door`,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // --- CHECK 11b: PARTITION_ABUTS_CONTINUOUS_GLASS (solid partition depth>=3 hitting continuous glass pane/wall) ---
+    {
+      const gMinX = Math.max(0, chMinX - 4), gMaxX = Math.min(size.x - 1, chMaxX + 4);
+      const gMinY = Math.max(0, chMinY - 4), gMaxY = Math.min(size.y - 1, chMaxY + 4);
+      const gMinZ = Math.max(0, chMinZ - 4), gMaxZ = Math.min(size.z - 1, chMaxZ + 4);
+
+      const isSolidOpaqueNonGlass = (x: number, y: number, z: number): boolean => {
+        if (!inEdBox(x, y, z)) return false;
+        const idx = voxelIndex(x, y, z, size);
+        if (presence[idx] !== VoxelPresence.BLOCK) return false;
+        const spec = palette[paletteIndices[idx]!]!;
+        if (isGlassAny(spec.blockId) || spec.blockId.endsWith("_leaves")) return false;
+        const phys = getBlockPhysics(snapshot, spec);
+        return phys.occludes && phys.lightBlock === 15;
+      };
+      const isGlassAt = (x: number, y: number, z: number): boolean => {
+        if (!inEdBox(x, y, z)) return false;
+        const idx = voxelIndex(x, y, z, size);
+        return presence[idx] === VoxelPresence.BLOCK && isGlassAny(palette[paletteIndices[idx]!]!.blockId);
+      };
+
+      const seenGlassSeams = new Set<string>();
+      for (let y = gMinY; y <= gMaxY; y++) {
+        for (let z = gMinZ; z <= gMaxZ; z++) {
+          for (let x = gMinX; x <= gMaxX; x++) {
+            if (!isGlassAt(x, y, z)) continue;
+            const gIdx = voxelIndex(x, y, z, size);
+            for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+              // Both perpendicular neighbors of the glass cell must also be glass (continuous glass plane!)
+              const perp1x = x - dz, perp1z = z + dx;
+              const perp2x = x + dz, perp2z = z - dx;
+              if (!isGlassAt(perp1x, y, perp1z) || !isGlassAt(perp2x, y, perp2z)) continue;
+              // Solid partition of depth >= 3 terminating orthogonally at (x - dx, y, z - dz)
+              const px = x - dx, pz = z - dz;
+              if (
+                !isSolidOpaqueNonGlass(px, y, pz) ||
+                !isSolidOpaqueNonGlass(px - dx, y, pz - dz) ||
+                !isSolidOpaqueNonGlass(px - 2 * dx, y, pz - 2 * dz)
+              ) {
+                continue;
+              }
+              // Must be a partition (at least one side perpendicular to the partition end is open air, not a solid wall parallel to glass)
+              const side1Solid = isSolidOpaqueNonGlass(px - dz, y, pz + dx);
+              const side2Solid = isSolidOpaqueNonGlass(px + dz, y, pz - dx);
+              if (side1Solid && side2Solid) continue;
+
+              // Only trigger if this seam or its adjacent glass/partition end was edited
+              const pIdx = voxelIndex(px, y, pz, size);
+              const p1Idx = voxelIndex(perp1x, y, perp1z, size);
+              const p2Idx = voxelIndex(perp2x, y, perp2z, size);
+              if (
+                !editedIndices.has(gIdx) &&
+                !editedIndices.has(pIdx) &&
+                !editedIndices.has(p1Idx) &&
+                !editedIndices.has(p2Idx)
+              ) {
+                continue;
+              }
+
+              const seamKey = `${x},${z}|${dx},${dz}`;
+              if (seenGlassSeams.has(seamKey)) continue;
+              seenGlassSeams.add(seamKey);
+              const bgp = toBase({ x, y, z });
+              pushFinding({
+                ruleId: "PARTITION_ABUTS_CONTINUOUS_GLASS",
+                severity: "WARNING",
+                pos: { x, y, z },
+                causeSignature: `partition_glass_seam:${dx}_${dz}`,
+                message: `Solid interior partition terminates directly against continuous glass at (${bgp.x},${bgp.y},${bgp.z}) — add a solid mullion/pillar at the seam`,
+                advisoryOnly: true,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // --- CHECK 12 (Wave 4A B1): Enchanting Table 1-Block Air Gap + Sealed Containers/Workstations ---
+    {
+      const SEALABLE_WORKSTATIONS = new Set<string>([
+        "minecraft:barrel",
+        "minecraft:chest",
+        "minecraft:trapped_chest",
+        "minecraft:ender_chest",
+        "minecraft:crafting_table",
+        "minecraft:furnace",
+        "minecraft:blast_furnace",
+        "minecraft:smoker",
+      ]);
+
+      const isFaceInteractable = (irObj: CanonicalVoxelIR, x: number, y: number, z: number): boolean => {
+        if (x < 0 || y < 0 || z < 0 || x >= irObj.size.x || y >= irObj.size.y || z >= irObj.size.z) return true;
+        const idx = voxelIndex(x, y, z, irObj.size);
+        const pres = irObj.presence[idx]!;
+        if (pres === VoxelPresence.AIR) return true;
+        if (pres !== VoxelPresence.BLOCK) return false;
+        const spec = irObj.palette[irObj.paletteIndices[idx]!]!;
+        if (isFullGlassBlock(spec.blockId) || spec.blockId === "minecraft:tinted_glass") return false;
+        const phys = getBlockPhysics(snapshot, spec);
+        return !phys.occludes;
+      };
+
+      const baseVol = baseIr.size.x * baseIr.size.y * baseIr.size.z;
+      const reportedEnchantGaps = new Set<string>();
+      for (let bi = 0; bi < baseVol; bi++) {
+        if (baseIr.presence[bi] !== VoxelPresence.BLOCK) continue;
+        const bSpec = baseIr.palette[baseIr.paletteIndices[bi]!]!;
+        const bid = bSpec.blockId;
+        const { x: bx, y: by, z: bz } = coordsFromIndex(bi, baseIr.size);
+        const ex = bx + ox, ey = by + oy, ez = bz + oz;
+        if (!inEdBox(ex, ey, ez)) continue;
+        const ei = voxelIndex(ex, ey, ez, size);
+        if (presence[ei] !== VoxelPresence.BLOCK || palette[paletteIndices[ei]!]!.blockId !== bid) continue;
+
+        if (bid === "minecraft:enchanting_table") {
+          for (let dy = 0; dy <= 1; dy++) {
+            for (let dz = -2; dz <= 2; dz++) {
+              for (let dx = -2; dx <= 2; dx++) {
+                if (Math.max(Math.abs(dx), Math.abs(dz)) !== 2) continue;
+                if (!inBaseBox(bx + dx, by + dy, bz + dz) || !inEdBox(ex + dx, ey + dy, ez + dz)) continue;
+                const bShelfIdx = voxelIndex(bx + dx, by + dy, bz + dz, baseIr.size);
+                const eShelfIdx = voxelIndex(ex + dx, ey + dy, ez + dz, size);
+                if (
+                  baseIr.presence[bShelfIdx] !== VoxelPresence.BLOCK ||
+                  baseIr.palette[baseIr.paletteIndices[bShelfIdx]!]!.blockId !== "minecraft:bookshelf" ||
+                  presence[eShelfIdx] !== VoxelPresence.BLOCK ||
+                  palette[paletteIndices[eShelfIdx]!]!.blockId !== "minecraft:bookshelf"
+                ) {
+                  continue;
+                }
+                const gx = Math.trunc(dx / 2), gz = Math.trunc(dz / 2);
+                if (!inBaseBox(bx + gx, by + dy, bz + gz) || !inEdBox(ex + gx, ey + dy, ez + gz)) continue;
+                const bGapIdx = voxelIndex(bx + gx, by + dy, bz + gz, baseIr.size);
+                const eGapIdx = voxelIndex(ex + gx, ey + dy, ez + gz, size);
+                if (baseIr.presence[bGapIdx] === VoxelPresence.AIR && presence[eGapIdx] !== VoxelPresence.AIR) {
+                  const gk = posKey(ex + gx, ey + dy, ez + gz);
+                  if (reportedEnchantGaps.has(gk)) continue;
+                  reportedEnchantGaps.add(gk);
+                  const blocker =
+                    presence[eGapIdx] === VoxelPresence.BLOCK
+                      ? palette[paletteIndices[eGapIdx]!]!.blockId
+                      : "UNSET";
+                  pushFinding({
+                    ruleId: "ENCHANTING_AIR_GAP_BLOCKED",
+                    severity: profile === "survival_base" ? "ERROR" : "WARNING",
+                    pos: { x: ex + gx, y: ey + dy, z: ez + gz },
+                    causeSignature: `enchant_gap:${blocker}`,
+                    message: `Enchanting air gap at (${bx + gx},${by + dy},${bz + gz}) between enchanting_table (${bx},${by},${bz}) and bookshelf was blocked by ${blocker}`,
+                    advisoryOnly: profile === "creative_landmark",
+                  });
+                }
+              }
+            }
+          }
+        }
+
+        if (SEALABLE_WORKSTATIONS.has(bid)) {
+          let baseOpen = 0;
+          let afterOpen = 0;
+          for (const [dx, dy, dz] of DIRS6) {
+            if (isFaceInteractable(baseIr, bx + dx, by + dy, bz + dz)) baseOpen++;
+            if (isFaceInteractable(editedIr, ex + dx, ey + dy, ez + dz)) afterOpen++;
+          }
+          if (baseOpen > 0 && afterOpen === 0) {
+            pushFinding({
+              ruleId: "CONTAINER_SEALED_OFF",
+              severity: profile === "survival_base" ? "ERROR" : "WARNING",
+              pos: { x: ex, y: ey, z: ez },
+              causeSignature: `sealed:${bid}`,
+              message: `Previously accessible ${bid} at (${bx},${by},${bz}) lost all open interaction faces`,
+              advisoryOnly: profile === "creative_landmark",
+            });
+          }
+        }
+      }
+    }
+
+    // --- CHECK 13 (Wave 4A B4): Newly Placed or Removed Power Sources Adjacent to Locked Redstone/Hoppers ---
+    {
+      const isPowerSourceBlock = (bid: string): boolean =>
+        bid === "minecraft:redstone_block" ||
+        bid === "minecraft:redstone_torch" ||
+        bid === "minecraft:redstone_wall_torch" ||
+        bid === "minecraft:lever" ||
+        bid === "minecraft:daylight_detector" ||
+        bid === "minecraft:observer" ||
+        bid === "minecraft:trapped_chest" ||
+        bid === "minecraft:target" ||
+        bid === "minecraft:lightning_rod" ||
+        bid === "minecraft:detector_rail" ||
+        bid === "minecraft:lectern" ||
+        bid.includes("sculk_sensor") ||
+        bid.endsWith("_button") ||
+        bid.endsWith("_pressure_plate");
+
+      const isSensitiveRedstoneDevice = (bid: string): boolean =>
+        bid === "minecraft:hopper" ||
+        bid === "minecraft:dispenser" ||
+        bid === "minecraft:dropper" ||
+        bid === "minecraft:crafter" ||
+        bid === "minecraft:piston" ||
+        bid === "minecraft:sticky_piston" ||
+        bid === "minecraft:redstone_wire" ||
+        bid === "minecraft:repeater" ||
+        bid === "minecraft:comparator" ||
+        bid === "minecraft:redstone_lamp" ||
+        bid === "minecraft:note_block" ||
+        bid === "minecraft:tnt" ||
+        bid === "minecraft:powered_rail" ||
+        bid === "minecraft:activator_rail" ||
+        bid === "minecraft:iron_door" ||
+        bid === "minecraft:iron_trapdoor" ||
+        bid.includes("copper_bulb");
+
+      for (const idx of editedIndices) {
+        const pos = coordsFromIndex(idx, size);
+        const bx = pos.x - ox, by = pos.y - oy, bz = pos.z - oz;
+        const afterId = presence[idx] === VoxelPresence.BLOCK ? palette[paletteIndices[idx]!]!.blockId : null;
+        const baseId =
+          inBaseBox(bx, by, bz) && baseIr.presence[voxelIndex(bx, by, bz, baseIr.size)] === VoxelPresence.BLOCK
+            ? baseIr.palette[baseIr.paletteIndices[voxelIndex(bx, by, bz, baseIr.size)]!]!.blockId
+            : null;
+        const wasPower = baseId !== null && isPowerSourceBlock(baseId);
+        const isPower = afterId !== null && isPowerSourceBlock(afterId);
+        if (wasPower === isPower) continue;
+
+        const affectedDevices: string[] = [];
+        const seenDev = new Set<string>();
+        const checkDevice = (tx: number, ty: number, tz: number) => {
+          if (!inEdBox(tx, ty, tz)) return;
+          const ti = voxelIndex(tx, ty, tz, size);
+          if (editedIndices.has(ti) || presence[ti] !== VoxelPresence.BLOCK) return;
+          const tId = palette[paletteIndices[ti]!]!.blockId;
+          const tbx = tx - ox, tby = ty - oy, tbz = tz - oz;
+          const isLockedRed =
+            inBaseBox(tbx, tby, tbz) &&
+            baseSnapshot.permissionMask[voxelIndex(tbx, tby, tbz, baseIr.size)] === PermissionCode.RED;
+          if (!isSensitiveRedstoneDevice(tId) && !isLockedRed) return;
+          if (isPowerSourceBlock(tId) && !isSensitiveRedstoneDevice(tId)) return;
+          const dk = `${tId}@(${tbx},${tby},${tbz})`;
+          if (!seenDev.has(dk)) {
+            seenDev.add(dk);
+            affectedDevices.push(dk);
+          }
+        };
+
+        for (const [dx, dy, dz] of DIRS6) {
+          const nx = pos.x + dx, ny = pos.y + dy, nz = pos.z + dz;
+          checkDevice(nx, ny, nz);
+          // 1-hop through a conductive block (e.g. lever/torch strongly powering a solid block touching a hopper/piston)
+          if (inEdBox(nx, ny, nz)) {
+            const ni = voxelIndex(nx, ny, nz, size);
+            if (presence[ni] === VoxelPresence.BLOCK && getBlockPhysics(snapshot, palette[paletteIndices[ni]!]!).isRedstoneConductor) {
+              for (const [dx2, dy2, dz2] of DIRS6) {
+                const hx = nx + dx2, hy = ny + dy2, hz = nz + dz2;
+                if (hx === pos.x && hy === pos.y && hz === pos.z) continue;
+                checkDevice(hx, hy, hz);
+              }
+            }
+          }
+        }
+
+        if (affectedDevices.length > 0) {
+          const action = isPower ? `added ${afterId}` : `removed ${baseId}`;
+          pushFinding({
+            ruleId: "REDSTONE_POWER_ENV_CHANGED",
+            severity: "WARNING",
+            pos,
+            causeSignature: `${isPower ? "added" : "removed"}:${isPower ? afterId : baseId}`,
+            message: `Redstone power environment changed at (${bx},${by},${bz}) (${action}) adjacent to locked/redstone device(s): ${affectedDevices.slice(0, 6).join(", ")}`,
+          });
+        }
+      }
+    }
+
+    // --- CHECK 14 (Wave 4A B5): Rail Clearance/Continuity + Ice Boatway & Bubble Column Clearance ---
+    {
+      const baseVol = baseIr.size.x * baseIr.size.y * baseIr.size.z;
+      const baseBlockSpecAt = (x: number, y: number, z: number): BlockStateSpec | null => {
+        if (!inBaseBox(x, y, z)) return null;
+        const bi = voxelIndex(x, y, z, baseIr.size);
+        return baseIr.presence[bi] === VoxelPresence.BLOCK ? baseIr.palette[baseIr.paletteIndices[bi]!]! : null;
+      };
+      const isBlockingOverhead = (ex: number, ey: number, ez: number): string | null => {
+        if (!inEdBox(ex, ey, ez)) return null;
+        const ei = voxelIndex(ex, ey, ez, size);
+        if (presence[ei] !== VoxelPresence.BLOCK) return null;
+        const spec = palette[paletteIndices[ei]!]!;
+        const phys = getBlockPhysics(snapshot, spec);
+        if (phys.isAir || phys.isFluid) return null;
+        if (spec.blockId.endsWith("_sign") || spec.blockId.includes("torch") || spec.blockId.endsWith("_button") || spec.blockId.endsWith("_fence_gate")) {
+          return null;
+        }
+        return phys.occludes || phys.isFaceSturdyDown || phys.isFaceSturdySide || isThinBarrierBlock(spec.blockId)
+          ? spec.blockId
+          : null;
+      };
+
+      const checkedBubbleCols = new Set<string>();
+      for (let bi = 0; bi < baseVol; bi++) {
+        if (baseIr.presence[bi] !== VoxelPresence.BLOCK) continue;
+        const bSpec = baseIr.palette[baseIr.paletteIndices[bi]!]!;
+        const bid = bSpec.blockId;
+        const { x: bx, y: by, z: bz } = coordsFromIndex(bi, baseIr.size);
+        const ex = bx + ox, ey = by + oy, ez = bz + oz;
+        if (!inEdBox(ex, ey, ez)) continue;
+
+        if (isAnyRailBlockId(bid)) {
+          const ei = voxelIndex(ex, ey, ez, size);
+          const stillRail = presence[ei] === VoxelPresence.BLOCK && isAnyRailBlockId(palette[paletteIndices[ei]!]!.blockId);
+          const wasLockedRail = baseSnapshot.permissionMask[bi] === PermissionCode.RED || isActiveRailBlockId(bid);
+
+          if (!stillRail) {
+            // Check if this removed rail had >= 2 port-connected rail neighbors in baseIr (severed continuous span!)
+            let portNeighbors = 0;
+            for (let dy = -1; dy <= 1; dy++) {
+              for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+                const nb = baseBlockSpecAt(bx + dx, by + dy, bz + dz);
+                if (nb && isAnyRailBlockId(nb.blockId) && areRailsPortConnected(bx, by, bz, bSpec, bx + dx, by + dy, bz + dz, nb)) {
+                  portNeighbors++;
+                }
+              }
+            }
+            if (portNeighbors >= 2 || (wasLockedRail && portNeighbors >= 1)) {
+              pushFinding({
+                ruleId: "RAIL_CONTINUITY_BROKEN",
+                severity: profile === "survival_base" ? "ERROR" : "WARNING",
+                pos: { x: ex, y: ey, z: ez },
+                causeSignature: `rail_cut:${bid}`,
+                message: `Continuous rail span severed at (${bx},${by},${bz}) (removed ${bid} that connected ${portNeighbors} track neighbors)`,
+                advisoryOnly: profile === "creative_landmark",
+              });
+            }
+          } else if (inBaseBox(bx, by + 1, bz) && baseIr.presence[voxelIndex(bx, by + 1, bz, baseIr.size)] === VoxelPresence.AIR) {
+            const blocker = isBlockingOverhead(ex, ey + 1, ez);
+            if (blocker) {
+              pushFinding({
+                ruleId: "RAIL_CLEARANCE_BLOCKED",
+                severity: wasLockedRail && profile === "survival_base" ? "ERROR" : "WARNING",
+                pos: { x: ex, y: ey + 1, z: ez },
+                causeSignature: `rail_headroom:${blocker}`,
+                message: `Solid block ${blocker} placed directly above rail (${bx},${by},${bz}) at (${bx},${by + 1},${bz})`,
+                advisoryOnly: !wasLockedRail || profile === "creative_landmark",
+              });
+            }
+          }
+          continue;
+        }
+
+        // Ice boatway clearance (packed_ice / blue_ice with 2-tall AIR above in baseIr)
+        if (bid === "minecraft:packed_ice" || bid === "minecraft:blue_ice") {
+          if (
+            inBaseBox(bx, by + 1, bz) &&
+            inBaseBox(bx, by + 2, bz) &&
+            baseIr.presence[voxelIndex(bx, by + 1, bz, baseIr.size)] === VoxelPresence.AIR &&
+            baseIr.presence[voxelIndex(bx, by + 2, bz, baseIr.size)] === VoxelPresence.AIR
+          ) {
+            for (const dy of [1, 2] as const) {
+              const blocker = isBlockingOverhead(ex, ey + dy, ez);
+              if (blocker) {
+                pushFinding({
+                  ruleId: "WATERWAY_CLEARANCE_BLOCKED",
+                  severity: profile === "survival_base" ? "ERROR" : "WARNING",
+                  pos: { x: ex, y: ey + dy, z: ez },
+                  causeSignature: `ice_boatway:${blocker}:dy${dy}`,
+                  message: `Ice boatway clearance above ${bid} (${bx},${by},${bz}) blocked by ${blocker} at (${bx},${by + dy},${bz})`,
+                  advisoryOnly: profile === "creative_landmark",
+                });
+                break;
+              }
+            }
+          }
+          continue;
+        }
+
+        // Bubble column top exit clearance
+        if (
+          bid === "minecraft:bubble_column" ||
+          ((bid === "minecraft:soul_sand" || bid === "minecraft:magma_block") &&
+            baseBlockSpecAt(bx, by + 1, bz)?.blockId === "minecraft:water")
+        ) {
+          const colKey = `${bx},${bz}`;
+          if (checkedBubbleCols.has(colKey)) continue;
+          checkedBubbleCols.add(colKey);
+          let yTop = by;
+          while (yTop + 1 < baseIr.size.y) {
+            const up = baseBlockSpecAt(bx, yTop + 1, bz);
+            if (!up || (up.blockId !== "minecraft:bubble_column" && up.blockId !== "minecraft:water")) break;
+            yTop++;
+          }
+          if (yTop + 1 < baseIr.size.y && baseIr.presence[voxelIndex(bx, yTop + 1, bz, baseIr.size)] === VoxelPresence.AIR) {
+            const blocker = isBlockingOverhead(ex, yTop + 1 + oy, ez);
+            if (blocker) {
+              pushFinding({
+                ruleId: "WATERWAY_CLEARANCE_BLOCKED",
+                severity: profile === "survival_base" ? "ERROR" : "WARNING",
+                pos: { x: ex, y: yTop + 1 + oy, z: ez },
+                causeSignature: `bubble_column_exit:${blocker}`,
+                message: `Bubble column exit at (${bx},${yTop + 1},${bz}) was capped/blocked by ${blocker}`,
+                advisoryOnly: profile === "creative_landmark",
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // --- CHECK 15 (Wave 4A B9): NEW_INDOOR_DARK_SPOTS inside changedBounds ± 8 ---
+    {
+      const baseLight = computeBlockLight3D(baseIr, snapshot);
+      const afterSkyLight = computeSkyColumnLight(editedIr, snapshot);
+      const dMinX = Math.max(0, chMinX - 8), dMaxX = Math.min(size.x - 1, chMaxX + 8);
+      const dMinY = Math.max(0, chMinY - 8), dMaxY = Math.min(size.y - 3, chMaxY + 8);
+      const dMinZ = Math.max(0, chMinZ - 8), dMaxZ = Math.min(size.z - 1, chMaxZ + 8);
+
+      const basePalValidSpawn = baseIr.palette.map((s) => getBlockPhysics(snapshot, s).isValidSpawn);
+      const newDarkSamples: Vec3[] = [];
+      let newDarkCount = 0;
+
+      for (let y = dMinY; y <= dMaxY; y++) {
+        for (let z = dMinZ; z <= dMaxZ; z++) {
+          for (let x = dMinX; x <= dMaxX; x++) {
+            const i = voxelIndex(x, y, z, size);
+            if (presence[i] !== VoxelPresence.BLOCK || !palPhys[paletteIndices[i]!]!.isValidSpawn) continue;
+            const up1 = voxelIndex(x, y + 1, z, size);
+            const up2 = voxelIndex(x, y + 2, z, size);
+            if (presence[up1] !== VoxelPresence.AIR || presence[up2] !== VoxelPresence.AIR) continue;
+            if (blockLight[up1]! >= spawnThreshold) continue;
+            // Strictly indoor (skyLight === 0)
+            if (afterSkyLight[up1]! > 0) continue;
+
+            // Check whether this exact base-anchored floor was ALREADY a dark spawn spot in baseIr
+            const bx = x - ox, by = y - oy, bz = z - oz;
+            let wasAlreadyDarkInBase = false;
+            if (inBaseBox(bx, by, bz) && by + 2 < baseIr.size.y) {
+              const bi = voxelIndex(bx, by, bz, baseIr.size);
+              const bUp1 = voxelIndex(bx, by + 1, bz, baseIr.size);
+              const bUp2 = voxelIndex(bx, by + 2, bz, baseIr.size);
+              if (
+                baseIr.presence[bi] === VoxelPresence.BLOCK &&
+                basePalValidSpawn[baseIr.paletteIndices[bi]!] &&
+                baseIr.presence[bUp1] === VoxelPresence.AIR &&
+                baseIr.presence[bUp2] === VoxelPresence.AIR &&
+                baseLight[bUp1]! < spawnThreshold
+              ) {
+                wasAlreadyDarkInBase = true;
+              }
+            }
+            if (wasAlreadyDarkInBase) continue;
+
+            newDarkCount++;
+            if (newDarkSamples.length < 8) {
+              newDarkSamples.push({ x, y: y + 1, z });
+            }
+          }
+        }
+      }
+
+      if (newDarkCount > 0) {
+        const firstPos = newDarkSamples[0]!;
+        const sampleText = newDarkSamples
+          .map((p) => {
+            const bp = toBase(p);
+            return `(${bp.x},${bp.y},${bp.z})`;
+          })
+          .join(", ");
+        pushFinding({
+          ruleId: "NEW_INDOOR_DARK_SPOTS",
+          severity: "WARNING",
+          pos: firstPos,
+          causeSignature: `new_indoor_dark:${newDarkCount}`,
+          message: `Edits introduced ${newDarkCount} new indoor spawnable dark spot(s) (blockLight<${spawnThreshold}, skyLight=0); samples: ${sampleText}`,
+          advisoryOnly: profile === "creative_landmark",
+        });
       }
     }
   }

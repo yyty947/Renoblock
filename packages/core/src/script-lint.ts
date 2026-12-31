@@ -121,6 +121,18 @@ function countNonEmptyCodeLines(stripped: string): number {
   return count;
 }
 
+/**
+ * Counts meaningful non-comment, non-whitespace JS tokens (identifiers, numbers, string literals,
+ * operators, and structural punctuation) so reformatting / line-merging never false-triggers
+ * `SCRIPT_TRUNCATED_SHRINK` (Wave 4A A7).
+ */
+function countMeaningfulCodeTokens(stripped: string): number {
+  const tokenRe = /[A-Za-z_$][\w$]*|\d+(?:\.\d+)?|''|""|``|===|!==|<=|>=|=>|\+\+|--|&&|\|\||[{}()[\];,.?:+\-*/%<>=!&|^~]/g;
+  let count = 0;
+  while (tokenRe.exec(stripped) !== null) count++;
+  return count;
+}
+
 function extractBalancedBody(src: string, openBraceIndex: number): string | null {
   if (src[openBraceIndex] !== "{") return null;
   let depth = 0;
@@ -312,16 +324,20 @@ export function lintRenovationScript(source: string, opts: ScriptLintOptions = {
     }
   }
 
-  // 8. Accidental script truncation / waist-cut (>50% non-empty line drop vs previous full script)
+  // 8. Accidental script truncation / waist-cut (>50% meaningful token drop vs previous full script, Wave 4A A7)
+  // Comparing stripped meaningful tokens instead of raw line count avoids false-blocking line merges / reformatting!
   if (opts.previousSource && !opts.allowShrink) {
-    const prevLines = countNonEmptyCodeLines(stripCommentsAndStringsPreserveLines(opts.previousSource));
+    const prevStripped = stripCommentsAndStringsPreserveLines(opts.previousSource);
+    const prevLines = countNonEmptyCodeLines(prevStripped);
+    const prevTokens = countMeaningfulCodeTokens(prevStripped);
+    const nextTokens = countMeaningfulCodeTokens(stripped);
     const maxShrink = opts.maxShrinkRatio ?? 0.50;
-    if (prevLines >= 20 && nonEmptyLineCount < Math.ceil(prevLines * (1 - maxShrink))) {
-      const pctDrop = Math.round(((prevLines - nonEmptyLineCount) / prevLines) * 100);
+    if (prevTokens >= 200 && nextTokens < Math.ceil(prevTokens * (1 - maxShrink))) {
+      const pctDrop = Math.round(((prevTokens - nextTokens) / prevTokens) * 100);
       errors.push({
         code: "SCRIPT_TRUNCATED_SHRINK",
         severity: "ERROR",
-        message: `Script shrank by ${pctDrop}% (${prevLines} -> ${nonEmptyLineCount} code lines), exceeding the ${Math.round(maxShrink * 100)}% safety guard.`,
+        message: `Script shrank by ${pctDrop}% (${prevTokens} -> ${nextTokens} code tokens, ${prevLines} -> ${nonEmptyLineCount} lines), exceeding the ${Math.round(maxShrink * 100)}% safety guard.`,
         hint: "Renoblock scripts are full-file stateless blueprints; edit the existing script file incrementally instead of replacing it with a short snippet (or pass allowShrink=true if intentional).",
       });
     }

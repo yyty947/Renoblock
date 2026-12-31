@@ -670,7 +670,7 @@ test("Wave 2.5 P0-10: Negative-expand old-defect fingerprint collision fixed + b
   base.set(5, 3, 3, "minecraft:stone"); // old floating defect
 
   const baseFps = collectBaseDefectFingerprints(base.ir, mcSnap);
-  assert.ok(baseFps.has("FLOATING_26ADJ|5,3,3|minecraft:stone"));
+  assert.ok(baseFps.has("FLOATING_26ADJ|5,3,3|floating"));
   const { snapshot, lockResult } = createBaseAnalysisSnapshot(base.ir, {
     buildProfile: "survival_base",
     baseDefectFingerprints: baseFps,
@@ -695,7 +695,7 @@ test("Wave 2.5 P0-10: Negative-expand old-defect fingerprint collision fixed + b
   const newFloats = rep.offline_checks.new_regressions.filter((f) => f.ruleId === "FLOATING_26ADJ");
   assert.equal(newFloats.length, 1);
   assert.deepEqual(newFloats[0]!.pos, { x: 3, y: 3, z: 3 });
-  assert.equal(newFloats[0]!.fingerprint, "FLOATING_26ADJ|3,3,3|minecraft:stone");
+  assert.equal(newFloats[0]!.fingerprint, "FLOATING_26ADJ|3,3,3|floating");
 
   const inheritedFloats = rep.offline_checks.inherited_warnings.filter((f) => f.ruleId === "FLOATING_26ADJ");
   assert.equal(inheritedFloats.length, 1);

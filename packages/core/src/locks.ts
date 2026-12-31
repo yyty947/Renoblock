@@ -6,6 +6,7 @@ import {
   voxelIndex,
   VoxelPresence,
   type BaseAnalysisSnapshot,
+  type BlockStateSpec,
   type BuildProfile,
   type CanonicalVoxelIR,
   type CardinalDir,
@@ -19,6 +20,7 @@ import {
   type SiteIdentityDigest,
   type SpatialIntentPin,
   type Vec3,
+  type ZoneIntentRule,
 } from "@renoblock/contracts";
 import { getBlockPhysics, loadMc12111Snapshot, type McVersionSnapshot } from "@renoblock/io";
 import { extractHardFactSkeleton } from "./skeleton.js";
@@ -80,6 +82,78 @@ export function isOrdinaryRail(blockId: string): boolean {
   return blockId === "minecraft:rail";
 }
 
+export function isActiveRailBlockId(blockId: string): boolean {
+  return (
+    blockId === "minecraft:powered_rail" ||
+    blockId === "minecraft:detector_rail" ||
+    blockId === "minecraft:activator_rail"
+  );
+}
+
+export function isAnyRailBlockId(blockId: string): boolean {
+  return isOrdinaryRail(blockId) || isActiveRailBlockId(blockId);
+}
+
+/**
+ * Exact MC Java rail connection port offsets `(dx, dy, dz)` by rail `shape` (Wave 4A A5).
+ * Two adjacent rails connect ONLY when their exit ports mutually align (parallel straight tracks never merge!).
+ */
+export function getRailPortOffsets(shape: string | undefined): readonly (readonly [number, number, number])[] {
+  switch (shape ?? "north_south") {
+    case "north_south":
+      return [[0, 0, -1], [0, -1, -1], [0, 0, 1], [0, -1, 1]];
+    case "east_west":
+      return [[1, 0, 0], [1, -1, 0], [-1, 0, 0], [-1, -1, 0]];
+    case "ascending_north":
+      return [[0, 1, -1], [0, 0, 1], [0, -1, 1]];
+    case "ascending_south":
+      return [[0, 1, 1], [0, 0, -1], [0, -1, -1]];
+    case "ascending_east":
+      return [[1, 1, 0], [-1, 0, 0], [-1, -1, 0]];
+    case "ascending_west":
+      return [[-1, 1, 0], [1, 0, 0], [1, -1, 0]];
+    case "south_east":
+      return [[0, 0, 1], [0, -1, 1], [1, 0, 0], [1, -1, 0]];
+    case "south_west":
+      return [[0, 0, 1], [0, -1, 1], [-1, 0, 0], [-1, -1, 0]];
+    case "north_west":
+      return [[0, 0, -1], [0, -1, -1], [-1, 0, 0], [-1, -1, 0]];
+    case "north_east":
+      return [[0, 0, -1], [0, -1, -1], [1, 0, 0], [1, -1, 0]];
+    default:
+      return [[0, 0, -1], [0, -1, -1], [0, 0, 1], [0, -1, 1]];
+  }
+}
+
+export function areRailsPortConnected(
+  ax: number,
+  ay: number,
+  az: number,
+  aSpec: BlockStateSpec,
+  bx: number,
+  by: number,
+  bz: number,
+  bSpec: BlockStateSpec,
+): boolean {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const dz = bz - az;
+  const aPorts = getRailPortOffsets(aSpec.properties.shape);
+  let aHas = false;
+  for (const [px, py, pz] of aPorts) {
+    if (px === dx && py === dy && pz === dz) {
+      aHas = true;
+      break;
+    }
+  }
+  if (!aHas) return false;
+  const bPorts = getRailPortOffsets(bSpec.properties.shape);
+  for (const [px, py, pz] of bPorts) {
+    if (px === -dx && py === -dy && pz === -dz) return true;
+  }
+  return false;
+}
+
 const RAIL_SLOPE_BACKING_DIR: Readonly<Record<string, readonly [number, number]>> = {
   ascending_north: [0, -1],
   ascending_south: [0, 1],
@@ -87,16 +161,236 @@ const RAIL_SLOPE_BACKING_DIR: Readonly<Record<string, readonly [number, number]>
   ascending_west: [-1, 0],
 };
 
-const RAIL_CONN_12: readonly (readonly [number, number, number])[] = [
-  [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1],
-  [1, 1, 0], [-1, 1, 0], [0, 1, 1], [0, 1, -1],
-  [1, -1, 0], [-1, -1, 0], [0, -1, 1], [0, -1, -1],
-];
+export interface HumanRuleLabel {
+  readonly humanLabel: string;
+  readonly humanHint?: string;
+}
 
-const RAIL_SLOPE_8: readonly (readonly [number, number, number])[] = [
-  [1, 1, 0], [-1, 1, 0], [0, 1, 1], [0, 1, -1],
-  [1, -1, 0], [-1, -1, 0], [0, -1, 1], [0, -1, -1],
-];
+/**
+ * Plain-Chinese player-facing labels and concise hints for lock reasons, audit ruleIds,
+ * and indirect risk branch kinds (Wave 4A D3).
+ */
+export function getHumanLabelForRule(codeOrReason: string): HumanRuleLabel {
+  const raw = (codeOrReason ?? "").trim();
+  if (!raw) return { humanLabel: "规则提示" };
+
+  // 1. Exact audit ruleIds & indirect branch kinds
+  const EXACT: Readonly<Record<string, HumanRuleLabel>> = {
+    // Audit rules
+    FLOATING_26ADJ: { humanLabel: "方块悬空未连接支撑", humanHint: "请把它接到地面或主结构上，避免在世界里凭空漂浮。" },
+    GRAVITY_NO_SUPPORT: { humanLabel: "重力方块正下方悬空", humanHint: "沙子、砂砾、混凝土粉末或铁砧正下方必须有支撑块，否则加载后会掉落。" },
+    CREATIVE_ONLY_BLOCK: { humanLabel: "生存模式无法获取的方块", humanHint: "请换回生存可合成或可采集的常规方块。" },
+    UNPERSISTENT_LEAF: { humanLabel: "新放树叶未设常驻属性", humanHint: "装饰树叶需要设置 persistent=true，否则生存里会自动枯萎消失。" },
+    UNWAXED_COPPER: { humanLabel: "铜块未涂蜡会氧化变色", humanHint: "若想保持当前色泽，请改用涂蜡铜（waxed_*）变体。" },
+    CHEST_LID_BLOCKED: { humanLabel: "箱子上方被挡住打不开", humanHint: "请保留箱顶留空，或换成玻璃、半砖、楼梯等不挡盖的方块。" },
+    HANGING_NO_SUPPORT: { humanLabel: "挂画或展示框缺少背墙", humanHint: "请恢复挂画/展示框背后的实体支撑墙，避免实体掉落。" },
+    HANGING_OCCLUDED: { humanLabel: "挂画或展示框被实块遮挡", humanHint: "请清理实体正面所占空间，避免实体被挤掉。" },
+    ENTITY_SURFACE_OVERLAP: { humanLabel: "新方块与挂画/展示框重叠", humanHint: "请避开挂画或展示框占用的正面格位。" },
+    UNSUPPORTED_ATTACHMENT: { humanLabel: "附着方块缺少支撑面", humanHint: "火把、灯笼、告示牌、旗帜、地毯、链条或按钮需要依附在有效支撑面上。" },
+    SPAWN_DARK_SPOT: { humanLabel: "地面偏暗可能刷怪", humanHint: "建议在周边补充照明，使地面亮度达到 1 以上。" },
+    NEW_INDOOR_DARK_SPOTS: { humanLabel: "改灯后室内出现新暗区", humanHint: "拆除或替换光源后室内出现了新的可刷怪暗格，建议就近补灯。" },
+    BLOCKED_CORE_ROUTE: { humanLabel: "原来的通路可能断了", humanHint: "从入口暂时走不到原有储物或功能区，请核对门洞与楼梯通行。" },
+    DOOR_REMOVED_OR_BROKEN: { humanLabel: "原有门被移除或只剩半扇", humanHint: "请保留完整的上下两格门，或在原开口 2 格内完整迁移新门。" },
+    DOOR_HEADROOM_BLOCKED: { humanLabel: "门前通行高度不足两格", humanHint: "请保持门前后至少两格净空，不要在头部位置放置阻挡物。" },
+    DOOR_STATE_MISMATCH: { humanLabel: "门上下两格开关状态不一致", humanHint: "请确保门的下半格与上半格 open/powered 状态完全一致。" },
+    UNSEALED_PANE_DIAGONAL_GAP: { humanLabel: "玻璃板斜角存在未封口缝隙", humanHint: "玻璃板或铁栏杆不能 45° 斜连，请加转角柱或改用整块玻璃。" },
+    UNSKINNED_EXTERIOR_PATCH: { humanLabel: "外墙局部疑似漏换材", humanHint: "这一格被新材质包围但未改动，请确认是否遗漏。" },
+    OUTWARD_EXPANSION_OVERLAP_HINT: { humanLabel: "水平外扩较多，请留意邻地空间", humanHint: "放回生存存档时请先确认外扩一侧不会撞到旁边的建筑。" },
+    LAVA_FIRE_HAZARD: { humanLabel: "熔岩或明火附近有引燃风险", humanHint: "可燃木质/羊毛方块暴露在岩浆或火焰引燃范围内，建议用不可燃材料隔开。" },
+    VILLAGER_STALL_BREACH: { humanLabel: "村民交易隔间防护被破坏", humanHint: "请保留村民头顶、围栏挡板与交易窗口，防止窒息或逃跑。" },
+    USER_BANNED_BLOCK: { humanLabel: "使用了玩家禁用的方块", humanHint: "请替换为当前允许清单中的材料。" },
+    UNVERIFIED_UNSET_COVERAGE: { humanLabel: "触及未加载或未知边界区域", humanHint: "该位置周边数据未完整读取，无法确认安全性，请勿修改未知格。" },
+    ROOM_PARTITION_BYPASSED: { humanLabel: "房间隔墙被绕通或打穿", humanHint: "原本独立的两个室内房间在没有门的情况下连通了，请把隔墙延伸封严或加门。" },
+    PARTITION_ABUTS_CONTINUOUS_GLASS: { humanLabel: "室内隔墙直接顶在连续玻璃面上", humanHint: "建议在隔墙与玻璃交界处加一根实体立柱收口，避免观感穿帮。" },
+    ENCHANTING_AIR_GAP_BLOCKED: { humanLabel: "附魔台与书架之间的空气隔层被堵住", humanHint: "附魔台与书架之间必须保持 1 格完全为空，否则会降低附魔等级。" },
+    CONTAINER_SEALED_OFF: { humanLabel: "容器或工作台所有交互面都被封死", humanHint: "请至少保留一个可点击的开口方向，确保玩家仍能正常使用。" },
+    REDSTONE_POWER_ENV_CHANGED: { humanLabel: "机关附近供电环境发生变化", humanHint: "新增或移除了红石电源块，可能影响相邻漏斗或红石装置动作，建议确认。" },
+    RAIL_CLEARANCE_BLOCKED: { humanLabel: "铁轨正上方通行净空被挡住", humanHint: "请保持已保护铁轨正上方留空，避免矿车卡头或撞停。" },
+    RAIL_CONTINUITY_BROKEN: { humanLabel: "连续铁路线路被截断", humanHint: "请恢复被拆除的铁轨段，确保铁路线路连续贯通。" },
+    WATERWAY_CLEARANCE_BLOCKED: { humanLabel: "冰道或气泡柱出口被堵住", humanHint: "请保留冰道上方两格净空及气泡柱顶部的通畅出口。" },
+    // Indirect risk branches
+    signal_chain_suspect: { humanLabel: "可能波及红石或侦测器信号链", humanHint: "邻格连着红石或墙体传信结构，已暂停自动连边更新以防误触机关。" },
+    locked_neighbor: { humanLabel: "紧邻受保护方块，已暂停自动连边", humanHint: "相邻受保护方块的外观连边未强行改写，请确认是否影响原结构。" },
+    boundary_truncated: { humanLabel: "线路延伸到选区边界外，未查到头", humanHint: "墙柱或线路贴着选区边缘被截断，边界外可能有未见的侦测器或机关。" },
+    non_convergent: { humanLabel: "连锁更新超过安全高度上限", humanHint: "垂直墙柱过长已暂停自动级联，请检查是否有超高传信墙。" },
+    unknown_neighbor: { humanLabel: "紧邻未加载区域，已暂停连边推断", humanHint: "邻格数据未知，不能假定为空气，请勿在未加载边界处强行改连边。" },
+    // Exact lock reasons
+    chest_lid_clearance: { humanLabel: "箱盖上方要留空", humanHint: "这里控制开箱空间，可保留空气或换用玻璃、楼梯、单层半砖等不挡盖材料。" },
+    shulker_open_clearance: { humanLabel: "潜影盒开口方向需留空", humanHint: "潜影盒打开时会向外伸展，开口前方这一格请保持为空。" },
+    farmland_headroom: { humanLabel: "耕地正上方仅限种植作物", humanHint: "这里可为空或补种小麦、胡萝卜等匹配作物，避免压坏耕地。" },
+    farmland_crop: { humanLabel: "受保护的耕地与农作物", humanHint: "原有耕地与已种作物受保护，避免误毁农田。" },
+    enchanting_bookshelf: { humanLabel: "附魔台有效书架受保护", humanHint: "保留书架以维持原有附魔等级。" },
+    enchanting_air_gap: { humanLabel: "附魔台与书架间必须留空", humanHint: "保持这 1 格空气畅通，避免遮挡书架符文传导。" },
+    active_rail_network: { humanLabel: "运行中的铁路线路受保护", humanHint: "该铁轨与动力轨、红石或矿车相连，受保护不可随意改动。" },
+    rail_slope_backing: { humanLabel: "斜坡铁轨的靠背支撑块", humanHint: "仅允许等形实体实心块原位换材，不可挖空。" },
+    fluid_retaining_wall: { humanLabel: "挡水/挡岩浆侧壁", humanHint: "仅允许等形且保持挡水与含水状态一致的换材，不可挖漏。" },
+    fluid_floor: { humanLabel: "水体或岩浆底部承托层", humanHint: "仅允许等形且保持防漏的换材，不可挖空。" },
+    fluid_wooden_door: { humanLabel: "挡水木门受保护", humanHint: "仅允许保持同朝向与同开关状态的木门原位换材。" },
+    ice_boatway_surface: { humanLabel: "冰船高速通道冰面", humanHint: "请保留冰道表面与上方两格通行净空。" },
+    wall_signal_column: { humanLabel: "疑似垂直石墙传信机关", humanHint: "高柱石墙紧邻机关，禁止改动以免打断传信。" },
+    wall_signal_neighbor: { humanLabel: "垂直传信墙旁侧格（只读）", humanHint: "改动此处会改变旁边石墙的贴合形态并触发信号。" },
+    wall_signal_trigger: { humanLabel: "垂直传信墙触发器", humanHint: "受保护的机关触发部件。" },
+    wall_signal_cap: { humanLabel: "垂直传信墙顶部格（只读）", humanHint: "改动此处会影响下方整列石墙形态。" },
+    observer_watched_face: { humanLabel: "侦测器正对监控的方块", humanHint: "改动此格会立刻触发侦测器输出红石脉冲。" },
+    observer_output_face: { humanLabel: "侦测器红石输出端", humanHint: "受保护的侦测器信号输出位置。" },
+    qc_zone: { humanLabel: "活塞/发射器准连接感应区", humanHint: "实体实心块可原位换材，空气格保持不动以免误触发机械。" },
+    qc_neighbor: { humanLabel: "机械紧邻保护格", humanHint: "实体实心块可原位换材，勿随意增删。" },
+    qc_upper_buffer: { humanLabel: "机械上方感应缓冲格", humanHint: "实体实心块可原位换材，保持原导电与空间关系。" },
+    qc_stair_reskin: { humanLabel: "机械邻近楼梯（仅可同态换材）", humanHint: "请保持楼梯朝向、上下半、拐角与含水属性完全一致。" },
+    piston_extension_clearance: { humanLabel: "活塞推杆伸展净空", humanHint: "保持为空，防止卡住活塞伸缩。" },
+    piston_immovable_stop: { humanLabel: "活塞不可推动止挡块", humanHint: "起限位止挡作用，不可替换为可推动方块。" },
+    piston_push_chain_movable: { humanLabel: "活塞推链中的可推动实心块", humanHint: "仅允许替换为同样可推动的普通实体实心块。" },
+    piston_push_chain_stair: { humanLabel: "活塞推链中的楼梯（仅可同态换材）", humanHint: "请保持楼梯朝向与形状完全一致。" },
+    piston_push_chain: { humanLabel: "活塞推链受保护方块", humanHint: "参与活塞推动，禁止随意改动。" },
+    decorative_piston_creative: { humanLabel: "疑似装饰性未伸出活塞（创造模式）", humanHint: "周围无红石电源，已免除大范围连坐锁；如需替换或删除，请由玩家在区域规则里开启装饰红石解锁。" },
+    player_unlocked_decorative_redstone: { humanLabel: "玩家已允许编辑的装饰性红石区", humanHint: "已按玩家明确设置解锁此区域内的装饰红石与活塞。" },
+    redstone_support_floor: { humanLabel: "红石元件下方的承托地板", humanHint: "仅允许换为同样导电的实体实心块，不可挖空或改半砖。" },
+    redstone_conductive_neighbor: { humanLabel: "红石元件旁的导电传导块", humanHint: "仅允许换为同样导电的实体实心块，保持电路不变。" },
+    redstone_wall_anchor: { humanLabel: "墙挂红石元件的背墙支撑", humanHint: "仅允许换为同样导电的实体实心块，避免元件脱落。" },
+    redstone_ceiling_anchor: { humanLabel: "顶挂红石元件的天花板支撑", humanHint: "仅允许换为同样导电的实体实心块，避免元件脱落。" },
+    climbing_wire_cutoff_air: { humanLabel: "红石爬线斜向防截断保护格", humanHint: "空气格不可填堵；已有实心块可原位换实心块。" },
+    comparator_input_block: { humanLabel: "比较器信号读取输入格", humanHint: "受保护的比较器信号源位置。" },
+    comparator_behind_wall_source: { humanLabel: "比较器隔墙读取的容器/源格", humanHint: "受保护的比较器隔墙输入源。" },
+    noteblock_instrument_base: { humanLabel: "音符盒底部的音色方块", humanHint: "改动下方材质会改变音符盒音色。" },
+    noteblock_top_air: { humanLabel: "音符盒上方发声留空", humanHint: "上方必须留空，否则音符盒无法发声。" },
+    sculk_wool_occlusion: { humanLabel: "幽匿感测体隔音羊毛", humanHint: "羊毛用于遮蔽振动信号，请勿随意更换为其他方块。" },
+    slime_anti_stick_stop: { humanLabel: "粘液块防粘连止挡块", humanHint: "防止粘液块带走旁边结构，不可换成可粘连方块。" },
+    slime_adjacent_buffer: { humanLabel: "粘液/蜂蜜块相邻缓冲格", humanHint: "保持原有空间关系，避免粘连拉扯。" },
+    active_command_block: { humanLabel: "正在使用的命令方块", humanHint: "含指令或连着红石，受保护不可改动。" },
+    nether_portal_frame: { humanLabel: "下界传送门黑曜石框架", humanHint: "拆除框架会熄灭传送门。" },
+    wall_sign_support: { humanLabel: "墙挂告示牌背墙支撑", humanHint: "仅允许实体实心块原位换材，不可挖空。" },
+    standing_sign_support: { humanLabel: "立式告示牌地面支撑", humanHint: "仅允许实体实心块原位换材，不可挖空。" },
+    water_stop_fixture: { humanLabel: "水流阻挡件（告示牌/按钮/栅栏门）", humanHint: "用于挡住水流或水电梯，受保护不可删除。" },
+    painting_occupied_air: { humanLabel: "挂画占用空间", humanHint: "保持为空，避免挤掉挂画。" },
+    painting_support_wall: { humanLabel: "挂画背后支撑墙", humanHint: "仅允许实体实心块或整块玻璃原位换材。" },
+    item_frame_support_wall: { humanLabel: "展示框背后支撑墙", humanHint: "仅允许实体实心块或整块玻璃原位换材。" },
+    armor_stand_upper: { humanLabel: "盔甲架占用空间", humanHint: "保持为空，避免遮挡盔甲架。" },
+    armor_stand_floor: { humanLabel: "盔甲架脚下承托格", humanHint: "仅允许同碰撞形态的实心块或围栏原位换材。" },
+    mod_buffer: { humanLabel: "模组方块邻格缓冲保护", humanHint: "紧邻非原版模组方块，保守保护。" },
+    unknown_coverage_unset: { humanLabel: "未加载或未采样区域（只读）", humanHint: "该格内容未知，不可修改。" },
+    custom_intentional_state: { humanLabel: "含水或常驻树叶等特殊状态方块", humanHint: "改写时请保留原有含水或常驻属性。" },
+  };
+
+  if (EXACT[raw]) return EXACT[raw]!;
+
+  // 2. Prefix-based dynamic reasons
+  if (raw.startsWith("fluid:")) {
+    return { humanLabel: "水体/岩浆或含水方块", humanHint: "原生水与岩浆受保护；含水装饰块可保持同形态、同含水状态原位换材。" };
+  }
+  if (raw.startsWith("redstone:")) {
+    return { humanLabel: "受保护的红石机关方块", humanHint: "保留原有电路元件，不破坏机械功能。" };
+  }
+  if (raw.startsWith("functional:") || raw.startsWith("block_entity:")) {
+    return { humanLabel: "受保护的容器或功能设施", humanHint: "箱子、熔炉、床、告示牌或带数据的方块受保护，确保物品与玩法无损。" };
+  }
+  if (raw.startsWith("entity:")) {
+    return { humanLabel: "实体占用空间受保护", humanHint: "避免挤压或破坏原有画作、展示框、盔甲架或生物。" };
+  }
+  if (raw.startsWith("mob_upper:")) {
+    return { humanLabel: "生物头部活动空间", humanHint: "保持留空，防止生物窒息。" };
+  }
+  if (raw.startsWith("mob_floor:")) {
+    return { humanLabel: "生物站立承托地面", humanHint: "仅允许同碰撞形态的原位换材，不可挖空。" };
+  }
+  if (raw.startsWith("mob_buffer:")) {
+    return { humanLabel: "生物围栏防护边界", humanHint: "仅允许同形态围栏、墙或实心块原位换材，防止逃逸。" };
+  }
+  if (raw.startsWith("villager_stall_y1:") || raw.startsWith("villager_stall_ceiling:")) {
+    return { humanLabel: "村民交易隔间防逃挡板", humanHint: "仅允许同形态活板门、半砖、玻璃或实体块原位换材。" };
+  }
+  if (raw.startsWith("sticky_block:")) {
+    return { humanLabel: "粘液块或蜂蜜块机械核心", humanHint: "参与红石机械拖动，受保护不可改动。" };
+  }
+  if (raw.startsWith("active_special_block:") || raw.startsWith("protected_special_block:")) {
+    return { humanLabel: "受保护的地图技术方块", humanHint: "屏障、光源方块、结构方块或命令方块受保护。" };
+  }
+  if (raw.startsWith("mod_block:")) {
+    return { humanLabel: "非原版模组方块受保护", humanHint: "保留模组方块及 NBT 不受改动。" };
+  }
+  if (raw.startsWith("zone_locked:") || raw.startsWith("landmark_locked:")) {
+    return { humanLabel: "玩家锁定的保护区域", humanHint: "此范围由玩家明确设为禁止改动。" };
+  }
+  if (raw.startsWith("inherited_base_connection_mismatch")) {
+    return { humanLabel: "原稿原有连边偏差（已保守跳过）", humanHint: "原建筑该受保护格本来就未自动连边，本次未强行改写。" };
+  }
+
+  return { humanLabel: `规则保护提示（${raw}）` };
+}
+
+export type AttachmentSupportCheck =
+  | { readonly kind: "wall_back"; readonly dx: number; readonly dz: number }
+  | { readonly kind: "wall_side_any"; readonly dirs: readonly (readonly [number, number])[] }
+  | { readonly kind: "ceiling"; readonly strictDownOnly?: boolean }
+  | { readonly kind: "floor_sturdy" }
+  | { readonly kind: "floor_solid" }
+  | { readonly kind: "floor_center" }
+  | { readonly kind: "floor_any_non_fluid" }
+  | { readonly kind: "chain"; readonly axis: "x" | "y" | "z" };
+
+/**
+ * Unified attachment-face support requirement table shared by `placeAttached` (`script-ctx.ts`),
+ * `auditSurvival` (`audit.ts`), and `trialRevertGroup` (Wave 4A B3).
+ */
+export function getAttachmentSupportRequirement(spec: BlockStateSpec): AttachmentSupportCheck | null {
+  const id = spec.blockId;
+  const p = spec.properties;
+  const facingOffset = (f: string | undefined): readonly [number, number] | null => {
+    if (f === "east") return [-1, 0];
+    if (f === "west") return [1, 0];
+    if (f === "south") return [0, -1];
+    if (f === "north") return [0, 1];
+    return null;
+  };
+
+  if (id.includes("_wall_hanging_sign")) {
+    const f = p.facing ?? "north";
+    return {
+      kind: "wall_side_any",
+      dirs: f === "north" || f === "south" ? [[1, 0], [-1, 0]] : [[0, 1], [0, -1]],
+    };
+  }
+  if (
+    id === "minecraft:wall_torch" ||
+    id === "minecraft:soul_wall_torch" ||
+    id === "minecraft:redstone_wall_torch" ||
+    id.endsWith("_wall_sign") ||
+    id.endsWith("_wall_banner") ||
+    id === "minecraft:tripwire_hook"
+  ) {
+    const off = facingOffset(p.facing ?? "north")!;
+    return { kind: "wall_back", dx: off[0], dz: off[1] };
+  }
+  if (id.endsWith("_hanging_sign")) {
+    return { kind: "ceiling" };
+  }
+  if (id.endsWith("_sign") || id.endsWith("_banner")) {
+    return { kind: "floor_solid" };
+  }
+  if (id === "minecraft:lever" || id.endsWith("_button")) {
+    const face = p.face ?? "wall";
+    if (face === "ceiling") return { kind: "ceiling", strictDownOnly: true };
+    if (face === "floor") return { kind: "floor_sturdy" };
+    const off = facingOffset(p.facing ?? "north")!;
+    return { kind: "wall_back", dx: off[0], dz: off[1] };
+  }
+  if (id === "minecraft:lantern" || id === "minecraft:soul_lantern") {
+    return p.hanging === "true" ? { kind: "ceiling" } : { kind: "floor_center" };
+  }
+  if (id === "minecraft:torch" || id === "minecraft:soul_torch" || id === "minecraft:redstone_torch") {
+    return { kind: "floor_center" };
+  }
+  if (id.endsWith("_carpet")) {
+    return { kind: "floor_any_non_fluid" };
+  }
+  if (id.endsWith("_pressure_plate")) {
+    return { kind: "floor_center" };
+  }
+  if (id === "minecraft:chain" || id === "minecraft:iron_chain") {
+    const axis = p.axis === "x" || p.axis === "z" ? p.axis : "y";
+    return { kind: "chain", axis };
+  }
+  return null;
+}
 
 export function isProtectedFunctionalBlock(blockId: string): boolean {
   return (
@@ -361,11 +655,112 @@ export function isInertSolidConductor(
   );
 }
 
+const FARMLAND_PLANTABLE_CROPS = new Set<string>([
+  "minecraft:wheat",
+  "minecraft:carrots",
+  "minecraft:potatoes",
+  "minecraft:beetroots",
+  "minecraft:torchflower_crop",
+  "minecraft:pitcher_crop",
+  "minecraft:melon_stem",
+  "minecraft:pumpkin_stem",
+]);
+
+const FULL_CUBE_LIGHT_BLOCKS = new Set<string>([
+  "minecraft:sea_lantern",
+  "minecraft:glowstone",
+  "minecraft:ochre_froglight",
+  "minecraft:verdant_froglight",
+  "minecraft:pearlescent_froglight",
+  "minecraft:shroomlight",
+]);
+
+function isDoubleSlabSpec(
+  spec: { readonly blockId: string; readonly properties: Readonly<Record<string, string>> } | null,
+): boolean {
+  return spec !== null && spec.blockId.endsWith("_slab") && spec.properties.type === "double";
+}
+
+function isFullCubeLightBlock(
+  spec: { readonly blockId: string } | null,
+): boolean {
+  return spec !== null && FULL_CUBE_LIGHT_BLOCKS.has(spec.blockId);
+}
+
+function isPersistentLeavesSpec(
+  spec: { readonly blockId: string; readonly properties: Readonly<Record<string, string>> } | null,
+): boolean {
+  return spec !== null && spec.blockId.endsWith("_leaves") && spec.properties.persistent === "true";
+}
+
+function isRawFluidBlockId(id: string): boolean {
+  return id === "minecraft:water" || id === "minecraft:lava" || id === "minecraft:bubble_column";
+}
+
+function isGlassLikeBlockId(id: string): boolean {
+  return isFullGlassBlock(id) || id === "minecraft:tinted_glass";
+}
+
+function isNonBlockingChestLidCandidate(
+  spec: { readonly blockId: string; readonly properties: Readonly<Record<string, string>>; readonly stateStr: string },
+  snapshot: McVersionSnapshot,
+): boolean {
+  const id = spec.blockId;
+  if (!id.startsWith("minecraft:")) return false;
+  if (isProtectedSpecialBlock(id) || isGravityOrHazardBlock(id)) return false;
+  if (isRawFluidBlockId(id)) return false;
+  if (isGlassLikeBlockId(id)) return true;
+  if (id.endsWith("_stairs")) return true;
+  if (id.endsWith("_slab")) return (spec.properties.type ?? "bottom") !== "double";
+  const phys = getBlockPhysics(snapshot, spec);
+  return !phys.isRedstoneConductor && !phys.isFluid;
+}
+
+function isPistonTriggerBlock(blockId: string): boolean {
+  if (!blockId.startsWith("minecraft:")) return false;
+  if (blockId === "minecraft:piston" || blockId === "minecraft:sticky_piston") return false;
+  return (
+    blockId === "minecraft:redstone_wire" ||
+    blockId === "minecraft:repeater" ||
+    blockId === "minecraft:comparator" ||
+    blockId === "minecraft:redstone_torch" ||
+    blockId === "minecraft:redstone_wall_torch" ||
+    blockId === "minecraft:observer" ||
+    blockId === "minecraft:redstone_block" ||
+    blockId === "minecraft:lever" ||
+    blockId === "minecraft:piston_head" ||
+    blockId === "minecraft:moving_piston" ||
+    blockId === "minecraft:daylight_detector" ||
+    blockId === "minecraft:target" ||
+    blockId === "minecraft:tripwire_hook" ||
+    blockId === "minecraft:tripwire" ||
+    blockId === "minecraft:trapped_chest" ||
+    blockId === "minecraft:lectern" ||
+    blockId === "minecraft:lightning_rod" ||
+    blockId === "minecraft:powered_rail" ||
+    blockId === "minecraft:detector_rail" ||
+    blockId === "minecraft:activator_rail" ||
+    blockId === "minecraft:slime_block" ||
+    blockId === "minecraft:honey_block" ||
+    blockId.includes("sculk_sensor") ||
+    blockId.endsWith("_button") ||
+    blockId.endsWith("_pressure_plate")
+  );
+}
+
 /**
- * Evaluates whether a locked cell permits a physics-/collision-equivalent in-place reskin (D-16).
+ * Evaluates whether a locked cell permits a physics-/collision-equivalent in-place reskin
+ * or targeted safe placement (D-16 + Wave 4A A1/A2):
  * - GREEN / CUSTOM_STATE: freely editable
- * - ORANGE_RESKIN: strictly in-place inert-solid <-> inert-solid (or full-glass <-> full-glass), NEVER clear to air!
- * - YELLOW (`mob_buffer` / `mob_floor` / `armor_stand_floor` ONLY): strictly 1:1 collision-equivalent swap (fence<->fence, gate<->gate, wall<->wall, inertSolid<->inertSolid), NEVER clear to air!
+ * - YELLOW `chest_lid_clearance`: permits AIR or verified non-chest-blocking blocks (glass, single slabs, stairs, non-conductors).
+ * - YELLOW `farmland_headroom`: permits planting matching crops on currently empty farmland headroom.
+ * - ORANGE_RESKIN: strictly in-place inert-solid <-> inert-solid (or double-slab <-> double-slab, full-glass <-> full-glass,
+ *   or role-compatible full-cube lighting), NEVER clear to air!
+ * - YELLOW water-containment (`fluid_retaining_wall` / `fluid_floor` / `fluid:*` non-fluid blocks): permits verified
+ *   same-shape, same-`waterlogged` swaps (double slabs, waterlogged stairs/slabs, `sea_lantern`<->`glowstone`/`*_froglight`,
+ *   persistent leaves <-> persistent leaves, inert solids, glass), NEVER clear to air or replace raw fluids!
+ * - YELLOW (`mob_buffer` / `mob_floor` / `armor_stand_floor` / `villager_stall_*` / `piston_push_chain_stair` / `qc_stair_reskin` / `fluid_wooden_door`):
+ *   strictly 1:1 collision-equivalent swap, NEVER clear to air!
  * - RED / READONLY / all other YELLOW locks: strictly immutable.
  */
 export function canReskinLockedVoxel(
@@ -377,14 +772,51 @@ export function canReskinLockedVoxel(
 ): boolean {
   if (perm === PermissionCode.GREEN || perm === PermissionCode.CUSTOM_STATE) return true;
   if (perm === PermissionCode.RED || perm === PermissionCode.READONLY) return false;
+
+  // Wave 4A A1: Targeted placement rules on empty/occupied chest lid clearance & empty farmland headroom
+  if (perm === PermissionCode.YELLOW && reason === "chest_lid_clearance") {
+    if (newSpec === null) return true;
+    return isNonBlockingChestLidCandidate(newSpec, snapshot);
+  }
+  if (perm === PermissionCode.YELLOW && reason === "farmland_headroom") {
+    if (oldSpec !== null) return false; // Never overwrite an existing crop or block
+    if (newSpec === null) return true;
+    return FARMLAND_PLANTABLE_CROPS.has(newSpec.blockId);
+  }
+
   if (!oldSpec || !newSpec) return false;
 
   if (perm === PermissionCode.ORANGE_RESKIN) {
+    if (reason === "decorative_piston_creative") {
+      const isUnextendedPiston = (s: { readonly blockId: string; readonly properties: Readonly<Record<string, string>> }) =>
+        (s.blockId === "minecraft:piston" || s.blockId === "minecraft:sticky_piston") &&
+        s.properties.extended !== "true";
+      return (
+        isUnextendedPiston(oldSpec) &&
+        isUnextendedPiston(newSpec) &&
+        (oldSpec.properties.facing ?? "north") === (newSpec.properties.facing ?? "north")
+      );
+    }
     if (reason === "piston_push_chain_movable") {
       return isMovableInertSolidConductor(oldSpec, snapshot) && isMovableInertSolidConductor(newSpec, snapshot);
     }
     if (isInertSolidConductor(oldSpec, snapshot) && isInertSolidConductor(newSpec, snapshot)) return true;
-    if (isFullGlassBlock(oldSpec.blockId) && isFullGlassBlock(newSpec.blockId)) return true;
+    if (
+      isDoubleSlabSpec(oldSpec) &&
+      isDoubleSlabSpec(newSpec) &&
+      (oldSpec.properties.waterlogged ?? "false") === (newSpec.properties.waterlogged ?? "false")
+    ) {
+      const oPhys = getBlockPhysics(snapshot, oldSpec);
+      const nPhys = getBlockPhysics(snapshot, newSpec);
+      if (oPhys.isRedstoneConductor === nPhys.isRedstoneConductor) return true;
+    }
+    if (isGlassLikeBlockId(oldSpec.blockId) && isGlassLikeBlockId(newSpec.blockId)) return true;
+    if (isFullCubeLightBlock(oldSpec) && isFullCubeLightBlock(newSpec)) {
+      if (reason === "fluid_retaining_wall" || reason === "fluid_floor") return true;
+      const oPhys = getBlockPhysics(snapshot, oldSpec);
+      const nPhys = getBlockPhysics(snapshot, newSpec);
+      if (oPhys.isRedstoneConductor === nPhys.isRedstoneConductor) return true;
+    }
     return false;
   }
 
@@ -407,6 +839,68 @@ export function canReskinLockedVoxel(
         (oldSpec.properties.open ?? "false") === (newSpec.properties.open ?? "false") &&
         (oldSpec.properties.powered ?? "false") === (newSpec.properties.powered ?? "false")
       );
+    }
+    // Wave 4A A2: Water-containment & waterlogged same-shape / lighting / persistent-leaves swap
+    if (
+      reason === "fluid_retaining_wall" ||
+      reason === "fluid_floor" ||
+      (reason !== undefined && reason.startsWith("fluid:"))
+    ) {
+      if (isRawFluidBlockId(oldSpec.blockId) || isRawFluidBlockId(newSpec.blockId)) return false;
+      if ((oldSpec.properties.waterlogged ?? "false") !== (newSpec.properties.waterlogged ?? "false")) return false;
+      if (isDoubleSlabSpec(oldSpec) && isDoubleSlabSpec(newSpec)) return true;
+      if (
+        oldSpec.blockId.endsWith("_slab") &&
+        newSpec.blockId.endsWith("_slab") &&
+        (oldSpec.properties.type ?? "bottom") === (newSpec.properties.type ?? "bottom")
+      ) {
+        return true;
+      }
+      if (isInertStairBlock(oldSpec.blockId) && isInertStairBlock(newSpec.blockId)) {
+        return (
+          (oldSpec.properties.facing ?? "north") === (newSpec.properties.facing ?? "north") &&
+          (oldSpec.properties.half ?? "bottom") === (newSpec.properties.half ?? "bottom") &&
+          (oldSpec.properties.shape ?? "straight") === (newSpec.properties.shape ?? "straight")
+        );
+      }
+      if (isFullCubeLightBlock(oldSpec) && isFullCubeLightBlock(newSpec)) return true;
+      if (isPersistentLeavesSpec(oldSpec) && isPersistentLeavesSpec(newSpec)) return true;
+      if (isGlassLikeBlockId(oldSpec.blockId) && isGlassLikeBlockId(newSpec.blockId)) return true;
+      if (isInertSolidConductor(oldSpec, snapshot) && isInertSolidConductor(newSpec, snapshot)) return true;
+      if (
+        oldSpec.blockId.endsWith("_trapdoor") &&
+        newSpec.blockId.endsWith("_trapdoor") &&
+        (oldSpec.properties.facing ?? "north") === (newSpec.properties.facing ?? "north") &&
+        (oldSpec.properties.half ?? "bottom") === (newSpec.properties.half ?? "bottom") &&
+        (oldSpec.properties.open ?? "false") === (newSpec.properties.open ?? "false")
+      ) {
+        return true;
+      }
+      if (
+        oldSpec.blockId.endsWith("_fence") &&
+        newSpec.blockId.endsWith("_fence") &&
+        oldSpec.blockId.includes("nether_brick") === newSpec.blockId.includes("nether_brick")
+      ) {
+        return true;
+      }
+      if (oldSpec.blockId.endsWith("_wall") && newSpec.blockId.endsWith("_wall")) {
+        return (
+          (oldSpec.properties.north ?? "none") === (newSpec.properties.north ?? "none") &&
+          (oldSpec.properties.south ?? "none") === (newSpec.properties.south ?? "none") &&
+          (oldSpec.properties.east ?? "none") === (newSpec.properties.east ?? "none") &&
+          (oldSpec.properties.west ?? "none") === (newSpec.properties.west ?? "none") &&
+          (oldSpec.properties.up ?? "true") === (newSpec.properties.up ?? "true")
+        );
+      }
+      if (oldSpec.blockId.endsWith("_pane") && newSpec.blockId.endsWith("_pane")) {
+        return (
+          (oldSpec.properties.north ?? "false") === (newSpec.properties.north ?? "false") &&
+          (oldSpec.properties.south ?? "false") === (newSpec.properties.south ?? "false") &&
+          (oldSpec.properties.east ?? "false") === (newSpec.properties.east ?? "false") &&
+          (oldSpec.properties.west ?? "false") === (newSpec.properties.west ?? "false")
+        );
+      }
+      return false;
     }
     if (reason && (reason.startsWith("villager_stall_y1:") || reason.startsWith("villager_stall_ceiling:"))) {
       const o = oldSpec.blockId;
@@ -453,6 +947,7 @@ export interface DecorativeSpecialBlockNotice {
 
 export interface ComputeLockOptions {
   readonly buildProfile?: BuildProfile;
+  readonly zoneRules?: readonly ZoneIntentRule[];
 }
 
 export interface LockComputationResult {
@@ -460,6 +955,7 @@ export interface LockComputationResult {
   readonly lockReasons: ReadonlyMap<number, string>;
   readonly observerWatchedIndices: ReadonlySet<number>;
   readonly decorativeSpecialBlockNotice?: DecorativeSpecialBlockNotice;
+  readonly decorativePistonNotice?: DecorativeSpecialBlockNotice;
   readonly stats: {
     readonly red: number;
     readonly yellow: number;
@@ -467,6 +963,104 @@ export interface LockComputationResult {
     readonly customState: number;
     readonly readonly?: number;
     readonly green: number;
+  };
+}
+
+function isUnlockableDecorativeRedstoneReason(reason: string | undefined): boolean {
+  if (!reason) return false;
+  return (
+    reason === "decorative_piston_creative" ||
+    reason.startsWith("redstone:") ||
+    reason.startsWith("redstone_") ||
+    reason.startsWith("qc_") ||
+    reason.startsWith("piston_") ||
+    reason.startsWith("observer_") ||
+    reason.startsWith("comparator_") ||
+    reason.startsWith("noteblock_") ||
+    reason.startsWith("climbing_wire") ||
+    reason.startsWith("sticky_block:") ||
+    reason.startsWith("slime_") ||
+    reason.startsWith("sculk_") ||
+    reason.startsWith("wall_signal") ||
+    reason === "active_rail_network" ||
+    reason === "rail_slope_backing"
+  );
+}
+
+/**
+ * Player-only explicit override helper (Wave 4A): downgrades redstone/piston/QC locks inside
+ * any `ZoneIntentRule` with `unlockDecorativeRedstone === true` to `PermissionCode.GREEN`
+ * (`"player_unlocked_decorative_redstone"`), while strictly preserving containers, entities,
+ * special/command blocks, mod blocks, fluids, farmland, and unknown coverage.
+ */
+export function applyDecorativeRedstoneUnlock(
+  ir: CanonicalVoxelIR,
+  lockResult: LockComputationResult,
+  zoneRules: readonly ZoneIntentRule[],
+): LockComputationResult {
+  const unlockRules = zoneRules.filter((r) => r.unlockDecorativeRedstone === true);
+  if (unlockRules.length === 0) return lockResult;
+
+  const { size, presence } = ir;
+  const vol = size.x * size.y * size.z;
+  const mask = new Uint8Array(lockResult.permissionMask);
+  const reasons = new Map<number, string>(lockResult.lockReasons);
+  const observerWatched = new Set<number>(lockResult.observerWatchedIndices);
+
+  const beIndices = new Set<number>();
+  for (const be of ir.sidecar.blockEntities) {
+    if (
+      be.pos.x >= 0 && be.pos.y >= 0 && be.pos.z >= 0 &&
+      be.pos.x < size.x && be.pos.y < size.y && be.pos.z < size.z
+    ) {
+      beIndices.add(voxelIndex(be.pos.x, be.pos.y, be.pos.z, size));
+    }
+  }
+
+  let changed = false;
+  for (const rule of unlockRules) {
+    const minX = rule.bounds ? Math.max(0, rule.bounds.min.x) : 0;
+    const minY = rule.bounds ? Math.max(0, rule.bounds.min.y) : 0;
+    const minZ = rule.bounds ? Math.max(0, rule.bounds.min.z) : 0;
+    const maxX = rule.bounds ? Math.min(size.x - 1, rule.bounds.max.x) : size.x - 1;
+    const maxY = rule.bounds ? Math.min(size.y - 1, rule.bounds.max.y) : size.y - 1;
+    const maxZ = rule.bounds ? Math.min(size.z - 1, rule.bounds.max.z) : size.z - 1;
+    for (let y = minY; y <= maxY; y++) {
+      for (let z = minZ; z <= maxZ; z++) {
+        for (let x = minX; x <= maxX; x++) {
+          const idx = voxelIndex(x, y, z, size);
+          if (presence[idx] === VoxelPresence.UNSET || presence[idx] === VoxelPresence.SKIP) continue;
+          if (beIndices.has(idx)) continue;
+          const reason = reasons.get(idx);
+          if (!isUnlockableDecorativeRedstoneReason(reason)) continue;
+          mask[idx] = PermissionCode.GREEN;
+          reasons.set(idx, "player_unlocked_decorative_redstone");
+          observerWatched.delete(idx);
+          changed = true;
+        }
+      }
+    }
+  }
+
+  if (!changed) return lockResult;
+
+  let red = 0, yellow = 0, orangeReskin = 0, customState = 0, readonlyCount = 0, green = 0;
+  for (let i = 0; i < vol; i++) {
+    const p = mask[i]!;
+    if (p === PermissionCode.RED) red++;
+    else if (p === PermissionCode.YELLOW) yellow++;
+    else if (p === PermissionCode.ORANGE_RESKIN) orangeReskin++;
+    else if (p === PermissionCode.CUSTOM_STATE) customState++;
+    else if (p === PermissionCode.READONLY) readonlyCount++;
+    else green++;
+  }
+
+  return {
+    ...lockResult,
+    permissionMask: mask,
+    lockReasons: reasons,
+    observerWatchedIndices: observerWatched,
+    stats: { red, yellow, orangeReskin, customState, readonly: readonlyCount, green },
   };
 }
 
@@ -665,6 +1259,22 @@ export function computeTopologicalPermissionMask(
   }
 
   const decorativeSpecialCandidates: number[] = [];
+  const decorativePistonCandidates: number[] = [];
+
+  const hasPistonTriggerWithinManhattan2 = (px: number, py: number, pz: number): boolean => {
+    for (let dy = -2; dy <= 2; dy++) {
+      const remY = 2 - Math.abs(dy);
+      for (let dz = -remY; dz <= remY; dz++) {
+        const remZ = remY - Math.abs(dz);
+        for (let dx = -remZ; dx <= remZ; dx++) {
+          if (dx === 0 && dy === 0 && dz === 0) continue;
+          const nb = blockAt(px + dx, py + dy, pz + dz);
+          if (nb && isPistonTriggerBlock(nb.blockId)) return true;
+        }
+      }
+    }
+    return false;
+  };
 
   // Mark BlockEntity positions RED unconditionally EXCEPT command/structure/jigsaw blocks
   // (which are explicitly smart-graded above and in step 1b with accurate active/protected/creative reasons).
@@ -894,7 +1504,7 @@ export function computeTopologicalPermissionMask(
         setPerm(x + dx, y + dy, z + dz, PermissionCode.YELLOW, "shulker_open_clearance");
       }
       if (id === "minecraft:enchanting_table") {
-        // Protect active bookshelves in the 5x5x2 ring (dx,dz in {-2,2}, dy in {0,1}) + air transmitter ring
+        // Protect active bookshelves in the 5x5x2 ring (dx,dz in {-2,2}, dy in {0,1}) + 1-block air transmitter gap (Wave 4A B1)
         for (let dy = 0; dy <= 1; dy++) {
           for (let dz = -2; dz <= 2; dz++) {
             for (let dx = -2; dx <= 2; dx++) {
@@ -902,6 +1512,12 @@ export function computeTopologicalPermissionMask(
                 const b = blockAt(x + dx, y + dy, z + dz);
                 if (b?.blockId === "minecraft:bookshelf") {
                   setPerm(x + dx, y + dy, z + dz, PermissionCode.RED, "enchanting_bookshelf");
+                  const gx = x + Math.trunc(dx / 2);
+                  const gy = y + dy;
+                  const gz = z + Math.trunc(dz / 2);
+                  if (isConfirmedAirAt(gx, gy, gz)) {
+                    setPerm(gx, gy, gz, PermissionCode.YELLOW, "enchanting_air_gap");
+                  }
                 }
               }
             }
@@ -967,8 +1583,18 @@ export function computeTopologicalPermissionMask(
       }
     }
 
-    // 6. Redstone & Mechanical Topological Locks (D-05)
+    // 6. Redstone & Mechanical Topological Locks (D-05 + Wave 4A creative decorative piston isolation)
     if (isRedstoneComponent(id)) {
+      if (
+        buildProfile === "creative_landmark" &&
+        (id === "minecraft:piston" || id === "minecraft:sticky_piston") &&
+        spec.properties.extended !== "true" &&
+        !hasPistonTriggerWithinManhattan2(x, y, z)
+      ) {
+        setPerm(x, y, z, PermissionCode.ORANGE_RESKIN, "decorative_piston_creative");
+        decorativePistonCandidates.push(i);
+        continue;
+      }
       setPerm(x, y, z, PermissionCode.RED, `redstone:${id}`);
 
       // Floor support under dust, active rails, repeaters, comparators, plates, standing redstone torch
@@ -1120,9 +1746,9 @@ export function computeTopologicalPermissionMask(
     }
   }
 
-  // 6b. Decision 1A: Ordinary `minecraft:rail` 12-neighbor connected BFS.
-  // Any rail network connected to powered/detector/activator rails, redstone, hoppers, or minecart entities stays RED;
-  // isolated decorative `minecraft:rail` stays GREEN so AI can safely renovate/adjust it.
+  // 6b. Decision 1A + Wave 4A A5: Ordinary `minecraft:rail` strict port-connected BFS.
+  // Any rail network port-connected to powered/detector/activator rails, or triggered by non-rail redstone/hoppers/minecarts
+  // stays RED; parallel straight tracks 1 block apart NEVER merge into one locked network!
   const ordinaryRailSet = new Set<number>();
   for (let i = 0; i < vol; i++) {
     if (presence[i] !== VoxelPresence.BLOCK) continue;
@@ -1144,25 +1770,24 @@ export function computeTopologicalPermissionMask(
 
     for (const idx of ordinaryRailSet) {
       const { x, y, z } = coordsFromIndex(idx, size);
+      const selfSpec = palette[paletteIndices[idx]!]!;
       let isSeed = minecartCells.has(idx);
       if (!isSeed) {
-        for (const [dx, dy, dz] of DIRS6) {
-          const nb = blockAt(x + dx, y + dy, z + dz);
-          if (nb && isRedstoneComponent(nb.blockId)) {
+        // Active rails (powered/detector/activator) seed ONLY via mutual shape/slope port alignment!
+        for (const [dx, dy, dz] of getRailPortOffsets(selfSpec.properties.shape)) {
+          const nx = x + dx, ny = y + dy, nz = z + dz;
+          const nb = blockAt(nx, ny, nz);
+          if (nb && isActiveRailBlockId(nb.blockId) && areRailsPortConnected(x, y, z, selfSpec, nx, ny, nz, nb)) {
             isSeed = true;
             break;
           }
         }
       }
       if (!isSeed) {
-        for (const [dx, dy, dz] of RAIL_SLOPE_8) {
+        // Direct non-rail redstone components adjacent to this rail (switches, torches, dust, hoppers, etc.)
+        for (const [dx, dy, dz] of DIRS6) {
           const nb = blockAt(x + dx, y + dy, z + dz);
-          if (
-            nb &&
-            (nb.blockId === "minecraft:powered_rail" ||
-              nb.blockId === "minecraft:detector_rail" ||
-              nb.blockId === "minecraft:activator_rail")
-          ) {
+          if (nb && isRedstoneComponent(nb.blockId) && !isActiveRailBlockId(nb.blockId)) {
             isSeed = true;
             break;
           }
@@ -1183,7 +1808,7 @@ export function computeTopologicalPermissionMask(
             const px = cx + pdx, py = cy + pdy, pz = cz + pdz;
             if (px === x && py === y && pz === z) continue;
             const pNb = blockAt(px, py, pz);
-            if (pNb && isRedstoneComponent(pNb.blockId)) {
+            if (pNb && isRedstoneComponent(pNb.blockId) && !isActiveRailBlockId(pNb.blockId)) {
               isSeed = true;
               break;
             }
@@ -1210,11 +1835,13 @@ export function computeTopologicalPermissionMask(
           setReskinOrStrict(x + backDir[0], y, z + backDir[1], PermissionCode.RED, "rail_slope_backing", false);
         }
       }
-      for (const [dx, dy, dz] of RAIL_CONN_12) {
+      for (const [dx, dy, dz] of getRailPortOffsets(spec.properties.shape)) {
         const nx = x + dx, ny = y + dy, nz = z + dz;
         if (!inBounds(nx, ny, nz)) continue;
         const nIdx = voxelIndex(nx, ny, nz, size);
-        if (ordinaryRailSet.has(nIdx) && !activeRailVisited.has(nIdx)) {
+        if (!ordinaryRailSet.has(nIdx) || activeRailVisited.has(nIdx)) continue;
+        const nbSpec = palette[paletteIndices[nIdx]!]!;
+        if (areRailsPortConnected(x, y, z, spec, nx, ny, nz, nbSpec)) {
           activeRailVisited.add(nIdx);
           railQueue.push(nIdx);
         }
@@ -1315,6 +1942,17 @@ export function computeTopologicalPermissionMask(
     }
   }
 
+  let decorativePistonCount = 0;
+  const decorativePistonSamples: Vec3[] = [];
+  for (const candIdx of decorativePistonCandidates) {
+    if (reasons.get(candIdx) === "decorative_piston_creative") {
+      decorativePistonCount++;
+      if (decorativePistonSamples.length < 16) {
+        decorativePistonSamples.push(coordsFromIndex(candIdx, size));
+      }
+    }
+  }
+
   let red = 0, yellow = 0, orangeReskin = 0, customState = 0, readonlyCount = 0, green = 0;
   for (let i = 0; i < vol; i++) {
     const p = mask[i]!;
@@ -1326,7 +1964,7 @@ export function computeTopologicalPermissionMask(
     else green++;
   }
 
-  return {
+  const baseResult: LockComputationResult = {
     permissionMask: mask,
     lockReasons: reasons,
     observerWatchedIndices,
@@ -1338,8 +1976,20 @@ export function computeTopologicalPermissionMask(
           },
         }
       : {}),
+    ...(decorativePistonCount > 0
+      ? {
+          decorativePistonNotice: {
+            count: decorativePistonCount,
+            samplePositions: decorativePistonSamples,
+          },
+        }
+      : {}),
     stats: { red, yellow, orangeReskin, customState, readonly: readonlyCount, green },
   };
+
+  return options?.zoneRules && options.zoneRules.length > 0
+    ? applyDecorativeRedstoneUnlock(ir, baseResult, options.zoneRules)
+    : baseResult;
 }
 
 export function computeBaseVolumeHash(ir: CanonicalVoxelIR): string {

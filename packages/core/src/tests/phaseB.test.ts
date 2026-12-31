@@ -139,7 +139,8 @@ test("Phase B expandBounds + auto tight-trim keeps BOM, negativeShift, floating 
   assert.equal(bom.netPlace.reduce((s, x) => s + x.count, 0), 5);
 
   const rev = trialRevertGroup(snapshot, ir, ctx.getGroups(), "c1/ext_portico", lockResult, mcSnap);
-  assert.equal(rev.impactedRemainingVoxels, 5);
+  assert.equal(rev.impactedRemainingVoxels, 0);
+  assert.equal(rev.removedGroupChangedVoxels, 5);
   assert.equal(rev.newRegressions.length, 0);
 
   // Round-trip exported expanded schematic preserves exact negativeShift
@@ -360,9 +361,16 @@ test("M0 pre-close harness fixes: expandBounds 8/48 + warnings + fuse, 3-tall au
   const bigCtx = new RenoblockScriptContext(bigIr, bigSnap.snapshot, 1, mcSnap, bigSnap.lockResult);
   assert.throws(() => bigCtx.expandBounds({ negX: 48, posX: 48, negZ: 48, posZ: 48, posY: 96 }, { allowLargeExpand: true }), /volume fuse/);
 
-  // 2. autoSpawnProofLight works on standard 3-tall cottage rooms (floor=0, ceiling=3 -> hangY=2)
-  const lit = ctx.autoSpawnProofLight({ min: { x: 0, y: 0, z: 0 }, max: { x: 7, y: 4, z: 7 } }, { maxLanterns: 2 });
-  assert.ok(lit >= 1, `Expected >=1 lantern placed in 3-tall room, got ${lit} (diag=${JSON.stringify(ctx.lastLightDiag)})`);
+  // 2. Wave 4A: autoSpawnProofLight avoids hanging lanterns at head-height y=2 in 3-tall rooms (floor=0, ceiling=3),
+  // while full-block ceiling-embed lights (sea_lantern) light the 3-tall room without blocking 2-block headroom!
+  const litLantern = ctx.autoSpawnProofLight({ min: { x: 0, y: 0, z: 0 }, max: { x: 7, y: 4, z: 7 } }, { maxLanterns: 2 });
+  assert.equal(litLantern, 0, "Hanging lantern must not intrude on head-height y=2 in a 3-tall room");
+  assert.ok((ctx.lastLightDiag.skippedReasons.low_headroom_3tall ?? 0) > 0);
+  const litSea = ctx.autoSpawnProofLight(
+    { min: { x: 0, y: 0, z: 0 }, max: { x: 7, y: 4, z: 7 } },
+    { maxLanterns: 2, lanternBlock: "minecraft:sea_lantern" },
+  );
+  assert.ok(litSea >= 1, `Expected >=1 sea_lantern ceiling-embedded in 3-tall room, got ${litSea} (diag=${JSON.stringify(ctx.lastLightDiag)})`);
 
   // 3. SPAWN_DARK_SPOT message explicitly distinguishes air (y+1) vs floor (y) & blockedOpsCount increments on locked write
   const ctx2 = new RenoblockScriptContext(ir, snapshot, 42, mcSnap, lockResult);

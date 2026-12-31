@@ -13,16 +13,65 @@ import {
   loadMc12111Snapshot,
   type McVersionSnapshot,
 } from "@renoblock/io";
-import { isRedstoneComponent, type LockComputationResult } from "./locks.js";
+import { getHumanLabelForRule, isRedstoneComponent, type LockComputationResult } from "./locks.js";
 import {
   computeFenceOrPaneConnectionState,
   computeStairConnectionState,
   computeWallConnectionState,
+  isFenceBlock,
   isNonWallConnectionBlock,
+  isPaneOrBarsBlock,
   isStairsBlock,
   isWallBlock,
   type BlockLookupFn,
 } from "./update-shape.js";
+
+const FENCE_PANE_CONN_PROPS = new Set<string>(["north", "south", "east", "west"]);
+const WALL_CONN_PROPS = new Set<string>(["north", "south", "east", "west", "up"]);
+
+/**
+ * Returns true iff the state difference between `requestedSpec` and `finalSpec` consists SOLELY of
+ * auto-settled connection properties (`shape` on stairs; `north/south/east/west` on fences/panes/iron_bars;
+ * `north/south/east/west/up` on walls) that were OMITTED in `requestedSpec.properties` (Wave 4A Task 1).
+ * Any explicitly passed connection property that was overridden returns `false` so Codex P0-03 stays 100% strict!
+ */
+export function isOmittedConnectionAutoSettlement(
+  requestedSpec: BlockStateSpec,
+  finalSpec: BlockStateSpec,
+): boolean {
+  if (requestedSpec.blockId !== finalSpec.blockId) return false;
+  const id = requestedSpec.blockId;
+  const isStair = isStairsBlock(id);
+  const isFenceOrPane = isFenceBlock(id) || isPaneOrBarsBlock(id);
+  const isWall = isWallBlock(id);
+  if (!isStair && !isFenceOrPane && !isWall) return false;
+
+  const reqProps = requestedSpec.properties;
+  const finProps = finalSpec.properties;
+  const keys = new Set<string>([...Object.keys(reqProps), ...Object.keys(finProps)]);
+  let hasAnyDiff = false;
+  for (const k of keys) {
+    const rv = reqProps[k];
+    const fv = finProps[k];
+    if (rv === fv) continue;
+    hasAnyDiff = true;
+    // If the script EXPLICITLY specified this property and settlement overrode it -> NOT omitted!
+    if (rv !== undefined) return false;
+    // Only omitted auto-settled connection properties are exempt!
+    if (isStair) {
+      const okStairDefault =
+        k === "shape" ||
+        (k === "half" && fv === "bottom") ||
+        (k === "facing" && fv === "north");
+      if (!okStairDefault) return false;
+    } else if (isFenceOrPane) {
+      if (!FENCE_PANE_CONN_PROPS.has(k)) return false;
+    } else if (isWall) {
+      if (!WALL_CONN_PROPS.has(k)) return false;
+    }
+  }
+  return hasAnyDiff;
+}
 
 const HORIZ4: readonly (readonly [number, number])[] = [
   [1, 0],
@@ -463,7 +512,15 @@ export function settleIndirectConnections(
     const key = `${branch.kind}|${branch.affectedPos.x},${branch.affectedPos.y},${branch.affectedPos.z}|${branch.triggerPos.x},${branch.triggerPos.y},${branch.triggerPos.z}`;
     if (recordedBranchKeys.has(key)) return;
     recordedBranchKeys.add(key);
-    pausedRiskBranches.push(branch);
+    const labelKey = branch.reason.startsWith("inherited_base_connection_mismatch")
+      ? "inherited_base_connection_mismatch"
+      : branch.kind;
+    const h = getHumanLabelForRule(labelKey);
+    pausedRiskBranches.push({
+      ...branch,
+      humanLabel: branch.humanLabel ?? h.humanLabel,
+      ...(branch.humanHint ?? h.humanHint ? { humanHint: branch.humanHint ?? h.humanHint } : {}),
+    });
   };
 
   // Phase 2A: Settle explicitly edited non-wall connection blocks (stairs/fences/panes) themselves

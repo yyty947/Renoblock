@@ -252,7 +252,8 @@ test("Step 5a core: ctx.copyState, compact write diff & fast trialRevertGroup wi
   const revSlow = trialRevertGroup(snap, ir, groups, "c1/trim", lockRes);
   const revFast = trialRevertGroup(snap, ir, groups, "c1/trim", lockRes, undefined, fullMat);
   assert.equal(revFast.impactedRemainingVoxels, revSlow.impactedRemainingVoxels);
-  assert.equal(revFast.impactedRemainingVoxels, 2);
+  assert.equal(revFast.impactedRemainingVoxels, 0);
+  assert.equal(revFast.removedGroupChangedVoxels, 2);
 });
 
 test("Step 5a core: computeSkyColumnLight & uncapped computeSpawnableDarkSpots (>64 spots)", () => {

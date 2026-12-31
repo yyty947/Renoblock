@@ -253,7 +253,8 @@ test("RenoblockScriptContext enforces locks, graceful recessedOpening fallback, 
 
   // Trial-revert "c1/wall_top" -> catches floating "c1/roof_flag" at (5,6,2)!
   const rev = trialRevertGroup(snapshot, baseIr, ctx.getGroups(), "c1/wall_top", lockResult);
-  assert.ok(rev.impactedRemainingVoxels >= 1);
+  assert.equal(rev.impactedRemainingVoxels, 0);
+  assert.equal(rev.removedGroupChangedVoxels, 1);
   assert.equal(rev.newRegressions.some((r) => r.ruleId === "FLOATING_26ADJ" && r.pos.x === 5 && r.pos.y === 6), true);
 });
 
