@@ -933,16 +933,9 @@ export class RenoblockDaemonServer {
           liveSchematicPath?: string;
           liveRegionName?: string;
         };
-        if (!body.liveSchematicPath || typeof body.liveSchematicPath !== "string") {
-          sendJson(res, 400, {
-            error: "BAD_REQUEST",
-            message: "liveSchematicPath is required",
-          });
-          return;
-        }
         const rec = await this.store.reconcileLiveSite({
           projectId,
-          liveSchematicPath: body.liveSchematicPath,
+          liveSchematicPath: typeof body.liveSchematicPath === "string" ? body.liveSchematicPath : undefined,
           liveRegionName: body.liveRegionName,
         });
         sendJson(res, 200, rec);
@@ -960,14 +953,6 @@ export class RenoblockDaemonServer {
           lock?: boolean;
           reason?: string;
         };
-        if (!body.liveSchematicPath || typeof body.liveSchematicPath !== "string") {
-          sendJson(res, 400, {
-            error: "BAD_REQUEST",
-            message:
-              "HAND_EDIT_REBASE_REQUIRES_LIVE_SCHEMATIC: liveSchematicPath is required to verify and rebase confirmed hand-edits into the working base schematic.",
-          });
-          return;
-        }
         if (body.protectMode !== undefined && body.protectMode !== "advisory" && body.protectMode !== "lock") {
           sendJson(res, 400, {
             error: "BAD_REQUEST",
@@ -979,7 +964,7 @@ export class RenoblockDaemonServer {
           body.protectMode ?? (body.lock === true ? "lock" : "advisory");
         const accepted = await this.store.acceptLiveHandEdits({
           projectId,
-          liveSchematicPath: body.liveSchematicPath,
+          liveSchematicPath: typeof body.liveSchematicPath === "string" ? body.liveSchematicPath : undefined,
           liveRegionName: body.liveRegionName,
           expectedRevision: body.expectedRevision,
           expectedLiveSiteDigest: body.expectedLiveSiteDigest,
@@ -1211,6 +1196,81 @@ export class RenoblockDaemonServer {
         const exported = await this.store.exportAnnotationsMarkdown({ projectId });
         sendJson(res, 200, exported);
         return;
+      }
+
+      if (sub === "annotations" && method === "GET") {
+        sendJson(res, 200, this.store.listAnnotations(projectId));
+        return;
+      }
+
+      if (sub === "annotations" && method === "POST") {
+        const body = (await readJsonBody(req)) as {
+          label?: string;
+          bounds?: Bounds3;
+          quickTags?: string[];
+          comment?: string;
+          expectedRevision?: number;
+        };
+        if (!body.bounds || !body.bounds.min || !body.bounds.max) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "bounds ({ min, max }) is required" });
+          return;
+        }
+        if (typeof body.comment !== "string" || !body.comment.trim()) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "non-empty comment is required" });
+          return;
+        }
+        const created = await this.store.createAnnotation({
+          projectId,
+          label: body.label,
+          bounds: body.bounds,
+          quickTags: body.quickTags,
+          comment: body.comment,
+          expectedRevision: body.expectedRevision,
+          actor,
+        });
+        sendJson(res, 201, created);
+        return;
+      }
+
+      const annMatch = /^annotations\/([^/]+)$/.exec(sub);
+      if (annMatch) {
+        const annotationId = decodeURIComponent(annMatch[1]!);
+        if (method === "PUT") {
+          const body = (await readJsonBody(req)) as {
+            label?: string | null;
+            bounds?: Bounds3;
+            quickTags?: string[] | null;
+            comment?: string;
+            expectedRevision?: number;
+          };
+          const updated = await this.store.updateAnnotation({
+            projectId,
+            annotationId,
+            label: body.label,
+            bounds: body.bounds,
+            quickTags: body.quickTags,
+            comment: body.comment,
+            expectedRevision: body.expectedRevision,
+            actor,
+          });
+          sendJson(res, 200, updated);
+          return;
+        }
+        if (method === "DELETE") {
+          const expectedRevisionRaw = url.searchParams.get("expectedRevision");
+          const expectedRevision =
+            expectedRevisionRaw !== null && /^\d+$/.test(expectedRevisionRaw)
+              ? Number(expectedRevisionRaw)
+              : undefined;
+          const deleted = await this.store.deleteAnnotation({
+            projectId,
+            annotationId,
+            expectedRevision,
+            actor,
+          });
+          sendJson(res, 200, deleted);
+          return;
+        }
       }
 
       if (sub === "render-meta" && method === "GET") {

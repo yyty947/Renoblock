@@ -499,7 +499,7 @@ test("Milestone A · P0 HTTP Export enforces revision/audit gates, matches WebUI
     const upBody = (await upRes.json()) as { project: { record: { projectId: string; revision: number } } };
     const projectId = upBody.project.record.projectId;
 
-    // Apply a script with a floating block -> audit fails!
+    // Apply a script with a floating block -> audit fails & Wave 4A isolation keeps activeIteration pinned at base (null)!
     const badIter = await server.store.applyScript({
       projectId,
       scriptSource: `export function renovate(ctx) { ctx.inGroup("bad/float", () => { ctx.set(3, 4, 3, "minecraft:stone"); }); }`,
@@ -507,8 +507,20 @@ test("Milestone A · P0 HTTP Export enforces revision/audit gates, matches WebUI
       actor: "test",
       skipRender: true,
     });
+    assert.equal(badIter.ok, false);
     assert.equal(badIter.iteration?.auditPassed, false);
-    const rev = badIter.syncHeader.currentRevision;
+    assert.equal(server.store.getPersistedProject(projectId).activeIteration, null);
+    let rev = badIter.syncHeader.currentRevision;
+
+    // Explicitly check out the diagnostic failed iteration to verify HTTP export gates & diagnostic draft contract
+    const checkoutBad = await server.store.getScriptHistory({
+      projectId,
+      action: "rollback",
+      iteration: badIter.iteration!.iteration,
+      expectedRevision: rev,
+      actor: "webui",
+    });
+    rev = (checkoutBad.syncHeader as { currentRevision: number }).currentRevision;
 
     // 1) Stale expectedRevision -> HTTP 409
     const staleRes = await fetch(`${baseUrl}/api/projects/${projectId}/export`, {
@@ -976,7 +988,7 @@ test("Milestone A-Patch · External Review counterexamples (P1/S2/S3/P2/P3/P4/P5
     });
     assert.equal(strBoolRes.status, 400);
 
-    // S2: Diagnostic draft cannot write outside project exports directory!
+    // S2: Failed script_apply stays isolated (activeIteration stays pinned to 1); check out diagnostic iter to verify isolated draft path & tamper rejection!
     const badFloat = await server.store.applyScript({
       projectId: pid,
       scriptSource: `export function renovate(ctx) { ctx.inGroup("bad/f", () => { ctx.set(3, 4, 3, "minecraft:stone"); }); }`,
@@ -984,7 +996,17 @@ test("Milestone A-Patch · External Review counterexamples (P1/S2/S3/P2/P3/P4/P5
       actor: "t",
       skipRender: true,
     });
+    assert.equal(badFloat.ok, false);
+    assert.equal(server.store.getPersistedProject(pid).activeIteration, 1);
     rev = badFloat.syncHeader.currentRevision;
+    const checkoutBadFloat = await server.store.getScriptHistory({
+      projectId: pid,
+      action: "rollback",
+      iteration: badFloat.iteration!.iteration,
+      expectedRevision: rev,
+      actor: "webui",
+    });
+    rev = (checkoutBadFloat.syncHeader as { currentRevision: number }).currentRevision;
     await assert.rejects(
       async () =>
         await server.store.exportDelivery({

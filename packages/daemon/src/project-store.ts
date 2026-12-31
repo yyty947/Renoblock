@@ -32,6 +32,7 @@ import {
   type GroupedPatchArtifact,
   type GroupToggleState,
   type HorizontalDir,
+  type IndirectRiskBranch,
   type IntentPatchGroup,
   type LandmarkProtectionLevel,
   type ModifiedCandidateSample,
@@ -43,7 +44,9 @@ import {
   type ProjectEdgePolicy,
   type ProjectId,
   type ProjectRecord,
+  type ProjectSettingsOrigin,
   type RejectedOpDetail,
+  type SettingOrigin,
   type SiteIdentityDigest,
   type Size3,
   type SurvivalPaletteFilter,
@@ -52,6 +55,7 @@ import {
   type Vec3,
   type VerifyAndDeliveryReport,
   type VersionContext,
+  type ZoneAnnotation,
   type ZoneIntentRule,
 } from "@renoblock/contracts";
 import {
@@ -92,6 +96,10 @@ import {
   formatCompactAgentSkeleton,
   groupedPatchToIntentGroups,
   inspectPoints,
+  isFullGlassBlock,
+  isInertSolidConductor,
+  isProtectedFunctionalBlock,
+  isProtectedSpecialBlock,
   lintRenovationScript,
   materialize,
   materializeGroupedPatch,
@@ -134,8 +142,11 @@ import {
   encodeBinaryScene,
   ensureVanillaAssets,
   getDefaultVanillaCacheDir,
+  inspectBlockVisualDrift,
   inspectPackBlocks,
   loadPackLayer,
+  normalizeViewAngle,
+  normalizeViewPitch,
   PersistentWebGLRenderer,
   renameFileWithRetry,
   renderCustomViewBatch,
@@ -146,6 +157,8 @@ import {
   type FastSeparateImageItem,
   type PackAssetLayer,
   type ResolvedResourceStack,
+  type SemanticViewAngle,
+  type SemanticViewPitch,
 } from "@renoblock/render";
 import {
   buildStatelessSyncHeader,
@@ -182,6 +195,7 @@ export interface IterationRecord {
   readonly seed: number;
   readonly scriptRelPath: string;
   readonly scriptSha256?: string;
+  readonly activePlanId?: string | null;
   readonly patchRelPath?: string;
   readonly patchSha256?: string;
   readonly producer?: PatchProducerKind;
@@ -246,9 +260,29 @@ export interface ConfirmedHandEditNote {
   readonly advisoryReminder: string;
 }
 
+export type OverviewSection =
+  | "sync"
+  | "zones"
+  | "annotations"
+  | "groups"
+  | "skeleton"
+  | "paths"
+  | "handoff";
+
+export interface CompactErrorGroup {
+  readonly kind: string;
+  readonly reason: string;
+  readonly humanLabel: string;
+  readonly humanHint?: string;
+  readonly count: number;
+  readonly samples: readonly string[];
+}
+
 export type ProjectSyncHeader = StatelessSyncHeader & {
   readonly confirmedHandEditNotes?: readonly ConfirmedHandEditNote[];
   readonly handEditAdvisoryReminder?: string;
+  readonly annotations?: readonly ZoneAnnotation[];
+  readonly workspaceScriptInSync?: boolean;
 };
 
 export interface ExemplarPreviewReviewRecord {
@@ -277,6 +311,14 @@ export interface PersistedProjectState {
   readonly record: ProjectRecord;
   /** Original schematic directory (for resolving workspace-relative `scriptPath` without colliding with daemon install cwd). */
   readonly sourceDir?: string;
+  /** Stored read-only `.mca` world provenance when created via `create_from_world` (enables one-click live world re-read). */
+  readonly worldSource?: {
+    readonly worldDir: string;
+    readonly dimensionId: DimensionId;
+    readonly bounds: Bounds3;
+  };
+  /** Count of out-of-box boundary dependency traces stopped before confirmed natural_end during `create_from_world`. */
+  readonly unverifiedBoundaryDepsCount?: number;
   /** Explicitly chosen single region when source schematic had multiple regions. */
   readonly selectedRegionName?: string;
   /** Latest live-site digest absorbed into `source/base.litematic` via confirmed hand-edit rebase (Wave 3.5 P0-01). */
@@ -401,6 +443,53 @@ function buildPalettePolicy(buildProfile: BuildProfile, filter: SurvivalPaletteF
   };
 }
 
+function isDecorativeRedstoneUnlockableReason(reason: string | undefined): boolean {
+  if (!reason) return false;
+  return (
+    reason.startsWith("redstone:") ||
+    reason === "redstone_support_floor" ||
+    reason === "redstone_ceiling_anchor" ||
+    reason === "redstone_wall_anchor" ||
+    reason === "redstone_conductive_neighbor" ||
+    reason === "climbing_wire_cutoff_air" ||
+    reason === "qc_zone" ||
+    reason === "qc_neighbor" ||
+    reason === "qc_upper_buffer" ||
+    reason === "qc_stair_reskin" ||
+    reason === "piston_push_chain" ||
+    reason === "piston_push_chain_movable" ||
+    reason === "piston_push_chain_stair" ||
+    reason === "piston_extension_clearance" ||
+    reason === "piston_immovable_stop" ||
+    reason === "observer_watched_face" ||
+    reason === "observer_output_face" ||
+    reason === "comparator_input_block" ||
+    reason === "comparator_behind_wall_source" ||
+    reason === "noteblock_instrument_base" ||
+    reason === "noteblock_top_air" ||
+    reason === "sculk_wool_occlusion" ||
+    reason.startsWith("sticky_block:") ||
+    reason === "slime_anti_stick_stop" ||
+    reason === "slime_adjacent_buffer"
+  );
+}
+
+const NON_UNLOCKABLE_CONTAINER_OR_DATA_BLOCKS = new Set<string>([
+  "minecraft:hopper",
+  "minecraft:dispenser",
+  "minecraft:dropper",
+  "minecraft:crafter",
+  "minecraft:lectern",
+  "minecraft:jukebox",
+  "minecraft:beehive",
+  "minecraft:bee_nest",
+  "minecraft:chiseled_bookshelf",
+  "minecraft:decorated_pot",
+  "minecraft:spawner",
+  "minecraft:trial_spawner",
+  "minecraft:vault",
+]);
+
 function applyZoneRulesToLocks(
   baseIr: CanonicalVoxelIR,
   baseLockResult: LockComputationResult,
@@ -418,7 +507,10 @@ function applyZoneRulesToLocks(
   const hasHardZone = zoneRules.some(
     (r) => resolveBounds(r) !== undefined && (r.intensity === "locked" || r.landmarkProtection === "strict"),
   );
-  if (!hasHardZone) {
+  const hasDecorativeUnlock = zoneRules.some(
+    (r) => resolveBounds(r) !== undefined && r.unlockDecorativeRedstone === true,
+  );
+  if (!hasHardZone && !hasDecorativeUnlock) {
     for (const r of zoneRules) {
       const resolved = resolveZoneIntentRule(r);
       if (resolved.downgradedWarning) warnings.push(resolved.downgradedWarning);
@@ -428,8 +520,67 @@ function applyZoneRulesToLocks(
 
   const mask = new Uint8Array(baseLockResult.permissionMask);
   const reasons = new Map(baseLockResult.lockReasons);
-  const { size } = baseIr;
+  const { size, presence, palette, paletteIndices } = baseIr;
 
+  // Pass 1: Player-only explicit decorative redstone unlock (downgrades redstone/piston/QC locks to GREEN
+  // while strictly preserving containers, BlockEntities, entities, READONLY unknown chunks, and non-redstone protected blocks!).
+  if (hasDecorativeUnlock) {
+    const protectedSidecarIndices = new Set<number>();
+    for (const be of baseIr.sidecar.blockEntities) {
+      if (
+        be.pos.x >= 0 && be.pos.y >= 0 && be.pos.z >= 0 &&
+        be.pos.x < size.x && be.pos.y < size.y && be.pos.z < size.z
+      ) {
+        protectedSidecarIndices.add(voxelIndex(be.pos.x, be.pos.y, be.pos.z, size));
+      }
+    }
+    for (const ent of baseIr.sidecar.entities) {
+      const ap = ent.meta.anchor.pos;
+      if (ap.x >= 0 && ap.y >= 0 && ap.z >= 0 && ap.x < size.x && ap.y < size.y && ap.z < size.z) {
+        protectedSidecarIndices.add(voxelIndex(ap.x, ap.y, ap.z, size));
+      }
+    }
+
+    for (const rawRule of zoneRules) {
+      if (rawRule.unlockDecorativeRedstone !== true) continue;
+      const ruleBounds = resolveBounds(rawRule);
+      if (!ruleBounds) continue;
+      const minX = Math.max(0, Math.trunc(Math.min(ruleBounds.min.x, ruleBounds.max.x)));
+      const minY = Math.max(0, Math.trunc(Math.min(ruleBounds.min.y, ruleBounds.max.y)));
+      const minZ = Math.max(0, Math.trunc(Math.min(ruleBounds.min.z, ruleBounds.max.z)));
+      const maxX = Math.min(size.x - 1, Math.trunc(Math.max(ruleBounds.min.x, ruleBounds.max.x)));
+      const maxY = Math.min(size.y - 1, Math.trunc(Math.max(ruleBounds.min.y, ruleBounds.max.y)));
+      const maxZ = Math.min(size.z - 1, Math.trunc(Math.max(ruleBounds.min.z, ruleBounds.max.z)));
+
+      for (let y = minY; y <= maxY; y++) {
+        for (let z = minZ; z <= maxZ; z++) {
+          for (let x = minX; x <= maxX; x++) {
+            const idx = voxelIndex(x, y, z, size);
+            const curPerm = mask[idx]!;
+            if (curPerm === PermissionCode.GREEN || curPerm === PermissionCode.READONLY) continue;
+            if (protectedSidecarIndices.has(idx)) continue;
+            if (presence[idx] === VoxelPresence.BLOCK) {
+              const bid = palette[paletteIndices[idx]!]!.blockId;
+              if (
+                !bid.startsWith("minecraft:") ||
+                isProtectedFunctionalBlock(bid) ||
+                isProtectedSpecialBlock(bid) ||
+                NON_UNLOCKABLE_CONTAINER_OR_DATA_BLOCKS.has(bid)
+              ) {
+                continue;
+              }
+            }
+            const curReason = reasons.get(idx);
+            if (!isDecorativeRedstoneUnlockableReason(curReason)) continue;
+            mask[idx] = PermissionCode.GREEN;
+            reasons.set(idx, "player_unlocked_decorative_redstone");
+          }
+        }
+      }
+    }
+  }
+
+  // Pass 2: Hard player locks ("locked" / "strict") always take final precedence
   for (const rawRule of zoneRules) {
     const resolved = resolveZoneIntentRule(rawRule);
     if (resolved.downgradedWarning) warnings.push(resolved.downgradedWarning);
@@ -444,12 +595,12 @@ function applyZoneRulesToLocks(
         ? `user_zone_locked:${rule.id}`
         : `user_landmark_strict:${rule.id}`;
 
-    const minX = Math.max(0, Math.trunc(ruleBounds.min.x));
-    const minY = Math.max(0, Math.trunc(ruleBounds.min.y));
-    const minZ = Math.max(0, Math.trunc(ruleBounds.min.z));
-    const maxX = Math.min(size.x - 1, Math.trunc(ruleBounds.max.x));
-    const maxY = Math.min(size.y - 1, Math.trunc(ruleBounds.max.y));
-    const maxZ = Math.min(size.z - 1, Math.trunc(ruleBounds.max.z));
+    const minX = Math.max(0, Math.trunc(Math.min(ruleBounds.min.x, ruleBounds.max.x)));
+    const minY = Math.max(0, Math.trunc(Math.min(ruleBounds.min.y, ruleBounds.max.y)));
+    const minZ = Math.max(0, Math.trunc(Math.min(ruleBounds.min.z, ruleBounds.max.z)));
+    const maxX = Math.min(size.x - 1, Math.trunc(Math.max(ruleBounds.min.x, ruleBounds.max.x)));
+    const maxY = Math.min(size.y - 1, Math.trunc(Math.max(ruleBounds.min.y, ruleBounds.max.y)));
+    const maxZ = Math.min(size.z - 1, Math.trunc(Math.max(ruleBounds.min.z, ruleBounds.max.z)));
 
     for (let y = minY; y <= maxY; y++) {
       for (let z = minZ; z <= maxZ; z++) {
@@ -486,6 +637,934 @@ function applyZoneRulesToLocks(
       stats: { red, yellow, orangeReskin, customState, readonly: readonlyCount, green },
     },
     warnings,
+  };
+}
+
+// --- Wave 4A UX Helpers: Plain-Chinese humanLabel, Compact Aggregation, Strip Table, Query Clustering, Smart Pack Selection & Focus Framing ---
+
+export function describeLockReasonZh(level: string, reason?: string): string {
+  const r = (reason ?? "").trim();
+  if (r === "player_unlocked_decorative_redstone") return "玩家已解锁的装饰红石区（可编辑）";
+  if (level === "GREEN" && !r) return "可自由编辑";
+  if (r === "unknown_coverage_unset") return "选区含未加载或缺失区块（只读禁改）";
+  if (r.startsWith("user_zone_locked:")) return "玩家手动锁定的禁改区";
+  if (r.startsWith("user_landmark_strict:")) return "玩家严格保护的地标";
+  if (r.startsWith("out_of_box_boundary_dep")) return "跨选区边界联动保护";
+  if (r === "chest_lid_clearance" || r === "shulker_open_clearance") return "箱盖或潜影盒开启净空";
+  if (r.startsWith("block_entity:") || r.startsWith("functional:")) return "容器或功能方块（防丢物品与数据）";
+  if (r.startsWith("entity:") || r.startsWith("painting_") || r.startsWith("item_frame_") || r.startsWith("armor_stand_") || r.startsWith("mob_") || r.startsWith("villager_stall_")) {
+    return "实体、画作或村民围栏保护";
+  }
+  if (r === "qc_stair_reskin") return "活塞准连接楼梯（仅允许同朝向同形换材）";
+  if (r === "piston_push_chain_stair") return "活塞行程楼梯（仅允许同朝向同形换材）";
+  if (r === "piston_push_chain_movable") return "活塞可推实心块（仅允许普通实心块换皮）";
+  if (r.startsWith("qc_") || r.startsWith("piston_")) return "活塞/发射器准连接或行程保护区";
+  if (r.startsWith("redstone:") || r.startsWith("redstone_") || r === "climbing_wire_cutoff_air" || r.startsWith("observer_") || r.startsWith("comparator_") || r.startsWith("noteblock_") || r === "sculk_wool_occlusion" || r.startsWith("sticky_block:") || r.startsWith("slime_")) {
+    return "红石机关本体或导电支撑";
+  }
+  if (r === "active_rail_network" || r === "rail_slope_backing") return "运行中铁路及斜坡背撑";
+  if (r === "farmland_crop" || r === "farmland_headroom") return "农田与作物保护";
+  if (r === "enchanting_bookshelf") return "附魔台书架保护";
+  if (r.startsWith("fluid:") || r === "fluid_retaining_wall" || r === "fluid_floor" || r === "fluid_wooden_door" || r === "water_stop_fixture") {
+    return "水体或流体挡墙保护";
+  }
+  if (r === "ice_boatway_surface") return "冰道滑行表面";
+  if (r.startsWith("mod_block:") || r === "mod_buffer") return "模组方块防火保护";
+  if (r === "active_command_block" || r.startsWith("active_special_block:") || r.startsWith("protected_special_block:")) {
+    return "命令方块或特殊地图结构块";
+  }
+  if (level === "ORANGE_RESKIN") return "仅允许同性实心/整块玻璃原位换皮";
+  if (level === "YELLOW") return "局部物理/净空限制区";
+  if (level === "RED" || level === "READONLY") return "严格保护禁改区";
+  return "可自由编辑";
+}
+
+export function describeCheckRuleZh(ruleId: string): { readonly humanLabel: string; readonly humanHint?: string } {
+  switch (ruleId) {
+    case "FLOATING_26ADJ":
+      return { humanLabel: "发现浮空方块", humanHint: "请为该方块补充支撑或移除悬空孤块" };
+    case "USER_BANNED_BLOCK":
+      return { humanLabel: "使用了玩家禁用方块", humanHint: "请替换为允许的建筑材料" };
+    case "BLOCKED_CORE_ROUTE":
+      return { humanLabel: "核心通路可能被堵住", humanHint: "请核对门口、楼梯或储物区通道是否保留 2 格净高" };
+    case "DOOR_REMOVED_OR_BROKEN":
+      return { humanLabel: "原有门被拆断或损坏", humanHint: "请保持原门上下两格成对完整" };
+    case "UNSUPPORTED_ATTACHMENT":
+      return { humanLabel: "附着物缺少可靠支撑", humanHint: "请补回背墙或下方支撑块" };
+    case "CHEST_LID_BLOCKED":
+      return { humanLabel: "箱盖被上方实块挡住", humanHint: "箱子上方需留空或使用不挡盖方块" };
+    case "FIRE_HAZARD":
+    case "LAVA_FIRE_HAZARD":
+      return { humanLabel: "附近存在岩浆/火源引燃风险", humanHint: "请在热源附近改用不燃石材" };
+    case "UNSEALED_PANE_DIAGONAL_GAP":
+      return { humanLabel: "玻璃板转角有斜向漏缝", humanHint: "建议在转角补立柱或改用完整玻璃块收口" };
+    case "ROOM_PARTITION_BYPASSED":
+      return { humanLabel: "原房间隔墙被绕通串房", humanHint: "请用实心隔肋收口，避免两间独立房间通过窗腔连通" };
+    case "PARTITION_ABUTS_CONTINUOUS_GLASS":
+      return { humanLabel: "实心隔墙直接顶在连续玻璃上", humanHint: "建议将隔墙端头收口为实心分界柱" };
+    case "PATCH_PRE_SKIPPED_OP":
+    case "PRE_SKIPPED_OPS":
+      return { humanLabel: "部分改动因锁区或策略被跳过", humanHint: "请先用 inspect_space(point) 核对许可再写入" };
+    case "PATCH_BLOCKED_BY_LOCK":
+    case "BLOCKED_BY_LOCK":
+      return { humanLabel: "目标位置受保护锁拦截", humanHint: "请避开红/黄锁区，或在橙锁位仅做同性换皮" };
+    case "PATCH_BLOCKED_BY_POLICY":
+    case "BLOCKED_BY_POLICY":
+      return { humanLabel: "写入策略或生存材料过滤拦截", humanHint: "请检查 writePolicy 及生存禁用清单" };
+    case "PATCH_INVALID_BLOCK_STATE":
+    case "INVALID_BLOCK_STATE":
+      return { humanLabel: "方块 ID 或属性不合法", humanHint: "请使用原版合法方块 ID 与字符串属性" };
+    case "PATCH_MODIFIED_CANDIDATE_STATE":
+    case "MODIFIED_CANDIDATE_STATES":
+      return { humanLabel: "方块连接态与预期不一致", humanHint: "楼梯/围栏/玻璃板等连接属性会随邻格结算，请核对或省略连接属性" };
+    case "INDIRECT_RISK_PAUSED":
+    case "PAUSED_RISK_BRANCH":
+      return { humanLabel: "周边机关或边界联动风险已暂停", humanHint: "改动邻近锁区或选区边缘，需人工确认安全" };
+    case "REJECTED_DIFF_RESURRECTION_BLOCKED":
+      return { humanLabel: "尝试恢复玩家已永久否决的改动", humanHint: "该组改动已被玩家否决，请勿重命名复原" };
+    case "SIDECAR_DIFF_UNSUPPORTED":
+      return { humanLabel: "容器或实体 NBT 发生变化", humanHint: "差量提交不支持修改容器物品、告示牌或实体数据" };
+    case "PATCH_MISSING_DEPENDENCY":
+      return { humanLabel: "缺少依赖分组", humanHint: "请同时启用所依赖的前置分组" };
+    default:
+      return { humanLabel: `审核异常 (${ruleId})` };
+  }
+}
+
+export function describeRiskBranchZh(kind: IndirectRiskBranch["kind"]): { readonly humanLabel: string; readonly humanHint: string } {
+  switch (kind) {
+    case "signal_chain_suspect":
+      return { humanLabel: "可能干扰相邻红石或机关信号", humanHint: "请避开机关供电邻格，或由玩家真机验证" };
+    case "locked_neighbor":
+      return { humanLabel: "紧邻受保护方块，自动联动已暂停", humanHint: "请调整相接材料以避免改变受保护方块状态" };
+    case "boundary_truncated":
+      return { humanLabel: "改动触及选区裁剪边界", humanHint: "框外连接情况未知，建议保留原边界结构" };
+    case "non_convergent":
+      return { humanLabel: "方块联动状态未收敛", humanHint: "请简化相互连接的围栏/墙体/楼梯组合" };
+    case "unknown_neighbor":
+      return { humanLabel: "紧邻未加载区块", humanHint: "无法确认框外状态，请勿直接改动边缘" };
+  }
+}
+
+export function describeUnverifiedReasonZh(code: string): string {
+  const prefix = code.split(":")[0] ?? code;
+  if (prefix === "PRE_SKIPPED_OPS") return "脚本中有部分写入因锁区、策略或非法方块被预跳过";
+  if (prefix === "BLOCKED_BY_LOCK") return "有改动命中了保护锁区";
+  if (prefix === "BLOCKED_BY_POLICY") return "有改动被写入策略或生存过滤拦截";
+  if (prefix === "INVALID_BLOCK_STATE") return "包含不合法的方块 ID 或方块属性";
+  if (prefix === "MODIFIED_CANDIDATE_STATES") return "部分方块的连接属性在落盘结算时发生偏移";
+  if (prefix === "PAUSED_RISK_BRANCHES") return "存在可能影响锁区、红石或选区边界的暂停联动";
+  if (prefix === "REJECTED_DIFF_RESURRECTION_BLOCKED") return "尝试重新提交玩家已永久否决的改动";
+  if (prefix === "SIDECAR_DIFF_UNSUPPORTED") return "检测到容器或实体 NBT 变动，无法通过差量提交";
+  if (prefix === "MISSING_GROUP_DEPENDENCY") return "启用的分组缺少其声明的前置依赖分组";
+  return describeCheckRuleZh(prefix).humanLabel;
+}
+
+export function describeGroupStateZh(state: GroupToggleState): string {
+  switch (state) {
+    case "enabled":
+      return "已启用";
+    case "temporarily_hidden":
+      return "临时隐藏预览";
+    case "deferred":
+      return "延后决定";
+    case "permanently_rejected":
+      return "已永久否决";
+  }
+}
+
+export function describeExemplarExceptionZh(kind: string, reason: string): string {
+  const k = kind.toLowerCase();
+  const r = reason.toLowerCase();
+  if (k.includes("door") || r.includes("door")) return "目标位已有门洞，已扣留防封门";
+  if (k.includes("lock") || r.includes("lock") || r.includes("orange_reskin") || r.includes("red")) {
+    return "目标位存在保护锁冲突，已扣留";
+  }
+  if (k.includes("do_not_copy") || r.includes("do_not_copy")) return "命中禁止复制区域，已跳过";
+  if (k.includes("bounds") || r.includes("out_of_bounds")) return "超出目标建筑边界，已跳过";
+  if (k.includes("container") || k.includes("entity")) return "目标位含容器或实体，已保护扣留";
+  return "目标位存在差异冲突，已扣留待确认";
+}
+
+function enrichCheckFinding(f: CheckFinding): CheckFinding {
+  if (f.humanLabel) return f;
+  const desc = describeCheckRuleZh(f.ruleId);
+  return {
+    ...f,
+    humanLabel: desc.humanLabel,
+    ...(desc.humanHint && !f.humanHint ? { humanHint: desc.humanHint } : {}),
+  };
+}
+
+function enrichRiskBranch(br: IndirectRiskBranch): IndirectRiskBranch {
+  if (br.humanLabel) return br;
+  const desc = describeRiskBranchZh(br.kind);
+  return {
+    ...br,
+    humanLabel: desc.humanLabel,
+    ...(br.humanHint ? {} : { humanHint: desc.humanHint }),
+  };
+}
+
+function enrichImpactHumanLabels(impact: PatchMaterializationImpact): PatchMaterializationImpact {
+  if (impact.pausedRiskBranches.length === 0) return impact;
+  return {
+    ...impact,
+    pausedRiskBranches: impact.pausedRiskBranches.map(enrichRiskBranch),
+  };
+}
+
+function compactImpactForResponse(impact: PatchMaterializationImpact): PatchMaterializationImpact {
+  const enriched = enrichImpactHumanLabels(impact);
+  return {
+    ...enriched,
+    ...(enriched.rejectedOpsSample && enriched.rejectedOpsSample.length > 10
+      ? { rejectedOpsSample: enriched.rejectedOpsSample.slice(0, 10) }
+      : {}),
+    ...(enriched.modifiedCandidateSamples && enriched.modifiedCandidateSamples.length > 10
+      ? { modifiedCandidateSamples: enriched.modifiedCandidateSamples.slice(0, 10) }
+      : {}),
+    pausedRiskBranches: enriched.pausedRiskBranches.slice(0, 10),
+  };
+}
+
+function aggregateScriptErrorsCompact(
+  impact: PatchMaterializationImpact,
+  newRegressions: readonly CheckFinding[],
+): readonly CompactErrorGroup[] {
+  const buckets = new Map<
+    string,
+    { kind: string; reason: string; humanLabel: string; humanHint?: string; count: number; samples: string[] }
+  >();
+  const addItem = (
+    kind: string,
+    reason: string,
+    humanLabel: string,
+    humanHint: string | undefined,
+    sample: string,
+  ) => {
+    const key = `${kind}|${reason}`;
+    let cur = buckets.get(key);
+    if (!cur) {
+      cur = { kind, reason, humanLabel, humanHint, count: 0, samples: [] };
+      buckets.set(key, cur);
+    }
+    cur.count++;
+    if (cur.samples.length < 4 && !cur.samples.includes(sample)) {
+      cur.samples.push(sample);
+    }
+  };
+
+  for (const r of impact.rejectedOpsSample ?? []) {
+    const cat = classifyRejectedOpReason(r.reason);
+    const kind =
+      cat === "invalid"
+        ? "INVALID_BLOCK_STATE"
+        : cat === "policy"
+          ? "BLOCKED_BY_POLICY"
+          : cat === "lock"
+            ? "BLOCKED_BY_LOCK"
+            : "PRE_SKIPPED_OPS";
+    const desc = describeCheckRuleZh(kind);
+    const lockZh = cat === "lock" ? describeLockReasonZh("RED", r.reason) : desc.humanLabel;
+    addItem(
+      kind,
+      r.reason || kind,
+      lockZh,
+      desc.humanHint,
+      `(${r.pos.x},${r.pos.y},${r.pos.z}) [${r.groupId}]: ${r.oldStateStr ?? "?"} -> ${r.attemptedStateStr ?? "?"}`,
+    );
+  }
+
+  for (const m of impact.modifiedCandidateSamples ?? []) {
+    const desc = describeCheckRuleZh("MODIFIED_CANDIDATE_STATES");
+    const blockName = m.requestedStateStr.split("[")[0]?.replace(/^minecraft:/, "") ?? m.requestedStateStr;
+    addItem(
+      "MODIFIED_CANDIDATE_STATES",
+      `settlement_shift:${blockName}`,
+      desc.humanLabel,
+      desc.humanHint,
+      `(${m.pos.x},${m.pos.y},${m.pos.z}): ${m.requestedStateStr.replace(/^minecraft:/, "")} -> ${m.materializedStateStr.replace(/^minecraft:/, "")}`,
+    );
+  }
+
+  for (const br of impact.pausedRiskBranches) {
+    const desc = describeRiskBranchZh(br.kind);
+    addItem(
+      "PAUSED_RISK_BRANCH",
+      br.kind,
+      br.humanLabel ?? desc.humanLabel,
+      br.humanHint ?? desc.humanHint,
+      `(${br.affectedPos.x},${br.affectedPos.y},${br.affectedPos.z}) <- (${br.triggerPos.x},${br.triggerPos.y},${br.triggerPos.z})`,
+    );
+  }
+
+  // Add non-duplicate audit regressions (skip ones already summarized from rejected/modified/paused samples)
+  const impactRuleIds = new Set([
+    "PATCH_PRE_SKIPPED_OP",
+    "PATCH_BLOCKED_BY_LOCK",
+    "PATCH_BLOCKED_BY_POLICY",
+    "PATCH_INVALID_BLOCK_STATE",
+    "PATCH_MODIFIED_CANDIDATE_STATE",
+    "INDIRECT_RISK_PAUSED",
+  ]);
+  for (const f of newRegressions) {
+    if (impactRuleIds.has(f.ruleId) && buckets.size > 0) continue;
+    const desc = describeCheckRuleZh(f.ruleId);
+    addItem(
+      f.ruleId,
+      f.ruleId,
+      f.humanLabel ?? desc.humanLabel,
+      f.humanHint ?? desc.humanHint,
+      `(${f.pos.x},${f.pos.y},${f.pos.z}): ${f.message.slice(0, 96)}`,
+    );
+  }
+
+  return [...buckets.values()].sort((a, b) => b.count - a.count || a.kind.localeCompare(b.kind));
+}
+
+function aggregateExemplarExceptionsCompact(
+  exceptions: ExemplarTransferPlan["exceptions"],
+): readonly CompactErrorGroup[] {
+  const buckets = new Map<
+    string,
+    { kind: string; reason: string; humanLabel: string; count: number; samples: string[] }
+  >();
+  for (const ex of exceptions) {
+    const rec = ex as unknown as {
+      kind?: string;
+      reason?: string;
+      targetPos?: Vec3;
+      existingBlockId?: string;
+      plannedStateStr?: string;
+      plannedPresence?: number;
+    };
+    const kind = String(rec.kind ?? "exception");
+    const reason = String(rec.reason ?? kind);
+    const key = `${kind}|${reason}`;
+    let cur = buckets.get(key);
+    if (!cur) {
+      cur = {
+        kind,
+        reason,
+        humanLabel: describeExemplarExceptionZh(kind, reason),
+        count: 0,
+        samples: [],
+      };
+      buckets.set(key, cur);
+    }
+    cur.count++;
+    if (cur.samples.length < 4) {
+      const pos = rec.targetPos ? `(${rec.targetPos.x},${rec.targetPos.y},${rec.targetPos.z})` : "(?)";
+      const oldB = (rec.existingBlockId ?? "air").replace(/^minecraft:/, "");
+      const newB =
+        rec.plannedPresence === VoxelPresence.AIR
+          ? "AIR"
+          : (rec.plannedStateStr ?? "block").replace(/^minecraft:/, "");
+      cur.samples.push(`${pos}: ${oldB} -> ${newB} [${reason}]`);
+    }
+  }
+  return [...buckets.values()].sort((a, b) => b.count - a.count || a.kind.localeCompare(b.kind));
+}
+
+function computeAllowedOpsForPoint(
+  code: number,
+  reason: string | undefined,
+  blockId: string | null,
+  properties: Readonly<Record<string, string>>,
+  snapshot: McVersionSnapshot,
+): readonly string[] {
+  if (code === PermissionCode.GREEN || code === PermissionCode.CUSTOM_STATE) {
+    return ["set", "clear", "reskin"];
+  }
+  if (code === PermissionCode.RED || code === PermissionCode.READONLY) {
+    return ["none"];
+  }
+  if (!blockId) return ["none"];
+  const spec = makeBlockState(blockId, properties);
+  if (code === PermissionCode.ORANGE_RESKIN) {
+    if (isInertSolidConductor(spec, snapshot)) return ["reskin_solid_only"];
+    if (isFullGlassBlock(blockId)) return ["reskin_glass_only"];
+    return ["none"];
+  }
+  if (code === PermissionCode.YELLOW) {
+    if (reason === "piston_push_chain_stair" || reason === "qc_stair_reskin" || reason === "fluid_wooden_door") {
+      return ["reskin_same_shape"];
+    }
+    if (
+      reason &&
+      (reason.startsWith("villager_stall_y1:") ||
+        reason.startsWith("villager_stall_ceiling:") ||
+        reason.startsWith("mob_buffer:") ||
+        reason.startsWith("mob_floor:") ||
+        reason === "armor_stand_floor")
+    ) {
+      if (isInertSolidConductor(spec, snapshot)) return ["reskin_solid_only"];
+      if (
+        blockId.endsWith("_trapdoor") ||
+        blockId.endsWith("_slab") ||
+        blockId.endsWith("_pane") ||
+        blockId.endsWith("_wall") ||
+        blockId.endsWith("_fence") ||
+        blockId.endsWith("_fence_gate") ||
+        isFullGlassBlock(blockId)
+      ) {
+        return ["reskin_same_shape"];
+      }
+      return ["none"];
+    }
+    return ["none"];
+  }
+  return ["none"];
+}
+
+const STRIP_SYMBOLS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789@#$%&*+=-?";
+
+function lockCodeToChar(code: number): string {
+  if (code === PermissionCode.RED) return "R";
+  if (code === PermissionCode.YELLOW) return "Y";
+  if (code === PermissionCode.ORANGE_RESKIN) return "O";
+  if (code === PermissionCode.READONLY) return "X";
+  if (code === PermissionCode.CUSTOM_STATE) return "C";
+  return ".";
+}
+
+function buildStripTable(
+  ir: CanonicalVoxelIR,
+  baseLockResult: LockComputationResult,
+  baseSize: Size3,
+  coordOffset: Vec3,
+  opts: {
+    readonly bbox: Bounds3;
+    readonly along?: "x" | "z";
+    readonly sliceMode?: "blocks" | "locks" | "both";
+    readonly sharedSymbols: Map<string, string>;
+  },
+): {
+  readonly along: "x" | "z";
+  readonly crossAxis: "x" | "z";
+  readonly sliceMode: "blocks" | "locks" | "both";
+  readonly bounds: Bounds3;
+  readonly clamped: boolean;
+  readonly legend: Readonly<Record<string, string>>;
+  readonly table: string;
+} {
+  const { size, presence, palette, paletteIndices } = ir;
+  const sliceMode = opts.sliceMode ?? "both";
+
+  const reqMinX = Math.trunc(Math.min(opts.bbox.min.x, opts.bbox.max.x));
+  const reqMaxX = Math.trunc(Math.max(opts.bbox.min.x, opts.bbox.max.x));
+  const reqMinY = Math.trunc(Math.min(opts.bbox.min.y, opts.bbox.max.y));
+  const reqMaxY = Math.trunc(Math.max(opts.bbox.min.y, opts.bbox.max.y));
+  const reqMinZ = Math.trunc(Math.min(opts.bbox.min.z, opts.bbox.max.z));
+  const reqMaxZ = Math.trunc(Math.max(opts.bbox.min.z, opts.bbox.max.z));
+
+  const minX = Math.max(-coordOffset.x, reqMinX);
+  let maxX = Math.min(size.x - 1 - coordOffset.x, reqMaxX);
+  const minY = Math.max(-coordOffset.y, reqMinY);
+  let maxY = Math.min(size.y - 1 - coordOffset.y, reqMaxY);
+  const minZ = Math.max(-coordOffset.z, reqMinZ);
+  let maxZ = Math.min(size.z - 1 - coordOffset.z, reqMaxZ);
+
+  if (minX > maxX || minY > maxY || minZ > maxZ) {
+    throw new RangeError(
+      `inspect_space(mode="strip") bbox is empty or out of bounds after clamping`,
+    );
+  }
+
+  const spanX = maxX - minX + 1;
+  const spanZ = maxZ - minZ + 1;
+  const along: "x" | "z" = opts.along ?? (spanZ >= spanX ? "z" : "x");
+  const crossAxis: "x" | "z" = along === "z" ? "x" : "z";
+
+  let clamped = false;
+  if (maxY - minY + 1 > 12) {
+    maxY = minY + 11;
+    clamped = true;
+  }
+  if (along === "z") {
+    if (maxZ - minZ + 1 > 80) {
+      maxZ = minZ + 79;
+      clamped = true;
+    }
+    if (maxX - minX + 1 > 16) {
+      maxX = minX + 15;
+      clamped = true;
+    }
+  } else {
+    if (maxX - minX + 1 > 80) {
+      maxX = minX + 79;
+      clamped = true;
+    }
+    if (maxZ - minZ + 1 > 16) {
+      maxZ = minZ + 15;
+      clamped = true;
+    }
+  }
+
+  const alongMin = along === "z" ? minZ : minX;
+  const alongMax = along === "z" ? maxZ : maxX;
+  const crossMin = crossAxis === "x" ? minX : minZ;
+  const crossMax = crossAxis === "x" ? maxX : maxZ;
+
+  const lockAtBase = (bx: number, by: number, bz: number): number => {
+    if (bx < 0 || by < 0 || bz < 0 || bx >= baseSize.x || by >= baseSize.y || bz >= baseSize.z) {
+      return PermissionCode.GREEN;
+    }
+    return baseLockResult.permissionMask[voxelIndex(bx, by, bz, baseSize)]!;
+  };
+
+  // Count block frequency + compute tight per-Y non-empty cross span to maximize density (< 4 KB for 40x6x6!)
+  const freq = new Map<string, number>();
+  const yCrossRanges = new Map<number, { lo: number; hi: number }>();
+  for (let y = minY; y <= maxY; y++) {
+    let lo = crossMax + 1;
+    let hi = crossMin - 1;
+    for (let a = alongMin; a <= alongMax; a++) {
+      for (let c = crossMin; c <= crossMax; c++) {
+        const bx = along === "z" ? c : a;
+        const bz = along === "z" ? a : c;
+        const ix = bx + coordOffset.x;
+        const iy = y + coordOffset.y;
+        const iz = bz + coordOffset.z;
+        const idx = voxelIndex(ix, iy, iz, size);
+        let hasBlock = false;
+        if (presence[idx] === VoxelPresence.BLOCK) {
+          const bid = palette[paletteIndices[idx]!]!.blockId.replace(/^minecraft:/, "");
+          if (bid !== "air" && bid !== "cave_air" && bid !== "void_air") {
+            hasBlock = true;
+            freq.set(bid, (freq.get(bid) ?? 0) + 1);
+          }
+        }
+        const lCode = sliceMode === "blocks" ? PermissionCode.GREEN : lockAtBase(bx, y, bz);
+        if (hasBlock || lCode !== PermissionCode.GREEN) {
+          if (c < lo) lo = c;
+          if (c > hi) hi = c;
+        }
+      }
+    }
+    if (lo <= hi) {
+      yCrossRanges.set(y, { lo, hi });
+    } else {
+      yCrossRanges.set(y, { lo: crossMin, hi: crossMin });
+    }
+  }
+
+  const sortedBlocks = [...freq.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const symOf = opts.sharedSymbols;
+  const usedSyms = new Set(symOf.values());
+  let nextSymIdx = 0;
+  const allocSym = (): string => {
+    while (nextSymIdx < STRIP_SYMBOLS.length && usedSyms.has(STRIP_SYMBOLS[nextSymIdx]!)) nextSymIdx++;
+    const ch = STRIP_SYMBOLS[nextSymIdx % STRIP_SYMBOLS.length]!;
+    nextSymIdx++;
+    usedSyms.add(ch);
+    return ch;
+  };
+  const legend: Record<string, string> = {};
+  const legendParts: string[] = [];
+  for (const [bid] of sortedBlocks) {
+    let ch = symOf.get(bid);
+    if (!ch) {
+      ch = allocSym();
+      symOf.set(bid, ch);
+    }
+    legend[ch] = bid;
+    legendParts.push(`${ch}=${bid}`);
+  }
+
+  const ys: number[] = [];
+  for (let y = minY; y <= maxY; y++) ys.push(y);
+
+  const alongWidth = Math.max(2, String(alongMin).length, String(alongMax).length);
+  const modeTag = sliceMode === "both" ? "B/L" : sliceMode === "blocks" ? "B" : "L";
+  const lines: string[] = [];
+  if (sliceMode !== "locks") {
+    lines.push(`Legend: ${legendParts.length > 0 ? legendParts.join(" ") : "(air)"}`);
+  }
+  if (sliceMode !== "blocks") {
+    lines.push(`Locks: R=RED O=ORANGE Y=YELLOW X=RO C=CUST .=GREEN | ${crossAxis.toUpperCase()} per Y (${modeTag})`);
+  }
+
+  const headerCols = ys.map((y) => {
+    const r = yCrossRanges.get(y)!;
+    return `Y${y}(${r.lo}..${r.hi})`;
+  });
+  lines.push(`${along.toUpperCase().padEnd(alongWidth, " ")}|${headerCols.join("|")}`);
+
+  for (let a = alongMin; a <= alongMax; a++) {
+    const cells: string[] = [];
+    for (const y of ys) {
+      const r = yCrossRanges.get(y)!;
+      let bStr = "";
+      let lStr = "";
+      for (let c = r.lo; c <= r.hi; c++) {
+        const bx = along === "z" ? c : a;
+        const bz = along === "z" ? a : c;
+        const ix = bx + coordOffset.x;
+        const iy = y + coordOffset.y;
+        const iz = bz + coordOffset.z;
+        const idx = voxelIndex(ix, iy, iz, size);
+        if (sliceMode !== "locks") {
+          if (presence[idx] !== VoxelPresence.BLOCK) {
+            bStr += ".";
+          } else {
+            const bid = palette[paletteIndices[idx]!]!.blockId.replace(/^minecraft:/, "");
+            bStr += symOf.get(bid) ?? ".";
+          }
+        }
+        if (sliceMode !== "blocks") {
+          lStr += lockCodeToChar(lockAtBase(bx, y, bz));
+        }
+      }
+      if (sliceMode === "both") cells.push(`${bStr}/${lStr}`);
+      else if (sliceMode === "blocks") cells.push(bStr);
+      else cells.push(lStr);
+    }
+    lines.push(`${String(a).padStart(alongWidth, " ")}|${cells.join("|")}`);
+  }
+
+  return {
+    along,
+    crossAxis,
+    sliceMode,
+    bounds: {
+      min: { x: minX, y: minY, z: minZ },
+      max: { x: maxX, y: maxY, z: maxZ },
+    },
+    clamped,
+    legend,
+    table: lines.join("\n"),
+  };
+}
+
+interface ClusteredQuerySpan {
+  readonly axis: "x" | "z";
+  readonly fixed: number;
+  readonly start: number;
+  readonly end: number;
+  readonly count: number;
+  readonly label: string;
+}
+
+function clusterPointsOnLayer(points: readonly (readonly [number, number])[]): readonly ClusteredQuerySpan[] {
+  if (points.length === 0) return [];
+  const remaining = new Set<string>();
+  for (const [x, z] of points) remaining.add(`${x},${z}`);
+  const spans: ClusteredQuerySpan[] = [];
+
+  while (remaining.size > 0) {
+    // Evaluate best contiguous run along X (fixed Z) and along Z (fixed X)
+    const byZ = new Map<number, number[]>();
+    const byX = new Map<number, number[]>();
+    for (const key of remaining) {
+      const comma = key.indexOf(",");
+      const x = Number(key.slice(0, comma));
+      const z = Number(key.slice(comma + 1));
+      let xs = byZ.get(z);
+      if (!xs) { xs = []; byZ.set(z, xs); }
+      xs.push(x);
+      let zs = byX.get(x);
+      if (!zs) { zs = []; byX.set(x, zs); }
+      zs.push(z);
+    }
+
+    let best: { axis: "x" | "z"; fixed: number; start: number; end: number; count: number } | null = null;
+    for (const [z, xs] of byZ.entries()) {
+      xs.sort((a, b) => a - b);
+      let runStart = xs[0]!;
+      let runEnd = xs[0]!;
+      for (let i = 1; i <= xs.length; i++) {
+        if (i < xs.length && xs[i]! === runEnd + 1) {
+          runEnd = xs[i]!;
+        } else {
+          const count = runEnd - runStart + 1;
+          if (
+            !best ||
+            count > best.count ||
+            (count === best.count && (best.axis === "z" || z < best.fixed || (z === best.fixed && runStart < best.start)))
+          ) {
+            best = { axis: "x", fixed: z, start: runStart, end: runEnd, count };
+          }
+          if (i < xs.length) {
+            runStart = xs[i]!;
+            runEnd = xs[i]!;
+          }
+        }
+      }
+    }
+    for (const [x, zs] of byX.entries()) {
+      zs.sort((a, b) => a - b);
+      let runStart = zs[0]!;
+      let runEnd = zs[0]!;
+      for (let i = 1; i <= zs.length; i++) {
+        if (i < zs.length && zs[i]! === runEnd + 1) {
+          runEnd = zs[i]!;
+        } else {
+          const count = runEnd - runStart + 1;
+          if (
+            !best ||
+            count > best.count ||
+            (count === best.count && best.axis === "z" && (x < best.fixed || (x === best.fixed && runStart < best.start)))
+          ) {
+            best = { axis: "z", fixed: x, start: runStart, end: runEnd, count };
+          }
+          if (i < zs.length) {
+            runStart = zs[i]!;
+            runEnd = zs[i]!;
+          }
+        }
+      }
+    }
+    if (!best) break;
+    const label =
+      best.axis === "x"
+        ? `[x, ${best.start}..${best.end}@z=${best.fixed}](${best.count})`
+        : `[z, ${best.start}..${best.end}@x=${best.fixed}](${best.count})`;
+    spans.push({ ...best, label });
+    for (let v = best.start; v <= best.end; v++) {
+      const k = best.axis === "x" ? `${v},${best.fixed}` : `${best.fixed},${v}`;
+      remaining.delete(k);
+    }
+  }
+
+  return spans.sort((a, b) => a.axis.localeCompare(b.axis) || a.fixed - b.fixed || a.start - b.start);
+}
+
+function clusterQueryBlocksByY(
+  ir: CanonicalVoxelIR,
+  opts: {
+    readonly bbox?: Bounds3;
+    readonly blockIds: readonly string[];
+    readonly coordOffset: Vec3;
+  },
+): Readonly<
+  Record<
+    string,
+    {
+      readonly totalCount: number;
+      readonly byY: Readonly<Record<string, readonly ClusteredQuerySpan[]>>;
+      readonly summaryLines: readonly string[];
+    }
+  >
+> {
+  const { size, presence, palette, paletteIndices } = ir;
+  const off = opts.coordOffset;
+  const minX = opts.bbox ? Math.max(0, opts.bbox.min.x + off.x) : 0;
+  const minY = opts.bbox ? Math.max(0, opts.bbox.min.y + off.y) : 0;
+  const minZ = opts.bbox ? Math.max(0, opts.bbox.min.z + off.z) : 0;
+  const maxX = opts.bbox ? Math.min(size.x - 1, opts.bbox.max.x + off.x) : size.x - 1;
+  const maxY = opts.bbox ? Math.min(size.y - 1, opts.bbox.max.y + off.y) : size.y - 1;
+  const maxZ = opts.bbox ? Math.min(size.z - 1, opts.bbox.max.z + off.z) : size.z - 1;
+
+  const targetIds = new Set(
+    opts.blockIds.map((id) => (id.includes(":") ? id.trim().toLowerCase() : `minecraft:${id.trim().toLowerCase()}`)),
+  );
+  const perBlockByY = new Map<string, Map<number, Array<[number, number]>>>();
+  const totalByBlock = new Map<string, number>();
+  for (const tid of targetIds) {
+    perBlockByY.set(tid, new Map());
+    totalByBlock.set(tid, 0);
+  }
+
+  for (let y = minY; y <= maxY; y++) {
+    const by = y - off.y;
+    for (let z = minZ; z <= maxZ; z++) {
+      const bz = z - off.z;
+      for (let x = minX; x <= maxX; x++) {
+        const idx = voxelIndex(x, y, z, size);
+        if (presence[idx] !== VoxelPresence.BLOCK) continue;
+        const bid = palette[paletteIndices[idx]!]!.blockId;
+        if (!targetIds.has(bid)) continue;
+        totalByBlock.set(bid, (totalByBlock.get(bid) ?? 0) + 1);
+        const yMap = perBlockByY.get(bid)!;
+        let arr = yMap.get(by);
+        if (!arr) {
+          arr = [];
+          yMap.set(by, arr);
+        }
+        arr.push([x - off.x, bz]);
+      }
+    }
+  }
+
+  const out: Record<
+    string,
+    {
+      readonly totalCount: number;
+      readonly byY: Readonly<Record<string, readonly ClusteredQuerySpan[]>>;
+      readonly summaryLines: readonly string[];
+    }
+  > = {};
+
+  for (const tid of targetIds) {
+    const yMap = perBlockByY.get(tid)!;
+    const sortedYs = [...yMap.keys()].sort((a, b) => a - b);
+    const byY: Record<string, readonly ClusteredQuerySpan[]> = {};
+    const summaryLines: string[] = [];
+    for (const y of sortedYs) {
+      const spans = clusterPointsOnLayer(yMap.get(y)!);
+      byY[String(y)] = spans;
+      summaryLines.push(`Y=${y}: ${spans.map((s) => s.label).join(", ")}`);
+    }
+    out[tid] = {
+      totalCount: totalByBlock.get(tid) ?? 0,
+      byY,
+      summaryLines,
+    };
+  }
+  return out;
+}
+
+function selectRepresentativePackBlocks(
+  ir: CanonicalVoxelIR,
+  stack: ResolvedResourceStack,
+  maxBlocks = 24,
+): readonly string[] {
+  const counts = new Map<string, number>();
+  for (let i = 0; i < ir.presence.length; i++) {
+    if (ir.presence[i] !== VoxelPresence.BLOCK) continue;
+    const bid = ir.palette[ir.paletteIndices[i]!]!.blockId;
+    if (AIR_BLOCK_IDS.has(bid) || bid === "minecraft:water" || bid === "minecraft:lava") continue;
+    counts.set(bid, (counts.get(bid) ?? 0) + 1);
+  }
+
+  const candidates = new Map<string, number>(counts);
+  // Also include overridden custom-pack textures as secondary candidates if project has < maxBlocks types
+  if (stack.customPacks.length > 0 && candidates.size < maxBlocks) {
+    for (const relPath of stack.overriddenPaths) {
+      const m = /^assets\/minecraft\/textures\/block\/([a-z0-9_]+)\.png$/.exec(relPath);
+      if (!m) continue;
+      const bid = `minecraft:${m[1]!}`;
+      if (!candidates.has(bid)) candidates.set(bid, 0);
+    }
+  }
+
+  const scored: Array<{ blockId: string; count: number; driftRank: number; score: number }> = [];
+  for (const [blockId, count] of candidates.entries()) {
+    let driftRank = 0;
+    try {
+      const comp = inspectBlockVisualDrift(stack, blockId);
+      if (comp.drift.visualDrift === "HIGH") driftRank = 2;
+      else if (comp.drift.visualDrift === "LOW" || comp.drift.packOverridden) driftRank = 1;
+    } catch {
+      driftRank = 0;
+    }
+    const inProjectBonus = count > 0 ? 10 : 0;
+    const score = driftRank * 1000 + inProjectBonus * 50 + Math.log2(count + 1) * 10;
+    scored.push({ blockId, count, driftRank, score });
+  }
+
+  scored.sort((a, b) => b.score - a.score || b.count - a.count || a.blockId.localeCompare(b.blockId));
+  const picked = scored.slice(0, maxBlocks).map((s) => s.blockId);
+  return picked.length > 0 ? picked : ["minecraft:stone"];
+}
+
+const VIEW_ANGLE_AZIMUTH: Readonly<Record<SemanticViewAngle, number>> = {
+  S: 0,
+  SE: 40,
+  E: 90,
+  NE: 135,
+  N: 180,
+  NW: 225,
+  W: 270,
+  SW: 315,
+  top: 90,
+};
+
+/**
+ * Computes an unclipped framing camera (`eye`, `lookAt`, `fovDeg`) aimed tightly at `focusBounds`
+ * (inclusive voxel coordinates in the target IR frame) so the full surrounding build remains visible!
+ */
+function computeFocusFramingCamera(
+  focusBounds: Bounds3,
+  angle: SemanticViewAngle = "SE",
+  pitch: SemanticViewPitch = "iso",
+  fovDeg = 42,
+): { readonly eye: Vec3; readonly lookAt: Vec3; readonly fovDeg: number } {
+  const minX = Math.min(focusBounds.min.x, focusBounds.max.x);
+  const minY = Math.min(focusBounds.min.y, focusBounds.max.y);
+  const minZ = Math.min(focusBounds.min.z, focusBounds.max.z);
+  const maxX = Math.max(focusBounds.min.x, focusBounds.max.x) + 1;
+  const maxY = Math.max(focusBounds.min.y, focusBounds.max.y) + 1;
+  const maxZ = Math.max(focusBounds.min.z, focusBounds.max.z) + 1;
+
+  const center: Vec3 = {
+    x: (minX + maxX) / 2,
+    y: (minY + maxY) / 2,
+    z: (minZ + maxZ) / 2,
+  };
+  const hx = (maxX - minX) / 2;
+  const hy = (maxY - minY) / 2;
+  const hz = (maxZ - minZ) / 2;
+  const radius = Math.max(1.5, Math.hypot(hx, hy, hz));
+
+  const azDeg = VIEW_ANGLE_AZIMUTH[angle] ?? 40;
+  const elDeg =
+    typeof pitch === "number"
+      ? pitch
+      : angle === "top"
+        ? 80
+        : pitch === "eye"
+          ? 7
+          : pitch === "high"
+            ? 50
+            : 28;
+  const clampedEl = Math.max(-85, Math.min(89, elDeg));
+  const azRad = (azDeg * Math.PI) / 180;
+  const elRad = (clampedEl * Math.PI) / 180;
+  const camDir: Vec3 = {
+    x: Math.sin(azRad) * Math.cos(elRad),
+    y: Math.sin(elRad),
+    z: Math.cos(azRad) * Math.cos(elRad),
+  };
+
+  const safeFov = Math.max(20, Math.min(110, fovDeg));
+  const halfFovY = (safeFov * Math.PI) / 360;
+  const aspect = 4 / 3;
+  const halfFovX = Math.atan(Math.tan(halfFovY) * aspect);
+
+  // Project box 8 corners onto camera basis to fit focusBounds tightly with ~1.28x breathing room
+  const f = { x: -camDir.x, y: -camDir.y, z: -camDir.z };
+  const worldUp = Math.abs(f.y) > 0.98 ? { x: 0, y: 0, z: -1 } : { x: 0, y: 1, z: 0 };
+  const rx = f.y * worldUp.z - f.z * worldUp.y;
+  const ry = f.z * worldUp.x - f.x * worldUp.z;
+  const rz = f.x * worldUp.y - f.y * worldUp.x;
+  const rLen = Math.hypot(rx, ry, rz) || 1;
+  const right = { x: rx / rLen, y: ry / rLen, z: rz / rLen };
+  const up = {
+    x: right.y * f.z - right.z * f.y,
+    y: right.z * f.x - right.x * f.z,
+    z: right.x * f.y - right.y * f.x,
+  };
+
+  let requiredDist = radius * 1.6;
+  for (const sx of [-hx, hx]) {
+    for (const sy of [-hy, hy]) {
+      for (const sz of [-hz, hz]) {
+        const px = Math.abs(sx * right.x + sy * right.y + sz * right.z);
+        const py = Math.abs(sx * up.x + sy * up.y + sz * up.z);
+        const pz = sx * camDir.x + sy * camDir.y + sz * camDir.z;
+        const dx = px / Math.tan(halfFovX) + pz;
+        const dy = py / Math.tan(halfFovY) + pz;
+        const d = Math.max(dx, dy) * 1.28;
+        if (d > requiredDist) requiredDist = d;
+      }
+    }
+  }
+  const dist = Math.max(4, requiredDist);
+  return {
+    eye: {
+      x: Number((center.x + camDir.x * dist).toFixed(3)),
+      y: Number((center.y + camDir.y * dist).toFixed(3)),
+      z: Number((center.z + camDir.z * dist).toFixed(3)),
+    },
+    lookAt: {
+      x: Number(center.x.toFixed(3)),
+      y: Number(center.y.toFixed(3)),
+      z: Number(center.z.toFixed(3)),
+    },
+    fovDeg: safeFov,
   };
 }
 
@@ -2365,6 +3444,26 @@ function assertAiHostConfigureAuthority(
   }
 
   if (patch.zoneRules !== undefined) {
+    const prevById = new Map<string, ZoneIntentRule>();
+    for (const r of currentRecord.zoneRules) {
+      prevById.set(r.id, r);
+    }
+    for (const r of patch.zoneRules) {
+      const prev = prevById.get(r.id);
+      if (r.unlockDecorativeRedstone === true) {
+        if (!prev || prev.unlockDecorativeRedstone !== true) {
+          throw new Error(
+            `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${actor}) cannot enable unlockDecorativeRedstone on zoneRule "${r.id}". Only the player (WebUI/CLI) can unlock decorative redstone/pistons.`,
+          );
+        }
+        if (prev.bounds && (!r.bounds || !boundsCovers(prev.bounds, r.bounds))) {
+          throw new Error(
+            `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${actor}) cannot expand unlockDecorativeRedstone bounds on zoneRule "${r.id}". Only the player (WebUI/CLI) can unlock decorative redstone/pistons.`,
+          );
+        }
+      }
+    }
+
     const nextById = new Map<string, ZoneIntentRule>();
     for (const r of patch.zoneRules) {
       nextById.set(r.id, r);
@@ -3652,6 +4751,60 @@ export class ProjectStore {
       .slice(0, 8);
   }
 
+  private getProjectWorkspaceScriptPath(projectId: ProjectId): string {
+    const wsDir = path.join(getProjectDir(this.homeDir, projectId), "workspace");
+    return path.resolve(wsDir, `renoblock_${projectId}.mjs`);
+  }
+
+  getWorkspaceScriptSyncStatus(state: PersistedProjectState): {
+    readonly workspaceScriptInSync: boolean;
+    readonly checkedPaths: readonly string[];
+    readonly activeScriptSha256: string | null;
+  } {
+    const projectId = state.record.projectId;
+    const wsPath = this.getProjectWorkspaceScriptPath(projectId);
+    const recPath =
+      state.sourceDir && fs.existsSync(state.sourceDir)
+        ? path.resolve(state.sourceDir, `renoblock_${projectId}.mjs`)
+        : wsPath;
+    const candidates = recPath === wsPath ? [wsPath] : [recPath, wsPath];
+    const existing = candidates.filter((p) => fs.existsSync(p));
+    const activeIter =
+      state.activeIteration !== null
+        ? state.iterations.find((it) => it.iteration === state.activeIteration)
+        : undefined;
+    const expectedSha = activeIter?.scriptSha256 ?? null;
+
+    if (state.activeIteration === null) {
+      // Base build: clean if no non-empty workspace script sits on disk
+      const anyNonEmpty = existing.some((p) => fs.readFileSync(p, "utf8").trim().length > 0);
+      return { workspaceScriptInSync: !anyNonEmpty, checkedPaths: existing, activeScriptSha256: null };
+    }
+    if (!expectedSha) {
+      return { workspaceScriptInSync: true, checkedPaths: existing, activeScriptSha256: null };
+    }
+    if (existing.length === 0) {
+      return { workspaceScriptInSync: true, checkedPaths: [], activeScriptSha256: expectedSha };
+    }
+    const allMatch = existing.every((p) => {
+      try {
+        const sha = crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+        return sha === expectedSha;
+      } catch {
+        return false;
+      }
+    });
+    return { workspaceScriptInSync: allMatch, checkedPaths: existing, activeScriptSha256: expectedSha };
+  }
+
+  private getEffectiveSettingsOrigin(record: ProjectRecord): ProjectSettingsOrigin {
+    return {
+      buildProfile: record.settingsOrigin?.buildProfile ?? "system_default",
+      survivalFilter: record.settingsOrigin?.survivalFilter ?? "system_default",
+      edgePolicy: record.settingsOrigin?.edgePolicy ?? "system_default",
+    };
+  }
+
   private buildSyncHeader(state: PersistedProjectState, activePlanOverride?: PlanProposal): ProjectSyncHeader {
     const baseHeader = buildStatelessSyncHeader(
       state.record,
@@ -3664,12 +4817,15 @@ export class ProjectStore {
       },
     );
     const notes = state.confirmedHandEditNotes;
-    if (!notes || notes.length === 0) return baseHeader;
-    const latest = notes[notes.length - 1]!;
+    const latest = notes && notes.length > 0 ? notes[notes.length - 1] : undefined;
+    const annotations = state.record.annotations;
+    const { workspaceScriptInSync } = this.getWorkspaceScriptSyncStatus(state);
     return {
       ...baseHeader,
-      confirmedHandEditNotes: notes.slice(-8),
-      handEditAdvisoryReminder: latest.advisoryReminder,
+      workspaceScriptInSync,
+      ...(annotations && annotations.length > 0 ? { annotations: annotations.slice(-16) } : {}),
+      ...(notes && notes.length > 0 ? { confirmedHandEditNotes: notes.slice(-8) } : {}),
+      ...(latest ? { handEditAdvisoryReminder: latest.advisoryReminder } : {}),
     };
   }
 
@@ -5015,6 +6171,12 @@ export class ProjectStore {
     readonly rawBytes: Uint8Array;
     readonly originalFileName: string;
     readonly sourceDir?: string;
+    readonly worldSource?: {
+      readonly worldDir: string;
+      readonly dimensionId: DimensionId;
+      readonly bounds: Bounds3;
+    };
+    readonly unverifiedBoundaryDepsCount?: number;
     readonly regionName?: string;
     readonly displayName?: string;
     readonly buildProfile?: BuildProfile;
@@ -5064,6 +6226,11 @@ export class ProjectStore {
       opts.displayName?.trim() || origName.replace(/\.litematic$/i, "") || projectId;
     const buildProfile: BuildProfile = opts.buildProfile ?? "survival_base";
     const actor = opts.actor ?? "mcp:unknown";
+    const settingsOrigin: ProjectSettingsOrigin = {
+      buildProfile: opts.buildProfile !== undefined && isPlayerAuthorityActor(actor) ? "player_confirmed" : "system_default",
+      survivalFilter: "system_default",
+      edgePolicy: "system_default",
+    };
     const resolvedInitialZoneRules: ZoneIntentRule[] = (opts.initialZoneRules ?? []).map(
       (r) => resolveZoneIntentRule(r).rule,
     );
@@ -5088,12 +6255,18 @@ export class ProjectStore {
       revision: 1,
       lastWriter: { client: actor, updatedAtIso: now },
       zoneRules: resolvedInitialZoneRules,
+      annotations: [],
       survivalFilter: { ...DEFAULT_SURVIVAL_FILTER, enabled: buildProfile === "survival_base" },
+      settingsOrigin,
     };
 
     const state: PersistedProjectState = {
       record,
       ...(opts.sourceDir ? { sourceDir: opts.sourceDir } : {}),
+      ...(opts.worldSource ? { worldSource: opts.worldSource } : {}),
+      ...(opts.unverifiedBoundaryDepsCount !== undefined
+        ? { unverifiedBoundaryDepsCount: opts.unverifiedBoundaryDepsCount }
+        : {}),
       ...(opts.regionName ? { selectedRegionName: opts.regionName } : {}),
       activeIteration: null,
       disabledGroupIds: [],
@@ -5404,6 +6577,15 @@ export class ProjectStore {
     const created = await this.createProjectFromBytes({
       rawBytes: litematicBytes,
       originalFileName: safeFileName,
+      worldSource: {
+        worldDir: budget.worldDir,
+        dimensionId: extracted.dimensionId,
+        bounds: {
+          min: { x: Math.trunc(opts.bounds.min.x), y: Math.trunc(opts.bounds.min.y), z: Math.trunc(opts.bounds.min.z) },
+          max: { x: Math.trunc(opts.bounds.max.x), y: Math.trunc(opts.bounds.max.y), z: Math.trunc(opts.bounds.max.z) },
+        },
+      },
+      unverifiedBoundaryDepsCount,
       displayName: defaultName,
       buildProfile: opts.buildProfile,
       customPackPaths: opts.customPackPaths,
@@ -5553,7 +6735,10 @@ export class ProjectStore {
     readonly totalSourceOps: number;
     readonly appliedOpCount: number;
     readonly skippedByExceptionCount: number;
-    readonly exceptions: ExemplarTransferPlan["exceptions"];
+    readonly exceptions: readonly (ExemplarTransferPlan["exceptions"][number] & { readonly humanLabel?: string })[];
+    readonly exceptionsCompact: readonly CompactErrorGroup[];
+    readonly totalExceptionsCount: number;
+    readonly exceptionsTruncated?: boolean;
     readonly exceptionCountsByKind: ExemplarTransferPlan["exceptionCountsByKind"];
     readonly hasCriticalExceptions: boolean;
     readonly requiresPlayerReview: boolean;
@@ -5691,6 +6876,14 @@ export class ProjectStore {
       .digest("hex");
     const reviewManifestPath = `${patchPath}.review.json`;
 
+    const enrichedExceptions = plan.exceptions.map((ex) => {
+      const rec = ex as unknown as { kind?: string; reason?: string };
+      return {
+        ...ex,
+        humanLabel: describeExemplarExceptionZh(String(rec.kind ?? ""), String(rec.reason ?? "")),
+      };
+    });
+    const exceptionsCompact = aggregateExemplarExceptionsCompact(plan.exceptions);
     const reviewRecord: ExemplarPreviewReviewRecord = {
       previewId,
       exemplarId: plan.exemplarId,
@@ -5710,6 +6903,23 @@ export class ProjectStore {
       confirmedByPlayer: false,
     };
     await this.upsertExemplarReview(opts.projectId, reviewRecord);
+    // Persist full untruncated exceptions list alongside review manifest on disk so compact responses never lose detail
+    try {
+      await atomicWriteJson(assertPathInside(projectDir, reviewManifestPath), {
+        ...reviewRecord,
+        exceptionsCompact,
+        exceptions: enrichedExceptions,
+        warnings: plan.warnings,
+      });
+    } catch {
+      // ignore if outside projectDir
+    }
+
+    const MAX_INLINE_EXCEPTIONS = 15;
+    const exceptionsTruncated = enrichedExceptions.length > MAX_INLINE_EXCEPTIONS;
+    const inlineExceptions = exceptionsTruncated
+      ? enrichedExceptions.slice(0, MAX_INLINE_EXCEPTIONS)
+      : enrichedExceptions;
 
     return {
       syncHeader,
@@ -5729,7 +6939,10 @@ export class ProjectStore {
       totalSourceOps: plan.totalSourceOps,
       appliedOpCount: plan.appliedOpCount,
       skippedByExceptionCount: plan.skippedByExceptionCount,
-      exceptions: plan.exceptions,
+      exceptions: inlineExceptions,
+      exceptionsCompact,
+      totalExceptionsCount: enrichedExceptions.length,
+      ...(exceptionsTruncated ? { exceptionsTruncated: true } : {}),
       exceptionCountsByKind: plan.exceptionCountsByKind,
       hasCriticalExceptions: plan.hasCriticalExceptions,
       requiresPlayerReview: plan.requiresPlayerReview,
@@ -5846,16 +7059,69 @@ export class ProjectStore {
   }
 
   /**
-   * P1-13 Pillar C: Strictly read-only tri-way live-site reconciliation (`baseIr` + last active patch/materialized IR
-   * + player group decisions vs `liveSchematicPath`). NEVER mutates project state!
+   * Loads live-site IR strictly read-only either from an explicit `.litematic` path OR, when omitted,
+   * automatically re-extracts the exact `.mca` world window stored in `state.worldSource` (Wave 4A one-click world re-read).
+   */
+  private async loadLiveSiteIrReadOnly(
+    state: PersistedProjectState,
+    opts: {
+      readonly liveSchematicPath?: string;
+      readonly liveRegionName?: string;
+      readonly requireErrorPrefix: string;
+    },
+  ): Promise<{
+    readonly liveIr: CanonicalVoxelIR;
+    readonly liveSha: string;
+    readonly liveSourceKind: "litematic" | "world_mca";
+  }> {
+    if (opts.liveSchematicPath && opts.liveSchematicPath.trim()) {
+      const resolvedLive = this.resolveInputFilePath(state, opts.liveSchematicPath, "liveSchematicPath");
+      const liveBytes = new Uint8Array(fs.readFileSync(resolvedLive));
+      const liveSha = crypto.createHash("sha256").update(liveBytes).digest("hex");
+      const liveIr = await readLitematic(liveBytes, {
+        regionName: opts.liveRegionName,
+        requireSupportedDataVersion: true,
+      });
+      return { liveIr, liveSha, liveSourceKind: "litematic" };
+    }
+    if (state.worldSource) {
+      const { worldDir, dimensionId, bounds } = state.worldSource;
+      const budget = checkWorldWindowBudget(worldDir, bounds, dimensionId);
+      const extracted = await extractWorldWindowToIr(worldDir, bounds, {
+        dimensionId,
+        maxVoxels: budget.limits.maxVoxels,
+        snapshot: this.mcSnapshot,
+      });
+      const unsetCheck = analyzeWorldWindowUnsetCoverage(extracted, bounds);
+      if (unsetCheck.hasUnsetOrIncomplete) {
+        throw new Error(
+          `WORLD_LIVE_REREAD_INCOMPLETE: Live world window re-read from ${worldDir} (${dimensionId}) contains ${unsetCheck.unsetVoxelCount} UNSET / ${unsetCheck.incompleteChunkCount} incomplete chunk(s).`,
+        );
+      }
+      // Canonical in-memory roundtrip matches `createProjectFromWorld` frame & sidecar encoding 1:1 (zero disk writes!)
+      const liveBytes = await writeLitematic(extracted.ir);
+      const liveSha = crypto.createHash("sha256").update(liveBytes).digest("hex");
+      const liveIr = await readLitematic(liveBytes, {
+        requireSupportedDataVersion: true,
+      });
+      return { liveIr, liveSha, liveSourceKind: "world_mca" };
+    }
+    throw new Error(opts.requireErrorPrefix);
+  }
+
+  /**
+   * P1-13 Pillar C + Wave 4A One-Click World Re-Read:
+   * Strictly read-only tri-way live-site reconciliation (`baseIr` + last active patch/materialized IR
+   * + player group decisions vs `liveSchematicPath` or stored `.mca` `worldSource`). NEVER mutates project state!
    */
   async reconcileLiveSite(opts: {
     readonly projectId: ProjectId;
-    readonly liveSchematicPath: string;
+    readonly liveSchematicPath?: string;
     readonly liveRegionName?: string;
   }): Promise<{
-    readonly syncHeader: StatelessSyncHeader;
+    readonly syncHeader: ProjectSyncHeader;
     readonly readOnly: true;
+    readonly liveSourceKind: "litematic" | "world_mca";
     readonly frameAligned: boolean;
     readonly canAutoContinue: boolean;
     readonly baseSiteDigest: string;
@@ -5872,12 +7138,11 @@ export class ProjectStore {
     const syncHeader = this.buildSyncHeader(state);
     const baseSiteIdentity = this.getBaseSiteIdentity(state, cache);
 
-    const resolvedLive = this.resolveInputFilePath(state, opts.liveSchematicPath, "liveSchematicPath");
-    const liveBytes = new Uint8Array(fs.readFileSync(resolvedLive));
-    const liveSha = crypto.createHash("sha256").update(liveBytes).digest("hex");
-    const liveIr = await readLitematic(liveBytes, {
-      regionName: opts.liveRegionName,
-      requireSupportedDataVersion: true,
+    const { liveIr, liveSha, liveSourceKind } = await this.loadLiveSiteIrReadOnly(state, {
+      liveSchematicPath: opts.liveSchematicPath,
+      liveRegionName: opts.liveRegionName,
+      requireErrorPrefix:
+        'reconcile_live requires `liveSchematicPath` (this project was not created from a `.mca` world window, so automatic world re-read is unavailable).',
     });
 
     const previousPatch: GroupedPatchArtifact =
@@ -5906,6 +7171,7 @@ export class ProjectStore {
     return {
       syncHeader,
       readOnly: true,
+      liveSourceKind,
       frameAligned: report.frameAligned,
       canAutoContinue: report.summary.canAutoContinue,
       baseSiteDigest: report.baseSiteDigest,
@@ -5964,11 +7230,6 @@ export class ProjectStore {
           `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${opts.actor}) cannot accept or lock live hand-edits. Only the player (WebUI/CLI) can confirm live-site hand-edits.`,
         );
       }
-      if (!opts.liveSchematicPath || typeof opts.liveSchematicPath !== "string" || !opts.liveSchematicPath.trim()) {
-        throw new Error(
-          "HAND_EDIT_REBASE_REQUIRES_LIVE_SCHEMATIC: `liveSchematicPath` is required so confirmed hand-edits are verified and rebased into the working base schematic instead of locking stale base air.",
-        );
-      }
       const protectMode: HandEditProtectMode =
         opts.protectMode !== undefined
           ? opts.protectMode
@@ -5991,12 +7252,11 @@ export class ProjectStore {
       const cache = await this.ensureProjectCache(state);
       const baseSiteIdentity = this.getBaseSiteIdentity(state, cache);
 
-      const resolvedLive = this.resolveInputFilePath(state, opts.liveSchematicPath, "liveSchematicPath");
-      const liveBytes = new Uint8Array(fs.readFileSync(resolvedLive));
-      const liveSha = crypto.createHash("sha256").update(liveBytes).digest("hex");
-      const liveIr = await readLitematic(liveBytes, {
-        regionName: opts.liveRegionName,
-        requireSupportedDataVersion: true,
+      const { liveIr, liveSha } = await this.loadLiveSiteIrReadOnly(state, {
+        liveSchematicPath: opts.liveSchematicPath,
+        liveRegionName: opts.liveRegionName,
+        requireErrorPrefix:
+          "HAND_EDIT_REBASE_REQUIRES_LIVE_SCHEMATIC: `liveSchematicPath` is required so confirmed hand-edits are verified and rebased into the working base schematic (project has no stored `.mca` world provenance).",
       });
 
       const previousPatch: GroupedPatchArtifact =
@@ -6527,6 +7787,167 @@ export class ProjectStore {
   }
 
   /**
+   * Smart `script_apply` default verification render (Wave 4A):
+   * When `changedBounds` is a localized sub-region (< 50% build volume) of a large build (> 40 blocks in any dim),
+   * renders 3 focused close-up views framing `changedBounds` padded +6 blocks (preserving full surrounding hull context!)
+   * + 1 full-build overview locator panel instead of 4 tiny zoomed-out full-build thumbnails.
+   */
+  private async renderApplyVerificationSafe(
+    state: PersistedProjectState,
+    cache: LoadedProjectCache,
+    snap: ActiveDerivedSnapshot,
+    opts: {
+      readonly layout: "grid" | "separate";
+      readonly nightPanel4?: boolean;
+      readonly forceCpuFallback?: boolean;
+      readonly subDirRel: string;
+      readonly prefix: string;
+    },
+  ): Promise<{
+    readonly images: SavedImageArtifact[];
+    readonly vanillaAssetsMissing: boolean;
+    readonly is2dFallback: boolean;
+    readonly fallbackNotice?: string;
+    readonly renderError?: string;
+    readonly smartFocusedRender: boolean;
+  }> {
+    const ir = snap.mat.ir;
+    const baseOff = snap.mat.baseOffset;
+    const cb = snap.diff.changedBounds;
+    const isLargeBuild = ir.size.x > 40 || ir.size.y > 40 || ir.size.z > 40;
+    let isLocalized = false;
+    if (isLargeBuild && cb) {
+      const buildVol = Math.max(1, ir.size.x * ir.size.y * ir.size.z);
+      const cbVol =
+        Math.max(1, cb.max.x - cb.min.x + 1) *
+        Math.max(1, cb.max.y - cb.min.y + 1) *
+        Math.max(1, cb.max.z - cb.min.z + 1);
+      isLocalized = cbVol / buildVol < 0.5;
+    }
+
+    if (!isLocalized || !cb) {
+      const overview = await this.renderOverviewSafe(state, cache, {
+        layout: opts.layout,
+        target: "current",
+        nightPanel4: opts.nightPanel4,
+        forceCpuFallback: opts.forceCpuFallback,
+        subDirRel: opts.subDirRel,
+        prefix: opts.prefix,
+      });
+      return { ...overview, smartFocusedRender: false };
+    }
+
+    const paddedIrBounds: Bounds3 = {
+      min: {
+        x: Math.max(0, cb.min.x + baseOff.x - 6),
+        y: Math.max(0, cb.min.y + baseOff.y - 6),
+        z: Math.max(0, cb.min.z + baseOff.z - 6),
+      },
+      max: {
+        x: Math.min(ir.size.x - 1, cb.max.x + baseOff.x + 6),
+        y: Math.min(ir.size.y - 1, cb.max.y + baseOff.y + 6),
+        z: Math.min(ir.size.z - 1, cb.max.z + baseOff.z + 6),
+      },
+    };
+    const camSE = computeFocusFramingCamera(paddedIrBounds, "SE", "iso", 42);
+    const camNW = computeFocusFramingCamera(paddedIrBounds, "NW", "iso", 42);
+    const floorY = Math.max(0, Math.min(ir.size.y - 1, cb.min.y + baseOff.y));
+    const planCutMaxY = Math.min(ir.size.y - 1, floorY + 1);
+    const planBox: Bounds3 = {
+      min: { x: paddedIrBounds.min.x, y: floorY, z: paddedIrBounds.min.z },
+      max: { x: paddedIrBounds.max.x, y: planCutMaxY, z: paddedIrBounds.max.z },
+    };
+    const camPlan = computeFocusFramingCamera(planBox, "top", 89, 42);
+
+    const views: CustomViewRequest[] = [
+      {
+        angle: "SE",
+        pitch: "iso",
+        eye: camSE.eye,
+        lookAt: camSE.lookAt,
+        fovDeg: camSE.fovDeg,
+        label: "1. Changed Zone SE Close-Up",
+      },
+      {
+        angle: "NW",
+        pitch: "iso",
+        eye: camNW.eye,
+        lookAt: camNW.lookAt,
+        fovDeg: camNW.fovDeg,
+        label: "2. Changed Zone NW Close-Up",
+      },
+      opts.nightPanel4
+        ? {
+            angle: "SE",
+            pitch: "iso",
+            eye: camSE.eye,
+            lookAt: camSE.lookAt,
+            fovDeg: camSE.fovDeg,
+            nightMix: 0.9,
+            showDarkSpots: true,
+            label: "3. Changed Zone Night Check",
+          }
+        : {
+            angle: "top",
+            pitch: 89,
+            eye: camPlan.eye,
+            lookAt: camPlan.lookAt,
+            fovDeg: camPlan.fovDeg,
+            cutY: { min: floorY, max: planCutMaxY },
+            label: `3. Changed Zone Plan (Y=${cb.min.y}..${cb.min.y + (planCutMaxY - floorY)})`,
+          },
+      {
+        angle: "SE",
+        pitch: "iso",
+        target: "full",
+        label: "4. Full Build Overview Locator",
+      },
+    ];
+
+    const { stack, vanillaAssetsMissing } = this.getResourceStack(
+      this.resolveEffectivePackPaths(state),
+      state.record.versionId,
+    );
+    try {
+      const batch = await this.mutex.runExclusive("__webgl_renderer__", async () => {
+        const renderer = await this.getRenderer(opts.forceCpuFallback);
+        return await renderCustomViewBatch(ir, stack, views, {
+          buildName: `${state.record.displayName} (${state.record.projectId})`,
+          blockLight: snap.blockLight,
+          skyLight: snap.skyLight,
+          darkSpots: snap.darkSpots,
+          renderer,
+          layout: opts.layout,
+          format: "jpeg",
+          forceCpuFallback: opts.forceCpuFallback || !renderer,
+        });
+      });
+      const images = await this.saveRenderImages(state.record.projectId, opts.subDirRel, opts.prefix, batch.images);
+      return {
+        images,
+        vanillaAssetsMissing,
+        is2dFallback: Boolean(opts.forceCpuFallback || this.browserUnavailable),
+        smartFocusedRender: true,
+      };
+    } catch (primaryErr) {
+      const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+      const fb = await this.renderOverviewSafe(state, cache, {
+        layout: opts.layout,
+        target: "current",
+        nightPanel4: opts.nightPanel4,
+        forceCpuFallback: true,
+        subDirRel: opts.subDirRel,
+        prefix: opts.prefix,
+      });
+      return {
+        ...fb,
+        renderError: fb.renderError ?? primaryMsg,
+        smartFocusedRender: false,
+      };
+    }
+  }
+
+  /**
    * Non-blocking render wrapper: if WebGL2 fails after self-healing, automatically degrades to pure-CPU 2D PNG;
    * NEVER throws away a created project or committed script iteration.
    */
@@ -6647,10 +8068,15 @@ export class ProjectStore {
     readonly target?: "current" | "base";
     readonly forceCpuFallback?: boolean;
     readonly skipRender?: boolean;
+    readonly sections?: readonly OverviewSection[];
   }): Promise<{
     readonly state: PersistedProjectState;
     readonly syncHeader: ProjectSyncHeader;
     readonly approvalBindingStatus: { readonly valid: boolean; readonly reason?: string };
+    readonly settingsOrigin: ProjectSettingsOrigin;
+    readonly workspaceScriptInSync: boolean;
+    readonly annotations: readonly ZoneAnnotation[];
+    readonly handoffSummary: Record<string, unknown>;
     readonly rebasedLiveSiteDigest?: string;
     readonly confirmedHandEditNotes?: readonly ConfirmedHandEditNote[];
     readonly handEditAdvisoryReminder?: string;
@@ -6672,9 +8098,22 @@ export class ProjectStore {
     };
   }> {
     const state = this.readPersistedState(opts.projectId);
-    const cache = await this.ensureProjectCache(state);
+    const hasSectionFilter = Array.isArray(opts.sections) && opts.sections.length > 0;
+    const wantedSections = hasSectionFilter ? new Set<OverviewSection>(opts.sections!) : null;
+    const needsSkeleton = !wantedSections || wantedSections.has("skeleton");
+    const needsCache =
+      !wantedSections ||
+      wantedSections.has("skeleton") ||
+      wantedSections.has("sync") ||
+      wantedSections.has("groups") ||
+      wantedSections.has("handoff") ||
+      opts.skipRender === false;
+    const cache = needsCache ? await this.ensureProjectCache(state) : undefined;
     const analysisPaths = this.getAnalysisPaths(opts.projectId);
     const syncHeader = this.buildSyncHeader(state);
+    const settingsOrigin = this.getEffectiveSettingsOrigin(state.record);
+    const { workspaceScriptInSync } = this.getWorkspaceScriptSyncStatus(state);
+    const annotations = state.record.annotations ?? [];
 
     let images: SavedImageArtifact[] = [];
     let vanillaAssetsMissing = !this.getVanillaAssetsStatus(state.record.versionId).cached;
@@ -6682,7 +8121,8 @@ export class ProjectStore {
     let fallbackNotice: string | undefined;
     let renderError: string | undefined;
 
-    if (!opts.skipRender) {
+    const shouldSkipRender = opts.skipRender ?? (hasSectionFilter ? true : false);
+    if (!shouldSkipRender && cache) {
       const target = opts.target ?? (state.activeIteration !== null ? "current" : "base");
       const rendered = await this.renderOverviewSafe(state, cache, {
         layout: opts.layout ?? "separate",
@@ -6718,41 +8158,94 @@ export class ProjectStore {
       });
     }
 
-    const snap = cache.activeSnapshot;
-    const approvalBindingStatus = this.getApprovalBindingStatus(state, cache);
+    const snap = cache?.activeSnapshot;
+    const approvalBindingStatus = cache
+      ? this.getApprovalBindingStatus(state, cache)
+      : { valid: false, reason: "SKIPPED_FOR_PARTIAL_SECTION" };
     const handEditNotes = state.confirmedHandEditNotes;
     const latestHandEditNote =
       handEditNotes && handEditNotes.length > 0 ? handEditNotes[handEditNotes.length - 1] : undefined;
+    const activePlan = this.getActivePlan(state);
+    const disabledSet = new Set(state.disabledGroupIds);
+    const enabledGroupIds = (activeIter?.groupIds ?? []).filter((id) => !disabledSet.has(id));
+    const lockedZones = state.record.zoneRules.filter((r) => r.intensity === "locked").length;
+    const intentZones = state.record.zoneRules.length - lockedZones;
+    const handoffSummary: Record<string, unknown> = {
+      targetSource: state.worldSource
+        ? {
+            kind: "world_mca",
+            worldDir: state.worldSource.worldDir,
+            dimensionId: state.worldSource.dimensionId,
+            bounds: state.worldSource.bounds,
+            isActiveInWebUi: this.activeWebUiProjectId === opts.projectId,
+          }
+        : {
+            kind: state.record.source.mode,
+            originalFileName:
+              state.record.source.mode === "embedded_schematic"
+                ? state.record.source.originalFileName
+                : state.record.source.worldDir,
+            isActiveInWebUi: this.activeWebUiProjectId === opts.projectId,
+          },
+      stateComparison: {
+        revision: state.record.revision,
+        activeIteration: state.activeIteration,
+        activeVsBase: state.activeIteration === null ? "base_unmodified" : `iter_${state.activeIteration}`,
+        enabledGroupIds,
+        disabledGroupIds: state.disabledGroupIds,
+        rejectedGroupIds: state.rejectedGroupIds ?? [],
+        workspaceScriptInSync,
+      },
+      confirmedConstraints: {
+        buildProfile: state.record.buildProfile,
+        settingsOrigin,
+        lockedZones,
+        intentZones,
+        bannedBlocksCount: state.record.survivalFilter.bannedBlockIds.length,
+        requireWebUiApproval: Boolean(state.record.requireWebUiApproval),
+        edgePolicy: state.record.edgePolicy ?? "ask_if_cut",
+        annotationsCount: annotations.length,
+      },
+      pendingHandEditNotesCount: handEditNotes?.length ?? 0,
+      ...(latestHandEditNote ? { latestHandEditSummary: latestHandEditNote.summary } : {}),
+      unverifiedBoundaryCount: state.unverifiedBoundaryDepsCount ?? 0,
+      activePlan: activePlan ? { planId: activePlan.planId, status: activePlan.status } : null,
+    };
+
     return {
       state,
       syncHeader,
       approvalBindingStatus,
+      settingsOrigin,
+      workspaceScriptInSync,
+      annotations,
+      handoffSummary,
       ...(state.rebasedLiveSiteDigest ? { rebasedLiveSiteDigest: state.rebasedLiveSiteDigest } : {}),
       ...(handEditNotes && handEditNotes.length > 0 ? { confirmedHandEditNotes: handEditNotes } : {}),
       ...(latestHandEditNote ? { handEditAdvisoryReminder: latestHandEditNote.advisoryReminder } : {}),
-      compactSkeleton: formatCompactAgentSkeleton(cache.baseSnapshot.skeleton),
+      compactSkeleton: needsSkeleton && cache ? formatCompactAgentSkeleton(cache.baseSnapshot.skeleton) : "",
       analysisPaths,
       images,
       vanillaAssetsMissing,
       is2dFallback,
       ...(fallbackNotice ? { fallbackNotice } : {}),
       ...(renderError ? { renderError } : {}),
-      ...(cache.activeReplayError ? { activeReplayError: cache.activeReplayError } : {}),
+      ...(cache?.activeReplayError ? { activeReplayError: cache.activeReplayError } : {}),
       ...(activeGroups ? { activeGroups } : {}),
       ...(activeIter
         ? {
             latestAuditSummary: {
               iteration: activeIter.iteration,
-              auditPassed: cache.activeReplayError
+              auditPassed: cache?.activeReplayError
                 ? false
-                : (snap?.audit.offline_checks.passed ?? false),
-              newRegressionsCount: cache.activeReplayError
+                : (snap?.audit.offline_checks.passed ?? activeIter.auditPassed),
+              newRegressionsCount: cache?.activeReplayError
                 ? Math.max(1, activeIter.newRegressionsCount)
                 : (snap?.audit.offline_checks.new_regressions.length ?? activeIter.newRegressionsCount),
               darkSpotsEnclosed: snap?.darkSpots.enclosedCount ?? activeIter.darkSpotsEnclosed,
               groupIds: activeIter.groupIds,
               disabledGroupIds: state.disabledGroupIds,
-              ...(cache.activeReplayError ? { replayError: cache.activeReplayError } : {}),
+              ...(cache?.activeReplayError ? { replayError: cache.activeReplayError } : {}),
             },
           }
         : {}),
@@ -6817,6 +8310,11 @@ export class ProjectStore {
       const summaryParts: string[] = [];
       const warnings: string[] = [];
       const recordPatch: { -readonly [K in keyof ProjectRecord]?: ProjectRecord[K] } = {};
+      const isPlayer = isPlayerAuthorityActor(opts.actor);
+      const nextSettingsOrigin: { -readonly [K in keyof ProjectSettingsOrigin]?: SettingOrigin } = {
+        ...this.getEffectiveSettingsOrigin(state.record),
+      };
+      let settingsOriginChanged = false;
 
       if (opts.patch.displayName !== undefined) {
         const clean = opts.patch.displayName.trim();
@@ -6829,6 +8327,10 @@ export class ProjectStore {
         recordPatch.buildProfile = opts.patch.buildProfile;
         changedFields.push("buildProfile");
         summaryParts.push(`profile=${opts.patch.buildProfile}`);
+        if (isPlayer) {
+          nextSettingsOrigin.buildProfile = "player_confirmed";
+          settingsOriginChanged = true;
+        }
       }
       if (opts.patch.customPackPaths !== undefined) {
         recordPatch.customPackPaths = opts.patch.customPackPaths.map((p) => path.resolve(p));
@@ -6856,6 +8358,10 @@ export class ProjectStore {
         summaryParts.push(
           `survival=${recordPatch.survivalFilter.enabled ? recordPatch.survivalFilter.preset : "off"} (banned=${recordPatch.survivalFilter.bannedBlockIds.length})`,
         );
+        if (isPlayer) {
+          nextSettingsOrigin.survivalFilter = "player_confirmed";
+          settingsOriginChanged = true;
+        }
       }
       if (opts.patch.maxExpandBlocks !== undefined) {
         recordPatch.maxExpandBlocks =
@@ -6872,6 +8378,13 @@ export class ProjectStore {
         recordPatch.edgePolicy = opts.patch.edgePolicy;
         changedFields.push("edgePolicy");
         summaryParts.push(`edgePolicy=${opts.patch.edgePolicy}`);
+        if (isPlayer) {
+          nextSettingsOrigin.edgePolicy = "player_confirmed";
+          settingsOriginChanged = true;
+        }
+      }
+      if (settingsOriginChanged) {
+        recordPatch.settingsOrigin = nextSettingsOrigin;
       }
 
       if (changedFields.length === 0) {
@@ -6906,6 +8419,216 @@ export class ProjectStore {
       const result = { state: nextState, syncHeader, warnings };
       if (opts.opId) ring.set(opts.opId, result);
       return result;
+    });
+  }
+
+  // --- Independent Player Review ZoneAnnotation CRUD (decoupled from hard-lock zoneRules!) ---
+
+  listAnnotations(projectId: ProjectId): {
+    readonly annotations: readonly ZoneAnnotation[];
+    readonly syncHeader: ProjectSyncHeader;
+  } {
+    const state = this.readPersistedState(projectId);
+    return {
+      annotations: state.record.annotations ?? [],
+      syncHeader: this.buildSyncHeader(state),
+    };
+  }
+
+  private normalizeAnnotationBounds(bounds: Bounds3): Bounds3 {
+    const vals = [
+      bounds?.min?.x, bounds?.min?.y, bounds?.min?.z,
+      bounds?.max?.x, bounds?.max?.y, bounds?.max?.z,
+    ];
+    if (vals.some((v) => typeof v !== "number" || !Number.isFinite(v) || !Number.isInteger(v))) {
+      throw new Error("INVALID_ANNOTATION_BOUNDS: bounds must contain finite integer min/max coordinates.");
+    }
+    return {
+      min: {
+        x: Math.min(bounds.min.x, bounds.max.x),
+        y: Math.min(bounds.min.y, bounds.max.y),
+        z: Math.min(bounds.min.z, bounds.max.z),
+      },
+      max: {
+        x: Math.max(bounds.min.x, bounds.max.x),
+        y: Math.max(bounds.min.y, bounds.max.y),
+        z: Math.max(bounds.min.z, bounds.max.z),
+      },
+    };
+  }
+
+  async createAnnotation(opts: {
+    readonly projectId: ProjectId;
+    readonly label?: string;
+    readonly bounds: Bounds3;
+    readonly quickTags?: readonly string[];
+    readonly comment: string;
+    readonly expectedRevision?: number;
+    readonly actor: string;
+  }): Promise<{
+    readonly annotation: ZoneAnnotation;
+    readonly annotations: readonly ZoneAnnotation[];
+    readonly syncHeader: ProjectSyncHeader;
+  }> {
+    return await this.mutex.runExclusive(opts.projectId, async () => {
+      if (!isPlayerAuthorityActor(opts.actor)) {
+        throw new Error(
+          `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${opts.actor}) cannot create player annotations. Only the player (WebUI/CLI) can manage review annotations.`,
+        );
+      }
+      const comment = typeof opts.comment === "string" ? opts.comment.trim() : "";
+      if (!comment) throw new Error("Annotation `comment` must be a non-empty string.");
+      const normBounds = this.normalizeAnnotationBounds(opts.bounds);
+      const state = this.readPersistedState(opts.projectId);
+      if (opts.expectedRevision !== undefined) {
+        this.checkExpectedRevision(state, opts.expectedRevision);
+      }
+      const nowIso = new Date().toISOString();
+      const quickTags = Array.isArray(opts.quickTags)
+        ? opts.quickTags.map((t) => String(t).trim()).filter(Boolean).slice(0, 16)
+        : undefined;
+      const annotation: ZoneAnnotation = {
+        id: `ann_${crypto.randomBytes(4).toString("hex")}`,
+        ...(opts.label?.trim() ? { label: opts.label.trim() } : {}),
+        bounds: normBounds,
+        ...(quickTags && quickTags.length > 0 ? { quickTags } : {}),
+        comment,
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      };
+      const nextAnnotations = [...(state.record.annotations ?? []), annotation];
+      const nextState = this.appendRevision(
+        state,
+        opts.actor,
+        `Added review annotation ${annotation.id}${annotation.label ? ` ("${annotation.label}")` : ""}`,
+        ["annotations"],
+        { annotations: nextAnnotations },
+      );
+      await this.writePersistedState(nextState);
+      const syncHeader = this.buildSyncHeader(nextState);
+      this.events.emit(
+        "project.updated",
+        { projectId: opts.projectId, revision: nextState.record.revision, changedFields: ["annotations"], annotationId: annotation.id },
+        opts.projectId,
+      );
+      return { annotation, annotations: nextAnnotations, syncHeader };
+    });
+  }
+
+  async updateAnnotation(opts: {
+    readonly projectId: ProjectId;
+    readonly annotationId: string;
+    readonly label?: string | null;
+    readonly bounds?: Bounds3;
+    readonly quickTags?: readonly string[] | null;
+    readonly comment?: string;
+    readonly expectedRevision?: number;
+    readonly actor: string;
+  }): Promise<{
+    readonly annotation: ZoneAnnotation;
+    readonly annotations: readonly ZoneAnnotation[];
+    readonly syncHeader: ProjectSyncHeader;
+  }> {
+    return await this.mutex.runExclusive(opts.projectId, async () => {
+      if (!isPlayerAuthorityActor(opts.actor)) {
+        throw new Error(
+          `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${opts.actor}) cannot update player annotations. Only the player (WebUI/CLI) can manage review annotations.`,
+        );
+      }
+      const state = this.readPersistedState(opts.projectId);
+      if (opts.expectedRevision !== undefined) {
+        this.checkExpectedRevision(state, opts.expectedRevision);
+      }
+      const existing = state.record.annotations ?? [];
+      const idx = existing.findIndex((a) => a.id === opts.annotationId);
+      if (idx < 0) {
+        throw new Error(`Annotation not found: ${opts.annotationId}`);
+      }
+      const prev = existing[idx]!;
+      const nextComment = opts.comment !== undefined ? opts.comment.trim() : prev.comment;
+      if (!nextComment) throw new Error("Annotation `comment` must be a non-empty string.");
+      const nextBounds = opts.bounds !== undefined ? this.normalizeAnnotationBounds(opts.bounds) : prev.bounds;
+      const nextLabel =
+        opts.label === null
+          ? undefined
+          : opts.label !== undefined
+            ? opts.label.trim() || undefined
+            : prev.label;
+      const nextQuickTags =
+        opts.quickTags === null
+          ? undefined
+          : opts.quickTags !== undefined
+            ? opts.quickTags.map((t) => String(t).trim()).filter(Boolean).slice(0, 16)
+            : prev.quickTags;
+      const updated: ZoneAnnotation = {
+        id: prev.id,
+        ...(nextLabel ? { label: nextLabel } : {}),
+        bounds: nextBounds,
+        ...(nextQuickTags && nextQuickTags.length > 0 ? { quickTags: nextQuickTags } : {}),
+        comment: nextComment,
+        createdAtIso: prev.createdAtIso,
+        updatedAtIso: new Date().toISOString(),
+      };
+      const nextAnnotations = existing.map((a, i) => (i === idx ? updated : a));
+      const nextState = this.appendRevision(
+        state,
+        opts.actor,
+        `Updated review annotation ${updated.id}`,
+        ["annotations"],
+        { annotations: nextAnnotations },
+      );
+      await this.writePersistedState(nextState);
+      const syncHeader = this.buildSyncHeader(nextState);
+      this.events.emit(
+        "project.updated",
+        { projectId: opts.projectId, revision: nextState.record.revision, changedFields: ["annotations"], annotationId: updated.id },
+        opts.projectId,
+      );
+      return { annotation: updated, annotations: nextAnnotations, syncHeader };
+    });
+  }
+
+  async deleteAnnotation(opts: {
+    readonly projectId: ProjectId;
+    readonly annotationId: string;
+    readonly expectedRevision?: number;
+    readonly actor: string;
+  }): Promise<{
+    readonly deleted: true;
+    readonly annotationId: string;
+    readonly annotations: readonly ZoneAnnotation[];
+    readonly syncHeader: ProjectSyncHeader;
+  }> {
+    return await this.mutex.runExclusive(opts.projectId, async () => {
+      if (!isPlayerAuthorityActor(opts.actor)) {
+        throw new Error(
+          `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${opts.actor}) cannot delete player annotations. Only the player (WebUI/CLI) can manage review annotations.`,
+        );
+      }
+      const state = this.readPersistedState(opts.projectId);
+      if (opts.expectedRevision !== undefined) {
+        this.checkExpectedRevision(state, opts.expectedRevision);
+      }
+      const existing = state.record.annotations ?? [];
+      if (!existing.some((a) => a.id === opts.annotationId)) {
+        throw new Error(`Annotation not found: ${opts.annotationId}`);
+      }
+      const nextAnnotations = existing.filter((a) => a.id !== opts.annotationId);
+      const nextState = this.appendRevision(
+        state,
+        opts.actor,
+        `Deleted review annotation ${opts.annotationId}`,
+        ["annotations"],
+        { annotations: nextAnnotations },
+      );
+      await this.writePersistedState(nextState);
+      const syncHeader = this.buildSyncHeader(nextState);
+      this.events.emit(
+        "project.updated",
+        { projectId: opts.projectId, revision: nextState.record.revision, changedFields: ["annotations"], annotationId: opts.annotationId },
+        opts.projectId,
+      );
+      return { deleted: true, annotationId: opts.annotationId, annotations: nextAnnotations, syncHeader };
     });
   }
 
@@ -7282,6 +9005,7 @@ export class ProjectStore {
     readonly projectId: ProjectId;
     readonly mode:
       | "slice"
+      | "strip"
       | "elevation"
       | "locks"
       | "probe"
@@ -7297,6 +9021,7 @@ export class ProjectStore {
       | "reconcile_live";
     readonly target?: "current" | "base";
     readonly axis?: "x" | "y" | "z";
+    readonly along?: "x" | "z";
     readonly coord?: number;
     readonly coords?: readonly number[];
     readonly sliceMode?: "blocks" | "locks" | "both";
@@ -7308,6 +9033,7 @@ export class ProjectStore {
     readonly start?: Vec3;
     readonly networkKind?: NetworkKind;
     readonly blockIds?: readonly string[];
+    readonly clusterSummary?: boolean;
     readonly maxSpan?: number;
     readonly points?: readonly Vec3[];
     readonly minY?: number;
@@ -7370,9 +9096,6 @@ export class ProjectStore {
     }
 
     if (opts.mode === "reconcile_live") {
-      if (!opts.liveSchematicPath) {
-        throw new Error('inspect_space(mode="reconcile_live") requires `liveSchematicPath`');
-      }
       const rec = await this.reconcileLiveSite({
         projectId: opts.projectId,
         liveSchematicPath: opts.liveSchematicPath,
@@ -7446,6 +9169,30 @@ export class ProjectStore {
     const coordOffset = useCurrent ? snap!.mat.baseOffset : { x: 0, y: 0, z: 0 };
     const lockForTarget = useCurrent ? undefined : cache.lockResult;
 
+    if (opts.mode === "strip") {
+      if (!opts.bbox) {
+        throw new Error('inspect_space(mode="strip") requires `bbox: { min, max }`');
+      }
+      // Strip defaults to target="base" (explicit target="current" supported when active iteration exists)
+      const stripUseCurrent = opts.target === "current" && snap !== undefined;
+      const stripIr = stripUseCurrent ? snap!.mat.ir : cache.baseIr;
+      const stripOff = stripUseCurrent ? snap!.mat.baseOffset : { x: 0, y: 0, z: 0 };
+      const stripRes = buildStripTable(stripIr, cache.lockResult, cache.baseIr.size, stripOff, {
+        bbox: opts.bbox,
+        along: opts.along,
+        sliceMode: opts.sliceMode ?? "both",
+        sharedSymbols: cache.sharedSymbols,
+      });
+      return {
+        syncHeader,
+        data: {
+          mode: "strip",
+          target: stripUseCurrent ? "current" : "base",
+          ...stripRes,
+        },
+      };
+    }
+
     if (opts.mode === "slice") {
       const axis = opts.axis ?? "y";
       const coordList =
@@ -7497,11 +9244,19 @@ export class ProjectStore {
       const locks = findLocks(cache.baseIr, cache.lockResult, opts.bbox);
       const compactByReason: Record<
         string,
-        { level: string; count: number; bbox: readonly [number, number, number, number, number, number]; samples: readonly (readonly [number, number, number])[] }
+        {
+          level: string;
+          humanLabel: string;
+          count: number;
+          bbox: readonly [number, number, number, number, number, number];
+          samples: readonly (readonly [number, number, number])[];
+        }
       > = {};
       for (const [k, v] of Object.entries(locks.byReason)) {
+        const cleanReason = k.replace(/\s+\[[A-Z_]+\]$/, "");
         compactByReason[k] = {
           level: v.level,
+          humanLabel: describeLockReasonZh(v.level, cleanReason),
           count: v.count,
           bbox: [v.bbox.min.x, v.bbox.min.y, v.bbox.min.z, v.bbox.max.x, v.bbox.max.y, v.bbox.max.z],
           samples: v.sampleCoords.map((p) => [p.x, p.y, p.z]),
@@ -7592,7 +9347,7 @@ export class ProjectStore {
       }
       const res = queryBlocks(ir, {
         bbox: opts.bbox,
-        blockIds: opts.blockIds,
+        blockIds: opts.clusterSummary ? undefined : opts.blockIds,
         maxCoordsPerBlock: opts.maxCoordsPerBlock,
         coordOffset,
       });
@@ -7600,6 +9355,31 @@ export class ProjectStore {
         opts.includeText === true
           ? extractBoundedBlueprintText(ir, { coordOffset, bbox: opts.bbox })
           : undefined;
+      if (opts.clusterSummary === true) {
+        const targetBlockIds =
+          opts.blockIds && opts.blockIds.length > 0
+            ? opts.blockIds
+            : res.blockHistogram.slice(0, 12).map((b) => b.blockId);
+        const clustersByBlock = clusterQueryBlocksByY(ir, {
+          bbox: opts.bbox,
+          blockIds: targetBlockIds,
+          coordOffset,
+        });
+        return {
+          syncHeader,
+          data: {
+            mode: "query",
+            target: useCurrent ? "current" : "base",
+            clusterSummary: true,
+            bounds: res.bounds,
+            totalNonAir: res.totalNonAir,
+            uniqueBlockTypes: res.uniqueBlockTypes,
+            blockHistogram: res.blockHistogram,
+            clustersByBlock,
+            ...(blueprintText ? { blueprintText } : {}),
+          },
+        };
+      }
       return {
         syncHeader,
         data: {
@@ -7620,7 +9400,26 @@ export class ProjectStore {
           "BLUEPRINT_TEXT_READ_DISABLED_BY_PLAYER: On-demand blueprint text reading is disabled by default. Ask the player to enable allowAiBlueprintTextRead in Renoblock Global Settings (WebUI or `renoblock player global-settings --allow-ai-blueprint-text-read true`).",
         );
       }
-      const res = inspectPoints(ir, lockForTarget ?? cache.lockResult, opts.points, coordOffset, cache.baseIr.size);
+      const rawPoints = inspectPoints(ir, lockForTarget ?? cache.lockResult, opts.points, coordOffset, cache.baseIr.size);
+      const enrichedPoints = rawPoints.map((pt) => {
+        if (!pt.lock) return pt;
+        const allowedOps = computeAllowedOpsForPoint(
+          pt.lock.code,
+          pt.lock.reason,
+          pt.blockId,
+          pt.properties,
+          this.mcSnapshot,
+        );
+        const humanLabel = describeLockReasonZh(pt.lock.level, pt.lock.reason);
+        return {
+          ...pt,
+          lock: {
+            ...pt.lock,
+            allowedOps,
+            humanLabel,
+          },
+        };
+      });
       const blueprintText =
         opts.includeText === true
           ? extractBoundedBlueprintText(ir, { coordOffset, points: opts.points })
@@ -7630,7 +9429,7 @@ export class ProjectStore {
         data: {
           mode: "point",
           target: useCurrent ? "current" : "base",
-          points: res,
+          points: enrichedPoints,
           ...(blueprintText ? { blueprintText } : {}),
         },
       };
@@ -7708,15 +9507,14 @@ export class ProjectStore {
       };
     }
 
-    // mode === "pack_blocks" (P1-08: consistent 24-block cap matching MCP zod schema)
-    const blockIds = (opts.blockIds ?? []).slice(0, 24);
-    if (blockIds.length === 0) {
-      throw new Error('inspect_space(mode="pack_blocks") requires non-empty `blockIds[]`');
-    }
+    // mode === "pack_blocks" (P1-08: consistent 24-block cap; Wave 4A: auto-select up to 24 project + HIGH-drift pack blocks when omitted!)
     const { stack, vanillaAssetsMissing } = this.getResourceStack(
       this.resolveEffectivePackPaths(state),
       state.record.versionId,
     );
+    const explicitIds = (opts.blockIds ?? []).map((s) => s.trim()).filter(Boolean).slice(0, 24);
+    const autoSelected = explicitIds.length === 0;
+    const blockIds = autoSelected ? selectRepresentativePackBlocks(ir, stack, 24) : explicitIds;
     const sheet = inspectPackBlocks(stack, blockIds);
     const saved = await this.saveRenderImages(opts.projectId, "analysis/render", "pack_blocks", [
       {
@@ -7731,6 +9529,7 @@ export class ProjectStore {
       syncHeader,
       data: {
         mode: "pack_blocks",
+        autoSelected,
         vanillaAssetsMissing,
         blocks: sheet.blocks,
         highDriftBlocks: sheet.highDriftBlocks,
@@ -7741,7 +9540,12 @@ export class ProjectStore {
 
   async renderView(opts: {
     readonly projectId: ProjectId;
-    readonly views?: readonly (CustomViewRequest & { readonly storyId?: string })[];
+    readonly views?: readonly (CustomViewRequest & {
+      readonly storyId?: string;
+      readonly focusBounds?: Bounds3;
+      readonly clipBounds?: Bounds3;
+      readonly preset?: "floorplan_cutaway";
+    })[];
     readonly target?: "current" | "base";
     readonly layout?: "grid" | "separate";
     readonly nightOverview?: boolean;
@@ -7799,10 +9603,21 @@ export class ProjectStore {
     const darkSpots = useCurrent ? snap!.darkSpots : baseLights!.darkSpots;
 
     const stories = cache.baseSnapshot.skeleton.stories ?? [];
+    const activeBuilt = cache.baseSnapshot.skeleton.activeBuiltBounds;
+    const shiftBounds = (b: Bounds3): Bounds3 => ({
+      min: { x: b.min.x + baseOff.x, y: b.min.y + baseOff.y, z: b.min.z + baseOff.z },
+      max: { x: b.max.x + baseOff.x, y: b.max.y + baseOff.y, z: b.max.z + baseOff.z },
+    });
+
     const shiftedViews: CustomViewRequest[] = opts.views.slice(0, 4).map((rawV) => {
-      let target = rawV.target;
+      let clipTarget: "full" | Bounds3 | undefined = rawV.clipBounds ?? rawV.target;
+      let focusBox: Bounds3 | undefined = rawV.focusBounds;
       let cutY = rawV.cutY;
       let label = rawV.label;
+      let angle = rawV.angle;
+      let pitch = rawV.pitch;
+      let storyFloorY: number | undefined;
+
       if (rawV.storyId) {
         const story = stories.find((s) => s.storyId === rawV.storyId);
         if (!story) {
@@ -7813,36 +9628,89 @@ export class ProjectStore {
               : `Unknown storyId "${rawV.storyId}": this build has no detected habitable stories.`,
           );
         }
-        if (!target) target = story.bounds;
-        if (!cutY) cutY = { min: story.yFloor, max: Math.max(story.yFloor, story.ceilingY - 1) };
-        if (!label) label = `Story ${story.storyId} (Y=${cutY.min}..${cutY.max})`;
+        storyFloorY = story.yFloor;
+        if (!clipTarget && !focusBox) clipTarget = story.bounds;
+        if (!cutY && rawV.preset !== "floorplan_cutaway") {
+          cutY = { min: story.yFloor, max: Math.max(story.yFloor, story.ceilingY - 1) };
+        }
+        if (!label && rawV.preset !== "floorplan_cutaway") {
+          label = `Story ${story.storyId} (Y=${cutY?.min ?? story.yFloor}..${cutY?.max ?? story.ceilingY - 1})`;
+        }
       }
+
+      if (rawV.preset === "floorplan_cutaway") {
+        angle = "top";
+        pitch = 89;
+        if (!cutY) {
+          const refBox = focusBox ?? (clipTarget && clipTarget !== "full" ? clipTarget : undefined);
+          const floorY =
+            storyFloorY ??
+            (refBox ? Math.min(refBox.min.y, refBox.max.y) : stories[0]?.yFloor ?? activeBuilt.min.y);
+          cutY = { min: floorY, max: Math.min(cache.baseIr.size.y - 1, floorY + 1) };
+        }
+        if (!label) {
+          label = `Floorplan Cutaway (Y=${cutY.min ?? 0}..${cutY.max ?? 1})`;
+        }
+      }
+
       const shiftedTarget =
-        target && target !== "full"
-          ? {
-              min: { x: target.min.x + baseOff.x, y: target.min.y + baseOff.y, z: target.min.z + baseOff.z },
-              max: { x: target.max.x + baseOff.x, y: target.max.y + baseOff.y, z: target.max.z + baseOff.z },
-            }
-          : target;
+        clipTarget && clipTarget !== "full" ? shiftBounds(clipTarget) : clipTarget;
       const shiftedCutY = cutY
         ? {
             ...(cutY.min !== undefined ? { min: cutY.min + baseOff.y } : {}),
             ...(cutY.max !== undefined ? { max: cutY.max + baseOff.y } : {}),
           }
         : undefined;
-      const shiftedEye = rawV.eye
+
+      let shiftedEye = rawV.eye
         ? { x: rawV.eye.x + baseOff.x, y: rawV.eye.y + baseOff.y, z: rawV.eye.z + baseOff.z }
         : undefined;
-      const shiftedLookAt = rawV.lookAt
+      let shiftedLookAt = rawV.lookAt
         ? { x: rawV.lookAt.x + baseOff.x, y: rawV.lookAt.y + baseOff.y, z: rawV.lookAt.z + baseOff.z }
         : undefined;
+      let fovDeg = rawV.fovDeg;
+
+      // Decoupled `focusBounds`: frame camera onto `focusBounds` WITHOUT clipping surrounding hull geometry!
+      if (focusBox && !(shiftedEye && shiftedLookAt)) {
+        const shiftedFocus = shiftBounds(focusBox);
+        const clampedFocus: Bounds3 = shiftedCutY
+          ? {
+              min: {
+                x: shiftedFocus.min.x,
+                y: shiftedCutY.min !== undefined ? Math.max(shiftedFocus.min.y, shiftedCutY.min) : shiftedFocus.min.y,
+                z: shiftedFocus.min.z,
+              },
+              max: {
+                x: shiftedFocus.max.x,
+                y: shiftedCutY.max !== undefined ? Math.min(shiftedFocus.max.y, shiftedCutY.max) : shiftedFocus.max.y,
+                z: shiftedFocus.max.z,
+              },
+            }
+          : shiftedFocus;
+        const framing = computeFocusFramingCamera(
+          clampedFocus.min.y <= clampedFocus.max.y ? clampedFocus : shiftedFocus,
+          normalizeViewAngle(String(angle ?? "SE")),
+          normalizeViewPitch(pitch),
+          fovDeg ?? 42,
+        );
+        shiftedEye = framing.eye;
+        shiftedLookAt = framing.lookAt;
+        fovDeg = framing.fovDeg;
+        if (!label) {
+          label = `Focus ${angle ?? "SE"} [${rawV.mode ?? "textured"}]`;
+        }
+      }
+
+      const { storyId: _s, focusBounds: _fb, clipBounds: _cb, preset: _pr, ...cleanReq } = rawV;
       return {
-        ...rawV,
+        ...cleanReq,
+        angle: normalizeViewAngle(String(angle ?? "SE")),
+        ...(pitch !== undefined ? { pitch: normalizeViewPitch(pitch) } : {}),
         ...(label ? { label } : {}),
         ...(shiftedTarget ? { target: shiftedTarget } : {}),
         ...(shiftedCutY ? { cutY: shiftedCutY } : {}),
-        ...(shiftedEye ? { eye: shiftedEye } : {}),
-        ...(shiftedLookAt ? { lookAt: shiftedLookAt } : {}),
+        ...(shiftedEye && shiftedLookAt ? { eye: shiftedEye, lookAt: shiftedLookAt } : {}),
+        ...(fovDeg !== undefined ? { fovDeg } : {}),
       };
     });
 
@@ -7941,22 +9809,12 @@ export class ProjectStore {
       };
 
       const warnings: string[] = [];
-      let nextZoneRules = state.record.zoneRules;
+      // Wave 4A (Codex §3.1): Keep AI-guessed `registeredLandmarks` soft inside `plan.registeredLandmarks`
+      // while status === "proposed"; NEVER auto-write permanent hard locks into `zoneRules` until player confirms!
       if (opts.registeredLandmarks && opts.registeredLandmarks.length > 0) {
-        const added: ZoneIntentRule[] = opts.registeredLandmarks.map((lm, idx) => {
-          const raw: ZoneIntentRule = {
-            id: `landmark_${planId}_${idx + 1}`,
-            label: lm.label,
-            bounds: lm.bounds,
-            intensity: lm.protection === "strict" ? "locked" : "reskin",
-            landmarkProtection: lm.protection,
-            note: `Registered by plan ${planId}`,
-          };
-          const resolved = resolveZoneIntentRule(raw);
-          if (resolved.downgradedWarning) warnings.push(resolved.downgradedWarning);
-          return resolved.rule;
-        });
-        nextZoneRules = [...state.record.zoneRules, ...added];
+        warnings.push(
+          `${opts.registeredLandmarks.length} candidate landmark(s) stored as soft proposal suggestions (plan.registeredLandmarks); they will only be promoted to zoneRules locks once explicitly confirmed by the player.`,
+        );
       }
 
       const supersededPlans = state.plans.map((p) =>
@@ -7967,8 +9825,8 @@ export class ProjectStore {
         state,
         opts.actor,
         `Proposed plan ${planId}: ${opts.summary.slice(0, 80)}`,
-        ["activePlan", ...(nextZoneRules !== state.record.zoneRules ? ["zoneRules"] : [])],
-        nextZoneRules !== state.record.zoneRules ? { zoneRules: nextZoneRules } : {},
+        ["activePlan"],
+        {},
         {
           plans: [...supersededPlans, plan],
           activePlanId: planId,
@@ -7976,9 +9834,6 @@ export class ProjectStore {
       );
 
       await this.writePersistedState(nextState);
-      if (nextZoneRules !== state.record.zoneRules) {
-        await this.ensureProjectCache(nextState);
-      }
 
       const syncHeader = this.buildSyncHeader(nextState, plan);
       this.events.emit("plan.proposed", { plan, revision: nextState.record.revision }, opts.projectId);
@@ -7988,18 +9843,20 @@ export class ProjectStore {
     });
   }
 
-  /** Player-only approval or change-request decision on an active plan (P0-08: also signs PlayerApprovalBinding when approving a passing active build!). */
+  /** Player-only approval or change-request decision on an active plan (P0-08: also signs PlayerApprovalBinding when approving a passing active build & promotes confirmed candidate landmarks to zoneRules!). */
   async decidePlan(opts: {
     readonly projectId: ProjectId;
     readonly planId: string;
     readonly decision: "approved" | "changes_requested";
     readonly feedback?: string;
+    readonly promoteLandmarks?: boolean;
     readonly actor?: string;
   }): Promise<{
     readonly plan: PlanProposal;
     readonly approvalBinding?: PlayerApprovalBinding;
     readonly approvalBindingStatus: { readonly valid: boolean; readonly reason?: string };
-    readonly syncHeader: StatelessSyncHeader;
+    readonly promotedLandmarksCount?: number;
+    readonly syncHeader: ProjectSyncHeader;
   }> {
     return await this.mutex.runExclusive(opts.projectId, async () => {
       const actor = opts.actor ?? "webui";
@@ -8011,7 +9868,7 @@ export class ProjectStore {
       const state = this.readPersistedState(opts.projectId);
       const idx = state.plans.findIndex((p) => p.planId === opts.planId);
       if (idx < 0) throw new Error(`Plan not found: ${opts.planId}`);
-      const cache = await this.ensureProjectCache(state);
+      let cache = await this.ensureProjectCache(state);
       const now = new Date().toISOString();
       const updatedPlan: PlanProposal = {
         ...state.plans[idx]!,
@@ -8022,6 +9879,48 @@ export class ProjectStore {
       const nextPlans = state.plans.map((p, i) => (i === idx ? updatedPlan : p));
       const nextRev = state.record.revision + 1;
       const approvedBy: "webui_player" | "cli_explicit" = actor === "webui" ? "webui_player" : "cli_explicit";
+
+      // Promote soft candidate `registeredLandmarks` to `zoneRules` ONLY when explicitly confirmed by player!
+      let nextZoneRules = state.record.zoneRules;
+      let promotedLandmarksCount = 0;
+      if (
+        opts.decision === "approved" &&
+        opts.promoteLandmarks !== false &&
+        updatedPlan.registeredLandmarks &&
+        updatedPlan.registeredLandmarks.length > 0
+      ) {
+        const existingIds = new Set(state.record.zoneRules.map((r) => r.id));
+        const added: ZoneIntentRule[] = [];
+        updatedPlan.registeredLandmarks.forEach((lm, lmIdx) => {
+          const ruleId = `landmark_${updatedPlan.planId}_${lmIdx + 1}`;
+          if (existingIds.has(ruleId)) return;
+          existingIds.add(ruleId);
+          const raw: ZoneIntentRule = {
+            id: ruleId,
+            label: lm.label,
+            bounds: lm.bounds,
+            intensity: lm.protection === "strict" ? "locked" : "reskin",
+            landmarkProtection: lm.protection,
+            note: `Player-confirmed landmark from plan ${updatedPlan.planId}`,
+          };
+          added.push(resolveZoneIntentRule(raw).rule);
+        });
+        if (added.length > 0) {
+          nextZoneRules = [...state.record.zoneRules, ...added];
+          promotedLandmarksCount = added.length;
+        }
+      }
+
+      const stateForSigning: PersistedProjectState =
+        promotedLandmarksCount > 0
+          ? {
+              ...state,
+              record: { ...state.record, zoneRules: nextZoneRules },
+            }
+          : state;
+      if (promotedLandmarksCount > 0) {
+        cache = await this.ensureProjectCache(stateForSigning);
+      }
 
       let nextBinding: PlayerApprovalBinding | undefined = this.invalidateApprovalBinding(
         state,
@@ -8036,7 +9935,7 @@ export class ProjectStore {
             snap.audit.offline_checks.passed &&
             snap.impact?.allRequestedPromisesMet !== false);
         if (canSignCurrent) {
-          const target = this.computeCurrentApprovalTarget(state, cache);
+          const target = this.computeCurrentApprovalTarget(stateForSigning, cache);
           nextBinding = {
             approvalId: `appr_${crypto.randomBytes(6).toString("hex")}`,
             projectId: opts.projectId,
@@ -8055,9 +9954,13 @@ export class ProjectStore {
       const nextState = this.appendRevision(
         state,
         actor,
-        `Plan ${opts.planId} ${opts.decision}${opts.feedback ? `: ${opts.feedback.slice(0, 80)}` : ""}`,
-        ["planDecision", ...(nextBinding && !nextBinding.invalidatedReason ? ["approvalBinding"] : [])],
-        {},
+        `Plan ${opts.planId} ${opts.decision}${promotedLandmarksCount > 0 ? ` (+${promotedLandmarksCount} landmark rule(s))` : ""}${opts.feedback ? `: ${opts.feedback.slice(0, 80)}` : ""}`,
+        [
+          "planDecision",
+          ...(promotedLandmarksCount > 0 ? ["zoneRules"] : []),
+          ...(nextBinding && !nextBinding.invalidatedReason ? ["approvalBinding"] : []),
+        ],
+        promotedLandmarksCount > 0 ? { zoneRules: nextZoneRules } : {},
         {
           plans: nextPlans,
           activePlanId: updatedPlan.planId,
@@ -8072,6 +9975,7 @@ export class ProjectStore {
         plan: updatedPlan,
         ...(nextState.approvalBinding ? { approvalBinding: nextState.approvalBinding } : {}),
         approvalBindingStatus,
+        ...(promotedLandmarksCount > 0 ? { promotedLandmarksCount } : {}),
         syncHeader,
       };
     });
@@ -8175,6 +10079,10 @@ export class ProjectStore {
     readonly workerError?: string;
     readonly impact?: PatchMaterializationImpact;
     readonly diff?: CompactWriteDiff;
+    readonly errorsCompact?: readonly CompactErrorGroup[];
+    readonly unverifiedReasonsSummary?: readonly { readonly code: string; readonly humanLabel: string }[];
+    readonly activeIterationKept?: number | null;
+    readonly smartFocusedRender?: boolean;
     readonly auditSummary?: {
       readonly passed: boolean;
       readonly newRegressions: readonly CheckFinding[];
@@ -8452,30 +10360,48 @@ export class ProjectStore {
         const cleanPass = enrichedImpact.allRequestedPromisesMet && effectiveAudit.offline_checks.passed;
         if (!cleanPass) {
           const rejectAuditPath = path.join(projectDir, "analysis", "last_rejected_patch_audit.json");
+          const enrichedRegressions = effectiveAudit.offline_checks.new_regressions.map(enrichCheckFinding);
+          const enrichedAdvisories = effectiveAudit.offline_checks.advisories.map(enrichCheckFinding);
+          const fullImpactLabeled = enrichImpactHumanLabels(enrichedImpact);
           await atomicWriteJson(rejectAuditPath, {
             producer: patchArtifact.producer,
             artifactId: patchArtifact.artifactId,
-            impact: enrichedImpact,
+            impact: fullImpactLabeled,
             diff,
             bom,
-            report: effectiveAudit,
+            report: {
+              ...effectiveAudit,
+              offline_checks: {
+                ...effectiveAudit.offline_checks,
+                new_regressions: enrichedRegressions,
+                advisories: enrichedAdvisories,
+              },
+            },
           });
           const syncHeader = this.buildSyncHeader(state);
           const reasons =
-            enrichedImpact.unverifiedReasons.length > 0
-              ? enrichedImpact.unverifiedReasons.join("; ")
-              : `Audit failed with ${effectiveAudit.offline_checks.new_regressions.length} new regression(s)`;
+            fullImpactLabeled.unverifiedReasons.length > 0
+              ? fullImpactLabeled.unverifiedReasons.join("; ")
+              : `Audit failed with ${enrichedRegressions.length} new regression(s)`;
+          const errorsCompact = aggregateScriptErrorsCompact(fullImpactLabeled, enrichedRegressions);
+          const unverifiedReasonsSummary = fullImpactLabeled.unverifiedReasons.map((code) => ({
+            code,
+            humanLabel: describeUnverifiedReasonZh(code),
+          }));
           const failResp = {
             ok: false,
+            activeIterationKept: state.activeIteration,
             lint: emptyPassLint,
             workerError: `PATCH_VERIFICATION_FAILED: ${reasons}`,
-            impact: enrichedImpact,
+            impact: compactImpactForResponse(fullImpactLabeled),
             diff,
+            errorsCompact,
+            unverifiedReasonsSummary,
             auditSummary: {
               passed: false,
-              newRegressions: effectiveAudit.offline_checks.new_regressions.slice(0, 20),
+              newRegressions: enrichedRegressions.slice(0, 12),
               inheritedWarningsCount: effectiveAudit.offline_checks.inherited_warnings.length,
-              advisories: effectiveAudit.offline_checks.advisories.slice(0, 12),
+              advisories: enrichedAdvisories.slice(0, 12),
               darkSpotsEnclosed: darkSpots.enclosedCount,
               darkSpotsNightOnly: darkSpots.nightOnlyCount,
               darkSpotsTotal: darkSpots.count,
@@ -8521,6 +10447,7 @@ export class ProjectStore {
           summary: opts.summary?.trim() || `Patch iter #${nextIterNum}`,
           seed: opts.seed ?? 42,
           scriptRelPath: "",
+          activePlanId: state.activePlanId ?? null,
           patchRelPath,
           patchSha256,
           producer: patchArtifact.producer,
@@ -8593,13 +10520,13 @@ export class ProjectStore {
         let is2dFallback = false;
         let fallbackNotice: string | undefined;
         let renderError: string | undefined;
+        let smartFocusedRender = false;
         let renderMs = 0;
 
         if (!opts.skipRender) {
           const tRender0 = performance.now();
-          const rendered = await this.renderOverviewSafe(nextStateDraft, cache, {
+          const rendered = await this.renderApplyVerificationSafe(nextStateDraft, cache, snap, {
             layout: opts.layout ?? "grid",
-            target: "current",
             nightPanel4: opts.nightPanel4 ?? false,
             forceCpuFallback: opts.forceCpuFallback,
             subDirRel: `${iterDirRel}/render`,
@@ -8611,6 +10538,7 @@ export class ProjectStore {
           is2dFallback = rendered.is2dFallback;
           fallbackNotice = rendered.fallbackNotice;
           renderError = rendered.renderError;
+          smartFocusedRender = rendered.smartFocusedRender;
         }
         const totalMs = Math.round((performance.now() - tTotal0) * 10) / 10;
 
@@ -8679,17 +10607,28 @@ export class ProjectStore {
           baseOffset: snap.mat.baseOffset,
           limit: 1,
         });
+        const finalRegressions = finalAudit.offline_checks.new_regressions.map(enrichCheckFinding);
+        const finalAdvisories = finalAudit.offline_checks.advisories.map(enrichCheckFinding);
+        const finalImpactLabeled = enrichImpactHumanLabels(finalImpact);
+        const finalErrorsCompact = aggregateScriptErrorsCompact(finalImpactLabeled, finalRegressions);
+        const finalUnverifiedSummary = finalImpactLabeled.unverifiedReasons.map((code) => ({
+          code,
+          humanLabel: describeUnverifiedReasonZh(code),
+        }));
         const response = {
           ok: finalAudit.offline_checks.passed && finalImpact.allRequestedPromisesMet && finalImpact.pausedRiskBranches.length === 0,
           iteration: iterRec,
           lint: emptyPassLint,
-          impact: finalImpact,
+          impact: compactImpactForResponse(finalImpactLabeled),
           diff: finalDiff,
+          ...(finalErrorsCompact.length > 0 ? { errorsCompact: finalErrorsCompact } : {}),
+          ...(finalUnverifiedSummary.length > 0 ? { unverifiedReasonsSummary: finalUnverifiedSummary } : {}),
+          ...(smartFocusedRender ? { smartFocusedRender: true } : {}),
           auditSummary: {
             passed: finalAudit.offline_checks.passed,
-            newRegressions: finalAudit.offline_checks.new_regressions.slice(0, 20),
+            newRegressions: finalRegressions.slice(0, 12),
             inheritedWarningsCount: finalAudit.offline_checks.inherited_warnings.length,
-            advisories: finalAudit.offline_checks.advisories.slice(0, 12),
+            advisories: finalAdvisories.slice(0, 12),
             darkSpotsEnclosed: finalDarkSpots.enclosedCount,
             darkSpotsNightOnly: finalDarkSpots.nightOnlyCount,
             darkSpotsTotal: finalDarkSpots.count,
@@ -8817,6 +10756,7 @@ export class ProjectStore {
         seed,
         scriptRelPath: savedScriptRel,
         scriptSha256,
+        activePlanId: state.activePlanId ?? null,
         patchRelPath,
         patchSha256,
         producer: "script_apply",
@@ -8859,11 +10799,16 @@ export class ProjectStore {
         boundaryTruncated: Boolean(opts.boundaryTruncated),
       });
 
-      cache.activeReplayError = undefined;
-      cache.activeIterationRecord = draftIterRec;
-      cache.activePatchArtifact = patchArtifact;
-      cache.activeGroups = workerRes.groups;
-      const snap = this.computeActiveSnapshot(nextStateDraft, cache, draftIterRec, snapshotKey, {
+      // Evaluate candidate snapshot on an isolated shallow clone of `cache` FIRST so a failing script
+      // NEVER mutates or pollutes the live workbench's active iteration or snapshot!
+      const candidateCache: LoadedProjectCache = {
+        ...cache,
+        activeReplayError: undefined,
+        activeIterationRecord: draftIterRec,
+        activePatchArtifact: patchArtifact,
+        activeGroups: workerRes.groups,
+      };
+      const snap = this.computeActiveSnapshot(nextStateDraft, candidateCache, draftIterRec, snapshotKey, {
         preSkippedCount: workerPreSkippedCount,
         blockedByLockCount: workerRes.blockedByLockCount,
         blockedByPolicyCount: workerRes.blockedByPolicyCount,
@@ -8871,8 +10816,8 @@ export class ProjectStore {
         rejectedOpsSample: workerRes.rejectedOpsSample,
         boundaryTruncated: Boolean(opts.boundaryTruncated),
       });
-      cache.activeSnapshot = snap;
-      cache.activeIterationLoaded = nextIterNum;
+      candidateCache.activeSnapshot = snap;
+      candidateCache.activeIterationLoaded = nextIterNum;
       const materializeMs = Math.round((performance.now() - tMat0) * 10) / 10;
       const auditMs = 0;
 
@@ -8880,7 +10825,31 @@ export class ProjectStore {
       const darkSpots = snap.darkSpots;
       const bom = snap.bom;
       const diff = snap.diff;
-      const activeImpact = snap.impact!;
+      const activeImpact = enrichImpactHumanLabels(snap.impact!);
+      const cleanPass =
+        activeImpact.allRequestedPromisesMet &&
+        audit.offline_checks.passed &&
+        activeImpact.pausedRiskBranches.length === 0;
+
+      if (cleanPass) {
+        cache.activeReplayError = undefined;
+        cache.activeIterationRecord = draftIterRec;
+        cache.activePatchArtifact = patchArtifact;
+        cache.activeGroups = workerRes.groups;
+        cache.activeSnapshot = snap;
+        cache.activeIterationLoaded = nextIterNum;
+      }
+
+      const enrichedRegressions = audit.offline_checks.new_regressions.map(enrichCheckFinding);
+      const enrichedAdvisories = audit.offline_checks.advisories.map(enrichCheckFinding);
+      const enrichedAuditReport: VerifyAndDeliveryReport = {
+        ...audit,
+        offline_checks: {
+          ...audit.offline_checks,
+          new_regressions: enrichedRegressions,
+          advisories: enrichedAdvisories,
+        },
+      };
 
       const auditRelPath = `${iterDirRel}/audit_full.json`;
       const auditFullPath = path.join(projectDir, auditRelPath);
@@ -8896,7 +10865,7 @@ export class ProjectStore {
           nightOnlyCount: darkSpots.nightOnlyCount,
         },
         bom,
-        report: audit,
+        report: enrichedAuditReport,
       });
 
       // Render is strictly decoupled from iteration commit: never lose a valid iteration on render crash!
@@ -8905,13 +10874,13 @@ export class ProjectStore {
       let is2dFallback = false;
       let fallbackNotice: string | undefined;
       let renderError: string | undefined;
+      let smartFocusedRender = false;
       let renderMs = 0;
 
       if (!opts.skipRender) {
         const tRender0 = performance.now();
-        const rendered = await this.renderOverviewSafe(nextStateDraft, cache, {
+        const rendered = await this.renderApplyVerificationSafe(nextStateDraft, candidateCache, snap, {
           layout: opts.layout ?? "grid",
-          target: "current",
           nightPanel4: opts.nightPanel4 ?? false,
           forceCpuFallback: opts.forceCpuFallback,
           subDirRel: `${iterDirRel}/render`,
@@ -8923,6 +10892,7 @@ export class ProjectStore {
         is2dFallback = rendered.is2dFallback;
         fallbackNotice = rendered.fallbackNotice;
         renderError = rendered.renderError;
+        smartFocusedRender = rendered.smartFocusedRender;
       }
       const totalMs = Math.round((performance.now() - tTotal0) * 10) / 10;
 
@@ -8937,9 +10907,9 @@ export class ProjectStore {
           activeImpact.blockedByLockCount + activeImpact.blockedByPolicyCount + activeImpact.invalidBlockStateCount,
         ),
         auditPassed: audit.offline_checks.passed,
-        newRegressionsCount: audit.offline_checks.new_regressions.length,
+        newRegressionsCount: enrichedRegressions.length,
         inheritedWarningsCount: audit.offline_checks.inherited_warnings.length,
-        advisoriesCount: audit.offline_checks.advisories.length,
+        advisoriesCount: enrichedAdvisories.length,
         darkSpotsEnclosed: darkSpots.enclosedCount,
         darkSpotsTotal: darkSpots.count,
         recycleSavingsCount: bom.recycleSavingsCount,
@@ -8961,21 +10931,31 @@ export class ProjectStore {
           totalMs,
         },
       };
-      cache.activeIterationRecord = iterRec;
+      if (cleanPass) {
+        cache.activeIterationRecord = iterRec;
+      }
 
+      // Wave 4A Failed-Apply Isolation:
+      // Record diagnostic iteration in `iterations[]` cleanly for inspection,
+      // but ONLY switch `activeIteration` onto `nextIterNum` when `cleanPass === true`!
+      const nextActiveIter = cleanPass ? nextIterNum : state.activeIteration;
       const nextState = this.appendRevision(
         state,
         opts.actor,
-        `Applied iter #${nextIterNum}: ${iterRec.summary} (${diff.totalChangedVoxels} voxels, audit=${iterRec.auditPassed ? "PASS" : `FAIL(${iterRec.newRegressionsCount})`})`,
-        ["activeIteration", "iterations"],
+        cleanPass
+          ? `Applied iter #${nextIterNum}: ${iterRec.summary} (${diff.totalChangedVoxels} voxels, audit=PASS)`
+          : `Diagnostic failed iter #${nextIterNum}: ${iterRec.summary} (audit=FAIL(${iterRec.newRegressionsCount}); activeIteration kept at ${state.activeIteration === null ? "base" : `#${state.activeIteration}`})`,
+        cleanPass ? ["activeIteration", "iterations"] : ["iterations"],
         {},
         {
-          activeIteration: nextIterNum,
+          activeIteration: nextActiveIter,
           disabledGroupIds: preservedDisabled,
           temporarilyHiddenGroupIds: nextTempHidden,
           deferredGroupIds: nextDeferred,
           rejectedGroupIds: nextRejected,
-          approvalBinding: this.invalidateApprovalBinding(state, "NEW_ITERATION_APPLIED"),
+          ...(cleanPass
+            ? { approvalBinding: this.invalidateApprovalBinding(state, "NEW_ITERATION_APPLIED") }
+            : {}),
           iterations: [...state.iterations, iterRec],
         },
       );
@@ -8988,6 +10968,8 @@ export class ProjectStore {
           projectId: opts.projectId,
           revision: nextState.record.revision,
           iteration: iterRec,
+          activeIteration: nextActiveIter,
+          isolatedFailure: !cleanPass,
         },
         opts.projectId,
       );
@@ -9012,20 +10994,27 @@ export class ProjectStore {
         limit: 1,
       });
 
+      const errorsCompact = aggregateScriptErrorsCompact(activeImpact, enrichedRegressions);
+      const unverifiedReasonsSummary = activeImpact.unverifiedReasons.map((code) => ({
+        code,
+        humanLabel: describeUnverifiedReasonZh(code),
+      }));
+
       const response = {
-        ok:
-          activeImpact.allRequestedPromisesMet &&
-          audit.offline_checks.passed &&
-          activeImpact.pausedRiskBranches.length === 0,
+        ok: cleanPass,
+        ...(!cleanPass ? { activeIterationKept: state.activeIteration } : {}),
         iteration: iterRec,
         lint,
-        impact: activeImpact,
+        impact: compactImpactForResponse(activeImpact),
         diff,
+        ...(errorsCompact.length > 0 ? { errorsCompact } : {}),
+        ...(unverifiedReasonsSummary.length > 0 ? { unverifiedReasonsSummary } : {}),
+        ...(smartFocusedRender ? { smartFocusedRender: true } : {}),
         auditSummary: {
           passed: audit.offline_checks.passed,
-          newRegressions: audit.offline_checks.new_regressions.slice(0, 20),
+          newRegressions: enrichedRegressions.slice(0, 12),
           inheritedWarningsCount: audit.offline_checks.inherited_warnings.length,
-          advisories: audit.offline_checks.advisories.slice(0, 12),
+          advisories: enrichedAdvisories.slice(0, 12),
           darkSpotsEnclosed: darkSpots.enclosedCount,
           darkSpotsNightOnly: darkSpots.nightOnlyCount,
           darkSpotsTotal: darkSpots.count,
@@ -9121,12 +11110,84 @@ export class ProjectStore {
       this.checkExpectedRevision(state, opts.expectedRevision);
 
       let nextActive: number | null;
+      let targetIter: IterationRecord | undefined;
       if (opts.iteration === 0 || opts.iteration === undefined) {
         nextActive = null;
       } else {
-        const exists = state.iterations.some((i) => i.iteration === opts.iteration);
-        if (!exists) throw new Error(`Iteration #${opts.iteration} not found`);
+        targetIter = state.iterations.find((i) => i.iteration === opts.iteration);
+        if (!targetIter) throw new Error(`Iteration #${opts.iteration} not found`);
         nextActive = opts.iteration;
+      }
+
+      // Wave 4A Rollback Sync:
+      // 1. Back up modified workspace script(s) to `<projectDir>/workspace/backups/`
+      // 2. Restore iteration N's script into `workspace/renoblock_<id>.mjs` (and existing `recommendedScriptPath` if different),
+      //    or remove cleanly for N === 0 so `edit_file` workflows NEVER accidentally resurrect rejected groups!
+      const projectDir = getProjectDir(this.homeDir, opts.projectId);
+      const wsDir = assertPathInside(projectDir, path.join(projectDir, "workspace"));
+      const wsBackupsDir = assertPathInside(projectDir, path.join(wsDir, "backups"));
+      const wsScriptPath = this.getProjectWorkspaceScriptPath(opts.projectId);
+      const recScriptPath =
+        state.sourceDir && fs.existsSync(state.sourceDir)
+          ? path.resolve(state.sourceDir, `renoblock_${opts.projectId}.mjs`)
+          : wsScriptPath;
+
+      let targetScriptContent: string | null = null;
+      let targetScriptSha: string | null = null;
+      if (targetIter && targetIter.scriptRelPath) {
+        const savedAbs = assertPathInside(projectDir, path.join(projectDir, targetIter.scriptRelPath));
+        if (fs.existsSync(savedAbs)) {
+          targetScriptContent = fs.readFileSync(savedAbs, "utf8");
+          targetScriptSha = crypto.createHash("sha256").update(Buffer.from(targetScriptContent, "utf8")).digest("hex");
+        }
+      }
+
+      let backupScriptPath: string | undefined;
+      let restoredScriptPath: string | undefined;
+      const backupStamp = `${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 23)}_${crypto.randomBytes(2).toString("hex")}`;
+      const maybeBackupFile = async (filePath: string, tag: string): Promise<void> => {
+        if (!fs.existsSync(filePath)) return;
+        const curBuf = fs.readFileSync(filePath);
+        const curSha = crypto.createHash("sha256").update(curBuf).digest("hex");
+        const differs = targetScriptSha === null ? curBuf.toString("utf8").trim().length > 0 : curSha !== targetScriptSha;
+        if (!differs) return;
+        fs.mkdirSync(wsBackupsDir, { recursive: true });
+        const dst = assertPathInside(
+          projectDir,
+          path.join(wsBackupsDir, `renoblock_${opts.projectId}_${backupStamp}_${tag}_rb${nextActive ?? 0}.mjs`),
+        );
+        await atomicWriteBytes(dst, new Uint8Array(curBuf));
+        if (!backupScriptPath) backupScriptPath = dst;
+      };
+
+      await maybeBackupFile(wsScriptPath, "ws");
+      const hasDistinctExistingRec = recScriptPath !== wsScriptPath && fs.existsSync(recScriptPath);
+      if (hasDistinctExistingRec) {
+        await maybeBackupFile(recScriptPath, "src");
+      }
+
+      if (nextActive === null) {
+        if (fs.existsSync(wsScriptPath)) fs.rmSync(wsScriptPath, { force: true });
+        if (hasDistinctExistingRec && fs.existsSync(recScriptPath)) fs.rmSync(recScriptPath, { force: true });
+      } else if (targetScriptContent !== null) {
+        fs.mkdirSync(wsDir, { recursive: true });
+        await atomicWriteText(wsScriptPath, targetScriptContent);
+        restoredScriptPath = wsScriptPath;
+        if (hasDistinctExistingRec) {
+          await atomicWriteText(recScriptPath, targetScriptContent);
+        }
+      }
+
+      // 3. Restore `activePlanId` to the plan active at iteration N (or undefined/null if none or N === 0)
+      let nextActivePlanId: string | undefined;
+      if (nextActive !== null && targetIter) {
+        if (targetIter.activePlanId !== undefined) {
+          nextActivePlanId = targetIter.activePlanId ?? undefined;
+        } else {
+          // Legacy iteration fallback without recorded activePlanId: find latest plan created <= targetIter.createdAtIso
+          const priorPlans = state.plans.filter((p) => p.createdAtIso <= targetIter.createdAtIso);
+          nextActivePlanId = priorPlans.length > 0 ? priorPlans[priorPlans.length - 1]!.planId : undefined;
+        }
       }
 
       const tempHiddenSet = getTemporarilyHiddenGroupSet(state);
@@ -9141,10 +11202,11 @@ export class ProjectStore {
         state,
         opts.actor ?? "mcp:unknown",
         nextActive === null ? "Rolled back to unmodified base build" : `Rolled back active iteration to #${nextActive}`,
-        ["activeIteration", "disabledGroupIds"],
+        ["activeIteration", "disabledGroupIds", "activePlanId"],
         {},
         {
           activeIteration: nextActive,
+          activePlanId: nextActivePlanId,
           disabledGroupIds: nextDisabled,
           temporarilyHiddenGroupIds: nextTempHidden,
           deferredGroupIds: nextDeferred,
@@ -9157,10 +11219,22 @@ export class ProjectStore {
       const syncHeader = this.buildSyncHeader(nextState);
       this.events.emit(
         "project.updated",
-        { projectId: opts.projectId, revision: nextState.record.revision, activeIteration: nextActive },
+        {
+          projectId: opts.projectId,
+          revision: nextState.record.revision,
+          activeIteration: nextActive,
+          activePlanId: nextActivePlanId ?? null,
+        },
         opts.projectId,
       );
-      const result = { syncHeader, rolledBackToIteration: nextActive };
+      const result = {
+        syncHeader,
+        rolledBackToIteration: nextActive,
+        activePlanId: nextActivePlanId ?? null,
+        workspaceScriptInSync: this.getWorkspaceScriptSyncStatus(nextState).workspaceScriptInSync,
+        ...(restoredScriptPath ? { restoredScriptPath } : {}),
+        ...(backupScriptPath ? { backupScriptPath } : {}),
+      };
       if (opts.opId) ring.set(opts.opId, result);
       return result;
     });
@@ -9203,11 +11277,13 @@ export class ProjectStore {
           opCount: g.ops.length,
           enabled: !disabled.has(g.groupId),
           state: toggleState,
+          humanLabel: describeGroupStateZh(toggleState),
         };
       });
       return {
         syncHeader,
         activeIteration: state.activeIteration,
+        workspaceScriptInSync: this.getWorkspaceScriptSyncStatus(state).workspaceScriptInSync,
         groups,
         disabledGroupIds: disabledList,
         temporarilyHiddenGroupIds: [...tempHidden].sort(),
@@ -10086,6 +12162,7 @@ export class ProjectStore {
         opCount: g.ops.length,
         enabled: !disabledSet.has(g.groupId),
         state: toggleState,
+        humanLabel: describeGroupStateZh(toggleState),
         bounds,
       };
     });
@@ -10145,6 +12222,9 @@ export class ProjectStore {
     return {
       project: state,
       activePlan,
+      annotations: state.record.annotations ?? [],
+      settingsOrigin: this.getEffectiveSettingsOrigin(state.record),
+      workspaceScriptInSync: this.getWorkspaceScriptSyncStatus(state).workspaceScriptInSync,
       approvalBinding: state.approvalBinding ?? null,
       approvalBindingStatus,
       syncHeader,
@@ -10544,8 +12624,9 @@ export class ProjectStore {
       }
       const r = state.record;
       const hasRules = r.zoneRules.length > 0;
+      const hasAnnotations = (r.annotations?.length ?? 0) > 0;
       const hasBanned = r.survivalFilter.bannedBlockIds.length > 0;
-      if (opts.allProjects && !hasRules && !hasBanned) continue;
+      if (opts.allProjects && !hasRules && !hasAnnotations && !hasBanned) continue;
 
       projectCount++;
       lines.push(`## 工程：${r.displayName}（\`${r.projectId}\` · Rev ${r.revision}）`);
@@ -10570,6 +12651,17 @@ export class ProjectStore {
           const lm = z.landmarkProtection && z.landmarkProtection !== "none" ? ` · 地标保护:${z.landmarkProtection}` : "";
           const note = z.note?.trim() ? `：${z.note.trim()}` : "";
           lines.push(`${idx + 1}. **[${intensityLabel[z.intensity] ?? z.intensity}${lm}]** \`${box}\`（${z.label}）${note}`);
+        });
+      }
+      if (hasAnnotations) {
+        lines.push("");
+        lines.push("### 玩家审阅便签（ZoneAnnotations）");
+        (r.annotations ?? []).forEach((ann, idx) => {
+          const b = ann.bounds;
+          const box = `[${b.min.x}..${b.max.x}, Y=${b.min.y}..${b.max.y}, ${b.min.z}..${b.max.z}]`;
+          const tags = ann.quickTags && ann.quickTags.length > 0 ? ` [${ann.quickTags.join(", ")}]` : "";
+          const lbl = ann.label ? `（${ann.label}）` : "";
+          lines.push(`${idx + 1}. \`${box}\`${lbl}${tags}：${ann.comment}`);
         });
       }
       lines.push("");

@@ -11,7 +11,7 @@ import {
 import type { Bounds3, GroupToggleState, HorizontalDir, TransformD4, ZoneIntentRule } from "@renoblock/contracts";
 import { ConflictRevisionStaleError } from "./concurrency.js";
 import { loadGuideContent, type GuideTopic } from "./guides.js";
-import type { ProjectStore, SavedImageArtifact } from "./project-store.js";
+import type { OverviewSection, ProjectStore, SavedImageArtifact } from "./project-store.js";
 
 export interface McpRequestContext {
   readonly client: string;
@@ -65,6 +65,7 @@ const ZoneIntentRuleSchema = z.object({
   landmarkProtection: z.enum(["none", "tweakable", "strict"]).optional(),
   allowMove: z.boolean().optional(),
   allowTerrainEdit: z.boolean().optional(),
+  unlockDecorativeRedstone: z.boolean().optional(),
   note: z.string().optional(),
 });
 
@@ -111,6 +112,12 @@ const CustomViewRequestSchema = z.object({
     .describe("Inclusive Y cutaway [min..max]; blocks at max+1 (ceiling) are cleanly clipped away"),
   bbox: Bounds3Schema.optional(),
   target: z.union([z.literal("full"), Bounds3Schema]).optional(),
+  focusBounds: Bounds3Schema.optional().describe("Frame camera tightly onto focusBounds while keeping the full surrounding build unclipped"),
+  clipBounds: Bounds3Schema.optional().describe("Explicit physical cutaway clipping box (decoupled from focusBounds)"),
+  preset: z
+    .enum(["floorplan_cutaway"])
+    .optional()
+    .describe('Built-in camera preset: "floorplan_cutaway" sets top-down pitch=89 and cutY=[floorY..floorY+1] to eliminate diagonal glass occlusion'),
   label: z.string().optional(),
   nightMix: z.number().min(0).max(1).optional(),
   showDarkSpots: z.boolean().optional(),
@@ -262,6 +269,10 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         layout: z.enum(["separate", "grid"]).optional(),
         target: z.enum(["current", "base"]).optional(),
         skipRender: z.boolean().optional(),
+        sections: z
+          .array(z.enum(["sync", "zones", "annotations", "groups", "skeleton", "paths", "handoff"]))
+          .optional()
+          .describe('For action="overview": return only the requested compact sections (omits 30KB skeleton & renders unless requested)'),
       },
     },
     async (args) => {
@@ -374,25 +385,87 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
           throw new Error(`projects(action="${args.action}") requires explicit \`projectId\``);
         }
         if (args.action === "overview") {
+          const requestedSections = args.sections as readonly OverviewSection[] | undefined;
           const ov = await store.getProjectOverview({
             projectId: args.projectId,
             layout: args.layout ?? reqCtx.defaultLayout,
             target: args.target,
             skipRender: args.skipRender,
+            sections: requestedSections,
           });
           markAiSynced(args.projectId, "projects:overview", ov.state.record.revision);
           const recScript = store.getRecommendedScriptPath(ov.state);
+
+          if (requestedSections && requestedSections.length > 0) {
+            const want = new Set<OverviewSection>(requestedSections);
+            const partial: Record<string, unknown> = {
+              projectId: args.projectId,
+              sections: [...want],
+            };
+            if (want.has("sync")) {
+              partial.syncHeader = ov.syncHeader;
+              partial.isActiveInWebUi = store.getActiveWebUiProject() === args.projectId;
+              partial.buildProfile = ov.state.record.buildProfile;
+              partial.versionId = ov.state.record.versionId;
+              partial.settingsOrigin = ov.settingsOrigin;
+              partial.workspaceScriptInSync = ov.workspaceScriptInSync;
+              partial.edgePolicy = ov.state.record.edgePolicy ?? "ask_if_cut";
+              partial.requireWebUiApproval = Boolean(ov.state.record.requireWebUiApproval);
+              partial.approvalBindingStatus = ov.approvalBindingStatus;
+              partial.activeResourcePacks = store.getActiveResourcePacksSummary(ov.state);
+              partial.activePlan = store.getActivePlan(ov.state) ?? null;
+              partial.handoffSummary = ov.handoffSummary;
+              if (ov.rebasedLiveSiteDigest) partial.rebasedLiveSiteDigest = ov.rebasedLiveSiteDigest;
+              if (ov.confirmedHandEditNotes) partial.confirmedHandEditNotes = ov.confirmedHandEditNotes;
+              if (ov.handEditAdvisoryReminder) partial.handEditAdvisoryReminder = ov.handEditAdvisoryReminder;
+            }
+            if (want.has("zones")) {
+              partial.zoneRules = ov.state.record.zoneRules;
+              partial.survivalFilter = ov.state.record.survivalFilter;
+            }
+            if (want.has("annotations")) {
+              partial.annotations = ov.annotations;
+            }
+            if (want.has("groups")) {
+              partial.workspaceScriptInSync = ov.workspaceScriptInSync;
+              if (ov.activeGroups) partial.activeGroups = ov.activeGroups;
+              if (ov.latestAuditSummary) partial.latestAuditSummary = ov.latestAuditSummary;
+              partial.disabledGroupIds = ov.state.disabledGroupIds;
+              partial.rejectedGroupIds = ov.state.rejectedGroupIds ?? [];
+            }
+            if (want.has("skeleton")) {
+              partial.compactSkeleton = ov.compactSkeleton;
+            }
+            if (want.has("paths")) {
+              partial.analysisPaths = ov.analysisPaths;
+              partial.recommendedScriptPath = recScript;
+            }
+            if (want.has("handoff")) {
+              partial.handoffSummary = ov.handoffSummary;
+            }
+            if (ov.is2dFallback) {
+              partial.is2dFallback = true;
+              partial.fallbackNotice = ov.fallbackNotice;
+            }
+            if (ov.renderError) partial.renderError = ov.renderError;
+            return formatToolResponse(partial, ov.images, reqCtx);
+          }
+
           return formatToolResponse(
             {
               syncHeader: ov.syncHeader,
               isActiveInWebUi: store.getActiveWebUiProject() === args.projectId,
               buildProfile: ov.state.record.buildProfile,
               versionId: ov.state.record.versionId,
+              settingsOrigin: ov.settingsOrigin,
+              workspaceScriptInSync: ov.workspaceScriptInSync,
               zoneRules: ov.state.record.zoneRules,
+              annotations: ov.annotations,
               survivalFilter: ov.state.record.survivalFilter,
               edgePolicy: ov.state.record.edgePolicy ?? "ask_if_cut",
               requireWebUiApproval: Boolean(ov.state.record.requireWebUiApproval),
               approvalBindingStatus: ov.approvalBindingStatus,
+              handoffSummary: ov.handoffSummary,
               ...(ov.rebasedLiveSiteDigest ? { rebasedLiveSiteDigest: ov.rebasedLiveSiteDigest } : {}),
               ...(ov.confirmedHandEditNotes ? { confirmedHandEditNotes: ov.confirmedHandEditNotes } : {}),
               ...(ov.handEditAdvisoryReminder ? { handEditAdvisoryReminder: ov.handEditAdvisoryReminder } : {}),
@@ -467,6 +540,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         projectId: z.string().min(1),
         mode: z.enum([
           "slice",
+          "strip",
           "elevation",
           "locks",
           "probe",
@@ -483,6 +557,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         ]),
         target: z.enum(["current", "base"]).optional(),
         axis: z.enum(["x", "y", "z"]).optional(),
+        along: z.enum(["x", "z"]).optional().describe('For mode="strip": primary row axis ("x"|"z", defaults to longer horizontal axis)'),
         coord: z.number().int().optional(),
         coords: z.array(z.number().int()).max(6).optional(),
         sliceMode: z.enum(["blocks", "locks", "both"]).optional(),
@@ -493,7 +568,15 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         bbox: Bounds3Schema.optional(),
         start: Vec3Schema.optional(),
         networkKind: z.enum(["auto", "rail", "redstone", "waterway", "stair_shaft"]).optional(),
-        blockIds: z.array(z.string()).max(24).optional(),
+        blockIds: z
+          .array(z.string())
+          .max(24)
+          .optional()
+          .describe('Optional for mode="pack_blocks" (auto-selects up to 24 high-frequency & HIGH-drift blocks when omitted) or mode="query"'),
+        clusterSummary: z
+          .boolean()
+          .optional()
+          .describe('For mode="query": group matched coords by Y layer into contiguous [axis, start..end](count) spans instead of flat tuples'),
         maxSpan: z.number().int().min(8).max(48).optional(),
         points: z
           .array(z.union([Vec3Schema, z.array(z.number().int()).min(3).max(3)]))
@@ -552,7 +635,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         liveSchematicPath: z
           .string()
           .optional()
-          .describe("For mode='reconcile_live': read-only path to live-site .litematic exported from in-game"),
+          .describe("For mode='reconcile_live': read-only path to live-site .litematic exported from in-game (optional for .mca world projects — auto re-reads world window when omitted)"),
         liveRegionName: z
           .string()
           .optional()
@@ -570,6 +653,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
           mode: args.mode,
           target: args.target,
           axis: args.axis,
+          along: args.along,
           coord: args.coord,
           coords: args.coords,
           sliceMode: args.sliceMode,
@@ -581,6 +665,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
           start: args.start,
           networkKind: args.networkKind,
           blockIds: args.blockIds,
+          clusterSummary: args.clusterSummary,
           maxSpan: args.maxSpan,
           points: normPoints,
           minY: args.minY,
@@ -636,7 +721,12 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     async (args) => {
       try {
         store.events.recordClientSeen(reqCtx.client, "render_view", args.projectId);
-        const normalizedViews: (CustomViewRequest & { readonly storyId?: string })[] | undefined = args.views?.map((v) => {
+        const normalizedViews: (CustomViewRequest & {
+          readonly storyId?: string;
+          readonly focusBounds?: Bounds3;
+          readonly clipBounds?: Bounds3;
+          readonly preset?: "floorplan_cutaway";
+        })[] | undefined = args.views?.map((v) => {
           const cutObj =
             typeof v.cutY === "number"
               ? { max: v.cutY }
@@ -646,14 +736,17 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
                     ...(v.cutY.max !== undefined ? { max: v.cutY.max } : {}),
                   }
                 : undefined;
-          const targetBox = v.bbox ?? v.target;
+          const legacyTarget = v.bbox ?? v.target;
           return {
-            angle: normalizeViewAngle(v.angle ?? "SE"),
+            angle: normalizeViewAngle(v.angle ?? (v.preset === "floorplan_cutaway" ? "top" : "SE")),
             ...(v.pitch !== undefined ? { pitch: normalizeViewPitch(v.pitch) } : {}),
             ...(v.mode !== undefined ? { mode: normalizeViewMode(v.mode) } : {}),
             ...(v.storyId ? { storyId: v.storyId } : {}),
             ...(cutObj ? { cutY: cutObj } : {}),
-            ...(targetBox ? { target: targetBox as "full" | Bounds3 } : {}),
+            ...(v.clipBounds ? { clipBounds: v.clipBounds as Bounds3 } : {}),
+            ...(v.focusBounds ? { focusBounds: v.focusBounds as Bounds3 } : {}),
+            ...(v.preset ? { preset: v.preset } : {}),
+            ...(!v.clipBounds && legacyTarget ? { target: legacyTarget as "full" | Bounds3 } : {}),
             ...(v.label ? { label: v.label } : {}),
             ...(v.nightMix !== undefined ? { nightMix: v.nightMix } : {}),
             ...(v.showDarkSpots !== undefined ? { showDarkSpots: v.showDarkSpots } : {}),
@@ -818,11 +911,17 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
             ok: res.ok,
             syncHeader: res.syncHeader,
             replayedFromOpId: res.replayedFromOpId ?? false,
+            ...(res.activeIterationKept !== undefined ? { activeIterationKept: res.activeIterationKept } : {}),
             ...(res.iteration ? { iteration: res.iteration } : {}),
             lint: res.lint,
             ...(res.workerError ? { workerError: res.workerError } : {}),
             ...(res.impact ? { impact: res.impact } : {}),
             ...(res.diff ? { diff: res.diff } : {}),
+            ...(res.errorsCompact && res.errorsCompact.length > 0 ? { errorsCompact: res.errorsCompact } : {}),
+            ...(res.unverifiedReasonsSummary && res.unverifiedReasonsSummary.length > 0
+              ? { unverifiedReasonsSummary: res.unverifiedReasonsSummary }
+              : {}),
+            ...(res.smartFocusedRender ? { smartFocusedRender: true } : {}),
             ...(res.auditSummary ? { auditSummary: res.auditSummary } : {}),
             ...(res.bomSummary ? { bomSummary: res.bomSummary } : {}),
             ...(res.lightDiag ? { lightDiag: res.lightDiag } : {}),

@@ -239,6 +239,24 @@ test("Batch 1 daemon: global packs add/toggle/remove, creative bannedBlockIds en
       applyRes.auditSummary?.newRegressions.some((r) => r.ruleId === "USER_BANNED_BLOCK"),
       "Expected USER_BANNED_BLOCK finding",
     );
+    // Wave 4A failed-apply isolation: failing banned script MUST NOT switch activeIteration away from null!
+    assert.equal(daemon.store.getPersistedProject(pid).activeIteration, null);
+
+    // Apply a passing non-banned script to check activeGroups bounds & activeBomFull in getProjectDetail
+    fs.writeFileSync(
+      recPath,
+      `export function renovate(ctx) { ctx.inGroup("test_ok", () => { ctx.set(2, 1, 2, "minecraft:stone_bricks"); }); }\n`,
+      "utf8",
+    );
+    const okRes = await daemon.store.applyScript({
+      projectId: pid,
+      expectedRevision: applyRes.syncHeader.currentRevision,
+      scriptPath: recPath,
+      summary: "Place allowed stone bricks in creative mode",
+      skipRender: true,
+      actor: "test",
+    });
+    assert.equal(okRes.ok, true);
 
     // Check activeGroups bounds & activeBomFull in getProjectDetail
     const detail = (await daemon.store.getProjectDetail(pid)) as {
@@ -248,8 +266,8 @@ test("Batch 1 daemon: global packs add/toggle/remove, creative bannedBlockIds en
         darkSpotsSummary: { builtArea: unknown; samples: unknown[] };
       };
     };
-    assert.equal(detail.detail.activeGroups[0]?.groupId, "test_ban");
-    assert.deepEqual(detail.detail.activeGroups[0]?.bounds?.min, { x: 2, y: 2, z: 2 });
+    assert.equal(detail.detail.activeGroups[0]?.groupId, "test_ok");
+    assert.deepEqual(detail.detail.activeGroups[0]?.bounds?.min, { x: 2, y: 1, z: 2 });
     assert.ok(detail.detail.activeBomFull !== null);
     assert.ok(detail.detail.darkSpotsSummary.builtArea !== undefined);
 
@@ -330,7 +348,7 @@ test("Batch 1 daemon: global packs add/toggle/remove, creative bannedBlockIds en
       method: "POST",
       headers,
       body: JSON.stringify({
-        groupId: "test_ban",
+        groupId: "test_ok",
         enabled: false,
         expectedRevision: planRes.syncHeader.currentRevision,
       }),
@@ -340,7 +358,7 @@ test("Batch 1 daemon: global packs add/toggle/remove, creative bannedBlockIds en
       syncHeader: { activeConstraints: { disabledGroupIds: string[] } };
       aiSyncStatus: { pendingWebUiChangesCount: number };
     };
-    assert.deepEqual(detailDirty.syncHeader.activeConstraints.disabledGroupIds, ["test_ban"]);
+    assert.deepEqual(detailDirty.syncHeader.activeConstraints.disabledGroupIds, ["test_ok"]);
     assert.equal(detailDirty.aiSyncStatus.pendingWebUiChangesCount, 1);
 
     // AI syncs again -> pending count resets to 0

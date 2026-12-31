@@ -270,12 +270,24 @@ test("Wave 2.5 · P0-02: pre-skipped locked + invalid script ops fail ok/promise
     assert.ok(regs.some((r) => r.pos.x === 6 && r.pos.y === 1 && r.pos.z === 4));
     assert.ok(regs.some((r) => r.pos.x === 2 && r.pos.y === 1 && r.pos.z === 1));
 
+    // Wave 4A failed-apply isolation: failed script MUST NOT move activeIteration away from base (null)
+    assert.equal(store.getPersistedProject(pid).activeIteration, null);
+    // Explicitly check out the recorded diagnostic iteration to verify hot + cold exportDelivery still block it!
+    const checkedOut = await store.getScriptHistory({
+      projectId: pid,
+      action: "rollback",
+      iteration: applied.iteration!.iteration,
+      expectedRevision: applied.syncHeader.currentRevision,
+      actor: "webui",
+    });
+    const revCheckedOut = (checkedOut.syncHeader as { currentRevision: number }).currentRevision;
+
     // exportDelivery MUST refuse (never verified_delivery!)
     await assert.rejects(
       async () =>
         await store.exportDelivery({
           projectId: pid,
-          expectedRevision: applied.syncHeader.currentRevision,
+          expectedRevision: revCheckedOut,
         }),
       /EXPORT_BLOCKED_AUDIT_FAILED/,
     );
@@ -287,7 +299,7 @@ test("Wave 2.5 · P0-02: pre-skipped locked + invalid script ops fail ok/promise
         async () =>
           await coldStore.exportDelivery({
             projectId: pid,
-            expectedRevision: applied.syncHeader.currentRevision,
+            expectedRevision: revCheckedOut,
           }),
         /EXPORT_BLOCKED_AUDIT_FAILED/,
       );
@@ -697,8 +709,18 @@ test("Wave 2.5 · P0-06: anti-rename resurrection blocks renamed group A2 with R
       (sneak.impact?.unverifiedReasons ?? []).some((r) => r.startsWith("REJECTED_DIFF_RESURRECTION_BLOCKED")),
       `Expected REJECTED_DIFF_RESURRECTION_BLOCKED, got ${JSON.stringify(sneak.impact?.unverifiedReasons)}`,
     );
+    assert.equal(store.getPersistedProject(pid).activeIteration, 1, "Failed resurrection script MUST keep activeIteration pinned at 1");
     rev = sneak.syncHeader.currentRevision;
 
+    // Explicitly checking out the diagnostic resurrection iteration still blocks exportDelivery!
+    const checkoutSneak = await store.getScriptHistory({
+      projectId: pid,
+      action: "rollback",
+      iteration: sneak.iteration!.iteration,
+      expectedRevision: rev,
+      actor: "webui",
+    });
+    rev = (checkoutSneak.syncHeader as { currentRevision: number }).currentRevision;
     await assert.rejects(
       async () => await store.exportDelivery({ projectId: pid, expectedRevision: rev }),
       /REJECTED_DIFF_RESURRECTION_BLOCKED/,

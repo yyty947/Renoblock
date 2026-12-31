@@ -87,7 +87,7 @@ Usage:
   renoblock player <group-decide|approve|configure|global-settings|exemplar-confirm> [--project <proj_id>] [--home <dir>] [--port 19417]
   renoblock world <scan|extract|trace> --world <worldDir> [--dimension <dim>] [--bounds <x0,y0,z0,x1,y1,z1>] [--out <file.litematic>] [--create-project] [--max-trace-depth <n>] [--sample-regions <n>]
   renoblock compare <base.litematic> <candidate.litematic> [--profile survival_base|creative_landmark] [--boundary-truncated]
-  renoblock ledger <reconcile|accept-live> --project <proj_id> --live <live.litematic> [--accept-live] [--lock-hand-edits] [--lock] [--protect-mode advisory|lock] [--home <dir>] [--port 19417]
+  renoblock ledger <reconcile|accept-live> --project <proj_id> [--live <live.litematic>] [--accept-live] [--lock-hand-edits] [--lock] [--protect-mode advisory|lock] [--home <dir>] [--port 19417]
   renoblock exemplar <preview|confirm> --project <proj_id> [--exemplar-bounds <x0,y0,z0,x1,y1,z1> --target-anchor <x,y,z> | --patch <patchPath>] [--before <path>] [--after <path>] [--rot-y <0|90|180|270>] [--mirror-x] [--home <dir>] [--port 19417]
   renoblock gametest (--project <proj_id> [--target current|base] | --schematic <file.litematic> [--region <name>]) [--contract <jsonOrFile>] [--test-id <id>] [--accept-mojang-eula] [--mirror auto|mojang|bmclapi] [--workdir <dir>]
 `);
@@ -657,12 +657,12 @@ async function cmdLedger(
   }
   const projectId = (typeof flags.project === "string" ? flags.project.trim() : "") as ProjectId;
   const livePath = typeof flags.live === "string" ? flags.live : positionals[1] ?? "";
-  if (!projectId || !livePath) {
+  if (!projectId) {
     throw new Error(
-      "Usage: renoblock ledger <reconcile|accept-live> --project <proj_id> --live <live.litematic> [--accept-live] [--lock-hand-edits] [--lock] [--protect-mode advisory|lock] [--home <dir>] [--port <port>]",
+      "Usage: renoblock ledger <reconcile|accept-live> --project <proj_id> [--live <live.litematic>] [--accept-live] [--lock-hand-edits] [--lock] [--protect-mode advisory|lock] [--home <dir>] [--port <port>]",
     );
   }
-  const absLive = path.resolve(livePath);
+  const absLive = livePath.trim() ? path.resolve(livePath) : undefined;
   const liveRegionName = typeof flags["live-region"] === "string" ? flags["live-region"] : undefined;
   const lockHandEdits = flags["lock-hand-edits"] === true || flags.lock === true;
   const acceptLiveFlag = sub === "accept-live" || flags["accept-live"] === true || lockHandEdits;
@@ -693,7 +693,7 @@ async function cmdLedger(
           method: "POST",
           headers,
           body: JSON.stringify({
-            liveSchematicPath: absLive,
+            ...(absLive ? { liveSchematicPath: absLive } : {}),
             ...(liveRegionName ? { liveRegionName } : {}),
             ...(expectedRevision !== undefined && Number.isInteger(expectedRevision) ? { expectedRevision } : {}),
             ...(expectedLiveSiteDigest ? { expectedLiveSiteDigest } : {}),
@@ -710,7 +710,7 @@ async function cmdLedger(
     try {
       const accepted = await store.acceptLiveHandEdits({
         projectId,
-        liveSchematicPath: absLive,
+        ...(absLive ? { liveSchematicPath: absLive } : {}),
         liveRegionName,
         ...(expectedRevision !== undefined && Number.isInteger(expectedRevision) ? { expectedRevision } : {}),
         ...(expectedLiveSiteDigest ? { expectedLiveSiteDigest } : {}),
@@ -735,7 +735,10 @@ async function cmdLedger(
       {
         method: "POST",
         headers,
-        body: JSON.stringify({ liveSchematicPath: absLive, ...(liveRegionName ? { liveRegionName } : {}) }),
+        body: JSON.stringify({
+          ...(absLive ? { liveSchematicPath: absLive } : {}),
+          ...(liveRegionName ? { liveRegionName } : {}),
+        }),
       },
     );
     const text = await res.text();
@@ -757,7 +760,7 @@ async function cmdLedger(
           method: "POST",
           headers,
           body: JSON.stringify({
-            liveSchematicPath: absLive,
+            ...(absLive ? { liveSchematicPath: absLive } : {}),
             ...(liveRegionName ? { liveRegionName } : {}),
             ...(parsed.syncHeader?.currentRevision !== undefined
               ? { expectedRevision: parsed.syncHeader.currentRevision }
@@ -782,13 +785,13 @@ async function cmdLedger(
   try {
     const rec = await store.reconcileLiveSite({
       projectId,
-      liveSchematicPath: absLive,
+      ...(absLive ? { liveSchematicPath: absLive } : {}),
       liveRegionName,
     });
     if (acceptLiveFlag && rec.protectedHandEditPositions.length > 0) {
       const accepted = await store.acceptLiveHandEdits({
         projectId,
-        liveSchematicPath: absLive,
+        ...(absLive ? { liveSchematicPath: absLive } : {}),
         liveRegionName,
         expectedRevision: rec.syncHeader.currentRevision,
         expectedLiveSiteDigest: rec.liveSiteDigest,
