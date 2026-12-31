@@ -10,7 +10,7 @@
 
 - **配比与成簇**：约 60% 冷静主墙 + 30% 对比大面 + 10% 焦点点缀。小面积墙（宽 <15 格）每面只选 **2–3 种近似明度同色系方块**（兼顾色盲可读性），用 `ctx.noise3D(x, y, z, 0.20~0.28)` 低频成簇，杜绝单格随机“块呕”。
 - **噪点频段匹配**：勿把极平滑的 `terracotta`/`concrete` 散拼进高噪点的 `cobblestone`/`planks`；顺勒脚/背阴角/檐下自然过渡，严禁按 `y` 硬刷笔直水平“千层糕”色带；干净现代建筑无需强行做旧。
-- **物理与朝向合法**：石墙禁塞泥土/木头/TNT/切石机/铁门；注意熔炉顶面、织布机侧面等方向纹理；生存道路平整易辨，不混高反差绊脚块。
+- **物理与形状安全**：石墙禁塞泥土/木头/TNT/切石机/铁门；注意熔炉顶面、织布机侧面等方向纹理；生存道路平整易辨。使用材质族映射（如 `ctx.pat.familySwap`）时系统已做形状安全保护——目标族缺配套楼梯/半砖时会保留原格并列缺口，避免把屋面或台阶失形降级为整块。
 
 ## 三、生存分档（`survivalPreset`）、就地回收与版本细节
 
@@ -23,9 +23,11 @@
 
 ## 四、自定义资源包与实用照明验收
 
-- **资源包核对**：挂载自定义资源包时核对 `packVisualDrifts`，对高偏移方块调 `inspect_space(mode="pack_blocks", blockIds=[...])` 看无模糊最近邻对比图。
+- **资源包一键核色差（勿去 `overview` 盲找字段）**：挂载自定义资源包时，直接调用 **`inspect_space(mode="pack_blocks")`（可省略 `blockIds` 走自动模式）**，自动挑出当前工程高频方块与高漂移（魔改）代表块并输出无模糊最近邻对比图；必要时再传自定义 `blockIds`（<=24）定向补查。
+- **脚本取色与资源包同步**：启用自定义资源包时，`ctx.mask.colorNear` 与风格取色共用当前生效资源包颜色表，可顺手核对覆盖率，避免拿原版色感误判魔改材质。
 - **照明流派继承 `styleDna`**：现代/科幻风优先 `sea_lantern`、`end_rod`、蛙明灯、亮 `redstone_lamp` 或透光深玻腰线洗墙/地毯半砖暗藏灯带（别一律挂黑色铁灯笼）；木石/古建风延续灯笼、营火、壁灯或蜡烛。
-- **分清建筑暗点与固有地下溶洞**：
+- **分清新增暗点、原有溶洞与异维度天光**：
   - `SPAWN_DARK_SPOT.pos` 是地板上方空气格 **`y+1`**；`1.18+` 阈值 `blockLight >= 1`，`<=1.17` 需 `>= 8`（灵魂灯笼/火把仅 10 级亮度）。
-  - 重地形地图地底常有上千固有溶洞暗点，验收以 **`auditSummary.builtAreaDarkSpots`** 为准；需要排查具体漏灯坐标时直接调 **`inspect_space(mode="dark_spots", bbox=..., minY=...)`**，再配合 `render_view(nightOverview=true)` 复查。
-  - 若调用 `ctx.autoSpawnProofLight(...)`，可直接从 `script_apply` 返回的 **`lightDiag`** 核实实际补灯数与跳过原因。
+  - 下界/末地等无天光或顶面裁切场景不报 `night_only`，只看方块光与待验项。
+  - 重地形地图地底常有固有溶洞暗点，验收以 **`auditSummary.builtAreaDarkSpots`** 与**改后新增暗点**（尤其通路、耕地、工作位）为准；排查坐标直接调 **`inspect_space(mode="dark_spots", bbox=..., minY=...)`**，再配 `render_view(nightOverview=true)` 复查。
+  - 调用 `ctx.autoSpawnProofLight(...)` 后，从 `script_apply` 返回的 **`lightDiag`** 核实照明前后暗点变化、补灯数与跳过原因。
