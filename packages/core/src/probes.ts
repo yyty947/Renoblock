@@ -268,7 +268,7 @@ function deltaToHorizDir(dx: number, dz: number): HorizontalDir | null {
  * Exact shape/slope port connectivity between two adjacent rail blocks (Codex C7).
  * Prevents parallel tracks (e.g. two side-by-side `north_south` lines) from merging by raw proximity.
  */
-export function areRailsPortConnected(
+function areAdjacentRailsPortConnected(
   specA: BlockStateSpec,
   dx: number,
   dy: number,
@@ -388,7 +388,7 @@ export function traceNetwork(
           if (ir.presence[ni] !== VoxelPresence.BLOCK) continue;
           const ns = ir.palette[ir.paletteIndices[ni]!]!;
           if (!matchesKind(ns.blockId, "rail")) continue;
-          if (areRailsPortConnected(curSpec, dx, dy, dz, ns)) {
+          if (areAdjacentRailsPortConnected(curSpec, dx, dy, dz, ns)) {
             pushNeighbor(ni);
           }
         }
