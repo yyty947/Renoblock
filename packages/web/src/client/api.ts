@@ -749,6 +749,7 @@ export class RenoblockApiClient {
   ): Promise<SmartSelectResult> {
     return await this.requestJson<SmartSelectResult>(`/api/projects/${projectId}/smart-select`, {
       method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(opts),
     });
   }
