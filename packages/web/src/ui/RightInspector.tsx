@@ -47,6 +47,7 @@ import type {
   LandmarkProtectionLevel,
   ProjectEdgePolicy,
   SurvivalProgressPreset,
+  WorldWriteBackTxPhase,
   ZoneAnnotation,
   ZoneIntentRule,
 } from "@renoblock/contracts";
@@ -131,6 +132,40 @@ function onCardKey(e: KeyboardEvent<HTMLElement>, action: () => void) {
   }
 }
 
+function formatDimensionLabel(dim?: string | null): string {
+  if (!dim) return "未指定维度";
+  if (dim === "minecraft:overworld" || dim === "overworld") return "主世界 (minecraft:overworld)";
+  if (dim === "minecraft:the_nether" || dim === "the_nether") return "下界 (minecraft:the_nether)";
+  if (dim === "minecraft:the_end" || dim === "the_end") return "末地 (minecraft:the_end)";
+  return dim;
+}
+
+function formatBoundsRange(bounds?: Bounds3 | null): string {
+  if (!bounds) return "未指定范围";
+  return `X ${bounds.min.x}..${bounds.max.x}, Y ${bounds.min.y}..${bounds.max.y}, Z ${bounds.min.z}..${bounds.max.z}`;
+}
+
+function formatTxPhase(phase: WorldWriteBackTxPhase): string {
+  switch (phase) {
+    case "prepared":
+      return "已准备 (prepared)";
+    case "staged":
+      return "已暂存 (staged)";
+    case "replacing":
+      return "替换写入中 (replacing)";
+    case "rolling_back":
+      return "回滚还原中 (rolling_back)";
+    case "committed":
+      return "已写回 (committed)";
+    case "aborted":
+      return "已中止 (aborted)";
+    case "rolled_back":
+      return "已回滚 (rolled_back)";
+    case "manual_intervention_required":
+      return "需人工核对 (manual_intervention_required)";
+  }
+}
+
 export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
   const detail = wb.detail;
   const [planFeedback, setPlanFeedback] = useState("");
@@ -175,6 +210,16 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
   useEffect(() => {
     setRecycleFirst(profile === "survival_base");
   }, [profile]);
+
+  // Automatically reset external-backup confirmation whenever project, revision, freshness, or preview changes!
+  useEffect(() => {
+    setConfirmExternalBackup(false);
+  }, [
+    wb.activeProjectId,
+    detail?.project.record.revision,
+    wb.worldFreshness,
+    wb.worldWriteBackPreview?.previewDigest,
+  ]);
 
   // Reset form fields cleanly whenever a fresh draft (not editing an existing item) is started or cleared
   useEffect(() => {
@@ -465,17 +510,47 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
   const builtDarkNight = darkSummary?.builtArea?.nightOnly ?? darkSummary?.nightOnly ?? 0;
   const undergroundDark = darkSummary?.inheritedUnderground ?? 0;
 
+  const projectMatchesActive = Boolean(wb.activeProjectId && record.projectId === wb.activeProjectId);
+  const highRiskWriteBackDisabled = isAiBusy || wb.detailLoading || wb.writeBackBusy || !projectMatchesActive;
+  const matchedWorldStatus =
+    projectMatchesActive && wb.worldWriteBackStatus?.projectId === record.projectId
+      ? wb.worldWriteBackStatus
+      : null;
+  const matchedWorldPreview =
+    projectMatchesActive && wb.worldWriteBackPreview?.projectId === record.projectId
+      ? wb.worldWriteBackPreview
+      : null;
+  const matchedLastReceipt =
+    projectMatchesActive && wb.lastWorldWriteBackReceipt?.projectId === record.projectId
+      ? wb.lastWorldWriteBackReceipt
+      : null;
+
   const freshnessSig = wb.worldFreshness
     ? `${wb.worldFreshness.status}:${wb.worldFreshness.changedChunks.map((c) => `${c.cx},${c.cz}:${c.currTs}`).join("|")}`
     : null;
-  const showWorldFreshnessBanner =
-    wb.worldFreshness?.status === "changed" && freshnessSig !== wb.dismissedFreshnessKey;
+  const showWorldFreshnessChangedBanner =
+    projectMatchesActive &&
+    wb.worldFreshness?.status === "changed" &&
+    freshnessSig !== wb.dismissedFreshnessKey;
+  const showWorldFreshnessUnknownBanner =
+    projectMatchesActive &&
+    (wb.worldFreshness?.status === "unknown" || wb.worldFreshness?.status === "missing_region") &&
+    freshnessSig !== wb.dismissedFreshnessKey;
   const latestCommittedWriteBack =
-    wb.worldWriteBackStatus?.journals.find((j) => j.phase === "committed") ?? null;
+    matchedWorldStatus?.journals.find((j) => j.phase === "committed") ?? null;
+  const rollbackTarget = matchedLastReceipt ?? latestCommittedWriteBack;
+  const reconcileHasHandEdits = Boolean(
+    wb.worldReconcilePreview &&
+      (wb.worldReconcilePreview.protectedHandEditPositions.length > 0 ||
+        wb.worldReconcilePreview.summary.playerHandEditedCount > 0),
+  );
+  const reconcileHasCompletedProgress = Boolean(
+    wb.worldReconcilePreview && wb.worldReconcilePreview.summary.builtAsPlannedCount > 0,
+  );
 
   return (
     <aside className="rb-inspector" aria-label="右侧工程检查器">
-      {showWorldFreshnessBanner && (
+      {showWorldFreshnessChangedBanner && (
         <div
           role="status"
           style={{
@@ -499,7 +574,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
             <Button
               size="small"
               appearance="primary"
-              disabled={isAiBusy}
+              disabled={highRiskWriteBackDisabled}
               onClick={() => void wb.reconcileLiveWorldSite()}
             >
               查看变化并同步实景
@@ -514,7 +589,51 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
           </div>
         </div>
       )}
-      {wb.worldReconcilePreview && (
+      {showWorldFreshnessUnknownBanner && wb.worldFreshness && (
+        <div
+          role="status"
+          style={{
+            margin: "8px 10px 0",
+            padding: "8px 10px",
+            borderRadius: "var(--borderRadiusMedium)",
+            background: "var(--colorNeutralBackground2)",
+            color: "var(--colorNeutralForeground1)",
+            border: "1px solid var(--colorNeutralStroke1)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 6,
+            fontSize: 12,
+          }}
+        >
+          <div style={{ fontWeight: 600 }}>
+            {wb.worldFreshness.status === "missing_region"
+              ? "存档区域文件缺失或尚未生成（保持上次快照）"
+              : "暂无法确认存档区域是否发生变化"}
+          </div>
+          <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
+            {wb.worldFreshness.message ||
+              "当前读取时间戳失败或基线不完整，不会推定为无变化；可尝试读取最新实景核对。"}
+          </Caption1>
+          <div className="rb-row" style={{ gap: 6 }}>
+            <Button
+              size="small"
+              appearance="secondary"
+              disabled={highRiskWriteBackDisabled}
+              onClick={() => void wb.reconcileLiveWorldSite()}
+            >
+              读取实景核对
+            </Button>
+            <Button
+              size="small"
+              appearance="subtle"
+              onClick={() => wb.dismissWorldFreshnessBanner()}
+            >
+              暂不提示
+            </Button>
+          </div>
+        </div>
+      )}
+      {projectMatchesActive && wb.worldReconcilePreview && (
         <div
           role="status"
           style={{
@@ -548,22 +667,47 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
               : ""}
           </Caption1>
           <div className="rb-row" style={{ gap: 6, flexWrap: "wrap" }}>
-            <Button
-              size="small"
-              appearance="primary"
-              disabled={isAiBusy || wb.worldReconcilePreview.protectedHandEditPositions.length === 0}
-              onClick={() => void wb.acceptLiveWorldSite("advisory")}
-            >
-              并入最新实景（默认提醒 AI）
-            </Button>
-            <Button
-              size="small"
-              appearance="secondary"
-              disabled={isAiBusy || wb.worldReconcilePreview.protectedHandEditPositions.length === 0}
-              onClick={() => void wb.acceptLiveWorldSite("lock")}
-            >
-              并入并给手改加红锁
-            </Button>
+            {!reconcileHasHandEdits && reconcileHasCompletedProgress ? (
+              <Button
+                size="small"
+                appearance="primary"
+                disabled={highRiskWriteBackDisabled}
+                onClick={() =>
+                  void wb.acceptLiveWorldSite("advisory", { syncCompletedProgress: true })
+                }
+              >
+                同步已完成施工进度
+              </Button>
+            ) : (
+              <>
+                <Button
+                  size="small"
+                  appearance="primary"
+                  disabled={highRiskWriteBackDisabled || (!reconcileHasHandEdits && !reconcileHasCompletedProgress)}
+                  onClick={() =>
+                    void wb.acceptLiveWorldSite("advisory", {
+                      syncCompletedProgress: reconcileHasCompletedProgress,
+                    })
+                  }
+                >
+                  {reconcileHasCompletedProgress
+                    ? "同步已完成施工进度并并入实景"
+                    : "并入最新实景（默认提醒 AI）"}
+                </Button>
+                <Button
+                  size="small"
+                  appearance="secondary"
+                  disabled={highRiskWriteBackDisabled || !reconcileHasHandEdits}
+                  onClick={() =>
+                    void wb.acceptLiveWorldSite("lock", {
+                      syncCompletedProgress: reconcileHasCompletedProgress,
+                    })
+                  }
+                >
+                  并入并给手改加红锁
+                </Button>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -874,7 +1018,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                     <Button
                       size="small"
                       appearance="primary"
-                      disabled={isAiBusy}
+                      disabled={highRiskWriteBackDisabled}
                       style={{ flexShrink: 0 }}
                       onClick={() => void wb.approveDelivery()}
                     >
@@ -2148,7 +2292,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                   <Button
                     size="small"
                     appearance="primary"
-                    disabled={isAiBusy}
+                    disabled={highRiskWriteBackDisabled}
                     style={{ flexShrink: 0 }}
                     onClick={() => void wb.approveDelivery()}
                   >
@@ -2158,6 +2302,7 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
               )}
               <Button
                 appearance="primary"
+                disabled={highRiskWriteBackDisabled}
                 icon={<ArrowDownloadRegular />}
                 onClick={() => void wb.exportDelivery(recycleFirst, exportPathInput.trim() || undefined)}
               >
@@ -2204,10 +2349,10 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
               )}
             </div>
 
-            {wb.worldWriteBackStatus?.worldSource && (
+            {matchedWorldStatus?.worldSource && (
               <div className="rb-section-card">
                 <div className="rb-row-between">
-                  <strong style={{ fontSize: 13 }}>直接写回原存档（单区域 `.mca`）</strong>
+                  <strong style={{ fontSize: 13 }}>直接写回原存档（单区域 .mca）</strong>
                   <Badge size="small" appearance="tint" color="brand">
                     D1 离线直写
                   </Badge>
@@ -2215,7 +2360,33 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                 <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
                   写回前请先在 Minecraft 内点「保存并退回标题画面」（不用关闭游戏，也不用关 Renoblock）。写回约 1 秒并自动保留该区域局部备份；请确保你已自备完整存档总备份。
                 </Caption1>
-                {wb.worldWriteBackStatus.hasPendingRecovery && (
+                <div
+                  style={{
+                    padding: "6px 8px",
+                    borderRadius: "var(--borderRadiusMedium)",
+                    background: "var(--colorNeutralBackground2)",
+                    border: "1px solid var(--colorNeutralStroke2)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 2,
+                  }}
+                >
+                  <Caption1 className="rb-mono" style={{ overflowWrap: "anywhere", fontSize: 11.5 }}>
+                    存档路径：{matchedWorldStatus.worldSource.worldDir}
+                  </Caption1>
+                  <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
+                    维度：{formatDimensionLabel(matchedWorldStatus.worldSource.dimensionId)} · 修订：第 {record.revision} 版
+                  </Caption1>
+                  <Caption1 className="rb-mono" style={{ color: "var(--colorNeutralForeground3)", fontSize: 11.5 }}>
+                    窗口范围：{formatBoundsRange(matchedWorldStatus.worldSource.bounds)}
+                  </Caption1>
+                  {wb.worldFreshness?.status === "fresh" && (
+                    <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+                      轻检查：未发现时间戳变化（实际写回前仍会逐格完整核对）
+                    </Caption1>
+                  )}
+                </div>
+                {(matchedWorldStatus.hasPendingRecovery || matchedWorldStatus.pendingTransactions.length > 0) && (
                   <div
                     role="alert"
                     style={{
@@ -2223,28 +2394,84 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                       borderRadius: "var(--borderRadiusMedium)",
                       background: "var(--rb-lock-red-bg)",
                       color: "var(--rb-lock-red-fg)",
+                      border: "1px solid var(--colorPaletteRedBorderActive)",
                       display: "flex",
                       flexDirection: "column",
-                      gap: 6,
+                      gap: 8,
                       fontSize: 12,
                     }}
                   >
-                    <strong>检测到上次直写未完成事务，需先恢复后再继续写回。</strong>
-                    <Button
-                      size="small"
-                      appearance="primary"
-                      disabled={isAiBusy}
-                      onClick={() => void wb.recoverWorldWriteBack()}
-                    >
-                      恢复上次中断事务
-                    </Button>
+                    <strong>检测到未完成的存档直写事务，请核对目标存档与事务号后逐笔恢复：</strong>
+                    {matchedWorldStatus.pendingTransactions.length > 0 ? (
+                      matchedWorldStatus.pendingTransactions.map((tx) => (
+                        <div
+                          key={tx.txId}
+                          style={{
+                            padding: "7px 8px",
+                            borderRadius: "var(--borderRadiusMedium)",
+                            background: "color-mix(in srgb, var(--colorNeutralBackground1) 75%, transparent)",
+                            border: "1px solid color-mix(in srgb, var(--rb-lock-red-fg) 26%, transparent)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 4,
+                          }}
+                        >
+                          <div className="rb-row-between" style={{ gap: 6 }}>
+                            <span className="rb-mono" style={{ fontWeight: 600, fontSize: 11.5 }}>
+                              事务号：{tx.txId}
+                            </span>
+                            <Badge size="small" appearance="filled" color="danger">
+                              {tx.phase}
+                            </Badge>
+                          </div>
+                          <Caption1 style={{ color: "inherit" }}>
+                            当前阶段：{formatTxPhase(tx.phase)} · 区域：{tx.targetRegionFile}
+                          </Caption1>
+                          <Caption1 style={{ color: "inherit" }}>
+                            维度：{formatDimensionLabel(tx.dimensionId)}
+                          </Caption1>
+                          <Caption1 className="rb-mono" style={{ color: "inherit", overflowWrap: "anywhere", fontSize: 11 }}>
+                            存档目录：{tx.worldDir}
+                          </Caption1>
+                          {(tx.recoveryNote || tx.lastError) && (
+                            <Caption1 style={{ color: "inherit", opacity: 0.9, overflowWrap: "anywhere" }}>
+                              说明：{tx.recoveryNote ?? tx.lastError}
+                            </Caption1>
+                          )}
+                          <div>
+                            <Button
+                              size="small"
+                              appearance="primary"
+                              disabled={highRiskWriteBackDisabled}
+                              onClick={() => void wb.recoverWorldWriteBack(tx.txId)}
+                            >
+                              恢复此事务（{tx.txId}）
+                            </Button>
+                          </div>
+                        </div>
+                      ))
+                    ) : (
+                      <div className="rb-row-between" style={{ gap: 6 }}>
+                        <Caption1 style={{ color: "inherit" }}>
+                          状态标记存在待恢复事务但未返回具体事务号，请先重新核对。
+                        </Caption1>
+                        <Button
+                          size="small"
+                          appearance="secondary"
+                          disabled={wb.writeBackBusy || wb.availabilityChecking}
+                          onClick={() => void wb.recheckWorldAvailability()}
+                        >
+                          重新核对
+                        </Button>
+                      </div>
+                    )}
                   </div>
                 )}
                 <div className="rb-row" style={{ gap: 6, flexWrap: "wrap" }}>
                   <Button
                     size="small"
                     appearance="secondary"
-                    disabled={isAiBusy}
+                    disabled={highRiskWriteBackDisabled}
                     onClick={() => {
                       setConfirmExternalBackup(false);
                       void wb.previewWorldWriteBack();
@@ -2255,22 +2482,22 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                   <Button
                     size="small"
                     appearance="subtle"
-                    disabled={isAiBusy}
+                    disabled={highRiskWriteBackDisabled}
                     onClick={() => void wb.reconcileLiveWorldSite()}
                   >
                     检查游戏内手改
                   </Button>
                 </div>
 
-                {wb.worldWriteBackPreview && (
+                {matchedWorldPreview && (
                   <div
                     style={{
                       padding: "8px 10px",
                       borderRadius: "var(--borderRadiusMedium)",
-                      background: wb.worldWriteBackPreview.eligible
+                      background: matchedWorldPreview.eligible
                         ? "var(--rb-lock-green-bg)"
                         : "var(--rb-lock-yellow-bg)",
-                      color: wb.worldWriteBackPreview.eligible
+                      color: matchedWorldPreview.eligible
                         ? "var(--rb-lock-green-fg)"
                         : "var(--rb-lock-yellow-fg)",
                       display: "flex",
@@ -2280,28 +2507,75 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                     }}
                   >
                     <strong>
-                      {wb.worldWriteBackPreview.eligible
-                        ? `检查通过：将仅更新 ${wb.worldWriteBackPreview.targetRegionFile}（净改 ${wb.worldWriteBackPreview.netChangedVoxels} 格）`
+                      {matchedWorldPreview.eligible
+                        ? `检查通过：将仅更新 ${matchedWorldPreview.targetRegionFile}（净改 ${matchedWorldPreview.netChangedVoxels} 格）`
                         : "当前不满足直接写回条件（可改用上方「导出原位投影」）"}
                     </strong>
-                    {wb.worldWriteBackPreview.blockers.map((blk, i) => (
-                      <Caption1 key={`${blk.code}-${i}`} style={{ color: "inherit" }}>
-                        • {blk.humanLabel}
+                    <div
+                      style={{
+                        padding: "6px 8px",
+                        borderRadius: "var(--borderRadiusMedium)",
+                        background: "color-mix(in srgb, var(--colorNeutralBackground1) 70%, transparent)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 2,
+                      }}
+                    >
+                      {matchedWorldPreview.worldName && (
+                        <Caption1 style={{ color: "inherit", fontWeight: 600 }}>
+                          目标存档：{matchedWorldPreview.worldName}（第 {matchedWorldPreview.revision} 版）
+                        </Caption1>
+                      )}
+                      <Caption1 className="rb-mono" style={{ color: "inherit", overflowWrap: "anywhere", fontSize: 11 }}>
+                        存档路径：{matchedWorldPreview.worldDir}
                       </Caption1>
+                      <Caption1 style={{ color: "inherit" }}>
+                        维度：{formatDimensionLabel(matchedWorldPreview.dimensionId)} · 区域文件：
+                        {matchedWorldPreview.targetRegionFile ?? "无（跨多区域或未命中）"}
+                      </Caption1>
+                      <Caption1 className="rb-mono" style={{ color: "inherit", fontSize: 11 }}>
+                        窗口范围：{formatBoundsRange(matchedWorldPreview.bounds ?? matchedWorldStatus.worldSource.bounds)}
+                      </Caption1>
+                    </div>
+                    {matchedWorldPreview.blockers.map((blk, i) => (
+                      <div key={`${blk.code}-${i}`} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                        <Caption1 style={{ color: "inherit" }}>
+                          • {blk.humanLabel}
+                        </Caption1>
+                        {blk.code.startsWith("APPROVAL_BINDING_INVALID") && (
+                          <div>
+                            <Button
+                              size="small"
+                              appearance="primary"
+                              disabled={highRiskWriteBackDisabled}
+                              onClick={async () => {
+                                const approved = await wb.approveDelivery();
+                                if (approved) {
+                                  setConfirmExternalBackup(false);
+                                  await wb.previewWorldWriteBack();
+                                }
+                              }}
+                            >
+                              批准当前版本
+                            </Button>
+                          </div>
+                        )}
+                      </div>
                     ))}
-                    {wb.worldWriteBackPreview.crossChunkLightNotice && (
+                    {matchedWorldPreview.crossChunkLightNotice && (
                       <Caption1 style={{ color: "inherit", opacity: 0.92 }}>
-                        • {wb.worldWriteBackPreview.crossChunkLightNotice}
+                        • {matchedWorldPreview.crossChunkLightNotice}
                       </Caption1>
                     )}
-                    {wb.worldWriteBackPreview.staleModLodCaches.map((c, i) => (
+                    {matchedWorldPreview.staleModLodCaches.map((c, i) => (
                       <Caption1 key={`lod-${i}`} style={{ color: "inherit", opacity: 0.92 }}>
                         • {c.notice}
                       </Caption1>
                     ))}
-                    {wb.worldWriteBackPreview.eligible && (
+                    {matchedWorldPreview.eligible && (
                       <>
                         <Checkbox
+                          disabled={highRiskWriteBackDisabled}
                           checked={confirmExternalBackup}
                           onChange={(_, d) => setConfirmExternalBackup(Boolean(d.checked))}
                           label="我已自备完整存档总备份，且已在游戏内退回标题画面"
@@ -2309,42 +2583,51 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                         <Button
                           size="small"
                           appearance="primary"
-                          disabled={isAiBusy || !confirmExternalBackup}
+                          disabled={highRiskWriteBackDisabled || !confirmExternalBackup}
                           onClick={() => void wb.commitWorldWriteBack()}
                         >
-                          确认写回原存档
+                          {wb.writeBackBusy ? "正在写回原存档…" : "确认写回原存档"}
                         </Button>
                       </>
                     )}
                   </div>
                 )}
 
-                {(wb.lastWorldWriteBackReceipt || latestCommittedWriteBack) && (
+                {rollbackTarget && (
                   <div
-                    className="rb-row-between"
                     style={{
-                      padding: "6px 8px",
+                      padding: "8px 9px",
                       borderRadius: "var(--borderRadiusMedium)",
                       background: "var(--colorNeutralBackground2)",
+                      border: "1px solid var(--colorNeutralStroke2)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 5,
                       fontSize: 12,
-                      gap: 6,
                     }}
                   >
-                    <Caption1 style={{ overflowWrap: "anywhere" }}>
-                      最近已写回：{(wb.lastWorldWriteBackReceipt ?? latestCommittedWriteBack)!.targetRegionFile}
+                    <div className="rb-row-between" style={{ gap: 6 }}>
+                      <strong style={{ fontSize: 12 }}>
+                        最近已写回：{rollbackTarget.targetRegionFile}（净改 {rollbackTarget.netChangedVoxels} 格）
+                      </strong>
+                      <Button
+                        size="small"
+                        appearance="subtle"
+                        disabled={highRiskWriteBackDisabled}
+                        onClick={() => void wb.rollbackWorldWriteBack(rollbackTarget.txId)}
+                      >
+                        回滚此次写回
+                      </Button>
+                    </div>
+                    <Caption1 className="rb-mono" style={{ color: "var(--colorNeutralForeground2)", fontSize: 11 }}>
+                      事务号：{rollbackTarget.txId} · 维度：{formatDimensionLabel(rollbackTarget.dimensionId)}
                     </Caption1>
-                    <Button
-                      size="small"
-                      appearance="subtle"
-                      disabled={isAiBusy}
-                      onClick={() =>
-                        void wb.rollbackWorldWriteBack(
-                          (wb.lastWorldWriteBackReceipt ?? latestCommittedWriteBack)!.txId,
-                        )
-                      }
-                    >
-                      回滚此次写回
-                    </Button>
+                    <Caption1 className="rb-mono" style={{ color: "var(--colorNeutralForeground3)", overflowWrap: "anywhere", fontSize: 11 }}>
+                      存档路径：{rollbackTarget.worldDir}
+                    </Caption1>
+                    <Caption1 className="rb-mono" style={{ color: "var(--colorNeutralForeground3)", fontSize: 11 }}>
+                      窗口范围：{formatBoundsRange(matchedWorldStatus.worldSource.bounds)}
+                    </Caption1>
                   </div>
                 )}
               </div>

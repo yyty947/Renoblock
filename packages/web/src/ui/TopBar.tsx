@@ -25,6 +25,7 @@ import {
 } from "@fluentui/react-components";
 import {
   AddRegular,
+  ArrowClockwiseRegular,
   CloudArrowDownRegular,
   ColorRegular,
   CopyRegular,
@@ -37,10 +38,36 @@ import {
   PlugConnectedRegular,
   QuestionCircleRegular,
   SparkleRegular,
+  WarningRegular,
 } from "@fluentui/react-icons";
+import type { WorldAvailabilityState } from "@renoblock/contracts";
 import { t } from "../i18n/index.js";
 import { formatActorLabel } from "../i18n/mcLabels.js";
 import type { WorkbenchController } from "../state/useWorkbench.js";
+
+function formatAvailabilityShortLabel(avail: WorldAvailabilityState): string {
+  if (avail.light === "red") {
+    if (
+      avail.reasonCode === "PENDING_RECOVERY" ||
+      avail.reasonCode === "MANUAL_INTERVENTION_REQUIRED"
+    ) {
+      return "待恢复";
+    }
+    return "暂勿进存档";
+  }
+  if (avail.light === "yellow") {
+    return avail.reasonCode === "WORLD_LOCKED_EXTERNALLY" ? "外部占用" : "待确认";
+  }
+  return "可进存档";
+}
+
+function formatDimensionLabel(dim?: string | null): string {
+  if (!dim) return "未指定维度";
+  if (dim === "minecraft:overworld" || dim === "overworld") return "主世界 (minecraft:overworld)";
+  if (dim === "minecraft:the_nether" || dim === "the_nether") return "下界 (minecraft:the_nether)";
+  if (dim === "minecraft:the_end" || dim === "the_end") return "末地 (minecraft:the_end)";
+  return dim;
+}
 
 interface TopBarProps {
   wb: WorkbenchController;
@@ -64,9 +91,23 @@ export function TopBar({ wb }: TopBarProps) {
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameText, setRenameText] = useState("");
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [availPopoverOpen, setAvailPopoverOpen] = useState(false);
   const activeProject = wb.detail?.project.record;
+  const projectMatchesActive = Boolean(wb.activeProjectId && activeProject?.projectId === wb.activeProjectId);
   const aiOnline = wb.activeClients.length > 0;
   const isAiBusy = Boolean(wb.activeAiBusy?.active);
+  const worldAvail = wb.worldAvailability;
+  const showWorldAvailPill = Boolean(
+    wb.activeProjectId && (wb.worldWriteBackStatus?.worldSource || worldAvail),
+  );
+  const hasPendingWriteBackRecovery = Boolean(
+    wb.worldWriteBackStatus?.hasPendingRecovery ||
+      (wb.worldWriteBackStatus?.pendingTransactions.length ?? 0) > 0,
+  );
+  const committedLocalBackupsCount =
+    wb.worldWriteBackStatus?.journals.filter((j) => j.phase === "committed").length ?? 0;
+  const deleteProjectBlocked =
+    hasPendingWriteBackRecovery || wb.writeBackBusy || wb.detailLoading || !projectMatchesActive;
 
   // WinUI 3 / Fluent 2 sliding active-tab underline indicator (scroll-safe via offsetLeft inside .rb-tabs-strip!)
   const tabsStripRef = useRef<HTMLDivElement | null>(null);
@@ -161,6 +202,7 @@ export function TopBar({ wb }: TopBarProps) {
               title={`${proj.displayName}（MC ${proj.versionId} · 修订 ${proj.revision}）`}
             >
               <span>{proj.displayName}</span>
+              {isActive && wb.detailLoading && <Spinner size="extra-tiny" />}
               {proj.activeIteration !== null && (
                 <Badge size="small" appearance="tint" color="brand">
                   #{proj.activeIteration}
@@ -202,6 +244,214 @@ export function TopBar({ wb }: TopBarProps) {
           </div>
         )}
 
+        {showWorldAvailPill && worldAvail && (() => {
+          const light = worldAvail.light;
+          const shortLabel = formatAvailabilityShortLabel(worldAvail);
+          const pillColors =
+            light === "red"
+              ? {
+                  bg: "var(--rb-lock-red-bg)",
+                  fg: "var(--rb-lock-red-fg)",
+                  dot: "var(--rb-lock-red-fg)",
+                  border: "color-mix(in srgb, var(--rb-lock-red-fg) 30%, transparent)",
+                }
+              : light === "yellow"
+                ? {
+                    bg: "var(--rb-lock-yellow-bg)",
+                    fg: "var(--rb-lock-yellow-fg)",
+                    dot: "var(--rb-lock-yellow-fg)",
+                    border: "color-mix(in srgb, var(--rb-lock-yellow-fg) 26%, transparent)",
+                  }
+                : {
+                    bg: "var(--rb-lock-green-bg)",
+                    fg: "var(--rb-lock-green-fg)",
+                    dot: "var(--rb-lock-green-fg)",
+                    border: "color-mix(in srgb, var(--rb-lock-green-fg) 22%, transparent)",
+                  };
+          const tooltipText = availPopoverOpen
+            ? ""
+            : `${worldAvail.worldName} · ${worldAvail.summary}\n${worldAvail.detail}${
+                light === "green" ? "\n仅确认 Renoblock 未占用；不保证其他编辑器未占用" : ""
+              }`;
+          return (
+            <Popover
+              open={availPopoverOpen}
+              onOpenChange={(_, d) => setAvailPopoverOpen(d.open)}
+              trapFocus={false}
+              positioning="below-end"
+            >
+              <PopoverTrigger disableButtonEnhancement>
+                <Tooltip content={tooltipText} relationship="description">
+                  <button
+                    type="button"
+                    className="rb-focusable"
+                    aria-label={`存档可用性：${shortLabel}（${worldAvail.summary}）`}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                      height: 26,
+                      padding: "0 9px",
+                      borderRadius: 999,
+                      border: `1px solid ${pillColors.border}`,
+                      background: pillColors.bg,
+                      color: pillColors.fg,
+                      fontFamily: "inherit",
+                      fontSize: 12,
+                      fontWeight: 600,
+                      lineHeight: 1,
+                      cursor: "pointer",
+                      whiteSpace: "nowrap",
+                      flexShrink: 0,
+                      transition:
+                        "background-color var(--rb-dur-micro) var(--rb-ease-std), border-color var(--rb-dur-micro) var(--rb-ease-std)",
+                    }}
+                  >
+                    <span
+                      aria-hidden="true"
+                      style={{
+                        width: 7,
+                        height: 7,
+                        borderRadius: 999,
+                        background: pillColors.dot,
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span>{shortLabel}</span>
+                  </button>
+                </Tooltip>
+              </PopoverTrigger>
+              <PopoverSurface
+                style={{
+                  width: 340,
+                  padding: 12,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div className="rb-row-between">
+                  <div className="rb-row" style={{ gap: 6, minWidth: 0 }}>
+                    <span
+                      aria-hidden="true"
+                      style={{
+                        width: 8,
+                        height: 8,
+                        borderRadius: 999,
+                        background: pillColors.dot,
+                        flexShrink: 0,
+                      }}
+                    />
+                    <strong style={{ fontSize: 13 }}>{worldAvail.summary}</strong>
+                  </div>
+                  <Badge
+                    size="small"
+                    appearance="tint"
+                    color={light === "red" ? "danger" : light === "yellow" ? "warning" : "success"}
+                  >
+                    {shortLabel}
+                  </Badge>
+                </div>
+
+                <div
+                  style={{
+                    padding: "7px 9px",
+                    borderRadius: "var(--borderRadiusMedium)",
+                    background: "var(--colorNeutralBackground2)",
+                    border: "1px solid var(--colorNeutralStroke2)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 3,
+                  }}
+                >
+                  <Caption1 style={{ color: "var(--colorNeutralForeground1)" }}>
+                    <strong>存档：</strong>
+                    {worldAvail.worldName}
+                  </Caption1>
+                  {worldAvail.worldDir && (
+                    <Caption1
+                      className="rb-mono"
+                      style={{ color: "var(--colorNeutralForeground3)", overflowWrap: "anywhere", fontSize: 11 }}
+                    >
+                      {worldAvail.worldDir}
+                    </Caption1>
+                  )}
+                  <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
+                    <strong>维度：</strong>
+                    {formatDimensionLabel(worldAvail.dimensionId ?? wb.worldWriteBackStatus?.worldSource?.dimensionId)}
+                  </Caption1>
+                </div>
+
+                <Caption1 style={{ color: "var(--colorNeutralForeground1)", lineHeight: 1.45 }}>
+                  {worldAvail.detail}
+                </Caption1>
+
+                {worldAvail.pendingTxIds && worldAvail.pendingTxIds.length > 0 && (
+                  <Caption1 className="rb-mono" style={{ color: "var(--rb-lock-red-fg)", overflowWrap: "anywhere" }}>
+                    未决事务：{worldAvail.pendingTxIds.join("、")}
+                  </Caption1>
+                )}
+
+                {worldAvail.affectedRegionFiles && worldAvail.affectedRegionFiles.length > 0 && (
+                  <Caption1 className="rb-mono" style={{ color: "var(--colorNeutralForeground2)", overflowWrap: "anywhere" }}>
+                    涉及区域：{worldAvail.affectedRegionFiles.join("、")}
+                  </Caption1>
+                )}
+
+                {light === "green" && (
+                  <Caption1 style={{ color: "var(--colorNeutralForeground3)", lineHeight: 1.4 }}>
+                    仅确认 Renoblock 未占用；不保证其他编辑器未占用
+                  </Caption1>
+                )}
+
+                {worldAvail.nextAction && (
+                  <Caption1 style={{ color: "var(--colorNeutralForeground2)", lineHeight: 1.4 }}>
+                    下一步：{worldAvail.nextAction}
+                  </Caption1>
+                )}
+
+                <Divider />
+                <div className="rb-row-between" style={{ gap: 6 }}>
+                  {light === "red" ? (
+                    <>
+                      <Button
+                        size="small"
+                        appearance="primary"
+                        onClick={() => {
+                          wb.setInspectorOpen(true);
+                          wb.setInspectorTab("export");
+                          setAvailPopoverOpen(false);
+                        }}
+                      >
+                        前往导出与恢复
+                      </Button>
+                      <Button
+                        size="small"
+                        appearance="subtle"
+                        disabled={wb.writeBackBusy || wb.availabilityChecking}
+                        icon={<ArrowClockwiseRegular />}
+                        onClick={() => void wb.recheckWorldAvailability()}
+                      >
+                        重新核对
+                      </Button>
+                    </>
+                  ) : (
+                    <Button
+                      size="small"
+                      appearance={light === "yellow" ? "primary" : "secondary"}
+                      disabled={wb.writeBackBusy || wb.availabilityChecking}
+                      icon={wb.availabilityChecking ? <Spinner size="extra-tiny" /> : <ArrowClockwiseRegular />}
+                      onClick={() => void wb.recheckWorldAvailability()}
+                    >
+                      重新核对
+                    </Button>
+                  )}
+                </div>
+              </PopoverSurface>
+            </Popover>
+          );
+        })()}
+
         {activeProject && (
           <Menu>
             <MenuTrigger disableButtonEnhancement>
@@ -211,13 +461,25 @@ export function TopBar({ wb }: TopBarProps) {
             </MenuTrigger>
             <MenuPopover>
               <MenuList>
-                <MenuItem icon={<EditRegular />} disabled={isAiBusy} onClick={openRename}>
+                <MenuItem
+                  icon={<EditRegular />}
+                  disabled={isAiBusy || wb.detailLoading || !projectMatchesActive}
+                  onClick={openRename}
+                >
                   {t("topbar.rename")}
                 </MenuItem>
-                <MenuItem icon={<CopyRegular />} onClick={() => void wb.cloneActiveProject()}>
+                <MenuItem
+                  icon={<CopyRegular />}
+                  disabled={wb.detailLoading || !projectMatchesActive}
+                  onClick={() => void wb.cloneActiveProject()}
+                >
                   {t("topbar.clone")}
                 </MenuItem>
-                <MenuItem icon={<DeleteRegular />} disabled={isAiBusy} onClick={() => setDeleteConfirmOpen(true)}>
+                <MenuItem
+                  icon={<DeleteRegular />}
+                  disabled={isAiBusy || wb.writeBackBusy || wb.detailLoading || !projectMatchesActive}
+                  onClick={() => setDeleteConfirmOpen(true)}
+                >
                   {t("topbar.delete")}
                 </MenuItem>
               </MenuList>
@@ -375,14 +637,83 @@ export function TopBar({ wb }: TopBarProps) {
 
       {/* Delete Project Confirmation Dialog */}
       <Dialog open={deleteConfirmOpen} onOpenChange={(_, d) => setDeleteConfirmOpen(d.open)}>
-        <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 420 }}>
+        <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 440 }}>
           <DialogBody>
             <DialogTitle>确认删除工程？</DialogTitle>
-            <DialogContent>
+            <DialogContent style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <Body1>
                 将移除工作台里的工程「<strong>{activeProject?.displayName}</strong>」及其所有 3D 规则批注和历史迭代记录（你电脑里原本的{" "}
-                <code>.litematic</code> 原始文件不会被删除）。此操作不可撤销。
+                <code>.litematic</code> 与原始世界存档文件不会被删除）。此操作不可撤销。
               </Body1>
+              {hasPendingWriteBackRecovery && (
+                <div
+                  role="alert"
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: "var(--borderRadiusMedium)",
+                    background: "var(--rb-lock-red-bg)",
+                    color: "var(--rb-lock-red-fg)",
+                    border: "1px solid var(--colorPaletteRedBorderActive)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    fontSize: 12.5,
+                  }}
+                >
+                  <div className="rb-row" style={{ gap: 6 }}>
+                    <WarningRegular fontSize={16} style={{ flexShrink: 0 }} />
+                    <strong>存在未完成的存档直写事务，必须先恢复后才能删除工程</strong>
+                  </div>
+                  <Caption1 style={{ color: "inherit", opacity: 0.92 }}>
+                    删除工程会一并移除未决事务日志与局部还原快照，导致无法在工作台恢复中断写回。
+                  </Caption1>
+                  <div>
+                    <Button
+                      size="small"
+                      appearance="secondary"
+                      onClick={() => {
+                        setDeleteConfirmOpen(false);
+                        wb.setInspectorOpen(true);
+                        wb.setInspectorTab("export");
+                      }}
+                    >
+                      前往「导出」页恢复事务
+                    </Button>
+                  </div>
+                </div>
+              )}
+              {!hasPendingWriteBackRecovery && wb.writeBackBusy && (
+                <div
+                  role="alert"
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: "var(--borderRadiusMedium)",
+                    background: "var(--rb-lock-red-bg)",
+                    color: "var(--rb-lock-red-fg)",
+                    fontSize: 12.5,
+                  }}
+                >
+                  <strong>当前正在执行存档直写或恢复操作，请等待完成后再删除工程。</strong>
+                </div>
+              )}
+              {committedLocalBackupsCount > 0 && (
+                <div
+                  role="status"
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: "var(--borderRadiusMedium)",
+                    background: "var(--rb-lock-yellow-bg)",
+                    color: "var(--rb-lock-yellow-fg)",
+                    border: "1px solid var(--colorPaletteMarigoldBorderActive)",
+                    fontSize: 12,
+                    lineHeight: 1.45,
+                  }}
+                >
+                  <strong>本地回滚快照提醒：</strong>此工程内保存了{" "}
+                  <strong>{committedLocalBackupsCount}</strong> 份已提交直写的局部{" "}
+                  <code>.mca</code> 回滚快照；删除工程会同时删除这些本地回滚快照，删除后将无法在工作台一键回滚对应直写。
+                </div>
+              )}
             </DialogContent>
             <DialogActions>
               <Button appearance="secondary" onClick={() => setDeleteConfirmOpen(false)}>
@@ -391,7 +722,9 @@ export function TopBar({ wb }: TopBarProps) {
               <Button
                 appearance="primary"
                 className="rb-btn-danger"
+                disabled={deleteProjectBlocked}
                 onClick={async () => {
+                  if (deleteProjectBlocked) return;
                   setDeleteConfirmOpen(false);
                   await wb.deleteActiveProject();
                 }}

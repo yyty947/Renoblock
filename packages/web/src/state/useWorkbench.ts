@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   Bounds3,
   BuildProfile,
@@ -9,9 +9,11 @@ import type {
   ProjectId,
   SurvivalProgressPreset,
   Vec3,
+  WorldAvailabilityState,
   WorldWindowFreshnessCheck,
   WorldWriteBackPreview,
   WorldWriteBackReceipt,
+  WorldWriteBackTxPhase,
   ZoneAnnotation,
   ZoneIntentRule,
 } from "@renoblock/contracts";
@@ -27,6 +29,8 @@ import {
   type ProjectListItem,
   type VanillaAssetsStatus,
   type WorldLiveReconcileResponse,
+  type WorldWriteBackRecoverResponse,
+  type WorldWriteBackRollbackResponse,
   type WorldWriteBackStatusResponse,
 } from "../client/api.js";
 import { browserPlatform } from "../client/platform.js";
@@ -108,7 +112,86 @@ function formatUserFacingError(raw: string): string {
   if (raw.includes("Unsupported Minecraft DataVersion")) {
     return "该蓝图版本暂未通过翻新验证，当前仅支持 Java 1.21.11（DataVersion 4671）蓝图。";
   }
+  if (raw.includes("WRITEBACK_TX_ID_REQUIRED")) {
+    return "恢复或回滚存档直写时必须明确指定事务编号。";
+  }
+  if (raw.includes("EXTERNAL_BACKUP_CONFIRMATION_REQUIRED")) {
+    return "请先勾选确认你已自备完整存档总备份，且已在游戏内退回标题画面。";
+  }
+  if (raw.includes("WRITEBACK_PREVIEW_DIGEST") || raw.includes("CONFIRMATION_NONCE")) {
+    return "当前预检结果已过期或已被使用，请重新点击「预览写回检查」后再提交。";
+  }
+  if (raw.includes("PENDING_RECOVERY") || raw.includes("PENDING_WRITEBACK")) {
+    return "存在未完成的存档直写事务，必须先恢复后才能继续当前操作。";
+  }
   return raw;
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (typeof DOMException !== "undefined" && err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
+}
+
+function normalizeWorldDirKey(dir: string | null | undefined): string {
+  if (!dir) return "";
+  return dir.trim().replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function getWorldFolderName(worldDir: string | null | undefined): string {
+  if (!worldDir) return "未命名存档";
+  const cleaned = worldDir.trim().replace(/[\\/]+$/, "");
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? cleaned;
+}
+
+function isWorldAvailabilityState(val: unknown): val is WorldAvailabilityState {
+  if (!val || typeof val !== "object") return false;
+  const o = val as Record<string, unknown>;
+  return (
+    (o.light === "green" || o.light === "yellow" || o.light === "red") &&
+    typeof o.worldDir === "string" &&
+    typeof o.worldName === "string" &&
+    typeof o.reasonCode === "string" &&
+    typeof o.summary === "string" &&
+    typeof o.detail === "string"
+  );
+}
+
+function extractWorldAvailability(payload: Record<string, unknown>): WorldAvailabilityState | null {
+  if (isWorldAvailabilityState(payload)) return payload;
+  if (isWorldAvailabilityState(payload.availability)) return payload.availability;
+  return null;
+}
+
+function computeFreshnessSemanticKey(freshness: WorldWindowFreshnessCheck | null): string | null {
+  if (!freshness) return null;
+  const chunks = freshness.changedChunks
+    .map((c) => `${c.cx},${c.cz}:${c.prevTs}->${c.currTs}`)
+    .join("|");
+  return `${freshness.status}:${chunks}`;
+}
+
+function formatWriteBackPhaseLabel(phase: WorldWriteBackTxPhase): string {
+  switch (phase) {
+    case "prepared":
+      return "已准备 (prepared)";
+    case "staged":
+      return "已暂存 (staged)";
+    case "replacing":
+      return "替换写入中 (replacing)";
+    case "rolling_back":
+      return "回滚还原中 (rolling_back)";
+    case "committed":
+      return "已写回 (committed)";
+    case "aborted":
+      return "已中止 (aborted)";
+    case "rolled_back":
+      return "已回滚 (rolled_back)";
+    case "manual_intervention_required":
+      return "需人工核对 (manual_intervention_required)";
+  }
 }
 
 export function useWorkbench() {
@@ -193,6 +276,9 @@ export function useWorkbench() {
   const [lastExport, setLastExport] = useState<ExportDeliveryResponse | null>(null);
   const [worldWriteBackStatus, setWorldWriteBackStatus] = useState<WorldWriteBackStatusResponse | null>(null);
   const [worldFreshness, setWorldFreshness] = useState<WorldWindowFreshnessCheck | null>(null);
+  const [worldAvailabilityRaw, setWorldAvailabilityRaw] = useState<WorldAvailabilityState | null>(null);
+  const [availabilityChecking, setAvailabilityChecking] = useState(false);
+  const [writeBackBusy, setWriteBackBusy] = useState(false);
   const [dismissedFreshnessKey, setDismissedFreshnessKey] = useState<string | null>(null);
   const [worldReconcilePreview, setWorldReconcilePreview] = useState<WorldLiveReconcileResponse | null>(null);
   const [worldWriteBackPreview, setWorldWriteBackPreview] = useState<WorldWriteBackPreview | null>(null);
@@ -202,8 +288,17 @@ export function useWorkbench() {
 
   const eulaPromptedOnceRef = useRef(false);
   const lastFreshnessCheckMsRef = useRef<number>(0);
+  const freshnessInFlightPidRef = useRef<ProjectId | null>(null);
   const worldHasSourceRef = useRef<boolean>(false);
   worldHasSourceRef.current = Boolean(worldWriteBackStatus?.worldSource);
+  const worldWriteBackStatusRef = useRef<WorldWriteBackStatusResponse | null>(worldWriteBackStatus);
+  worldWriteBackStatusRef.current = worldWriteBackStatus;
+  const worldAvailabilityRef = useRef<WorldAvailabilityState | null>(worldAvailabilityRaw);
+  worldAvailabilityRef.current = worldAvailabilityRaw;
+  const writeBackBusyRef = useRef<boolean>(writeBackBusy);
+  writeBackBusyRef.current = writeBackBusy;
+  const detailLoadingRef = useRef<boolean>(detailLoading);
+  detailLoadingRef.current = detailLoading;
   const activeProjectIdRef = useRef<ProjectId | null>(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
   const detailRef = useRef<ProjectDetailResponse | null>(detail);
@@ -298,6 +393,85 @@ export function useWorkbench() {
   const toastTimersRef = useRef<Map<number, number>>(new Map());
   const flyToastIdRef = useRef<number | null>(null);
   const detailReqSeqRef = useRef(0);
+  const detailAbortRef = useRef<AbortController | null>(null);
+  const worldStatusReqSeqRef = useRef(0);
+  const worldStatusAbortRef = useRef<AbortController | null>(null);
+  const worldAvailReqSeqRef = useRef(0);
+  const worldAvailAbortRef = useRef<AbortController | null>(null);
+  const worldFreshnessReqSeqRef = useRef(0);
+  const worldFreshnessAbortRef = useRef<AbortController | null>(null);
+  const worldPreviewReqSeqRef = useRef(0);
+  const worldPreviewAbortRef = useRef<AbortController | null>(null);
+  const reconcileReqSeqRef = useRef(0);
+  const sseConnectedEverRef = useRef(false);
+  const sseDisconnectedRef = useRef(false);
+  const bootSucceededRef = useRef(false);
+  const bootInFlightRef = useRef(false);
+  const reconnectSeqRef = useRef(0);
+
+  const abortProjectScopedRequests = useCallback(() => {
+    detailAbortRef.current?.abort();
+    detailAbortRef.current = null;
+    detailReqSeqRef.current += 1;
+
+    worldStatusAbortRef.current?.abort();
+    worldStatusAbortRef.current = null;
+    worldStatusReqSeqRef.current += 1;
+
+    worldAvailAbortRef.current?.abort();
+    worldAvailAbortRef.current = null;
+    worldAvailReqSeqRef.current += 1;
+
+    worldFreshnessAbortRef.current?.abort();
+    worldFreshnessAbortRef.current = null;
+    worldFreshnessReqSeqRef.current += 1;
+    freshnessInFlightPidRef.current = null;
+
+    worldPreviewAbortRef.current?.abort();
+    worldPreviewAbortRef.current = null;
+    worldPreviewReqSeqRef.current += 1;
+
+    reconcileReqSeqRef.current += 1;
+  }, []);
+
+  const clearProjectTransientState = useCallback(() => {
+    abortProjectScopedRequests();
+    worldHasSourceRef.current = false;
+    worldWriteBackStatusRef.current = null;
+    worldAvailabilityRef.current = null;
+    lastFreshnessCheckMsRef.current = 0;
+    setWorldWriteBackStatus(null);
+    setWorldFreshness(null);
+    setWorldAvailabilityRaw(null);
+    setWorldReconcilePreview(null);
+    setWorldWriteBackPreview(null);
+    setLastWorldWriteBackReceipt(null);
+    setLastExport(null);
+    setDismissedFreshnessKey(null);
+  }, [abortProjectScopedRequests]);
+
+  const setLocalWriteBackRed = useCallback(
+    (opLabel: string, detailText: string, txId?: string) => {
+      const ws = worldWriteBackStatusRef.current?.worldSource;
+      const prevAvail = worldAvailabilityRef.current;
+      const worldDir = prevAvail?.worldDir ?? ws?.worldDir ?? "";
+      const next: WorldAvailabilityState = {
+        light: "red",
+        worldDir,
+        worldName: prevAvail?.worldName ?? getWorldFolderName(worldDir),
+        ...(prevAvail?.dimensionId ?? ws?.dimensionId ? { dimensionId: prevAvail?.dimensionId ?? ws?.dimensionId } : {}),
+        reasonCode: "WRITEBACK_IN_PROGRESS",
+        summary: `暂勿进存档 · 正在${opLabel}`,
+        detail: detailText,
+        nextAction: "请等待当前操作完成并确认状态后再进入 Minecraft。",
+        ...(txId ? { pendingTxIds: [txId] } : {}),
+        checkedAtIso: new Date().toISOString(),
+      };
+      worldAvailabilityRef.current = next;
+      setWorldAvailabilityRaw(next);
+    },
+    [],
+  );
 
   const dismissToast = useCallback((id: number) => {
     const tid = toastTimersRef.current.get(id);
@@ -417,13 +591,114 @@ export function useWorkbench() {
     return list;
   }, []);
 
+  const fetchWorldAvailability = useCallback(
+    async (pid: ProjectId): Promise<WorldAvailabilityState | null> => {
+      worldAvailAbortRef.current?.abort();
+      const controller = new AbortController();
+      worldAvailAbortRef.current = controller;
+      const reqId = ++worldAvailReqSeqRef.current;
+      try {
+        const avail = await renoblockApi.getWorldAvailability(pid, controller.signal);
+        if (
+          controller.signal.aborted ||
+          reqId !== worldAvailReqSeqRef.current ||
+          activeProjectIdRef.current !== pid
+        ) {
+          return null;
+        }
+        if (!writeBackBusyRef.current) {
+          worldAvailabilityRef.current = avail;
+          setWorldAvailabilityRaw(avail);
+        }
+        return avail;
+      } catch (err) {
+        if (isAbortError(err)) return null;
+        return null;
+      } finally {
+        if (worldAvailAbortRef.current === controller) {
+          worldAvailAbortRef.current = null;
+        }
+      }
+    },
+    [],
+  );
+
+  const fetchWorldWriteBackStatus = useCallback(
+    async (
+      pid: ProjectId,
+      opts?: { readonly throwOnError?: boolean; readonly skipAvailabilityFallback?: boolean },
+    ): Promise<WorldWriteBackStatusResponse | null> => {
+      worldStatusAbortRef.current?.abort();
+      const controller = new AbortController();
+      worldStatusAbortRef.current = controller;
+      const reqId = ++worldStatusReqSeqRef.current;
+      try {
+        const wbStatus = await renoblockApi.getWorldWriteBackStatus(pid, controller.signal);
+        if (
+          controller.signal.aborted ||
+          reqId !== worldStatusReqSeqRef.current ||
+          activeProjectIdRef.current !== pid ||
+          wbStatus.projectId !== pid
+        ) {
+          return null;
+        }
+        // Supersede any older in-flight focus freshness request for this project
+        worldFreshnessAbortRef.current?.abort();
+        worldFreshnessAbortRef.current = null;
+        worldFreshnessReqSeqRef.current += 1;
+        freshnessInFlightPidRef.current = null;
+
+        worldWriteBackStatusRef.current = wbStatus;
+        worldHasSourceRef.current = Boolean(wbStatus.worldSource);
+        setWorldWriteBackStatus(wbStatus);
+        setWorldFreshness(wbStatus.freshness);
+        if (wbStatus.freshness && wbStatus.freshness.status !== "unknown") {
+          lastFreshnessCheckMsRef.current = Date.now();
+        }
+        if (!writeBackBusyRef.current) {
+          if (wbStatus.availability !== undefined) {
+            worldAvailabilityRef.current = wbStatus.availability;
+            setWorldAvailabilityRaw(wbStatus.availability);
+          } else if (wbStatus.worldSource && !opts?.skipAvailabilityFallback) {
+            void fetchWorldAvailability(pid);
+          } else if (!wbStatus.worldSource) {
+            worldAvailabilityRef.current = null;
+            setWorldAvailabilityRaw(null);
+          }
+        }
+        return wbStatus;
+      } catch (err) {
+        if (isAbortError(err)) return null;
+        if (opts?.throwOnError) throw err;
+        return null;
+      } finally {
+        if (worldStatusAbortRef.current === controller) {
+          worldStatusAbortRef.current = null;
+        }
+      }
+    },
+    [fetchWorldAvailability],
+  );
+
   const loadProjectDetail = useCallback(
-    async (pid: ProjectId, resetClip = false) => {
+    async (pid: ProjectId, resetClip = false, skipWorldStatus = false) => {
+      detailAbortRef.current?.abort();
+      const controller = new AbortController();
+      detailAbortRef.current = controller;
       const reqId = ++detailReqSeqRef.current;
+      detailLoadingRef.current = true;
       setDetailLoading(true);
       try {
-        const res = await renoblockApi.getProjectDetail(pid);
-        if (reqId !== detailReqSeqRef.current) return;
+        const res = await renoblockApi.getProjectDetail(pid, controller.signal);
+        if (
+          controller.signal.aborted ||
+          reqId !== detailReqSeqRef.current ||
+          activeProjectIdRef.current !== pid ||
+          res.project.record.projectId !== pid
+        ) {
+          return;
+        }
+        detailRef.current = res;
         setDetail(res);
         if (res.globalPacks) setGlobalPacks(res.globalPacks);
         if (res.globalSettings) setGlobalSettings(res.globalSettings);
@@ -472,18 +747,10 @@ export function useWorkbench() {
           eulaPromptedOnceRef.current = true;
           setEulaModalOpen(true);
         }
-        // Passive read-only world write-back status & <0.3ms freshness check (zero background polling!)
-        void renoblockApi
-          .getWorldWriteBackStatus(pid)
-          .then((wbStatus) => {
-            if (reqId !== detailReqSeqRef.current) return;
-            setWorldWriteBackStatus(wbStatus);
-            setWorldFreshness(wbStatus.freshness);
-            lastFreshnessCheckMsRef.current = Date.now();
-          })
-          .catch(() => {
-            // Non-fatal for blueprint-only projects
-          });
+        // Passive read-only world write-back status, availability & freshness check (triple-guarded, zero background polling!)
+        if (!skipWorldStatus) {
+          void fetchWorldWriteBackStatus(pid);
+        }
         if (resetClip) {
           setWorldWriteBackPreview(null);
           setWorldReconcilePreview(null);
@@ -491,25 +758,33 @@ export function useWorkbench() {
           setDismissedFreshnessKey(null);
         }
       } catch (err) {
-        if (reqId === detailReqSeqRef.current) {
+        if (isAbortError(err)) return;
+        if (reqId === detailReqSeqRef.current && activeProjectIdRef.current === pid) {
           pushToast("error", "加载工程失败", err instanceof Error ? err.message : String(err));
         }
       } finally {
+        if (detailAbortRef.current === controller) {
+          detailAbortRef.current = null;
+        }
         if (reqId === detailReqSeqRef.current) {
+          detailLoadingRef.current = false;
           setDetailLoading(false);
         }
       }
     },
-    [pushToast],
+    [fetchWorldWriteBackStatus, pushToast],
   );
 
-  // Initial bootstrap + SSE subscription
+  // Initial bootstrap + SSE subscription (with full daemon-reconnect recovery & CSRF refresh!)
   useEffect(() => {
     let alive = true;
-    (async () => {
+    const applyBootstrap = async (isReconnect: boolean) => {
+      const seq = ++reconnectSeqRef.current;
+      bootInFlightRef.current = true;
       try {
         const boot = await renoblockApi.bootstrap();
-        if (!alive) return;
+        if (!alive || seq !== reconnectSeqRef.current) return;
+        bootSucceededRef.current = true;
         setDaemonPort(boot.port);
         setDaemonVersion(boot.version);
         setVanillaAssets(boot.vanillaAssets);
@@ -519,15 +794,47 @@ export function useWorkbench() {
         if (boot.aiBusyByProject) setAiBusyByProject(boot.aiBusyByProject);
         setProjects(boot.projects);
 
-        const hashId = readHashProjectId();
+        const preferredId = isReconnect ? activeProjectIdRef.current : readHashProjectId();
         const chosen =
-          (hashId && boot.projects.some((p) => p.projectId === hashId) ? hashId : boot.projects[0]?.projectId) ?? null;
+          (preferredId && boot.projects.some((p) => p.projectId === preferredId)
+            ? preferredId
+            : boot.projects[0]?.projectId) ?? null;
+
+        const switchedProject = chosen !== activeProjectIdRef.current;
+        activeProjectIdRef.current = chosen;
         setActiveProjectId(chosen);
         writeHashProjectId(chosen);
+        if (switchedProject) {
+          clearProjectTransientState();
+        }
         if (chosen) {
           void renoblockApi.setActiveWebUiProject(chosen);
-          await loadProjectDetail(chosen, true);
+          await loadProjectDetail(chosen, !isReconnect || switchedProject, isReconnect);
+          if (!alive || seq !== reconnectSeqRef.current || activeProjectIdRef.current !== chosen) return;
+          if (isReconnect) {
+            await Promise.all([
+              fetchWorldWriteBackStatus(chosen, { skipAvailabilityFallback: true }),
+              fetchWorldAvailability(chosen),
+            ]);
+            if (!alive || seq !== reconnectSeqRef.current || activeProjectIdRef.current !== chosen) return;
+            setBaseSceneRevisionTick((n) => n + 1);
+            setSceneRevisionTick((n) => n + 1);
+            pushToast("info", "已重新连接本地 Renoblock 服务", "已刷新访问凭据、存档可用性状态与 3D 场景");
+          }
+        } else {
+          detailRef.current = null;
+          setDetail(null);
         }
+      } finally {
+        if (seq === reconnectSeqRef.current) {
+          bootInFlightRef.current = false;
+        }
+      }
+    };
+
+    (async () => {
+      try {
+        await applyBootstrap(false);
       } catch (err) {
         if (alive) {
           pushToast("error", "无法连接 Renoblock 守护进程", err instanceof Error ? err.message : String(err));
@@ -539,6 +846,24 @@ export function useWorkbench() {
 
     const unsub = renoblockApi.subscribeEvents(
       (ev) => {
+        if (ev.type === "world.availability") {
+          const avail = extractWorldAvailability(ev.payload);
+          if (!avail) return;
+          const curPid = activeProjectIdRef.current;
+          const curWorldDir =
+            worldWriteBackStatusRef.current?.worldSource?.worldDir ??
+            worldAvailabilityRef.current?.worldDir ??
+            null;
+          const matchesProject = Boolean(ev.projectId && curPid && ev.projectId === curPid);
+          const matchesWorld =
+            Boolean(curWorldDir) &&
+            normalizeWorldDirKey(curWorldDir) === normalizeWorldDirKey(avail.worldDir);
+          if (!matchesProject && !matchesWorld) return;
+          if (writeBackBusyRef.current && avail.light !== "red") return;
+          worldAvailabilityRef.current = avail;
+          setWorldAvailabilityRaw(avail);
+          return;
+        }
         if (ev.type === "ai.busy") {
           const busyPid = (ev.projectId ?? (ev.payload.projectId as string | undefined)) as ProjectId | undefined;
           if (busyPid) {
@@ -585,11 +910,16 @@ export function useWorkbench() {
           const curId = activeProjectIdRef.current;
           if (ev.type === "project.deleted" && ev.projectId === curId) {
             const fallback = list[0]?.projectId ?? null;
+            activeProjectIdRef.current = fallback;
             setActiveProjectId(fallback);
+            clearProjectTransientState();
             writeHashProjectId(fallback);
             void renoblockApi.setActiveWebUiProject(fallback);
             if (fallback) void loadProjectDetail(fallback, true);
-            else setDetail(null);
+            else {
+              detailRef.current = null;
+              setDetail(null);
+            }
             return;
           }
           if (curId && (!ev.projectId || ev.projectId === curId)) {
@@ -618,25 +948,93 @@ export function useWorkbench() {
           }
         });
       },
-      (ok) => setSseConnected(ok),
+      (ok) => {
+        setSseConnected(ok);
+        if (!ok) {
+          sseDisconnectedRef.current = true;
+          // Mark worldAvailability temporarily yellow while disconnected — NEVER downgrade an active RED state!
+          setWorldAvailabilityRaw((prev) => {
+            const ws = worldWriteBackStatusRef.current?.worldSource;
+            if (!prev && !ws) return prev;
+            if (
+              prev?.light === "red" ||
+              writeBackBusyRef.current ||
+              worldWriteBackStatusRef.current?.hasPendingRecovery
+            ) {
+              const nextRed: WorldAvailabilityState = prev ?? {
+                light: "red",
+                worldDir: ws?.worldDir ?? "",
+                worldName: getWorldFolderName(ws?.worldDir),
+                ...(ws?.dimensionId ? { dimensionId: ws.dimensionId } : {}),
+                reasonCode: writeBackBusyRef.current ? "WRITEBACK_IN_PROGRESS" : "PENDING_RECOVERY",
+                summary: "暂勿进存档 · 断连期间存在未确认直写",
+                detail: "与本地 Renoblock 服务断开时正处于直写或待恢复状态，请在重连后先核对或恢复事务再进入 Minecraft。",
+                nextAction: "等待服务重连后在「导出」页核对或恢复中断事务。",
+                checkedAtIso: new Date().toISOString(),
+              };
+              worldAvailabilityRef.current = nextRed;
+              return nextRed;
+            }
+            const nextYellow: WorldAvailabilityState = {
+              light: "yellow",
+              worldDir: prev?.worldDir ?? ws?.worldDir ?? "",
+              worldName: prev?.worldName ?? getWorldFolderName(ws?.worldDir),
+              ...(prev?.dimensionId ?? ws?.dimensionId
+                ? { dimensionId: prev?.dimensionId ?? ws?.dimensionId }
+                : {}),
+              reasonCode: "DAEMON_DISCONNECTED",
+              summary: "待确认 · 本地服务连接已断开",
+              detail: "与本地 Renoblock 服务的实时通道暂时断开，当前无法确认存档占用与事务状态；重连后会自动重新核对。",
+              nextAction: "等待服务重连，或稍后点击「重新核对」刷新存档状态。",
+              checkedAtIso: new Date().toISOString(),
+            };
+            worldAvailabilityRef.current = nextYellow;
+            return nextYellow;
+          });
+          return;
+        }
+        const hadDisconnect = sseDisconnectedRef.current;
+        sseConnectedEverRef.current = true;
+        if (hadDisconnect) {
+          sseDisconnectedRef.current = false;
+          void applyBootstrap(true).catch(() => {
+            // Will retry on next SSE reconnect cycle
+          });
+        } else if (!bootSucceededRef.current && !bootInFlightRef.current) {
+          void applyBootstrap(false).catch(() => {
+            // Will retry on next SSE reconnect cycle
+          });
+        }
+      },
     );
 
     const onHash = () => {
       const hid = readHashProjectId();
       if (hid && hid !== activeProjectIdRef.current) {
+        activeProjectIdRef.current = hid;
         setActiveProjectId(hid);
+        clearProjectTransientState();
         void loadProjectDetail(hid, true);
       }
     };
     window.addEventListener("hashchange", onHash);
     return () => {
       alive = false;
+      abortProjectScopedRequests();
       unsub();
       window.removeEventListener("hashchange", onHash);
     };
-  }, [loadProjectDetail, pushToast, refreshProjectsList]);
+  }, [
+    abortProjectScopedRequests,
+    clearProjectTransientState,
+    fetchWorldAvailability,
+    fetchWorldWriteBackStatus,
+    loadProjectDetail,
+    pushToast,
+    refreshProjectsList,
+  ]);
 
-  // Passive focus-time <0.3ms chunk-timestamp freshness check (ONLY active world-backed project, >=15s debounce, 0 background timers!)
+  // Passive focus-time chunk-timestamp freshness check (ONLY active world-backed project, >=15s debounce on success only, triple-guarded!)
   useEffect(() => {
     const onFocus = () => {
       const pid = activeProjectIdRef.current;
@@ -644,21 +1042,53 @@ export function useWorkbench() {
       if (document.visibilityState && document.visibilityState !== "visible") return;
       const now = Date.now();
       if (now - lastFreshnessCheckMsRef.current < 15_000) return;
-      lastFreshnessCheckMsRef.current = now;
+      if (freshnessInFlightPidRef.current === pid) return;
+
+      worldFreshnessAbortRef.current?.abort();
+      const controller = new AbortController();
+      worldFreshnessAbortRef.current = controller;
+      const reqId = ++worldFreshnessReqSeqRef.current;
+      freshnessInFlightPidRef.current = pid;
+
       void renoblockApi
-        .getWorldFreshness(pid)
+        .getWorldFreshness(pid, controller.signal)
         .then((fresh) => {
-          if (activeProjectIdRef.current === pid) {
-            setWorldFreshness(fresh);
+          if (
+            controller.signal.aborted ||
+            reqId !== worldFreshnessReqSeqRef.current ||
+            activeProjectIdRef.current !== pid
+          ) {
+            return;
+          }
+          setWorldFreshness(fresh);
+          if (fresh.status !== "unknown") {
+            lastFreshnessCheckMsRef.current = Date.now();
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          // Do NOT consume the 15s debounce when freshness check fails!
+        })
+        .finally(() => {
+          if (worldFreshnessAbortRef.current === controller) {
+            worldFreshnessAbortRef.current = null;
+          }
+          if (freshnessInFlightPidRef.current === pid) {
+            freshnessInFlightPidRef.current = null;
+          }
+        });
     };
     window.addEventListener("focus", onFocus);
     return () => {
       window.removeEventListener("focus", onFocus);
     };
   }, []);
+
+  // Automatically invalidate stale D1 write-back preview whenever activeProjectId, revision, or freshness state changes!
+  const activeRevision = detail?.project.record.revision ?? null;
+  const freshnessSemanticKey = computeFreshnessSemanticKey(worldFreshness);
+  useEffect(() => {
+    setWorldWriteBackPreview(null);
+  }, [activeProjectId, activeRevision, freshnessSemanticKey]);
 
   // Global keyboard shortcuts (P0 F18 fix: NEVER hijacks focused interactive controls or open dialogs!)
   useEffect(() => {
@@ -800,12 +1230,14 @@ export function useWorkbench() {
 
   const selectProject = useCallback(
     async (pid: ProjectId) => {
+      activeProjectIdRef.current = pid;
       setActiveProjectId(pid);
+      clearProjectTransientState();
       writeHashProjectId(pid);
       void renoblockApi.setActiveWebUiProject(pid);
       await loadProjectDetail(pid, true);
     },
-    [loadProjectDetail],
+    [clearProjectTransientState, loadProjectDetail],
   );
 
   const runMutation = useCallback(
@@ -837,13 +1269,15 @@ export function useWorkbench() {
       if (!res) return;
       await refreshProjectsList();
       const pid = res.project.record.projectId;
+      activeProjectIdRef.current = pid;
       setActiveProjectId(pid);
+      clearProjectTransientState();
       writeHashProjectId(pid);
       void renoblockApi.setActiveWebUiProject(pid);
       await loadProjectDetail(pid, true);
       pushToast("success", "蓝图导入成功", `已创建工程「${res.project.record.displayName}」`);
     },
-    [loadProjectDetail, pushToast, refreshProjectsList, runMutation],
+    [clearProjectTransientState, loadProjectDetail, pushToast, refreshProjectsList, runMutation],
   );
 
   const createProjectFromPath = useCallback(
@@ -854,13 +1288,15 @@ export function useWorkbench() {
       if (!res) return;
       await refreshProjectsList();
       const pid = res.project.record.projectId;
+      activeProjectIdRef.current = pid;
       setActiveProjectId(pid);
+      clearProjectTransientState();
       writeHashProjectId(pid);
       void renoblockApi.setActiveWebUiProject(pid);
       await loadProjectDetail(pid, true);
       pushToast("success", "蓝图导入成功", `已创建工程「${res.project.record.displayName}」`);
     },
-    [loadProjectDetail, pushToast, refreshProjectsList, runMutation],
+    [clearProjectTransientState, loadProjectDetail, pushToast, refreshProjectsList, runMutation],
   );
 
   const patchActiveProject = useCallback(
@@ -1219,31 +1655,50 @@ export function useWorkbench() {
     if (!res) return;
     await refreshProjectsList();
     const pid = res.project.record.projectId;
+    activeProjectIdRef.current = pid;
     setActiveProjectId(pid);
+    clearProjectTransientState();
     writeHashProjectId(pid);
     void renoblockApi.setActiveWebUiProject(pid);
     await loadProjectDetail(pid, true);
     pushToast("success", "已克隆新工程", res.project.record.displayName);
-  }, [loadProjectDetail, pushToast, refreshProjectsList, runMutation]);
+  }, [clearProjectTransientState, loadProjectDetail, pushToast, refreshProjectsList, runMutation]);
 
   const deleteActiveProject = useCallback(
     async (pidToDelete?: ProjectId) => {
       const targetId = pidToDelete ?? activeProjectIdRef.current;
       if (!targetId) return;
+      if (
+        targetId === activeProjectIdRef.current &&
+        (worldWriteBackStatusRef.current?.hasPendingRecovery ||
+          (worldWriteBackStatusRef.current?.pendingTransactions.length ?? 0) > 0)
+      ) {
+        pushToast("error", "禁止删除工程", "存在未完成的存档直写事务，必须先恢复后才能删除工程。");
+        return;
+      }
+      if (writeBackBusyRef.current) {
+        pushToast("warning", "正在执行存档写回操作", "请等待当前直写或恢复操作完成后再删除工程。");
+        return;
+      }
       const res = await runMutation("删除工程", () => renoblockApi.deleteProject(targetId));
       if (!res) return;
       const list = await refreshProjectsList();
       if (targetId === activeProjectIdRef.current) {
         const nextId = list[0]?.projectId ?? null;
+        activeProjectIdRef.current = nextId;
         setActiveProjectId(nextId);
+        clearProjectTransientState();
         writeHashProjectId(nextId);
         void renoblockApi.setActiveWebUiProject(nextId);
         if (nextId) await loadProjectDetail(nextId, true);
-        else setDetail(null);
+        else {
+          detailRef.current = null;
+          setDetail(null);
+        }
       }
-      pushToast("info", "已删除工程（原蓝图文件不受影响）");
+      pushToast("info", "已删除工程（原蓝图与原始存档文件不受影响）");
     },
-    [loadProjectDetail, pushToast, refreshProjectsList, runMutation],
+    [clearProjectTransientState, loadProjectDetail, pushToast, refreshProjectsList, runMutation],
   );
 
   const uploadResourcePackZip = useCallback(
@@ -1374,69 +1829,156 @@ export function useWorkbench() {
     setDismissedFreshnessKey(key);
   }, [worldFreshness]);
 
+  const recheckWorldAvailability = useCallback(async () => {
+    const pid = activeProjectIdRef.current;
+    if (!pid || writeBackBusyRef.current) return null;
+    setAvailabilityChecking(true);
+    try {
+      const [st, avail] = await Promise.all([
+        fetchWorldWriteBackStatus(pid, { skipAvailabilityFallback: true }),
+        fetchWorldAvailability(pid),
+      ]);
+      if (activeProjectIdRef.current !== pid) return null;
+      const resolved = avail ?? st?.availability ?? null;
+      if (resolved && !writeBackBusyRef.current) {
+        worldAvailabilityRef.current = resolved;
+        setWorldAvailabilityRaw(resolved);
+      } else if (!st && !avail && !writeBackBusyRef.current) {
+        pushToast("warning", "重新核对存档状态失败", "暂时无法连接到本地 Renoblock 服务，请确认服务正在运行后重试。");
+      }
+      return resolved;
+    } finally {
+      setAvailabilityChecking(false);
+    }
+  }, [fetchWorldAvailability, fetchWorldWriteBackStatus, pushToast]);
+
   const reconcileLiveWorldSite = useCallback(async () => {
-    if (!activeProjectId) return null;
-    const res = await runMutation("读取存档最新实景对账", () => renoblockApi.reconcileLiveWorld(activeProjectId));
-    if (!res) return null;
+    const pid = activeProjectIdRef.current;
+    const curDetail = detailRef.current;
+    if (!pid || !curDetail || curDetail.project.record.projectId !== pid) return null;
+    if (detailLoadingRef.current || writeBackBusyRef.current) return null;
+    const reqId = ++reconcileReqSeqRef.current;
+    const res = await runMutation("读取存档最新实景对账", () => renoblockApi.reconcileLiveWorld(pid));
+    if (!res || reqId !== reconcileReqSeqRef.current || activeProjectIdRef.current !== pid) return null;
     setWorldReconcilePreview(res);
     return res;
-  }, [activeProjectId, runMutation]);
+  }, [runMutation]);
 
   const acceptLiveWorldSite = useCallback(
-    async (protectMode: "advisory" | "lock") => {
-      if (!activeProjectId || !worldReconcilePreview) return false;
+    async (protectMode: "advisory" | "lock", opts?: { readonly syncCompletedProgress?: boolean }) => {
+      const pid = activeProjectIdRef.current;
+      const curDetail = detailRef.current;
+      if (!pid || !curDetail || curDetail.project.record.projectId !== pid || !worldReconcilePreview) return false;
+      if (detailLoadingRef.current || writeBackBusyRef.current) return false;
+      const syncCompletedProgress =
+        opts?.syncCompletedProgress ?? worldReconcilePreview.summary.builtAsPlannedCount > 0;
       const res = await runMutation("将游戏内实景并入工程底稿", () =>
-        renoblockApi.acceptLiveWorldEdits(activeProjectId, {
-          expectedRevision: detail?.project.record.revision,
+        renoblockApi.acceptLiveWorldEdits(pid, {
+          expectedRevision: curDetail.project.record.revision,
           expectedLiveSiteDigest: worldReconcilePreview.liveSiteDigest,
           positions: worldReconcilePreview.protectedHandEditPositions,
           protectMode,
+          ...(syncCompletedProgress ? { syncCompletedProgress: true } : {}),
         }),
       );
-      if (!res) return false;
+      if (!res || activeProjectIdRef.current !== pid) return false;
+      const onlyCompleted =
+        worldReconcilePreview.protectedHandEditPositions.length === 0 &&
+        worldReconcilePreview.summary.builtAsPlannedCount > 0;
+      const completedCount = worldReconcilePreview.summary.builtAsPlannedCount;
       setWorldReconcilePreview(null);
       setWorldWriteBackPreview(null);
       setDismissedFreshnessKey(null);
-      await loadProjectDetail(activeProjectId, false);
+      await loadProjectDetail(pid, false);
       setBaseSceneRevisionTick((n) => n + 1);
       setSceneRevisionTick((n) => n + 1);
       pushToast(
         "success",
-        "已同步最新存档实景",
-        protectMode === "lock" ? "已并入底稿并为你的手改加上红锁。" : "已并入底稿，并会在后续提醒 AI 尊重你的手改。",
+        onlyCompleted ? "已同步已完成施工进度" : "已同步最新存档实景",
+        onlyCompleted
+          ? `已推进底稿并同步 ${completedCount} 格已完成施工进度。`
+          : protectMode === "lock"
+            ? "已并入底稿并为你的手改加上红锁。"
+            : "已并入底稿，并会在后续提醒 AI 尊重你的手改。",
       );
       return true;
     },
-    [activeProjectId, detail?.project.record.revision, loadProjectDetail, pushToast, runMutation, worldReconcilePreview],
+    [loadProjectDetail, pushToast, runMutation, worldReconcilePreview],
   );
 
   const previewWorldWriteBack = useCallback(async () => {
-    if (!activeProjectId) return null;
-    const expectedRevision = detail?.project.record.revision;
-    const res = await runMutation("预检单区域 .mca 直写条件", () =>
-      renoblockApi.previewWorldWriteBack(activeProjectId, expectedRevision),
-    );
-    if (!res) return null;
-    setWorldWriteBackPreview(res);
-    return res;
-  }, [activeProjectId, detail?.project.record.revision, runMutation]);
+    const pid = activeProjectIdRef.current;
+    const curDetail = detailRef.current;
+    if (!pid || !curDetail || curDetail.project.record.projectId !== pid) return null;
+    if (detailLoadingRef.current || writeBackBusyRef.current) return null;
+    const expectedRevision = curDetail.project.record.revision;
+
+    worldPreviewAbortRef.current?.abort();
+    const controller = new AbortController();
+    worldPreviewAbortRef.current = controller;
+    const reqId = ++worldPreviewReqSeqRef.current;
+
+    setBusyMessage("预检单区域 .mca 直写条件");
+    try {
+      const res = await renoblockApi.previewWorldWriteBack(pid, expectedRevision, controller.signal);
+      if (
+        controller.signal.aborted ||
+        reqId !== worldPreviewReqSeqRef.current ||
+        activeProjectIdRef.current !== pid ||
+        res.projectId !== pid
+      ) {
+        return null;
+      }
+      setWorldWriteBackPreview(res);
+      return res;
+    } catch (err) {
+      if (isAbortError(err)) return null;
+      if (reqId !== worldPreviewReqSeqRef.current || activeProjectIdRef.current !== pid) return null;
+      if (err instanceof RevisionConflictError) {
+        pushToast("warning", "检测到外部 AI 刚更新了工程", "已为你同步最新状态，请再操作一次。");
+        if (activeProjectIdRef.current === pid) await loadProjectDetail(pid, false);
+      } else {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        pushToast("error", "预检单区域 .mca 直写条件失败", formatUserFacingError(rawMsg));
+      }
+      return null;
+    } finally {
+      if (worldPreviewAbortRef.current === controller) {
+        worldPreviewAbortRef.current = null;
+      }
+      if (reqId === worldPreviewReqSeqRef.current) {
+        setBusyMessage((prev) => (prev === "预检单区域 .mca 直写条件" ? null : prev));
+      }
+    }
+  }, [loadProjectDetail, pushToast]);
 
   const commitWorldWriteBack = useCallback(async () => {
-    if (!activeProjectId || !worldWriteBackPreview?.eligible) return null;
-    setBusyMessage("正在安全写入原存档（持锁约 1 秒）...");
+    const pid = activeProjectIdRef.current;
+    const curDetail = detailRef.current;
+    const preview = worldWriteBackPreview;
+    if (!pid || !curDetail || curDetail.project.record.projectId !== pid) return null;
+    if (detailLoadingRef.current || writeBackBusyRef.current) return null;
+    if (!preview?.eligible || preview.projectId !== pid || preview.revision !== curDetail.project.record.revision) {
+      pushToast("warning", "预检结果已失效", "当前工程或版本已变化，请先重新点击「预览写回检查」。");
+      return null;
+    }
+
+    writeBackBusyRef.current = true;
+    setWriteBackBusy(true);
+    setBusyMessage("正在安全写入原存档（持锁约 1 秒）");
+    setLocalWriteBackRed(
+      "写回原存档",
+      `正在对 ${preview.targetRegionFile ?? "目标区域"} 执行原子写回与回读校验，完成前请勿进入 Minecraft。`,
+    );
+
+    let receipt: WorldWriteBackReceipt | null = null;
     try {
-      const receipt = await renoblockApi.commitWorldWriteBack(activeProjectId, {
-        expectedRevision: worldWriteBackPreview.revision,
-        expectedPreviewDigest: worldWriteBackPreview.previewDigest,
+      receipt = await renoblockApi.commitWorldWriteBack(pid, {
+        expectedRevision: preview.revision,
+        expectedPreviewDigest: preview.previewDigest,
+        ...(preview.confirmationNonce ? { confirmationNonce: preview.confirmationNonce } : {}),
         playerConfirmedExternalBackup: true,
       });
-      setLastWorldWriteBackReceipt(receipt);
-      setWorldWriteBackPreview(null);
-      const st = await renoblockApi.getWorldWriteBackStatus(activeProjectId);
-      setWorldWriteBackStatus(st);
-      setWorldFreshness(st.freshness);
-      pushToast("success", "已安全写回原存档", `目标区域：${receipt.targetRegionFile}（已校验 ${receipt.untouchedChunkSlotsVerified} 个未改区块无损）`);
-      return receipt;
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
       if (rawMsg.includes("WORLD_IN_USE_BY_MINECRAFT")) {
@@ -1446,46 +1988,257 @@ export function useWorkbench() {
           "请先在游戏里点「保存并退回标题画面」（无需关闭游戏），再点重试；或直接使用上方导出 .litematic 蓝图。",
         );
       } else {
-        pushToast("error", "写回原存档失败", rawMsg);
+        pushToast("error", "写回原存档失败", formatUserFacingError(rawMsg));
+      }
+      writeBackBusyRef.current = false;
+      setWriteBackBusy(false);
+      setBusyMessage(null);
+      if (activeProjectIdRef.current === pid) {
+        const st = await fetchWorldWriteBackStatus(pid, { skipAvailabilityFallback: true });
+        const avail = st?.availability ?? (await fetchWorldAvailability(pid));
+        if (!st && !avail && activeProjectIdRef.current === pid) {
+          setLocalWriteBackRed(
+            "核对写回结果",
+            "写回请求异常且无法刷新存档状态，请先点击「重新核对」确认原档完整与锁已释放后再进入 Minecraft。",
+          );
+        }
       }
       return null;
-    } finally {
-      setBusyMessage(null);
     }
-  }, [activeProjectId, pushToast, worldWriteBackPreview]);
+
+    // Commit POST succeeded: ALWAYS persist receipt & show success toast regardless of follow-up status GET!
+    if (activeProjectIdRef.current === pid) {
+      setLastWorldWriteBackReceipt(receipt);
+      setWorldWriteBackPreview(null);
+    }
+    pushToast(
+      "success",
+      "已安全写回原存档",
+      `目标区域：${receipt.targetRegionFile}（已校验 ${receipt.untouchedChunkSlotsVerified} 个未改区块无损）`,
+    );
+
+    writeBackBusyRef.current = false;
+    setWriteBackBusy(false);
+    setBusyMessage(null);
+
+    if (activeProjectIdRef.current === pid) {
+      try {
+        const st = await fetchWorldWriteBackStatus(pid, { throwOnError: true, skipAvailabilityFallback: true });
+        if (st && st.availability === undefined && activeProjectIdRef.current === pid) {
+          await fetchWorldAvailability(pid);
+        }
+      } catch {
+        if (activeProjectIdRef.current === pid) {
+          const nextYellow: WorldAvailabilityState = {
+            light: "yellow",
+            worldDir: receipt.worldDir,
+            worldName: worldAvailabilityRef.current?.worldName ?? getWorldFolderName(receipt.worldDir),
+            dimensionId: receipt.dimensionId,
+            reasonCode: "WORLD_IDENTITY_UNVERIFIED",
+            summary: "待确认 · 写回已成功但状态刷新失败",
+            detail: "写回已成功落盘，但刷新存档状态失败，请稍后点击「重新核对」确认后再进入存档。",
+            nextAction: "点击「重新核对」刷新存档可用性状态。",
+            checkedAtIso: new Date().toISOString(),
+          };
+          worldAvailabilityRef.current = nextYellow;
+          setWorldAvailabilityRaw(nextYellow);
+          pushToast("warning", "写回已成功，刷新状态失败", "写回已成功，刷新状态失败，请稍后点重新核对");
+        }
+      }
+    }
+    return receipt;
+  }, [
+    fetchWorldAvailability,
+    fetchWorldWriteBackStatus,
+    pushToast,
+    setLocalWriteBackRed,
+    worldWriteBackPreview,
+  ]);
 
   const recoverWorldWriteBack = useCallback(
-    async (txId?: string) => {
-      if (!activeProjectId) return null;
-      const res = await runMutation("恢复中断的存档直写事务", () =>
-        renoblockApi.recoverWorldWriteBack(activeProjectId, txId),
+    async (txId: string) => {
+      const pid = activeProjectIdRef.current;
+      const curDetail = detailRef.current;
+      const cleanTxId = typeof txId === "string" ? txId.trim() : "";
+      if (!pid || !curDetail || curDetail.project.record.projectId !== pid) return null;
+      if (detailLoadingRef.current || writeBackBusyRef.current) return null;
+      if (!cleanTxId) {
+        pushToast("error", "无法恢复事务", "恢复中断事务时必须明确指定事务编号 (txId)。");
+        return null;
+      }
+
+      writeBackBusyRef.current = true;
+      setWriteBackBusy(true);
+      setBusyMessage("恢复中断的存档直写事务");
+      setLocalWriteBackRed(
+        "恢复中断事务",
+        `正在核对并恢复事务 ${cleanTxId}，完成前请勿进入 Minecraft。`,
+        cleanTxId,
       );
-      if (!res) return null;
-      const st = await renoblockApi.getWorldWriteBackStatus(activeProjectId);
-      setWorldWriteBackStatus(st);
-      setWorldFreshness(st.freshness);
-      pushToast("info", `事务已收口（${res.finalPhase}）`, res.note);
+
+      let res: WorldWriteBackRecoverResponse | null = null;
+      try {
+        res = await renoblockApi.recoverWorldWriteBack(pid, cleanTxId);
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        if (rawMsg.includes("WORLD_IN_USE_BY_MINECRAFT")) {
+          pushToast(
+            "warning",
+            "存档正被 Minecraft 占用",
+            "请先在游戏里点「保存并退回标题画面」，再点击恢复事务。",
+          );
+        } else {
+          pushToast("error", "恢复中断事务失败", formatUserFacingError(rawMsg));
+        }
+        writeBackBusyRef.current = false;
+        setWriteBackBusy(false);
+        setBusyMessage(null);
+        if (activeProjectIdRef.current === pid) {
+          const st = await fetchWorldWriteBackStatus(pid, { skipAvailabilityFallback: true });
+          const avail = st?.availability ?? (await fetchWorldAvailability(pid));
+          if (!st && !avail && activeProjectIdRef.current === pid) {
+            setLocalWriteBackRed(
+              "核对恢复结果",
+              `事务 ${cleanTxId} 恢复调用失败且无法刷新状态，请先点击「重新核对」确认后再进入 Minecraft。`,
+              cleanTxId,
+            );
+          }
+        }
+        return null;
+      }
+
+      if (res.finalPhase === "manual_intervention_required") {
+        pushToast(
+          "error",
+          `事务 ${res.txId} 需要人工核对处理`,
+          res.note || "检测到现场或备份不一致，已保留证据并停止自动覆写，请人工核对后再进入存档。",
+        );
+      } else {
+        pushToast("info", `事务已收口（${formatWriteBackPhaseLabel(res.finalPhase)}）`, res.note);
+      }
+
+      writeBackBusyRef.current = false;
+      setWriteBackBusy(false);
+      setBusyMessage(null);
+
+      if (activeProjectIdRef.current === pid) {
+        try {
+          const st = await fetchWorldWriteBackStatus(pid, { throwOnError: true, skipAvailabilityFallback: true });
+          if (st && st.availability === undefined && activeProjectIdRef.current === pid) {
+            await fetchWorldAvailability(pid);
+          }
+        } catch {
+          if (activeProjectIdRef.current === pid) {
+            if (res.finalPhase === "manual_intervention_required") {
+              setLocalWriteBackRed(
+                "等待人工核对",
+                `事务 ${res.txId} 需要人工核对处理，且刷新状态失败，请稍后点「重新核对」。`,
+                res.txId,
+              );
+            }
+            pushToast("warning", "恢复操作已返回，刷新状态失败", "请稍后点击「重新核对」确认最新存档状态。");
+          }
+        }
+      }
       return res;
     },
-    [activeProjectId, pushToast, runMutation],
+    [fetchWorldAvailability, fetchWorldWriteBackStatus, pushToast, setLocalWriteBackRed],
   );
 
   const rollbackWorldWriteBack = useCallback(
     async (txId: string) => {
-      if (!activeProjectId) return null;
-      const res = await runMutation("回滚上次存档直写", () =>
-        renoblockApi.rollbackWorldWriteBack(activeProjectId, txId),
+      const pid = activeProjectIdRef.current;
+      const curDetail = detailRef.current;
+      const cleanTxId = typeof txId === "string" ? txId.trim() : "";
+      if (!pid || !curDetail || curDetail.project.record.projectId !== pid) return null;
+      if (detailLoadingRef.current || writeBackBusyRef.current) return null;
+      if (!cleanTxId) {
+        pushToast("error", "无法回滚写回", "回滚存档直写时必须明确指定事务编号 (txId)。");
+        return null;
+      }
+
+      writeBackBusyRef.current = true;
+      setWriteBackBusy(true);
+      setBusyMessage("回滚上次存档直写");
+      setLocalWriteBackRed(
+        "回滚还原原存档",
+        `正在按写前快照无损还原事务 ${cleanTxId}，完成前请勿进入 Minecraft。`,
+        cleanTxId,
       );
-      if (!res) return null;
-      setLastWorldWriteBackReceipt(null);
-      setWorldWriteBackPreview(null);
-      const st = await renoblockApi.getWorldWriteBackStatus(activeProjectId);
-      setWorldWriteBackStatus(st);
-      setWorldFreshness(st.freshness);
-      pushToast("success", "已完整还原写前区域文件", `已按原始哈希无损还原（${txId}）`);
+
+      let res: WorldWriteBackRollbackResponse | null = null;
+      try {
+        res = await renoblockApi.rollbackWorldWriteBack(pid, cleanTxId);
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        if (rawMsg.includes("WORLD_IN_USE_BY_MINECRAFT")) {
+          pushToast(
+            "warning",
+            "存档正被 Minecraft 占用",
+            "请先在游戏里点「保存并退回标题画面」，再点击回滚。",
+          );
+        } else {
+          pushToast("error", "回滚存档直写失败", formatUserFacingError(rawMsg));
+        }
+        writeBackBusyRef.current = false;
+        setWriteBackBusy(false);
+        setBusyMessage(null);
+        if (activeProjectIdRef.current === pid) {
+          const st = await fetchWorldWriteBackStatus(pid, { skipAvailabilityFallback: true });
+          const avail = st?.availability ?? (await fetchWorldAvailability(pid));
+          if (!st && !avail && activeProjectIdRef.current === pid) {
+            setLocalWriteBackRed(
+              "核对回滚结果",
+              `事务 ${cleanTxId} 回滚请求异常且无法刷新状态，请先点击「重新核对」确认后再进入 Minecraft。`,
+              cleanTxId,
+            );
+          }
+        }
+        return null;
+      }
+
+      if (activeProjectIdRef.current === pid) {
+        setLastWorldWriteBackReceipt(null);
+        setWorldWriteBackPreview(null);
+      }
+      pushToast("success", "已完整还原写前区域文件", `已按原始哈希无损还原（${res.txId}）`);
+
+      writeBackBusyRef.current = false;
+      setWriteBackBusy(false);
+      setBusyMessage(null);
+
+      if (activeProjectIdRef.current === pid) {
+        try {
+          const st = await fetchWorldWriteBackStatus(pid, { throwOnError: true, skipAvailabilityFallback: true });
+          if (st && st.availability === undefined && activeProjectIdRef.current === pid) {
+            await fetchWorldAvailability(pid);
+          }
+        } catch {
+          if (activeProjectIdRef.current === pid) {
+            const nextYellow: WorldAvailabilityState = {
+              light: "yellow",
+              worldDir: worldWriteBackStatusRef.current?.worldSource?.worldDir ?? worldAvailabilityRef.current?.worldDir ?? "",
+              worldName:
+                worldAvailabilityRef.current?.worldName ??
+                getWorldFolderName(worldWriteBackStatusRef.current?.worldSource?.worldDir),
+              ...(worldWriteBackStatusRef.current?.worldSource?.dimensionId
+                ? { dimensionId: worldWriteBackStatusRef.current.worldSource.dimensionId }
+                : {}),
+              reasonCode: "WORLD_IDENTITY_UNVERIFIED",
+              summary: "待确认 · 回滚已成功但状态刷新失败",
+              detail: "写前区域文件已成功还原，但刷新存档状态失败，请稍后点击「重新核对」确认后再进档。",
+              nextAction: "点击「重新核对」刷新存档可用性状态。",
+              checkedAtIso: new Date().toISOString(),
+            };
+            worldAvailabilityRef.current = nextYellow;
+            setWorldAvailabilityRaw(nextYellow);
+            pushToast("warning", "回滚已成功，刷新状态失败", "写前区域文件已还原，请稍后点重新核对刷新状态。");
+          }
+        }
+      }
       return res;
     },
-    [activeProjectId, pushToast, runMutation],
+    [fetchWorldAvailability, fetchWorldWriteBackStatus, pushToast, setLocalWriteBackRed],
   );
 
   const copyChangePrompt = useCallback(async () => {
@@ -1566,6 +2319,86 @@ export function useWorkbench() {
         );
   const approvalBindingStatus: ApprovalBindingStatus | null = detail?.approvalBindingStatus ?? null;
   const annotations: readonly ZoneAnnotation[] = detail?.annotations ?? detail?.project.record.annotations ?? [];
+
+  // Authoritative 3-color World Availability state (RED ALWAYS overrides YELLOW/GREEN!)
+  const worldAvailability = useMemo<WorldAvailabilityState | null>(() => {
+    const ws = worldWriteBackStatus?.worldSource ?? null;
+    const pendingTxs = worldWriteBackStatus?.pendingTransactions ?? [];
+    const hasPending = Boolean(worldWriteBackStatus?.hasPendingRecovery || pendingTxs.length > 0);
+    if (!activeProjectId || (!ws && !worldAvailabilityRaw)) return null;
+
+    if (writeBackBusy) {
+      if (worldAvailabilityRaw?.light === "red") return worldAvailabilityRaw;
+      const dir = worldAvailabilityRaw?.worldDir ?? ws?.worldDir ?? "";
+      return {
+        light: "red",
+        worldDir: dir,
+        worldName: worldAvailabilityRaw?.worldName ?? getWorldFolderName(dir),
+        ...(worldAvailabilityRaw?.dimensionId ?? ws?.dimensionId
+          ? { dimensionId: worldAvailabilityRaw?.dimensionId ?? ws?.dimensionId }
+          : {}),
+        reasonCode: "WRITEBACK_IN_PROGRESS",
+        summary: "暂勿进存档 · 正在执行直写或恢复操作",
+        detail: "当前正在操作存档区域文件，完成前请勿进入 Minecraft。",
+        nextAction: "请等待当前操作完成并确认绿灯后再进入存档。",
+        checkedAtIso: new Date().toISOString(),
+      };
+    }
+
+    if (hasPending) {
+      const pendingTxIds = pendingTxs.map((tx) => tx.txId);
+      const affectedRegionFiles = [...new Set(pendingTxs.map((tx) => tx.targetRegionFile).filter(Boolean))];
+      if (worldAvailabilityRaw?.light === "red") {
+        return {
+          ...worldAvailabilityRaw,
+          ...(worldAvailabilityRaw.pendingTxIds?.length
+            ? {}
+            : pendingTxIds.length > 0
+              ? { pendingTxIds }
+              : {}),
+          ...(worldAvailabilityRaw.affectedRegionFiles?.length
+            ? {}
+            : affectedRegionFiles.length > 0
+              ? { affectedRegionFiles }
+              : {}),
+        };
+      }
+      const hasManual = pendingTxs.some((tx) => tx.phase === "manual_intervention_required");
+      const dir = worldAvailabilityRaw?.worldDir ?? ws?.worldDir ?? pendingTxs[0]?.worldDir ?? "";
+      const dim = worldAvailabilityRaw?.dimensionId ?? ws?.dimensionId ?? pendingTxs[0]?.dimensionId;
+      return {
+        light: "red",
+        worldDir: dir,
+        worldName: worldAvailabilityRaw?.worldName ?? getWorldFolderName(dir),
+        ...(dim ? { dimensionId: dim } : {}),
+        reasonCode: hasManual ? "MANUAL_INTERVENTION_REQUIRED" : "PENDING_RECOVERY",
+        summary: hasManual ? "待恢复 · 需要人工核对处理" : "待恢复 · 存在未完成的直写事务",
+        detail: hasManual
+          ? "上次直写或恢复检测到现场不一致，已保留备份与现场证据，请先核对处理后再进入 Minecraft。"
+          : "检测到未完成的存档直写事务，请先在「导出」页恢复后再进入 Minecraft。",
+        nextAction: "前往「导出」页查看并恢复对应中断事务。",
+        ...(pendingTxIds.length > 0 ? { pendingTxIds } : {}),
+        ...(affectedRegionFiles.length > 0 ? { affectedRegionFiles } : {}),
+        checkedAtIso: worldAvailabilityRaw?.checkedAtIso ?? new Date().toISOString(),
+      };
+    }
+
+    if (worldAvailabilityRaw) {
+      return worldAvailabilityRaw;
+    }
+
+    return {
+      light: "yellow",
+      worldDir: ws!.worldDir,
+      worldName: getWorldFolderName(ws!.worldDir),
+      dimensionId: ws!.dimensionId,
+      reasonCode: "WORLD_IDENTITY_UNVERIFIED",
+      summary: "待确认 · 尚未核对存档状态",
+      detail: "尚未取得最新的存档占用与事务核对结果，请点击「重新核对」确认后再进入存档。",
+      nextAction: "点击「重新核对」刷新存档可用性状态。",
+      checkedAtIso: new Date().toISOString(),
+    };
+  }, [activeProjectId, worldAvailabilityRaw, worldWriteBackStatus, writeBackBusy]);
 
   return {
     bootLoading,
@@ -1707,6 +2540,9 @@ export function useWorkbench() {
     lastExport,
     worldWriteBackStatus,
     worldFreshness,
+    worldAvailability,
+    availabilityChecking,
+    writeBackBusy,
     dismissedFreshnessKey,
     worldReconcilePreview,
     setWorldReconcilePreview,
@@ -1739,6 +2575,7 @@ export function useWorkbench() {
     downloadVanillaAssets,
     exportDelivery,
     dismissWorldFreshnessBanner,
+    recheckWorldAvailability,
     reconcileLiveWorldSite,
     acceptLiveWorldSite,
     previewWorldWriteBack,

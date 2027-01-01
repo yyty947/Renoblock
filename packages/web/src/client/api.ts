@@ -17,6 +17,7 @@ import type {
   Size3,
   SurvivalPaletteFilter,
   Vec3,
+  WorldAvailabilityState,
   WorldWindowFreshnessCheck,
   WorldWriteBackJournal,
   WorldWriteBackPreview,
@@ -276,6 +277,7 @@ export interface WorldWriteBackStatusResponse {
     readonly bounds: Bounds3;
   } | null;
   readonly freshness: WorldWindowFreshnessCheck | null;
+  readonly availability?: WorldAvailabilityState | null;
   readonly journals: readonly WorldWriteBackJournal[];
   readonly pendingTransactions: readonly WorldWriteBackJournal[];
   readonly hasPendingRecovery: boolean;
@@ -401,8 +403,8 @@ export class RenoblockApiClient {
     return data.projects;
   }
 
-  async getProjectDetail(projectId: ProjectId): Promise<ProjectDetailResponse> {
-    return await this.requestJson<ProjectDetailResponse>(`/api/projects/${projectId}`);
+  async getProjectDetail(projectId: ProjectId, signal?: AbortSignal): Promise<ProjectDetailResponse> {
+    return await this.requestJson<ProjectDetailResponse>(`/api/projects/${projectId}`, signal ? { signal } : undefined);
   }
 
   async createProjectByPath(opts: {
@@ -642,22 +644,41 @@ export class RenoblockApiClient {
     });
   }
 
-  async getWorldFreshness(projectId: ProjectId): Promise<WorldWindowFreshnessCheck> {
-    return await this.requestJson<WorldWindowFreshnessCheck>(`/api/projects/${projectId}/world/freshness`);
+  async getWorldFreshness(projectId: ProjectId, signal?: AbortSignal): Promise<WorldWindowFreshnessCheck> {
+    return await this.requestJson<WorldWindowFreshnessCheck>(
+      `/api/projects/${projectId}/world/freshness`,
+      signal ? { signal } : undefined,
+    );
   }
 
-  async getWorldWriteBackStatus(projectId: ProjectId): Promise<WorldWriteBackStatusResponse> {
-    return await this.requestJson<WorldWriteBackStatusResponse>(`/api/projects/${projectId}/world/writeback/status`);
+  async getWorldAvailability(projectId: ProjectId, signal?: AbortSignal): Promise<WorldAvailabilityState | null> {
+    const data = await this.requestJson<
+      WorldAvailabilityState | { readonly availability?: WorldAvailabilityState | null } | null
+    >(`/api/projects/${projectId}/world/availability`, signal ? { signal } : undefined);
+    if (!data) return null;
+    if (typeof data === "object" && "availability" in data && !("light" in data)) {
+      return data.availability ?? null;
+    }
+    return data as WorldAvailabilityState;
+  }
+
+  async getWorldWriteBackStatus(projectId: ProjectId, signal?: AbortSignal): Promise<WorldWriteBackStatusResponse> {
+    return await this.requestJson<WorldWriteBackStatusResponse>(
+      `/api/projects/${projectId}/world/writeback/status`,
+      signal ? { signal } : undefined,
+    );
   }
 
   async previewWorldWriteBack(
     projectId: ProjectId,
     expectedRevision?: number,
+    signal?: AbortSignal,
   ): Promise<WorldWriteBackPreview> {
     return await this.requestJson<WorldWriteBackPreview>(`/api/projects/${projectId}/world/writeback/preview`, {
       method: "POST",
       headers: this.mutHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(expectedRevision !== undefined ? { expectedRevision } : {}),
+      ...(signal ? { signal } : {}),
     });
   }
 
@@ -666,7 +687,8 @@ export class RenoblockApiClient {
     opts: {
       readonly expectedRevision: number;
       readonly expectedPreviewDigest: string;
-      readonly playerConfirmedExternalBackup: boolean;
+      readonly confirmationNonce?: string;
+      readonly playerConfirmedExternalBackup: true;
     },
   ): Promise<WorldWriteBackReceipt> {
     return await this.requestJson<WorldWriteBackReceipt>(`/api/projects/${projectId}/world/writeback/commit`, {
@@ -678,12 +700,16 @@ export class RenoblockApiClient {
 
   async recoverWorldWriteBack(
     projectId: ProjectId,
-    txId?: string,
+    txId: string,
   ): Promise<WorldWriteBackRecoverResponse> {
+    const cleanTxId = typeof txId === "string" ? txId.trim() : "";
+    if (!cleanTxId) {
+      throw new Error("WRITEBACK_TX_ID_REQUIRED: 恢复中断事务时必须明确指定事务编号 (txId)。");
+    }
     return await this.requestJson<WorldWriteBackRecoverResponse>(`/api/projects/${projectId}/world/writeback/recover`, {
       method: "POST",
       headers: this.mutHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify(txId ? { txId } : {}),
+      body: JSON.stringify({ txId: cleanTxId }),
     });
   }
 
@@ -691,10 +717,14 @@ export class RenoblockApiClient {
     projectId: ProjectId,
     txId: string,
   ): Promise<WorldWriteBackRollbackResponse> {
+    const cleanTxId = typeof txId === "string" ? txId.trim() : "";
+    if (!cleanTxId) {
+      throw new Error("WRITEBACK_TX_ID_REQUIRED: 回滚存档直写时必须明确指定事务编号 (txId)。");
+    }
     return await this.requestJson<WorldWriteBackRollbackResponse>(`/api/projects/${projectId}/world/writeback/rollback`, {
       method: "POST",
       headers: this.mutHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ txId }),
+      body: JSON.stringify({ txId: cleanTxId }),
     });
   }
 
@@ -713,6 +743,7 @@ export class RenoblockApiClient {
       readonly expectedLiveSiteDigest?: string;
       readonly positions?: readonly Vec3[];
       readonly protectMode?: "advisory" | "lock";
+      readonly syncCompletedProgress?: boolean;
       readonly reason?: string;
     },
   ): Promise<unknown> {
@@ -899,6 +930,7 @@ export class RenoblockApiClient {
       "ai.busy",
       "assets.status",
       "client.seen",
+      "world.availability",
     ];
     es.onopen = () => onStatus?.(true);
     es.onerror = () => onStatus?.(false);
