@@ -268,11 +268,11 @@ test("Milestone A · P1 Entity dual block_pos + TileX/Y/Z stays symmetric under 
   }
 });
 
-test("Milestone A · P0 Unsupported DataVersion (3465 / 4903) rejected on renovation import and GameTest", async () => {
+test("Milestone A · P0 Unsupported DataVersion (3465 / 4780) rejected on renovation import and GameTest; 4903 rejected on GameTest", async () => {
   const tmpHome = makeTempDir("rb-ma-ver-");
   try {
     const store = new ProjectStore({ homeDir: tmpHome });
-    for (const badDv of [3465, 4903]) {
+    for (const badDv of [3465, 4780]) {
       const { ir, set } = makeIr({ x: 4, y: 4, z: 4 }, badDv);
       set(1, 0, 1, "minecraft:stone");
       const bytes = await writeLitematic(ir);
@@ -288,13 +288,21 @@ test("Milestone A · P0 Unsupported DataVersion (3465 / 4903) rejected on renova
             originalFileName: `bad_${badDv}.litematic`,
             renderOverview: false,
           }),
-        new RegExp(`Unsupported Minecraft DataVersion ${badDv}`),
+        new RegExp(`CAPABILITY_UNSUPPORTED:sameVersionEdit.*DataVersion ${badDv}`),
       );
       await assert.rejects(
         async () => await buildGameTestStructureAndFunction({ testId: `bad_${badDv}`, ir }),
-        new RegExp(`Unsupported Minecraft DataVersion ${badDv}`),
+        new RegExp(`CAPABILITY_UNSUPPORTED:liveActionVerify.*DataVersion ${badDv}`),
       );
     }
+
+    // D2: 4903 (Java 26.2) supports blueprint import via authentic mc-26.2 snapshot, but MUST STILL reject GameTest!
+    const { ir: ir4903, set: set4903 } = makeIr({ x: 4, y: 4, z: 4 }, 4903);
+    set4903(1, 0, 1, "minecraft:stone");
+    await assert.rejects(
+      async () => await buildGameTestStructureAndFunction({ testId: "bad_4903", ir: ir4903 }),
+      /CAPABILITY_UNSUPPORTED:liveActionVerify.*DataVersion 4903/,
+    );
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
