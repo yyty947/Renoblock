@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  BlueprintFormat,
   Bounds3,
   BuildProfile,
+  ExportFormatLossWarning,
   GlobalResourcePackEntry,
   GlobalWorkbenchSettings,
   GroupToggleState,
@@ -9,6 +11,7 @@ import type {
   ProjectId,
   SurvivalProgressPreset,
   Vec3,
+  VersionContext,
   WorldAvailabilityState,
   WorldWindowFreshnessCheck,
   WorldWriteBackPreview,
@@ -18,7 +21,11 @@ import type {
   ZoneIntentRule,
 } from "@renoblock/contracts";
 import {
+  ExportFormatLossyBlockedError,
+  inferProjectSourceFormat,
+  isSupportedBlueprintFileName,
   renoblockApi,
+  resolveProjectVersionContext,
   RevisionConflictError,
   type ActiveClientInfo,
   type AiBusyInfo,
@@ -38,6 +45,14 @@ import type { BoxFace, SelectionSubMode, ViewportCameraMode, ViewportToolMode } 
 import { formatMcBlockName } from "../i18n/mcLabels.js";
 
 export type InspectorTabId = "review" | "rules" | "export";
+
+export interface PendingLossyExportState {
+  readonly format: BlueprintFormat;
+  readonly recycleFirst: boolean;
+  readonly outputPath?: string;
+  readonly rawMessage: string;
+  readonly warnings: readonly ExportFormatLossWarning[];
+}
 
 export interface ToastNotice {
   readonly id: number;
@@ -110,7 +125,13 @@ function formatUserFacingError(raw: string): string {
     return "检测到多区域蓝图，当前版本不支持自动合并多区导出；请先选择单个区域或拆分后再导入。";
   }
   if (raw.includes("Unsupported Minecraft DataVersion")) {
-    return "该蓝图版本暂未通过翻新验证，当前仅支持 Java 1.21.11（DataVersion 4671）蓝图。";
+    return "该蓝图版本暂未通过翻新验证，当前同版无损支持 Java 1.21.11（DataVersion 4671）与 Java 26.2（DataVersion 4903）蓝图。";
+  }
+  if (raw.includes("CAPABILITY_UNSUPPORTED:worldWriteBack")) {
+    return "当前蓝图版本仅开放蓝图读写，暂不开放原存档直写。";
+  }
+  if (raw.includes("EXPORT_FORMAT_LOSSY_BLOCKED")) {
+    return "所选导出格式无法完整保存部分字段（如待执行红石/流体刻或未采集空隙），可在导出区选择改用 .litematic 无损导出或确认继续。";
   }
   if (raw.includes("WRITEBACK_TX_ID_REQUIRED")) {
     return "恢复或回滚存档直写时必须明确指定事务编号。";
@@ -274,6 +295,7 @@ export function useWorkbench() {
   const [themeModalOpen, setThemeModalOpen] = useState(false);
   const [newProjectModalOpen, setNewProjectModalOpen] = useState(false);
   const [lastExport, setLastExport] = useState<ExportDeliveryResponse | null>(null);
+  const [pendingLossyExport, setPendingLossyExport] = useState<PendingLossyExportState | null>(null);
   const [worldWriteBackStatus, setWorldWriteBackStatus] = useState<WorldWriteBackStatusResponse | null>(null);
   const [worldFreshness, setWorldFreshness] = useState<WorldWindowFreshnessCheck | null>(null);
   const [worldAvailabilityRaw, setWorldAvailabilityRaw] = useState<WorldAvailabilityState | null>(null);
@@ -447,6 +469,7 @@ export function useWorkbench() {
     setWorldWriteBackPreview(null);
     setLastWorldWriteBackReceipt(null);
     setLastExport(null);
+    setPendingLossyExport(null);
     setDismissedFreshnessKey(null);
   }, [abortProjectScopedRequests]);
 
@@ -737,6 +760,7 @@ export function useWorkbench() {
           setHighlightedGroupId(null);
           setHighlightedGroupBounds(null);
           setLastExport(null);
+          setPendingLossyExport(null);
           setShowBaseOnly(!res.detail.hasActiveIteration);
           setCurtainEnabled(false);
           setDiffEnabled(false);
@@ -1083,12 +1107,16 @@ export function useWorkbench() {
     };
   }, []);
 
-  // Automatically invalidate stale D1 write-back preview whenever activeProjectId, revision, or freshness state changes!
+  // Automatically invalidate stale D1 write-back preview & lossy export prompt whenever activeProjectId, revision, or freshness state changes!
   const activeRevision = detail?.project.record.revision ?? null;
   const freshnessSemanticKey = computeFreshnessSemanticKey(worldFreshness);
   useEffect(() => {
     setWorldWriteBackPreview(null);
   }, [activeProjectId, activeRevision, freshnessSemanticKey]);
+
+  useEffect(() => {
+    setPendingLossyExport(null);
+  }, [activeProjectId, activeRevision]);
 
   // Global keyboard shortcuts (P0 F18 fix: NEVER hijacks focused interactive controls or open dialogs!)
   useEffect(() => {
@@ -1263,6 +1291,10 @@ export function useWorkbench() {
 
   const uploadSchematicFile = useCallback(
     async (fileName: string, bytes: Uint8Array, displayName?: string, buildProfile?: BuildProfile) => {
+      if (!isSupportedBlueprintFileName(fileName)) {
+        pushToast("warning", "不支持的蓝图格式", "仅支持 .litematic / .schem / .nbt 格式的蓝图文件。");
+        return;
+      }
       const res = await runMutation("导入蓝图", () =>
         renoblockApi.uploadSchematic({ bytes, fileName, displayName, buildProfile }),
       );
@@ -1282,8 +1314,13 @@ export function useWorkbench() {
 
   const createProjectFromPath = useCallback(
     async (schematicPath: string, displayName?: string, buildProfile?: BuildProfile) => {
+      const cleanPath = schematicPath.trim().replace(/^["']|["']$/g, "");
+      if (!isSupportedBlueprintFileName(cleanPath)) {
+        pushToast("warning", "不支持的蓝图路径", "请输入 .litematic、.schem 或 .nbt 蓝图文件的绝对路径。");
+        return;
+      }
       const res = await runMutation("从路径导入蓝图", () =>
-        renoblockApi.createProjectByPath({ schematicPath, displayName, buildProfile }),
+        renoblockApi.createProjectByPath({ schematicPath: cleanPath, displayName, buildProfile }),
       );
       if (!res) return;
       await refreshProjectsList();
@@ -1804,23 +1841,82 @@ export function useWorkbench() {
     [activeProjectId, detail?.project.record.versionId, loadProjectDetail, pushToast, runMutation],
   );
 
+  const clearPendingLossyExport = useCallback(() => {
+    setPendingLossyExport(null);
+  }, []);
+
   const exportDelivery = useCallback(
-    async (recycleFirst: boolean, outputPath?: string) => {
-      if (!activeProjectId) return null;
-      const expectedRevision = detail?.project.record.revision;
-      const res = await runMutation("导出原位投影与净材料单", () =>
-        renoblockApi.exportDelivery(activeProjectId, {
+    async (
+      recycleFirst: boolean,
+      outputPath?: string,
+      opts?: {
+        readonly format?: BlueprintFormat;
+        readonly allowFormatLossyFields?: boolean;
+        readonly allowDiagnosticDraft?: boolean;
+      },
+    ) => {
+      const pid = activeProjectIdRef.current;
+      const curDetail = detailRef.current;
+      if (!pid || !curDetail) return null;
+      const expectedRevision = curDetail.project.record.revision;
+      const targetFormat: BlueprintFormat =
+        opts?.format ?? inferProjectSourceFormat(curDetail.project.record);
+      setPendingLossyExport(null);
+      setBusyMessage("导出蓝图与施工材料单");
+      try {
+        const res = await renoblockApi.exportDelivery(pid, {
           recycleFirst,
           ...(outputPath ? { outputPath } : {}),
           ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-        }),
-      );
-      if (!res) return null;
-      setLastExport(res);
-      pushToast("success", "导出成功", `已写出到 ${res.outputPath}`);
-      return res;
+          ...(opts?.format ? { format: opts.format } : {}),
+          ...(opts?.allowFormatLossyFields !== undefined
+            ? { allowFormatLossyFields: opts.allowFormatLossyFields }
+            : {}),
+          ...(opts?.allowDiagnosticDraft !== undefined
+            ? { allowDiagnosticDraft: opts.allowDiagnosticDraft }
+            : {}),
+        });
+        if (activeProjectIdRef.current !== pid) return null;
+        setLastExport(res);
+        setPendingLossyExport(null);
+        const lossCount = res.formatLossWarnings?.length ?? 0;
+        pushToast(
+          lossCount > 0 ? "warning" : "success",
+          lossCount > 0 ? "导出完成（含格式取舍提示）" : "导出成功",
+          `已写出到 ${res.outputPath}`,
+        );
+        return res;
+      } catch (err) {
+        if (activeProjectIdRef.current !== pid) return null;
+        if (err instanceof RevisionConflictError) {
+          pushToast("warning", "检测到外部 AI 刚更新了工程", "已为你同步最新状态，请再操作一次。");
+          await loadProjectDetail(pid, false);
+          return null;
+        }
+        if (err instanceof ExportFormatLossyBlockedError) {
+          const blockedFormat = err.targetFormat ?? targetFormat;
+          setPendingLossyExport({
+            format: blockedFormat,
+            recycleFirst,
+            ...(outputPath ? { outputPath } : {}),
+            rawMessage: err.message,
+            warnings: err.warnings,
+          });
+          pushToast(
+            "warning",
+            `所选 .${blockedFormat} 格式需确认后导出`,
+            "该格式无法完整存储部分高级字段，请在导出区查看说明后选择改用 .litematic 或确认继续。",
+          );
+          return null;
+        }
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        pushToast("error", "导出蓝图与施工材料单失败", formatUserFacingError(rawMsg));
+        return null;
+      } finally {
+        setBusyMessage(null);
+      }
     },
-    [activeProjectId, detail?.project.record.revision, pushToast, runMutation],
+    [loadProjectDetail, pushToast],
   );
 
   const dismissWorldFreshnessBanner = useCallback(() => {
@@ -1911,6 +2007,14 @@ export function useWorkbench() {
     const curDetail = detailRef.current;
     if (!pid || !curDetail || curDetail.project.record.projectId !== pid) return null;
     if (detailLoadingRef.current || writeBackBusyRef.current) return null;
+    if (resolveProjectVersionContext(curDetail).capabilities.worldWriteBack === false) {
+      pushToast(
+        "warning",
+        "当前版本暂不支持原存档直写",
+        `MC ${curDetail.project.record.versionId} 当前仅开放蓝图读写，暂不开放原存档直写。`,
+      );
+      return null;
+    }
     const expectedRevision = curDetail.project.record.revision;
 
     worldPreviewAbortRef.current?.abort();
@@ -1958,6 +2062,14 @@ export function useWorkbench() {
     const preview = worldWriteBackPreview;
     if (!pid || !curDetail || curDetail.project.record.projectId !== pid) return null;
     if (detailLoadingRef.current || writeBackBusyRef.current) return null;
+    if (resolveProjectVersionContext(curDetail).capabilities.worldWriteBack === false) {
+      pushToast(
+        "warning",
+        "当前版本暂不支持原存档直写",
+        `MC ${curDetail.project.record.versionId} 当前仅开放蓝图读写，暂不开放原存档直写。`,
+      );
+      return null;
+    }
     if (!preview?.eligible || preview.projectId !== pid || preview.revision !== curDetail.project.record.revision) {
       pushToast("warning", "预检结果已失效", "当前工程或版本已变化，请先重新点击「预览写回检查」。");
       return null;
@@ -2319,6 +2431,10 @@ export function useWorkbench() {
         );
   const approvalBindingStatus: ApprovalBindingStatus | null = detail?.approvalBindingStatus ?? null;
   const annotations: readonly ZoneAnnotation[] = detail?.annotations ?? detail?.project.record.annotations ?? [];
+  const versionContext = useMemo<VersionContext | null>(
+    () => (detail ? resolveProjectVersionContext(detail) : null),
+    [detail],
+  );
 
   // Authoritative 3-color World Availability state (RED ALWAYS overrides YELLOW/GREEN!)
   const worldAvailability = useMemo<WorldAvailabilityState | null>(() => {
@@ -2538,6 +2654,9 @@ export function useWorkbench() {
     newProjectModalOpen,
     setNewProjectModalOpen,
     lastExport,
+    pendingLossyExport,
+    clearPendingLossyExport,
+    versionContext,
     worldWriteBackStatus,
     worldFreshness,
     worldAvailability,

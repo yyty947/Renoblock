@@ -41,6 +41,7 @@ import {
   WarningRegular,
 } from "@fluentui/react-icons";
 import type {
+  BlueprintFormat,
   Bounds3,
   BuildProfile,
   CheckFinding,
@@ -51,6 +52,11 @@ import type {
   ZoneAnnotation,
   ZoneIntentRule,
 } from "@renoblock/contracts";
+import {
+  formatExportLossWarningLine,
+  inferProjectSourceFormat,
+  resolveProjectVersionContext,
+} from "../client/api.js";
 import { browserPlatform } from "../client/platform.js";
 import type { BoxFace } from "../engine/voxelEngine.js";
 import { t } from "../i18n/index.js";
@@ -68,7 +74,11 @@ import {
   formatToolAction,
   isAiRegisteredRule,
 } from "../i18n/mcLabels.js";
-import type { InspectorTabId, WorkbenchController } from "../state/useWorkbench.js";
+import type {
+  InspectorTabId,
+  PendingLossyExportState,
+  WorkbenchController,
+} from "../state/useWorkbench.js";
 import { BOX_FACE_LABELS } from "./AxisGizmo.js";
 import type { ViewportImperativeApi } from "./ViewportCanvas.js";
 
@@ -113,6 +123,78 @@ const PROFILE_LABELS: Record<BuildProfile, string> = {
   survival_base: "生存基地（保动线 · 查刷怪 · 省材料）",
   creative_landmark: "创造地标（保红石外观 · 放开建材）",
 };
+
+const EXPORT_FORMAT_LABELS: Record<BlueprintFormat, string> = {
+  litematic: ".litematic（完整无损推荐）",
+  schem: ".schem（Sponge v3）",
+  nbt: ".nbt（原版结构方块）",
+};
+
+const EXPORT_FORMAT_SHORT: Record<BlueprintFormat, string> = {
+  litematic: ".litematic",
+  schem: ".schem",
+  nbt: ".nbt",
+};
+
+const EXPORT_BUTTON_LABELS: Record<BlueprintFormat, string> = {
+  litematic: "导出 .litematic 投影",
+  schem: "导出 .schem 蓝图",
+  nbt: "导出 .nbt 结构文件",
+};
+
+function replacePathExtToLitematic(outputPath?: string): string | undefined {
+  if (!outputPath) return undefined;
+  const trimmed = outputPath.trim();
+  if (!trimmed) return undefined;
+  if (/\.(schem|nbt)$/i.test(trimmed)) {
+    return trimmed.replace(/\.(schem|nbt)$/i, ".litematic");
+  }
+  return trimmed;
+}
+
+function describeLossyBlockedItems(pending: PendingLossyExportState): readonly string[] {
+  if (pending.warnings.length > 0) {
+    return pending.warnings.map(formatExportLossWarningLine);
+  }
+  const items: string[] = [];
+  const raw = pending.rawMessage;
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes("pending_block_ticks") ||
+    lower.includes("pendingblockticks") ||
+    lower.includes("block tick") ||
+    lower.includes("block_tick") ||
+    raw.includes("红石刻") ||
+    raw.includes("方块刻")
+  ) {
+    items.push("待执行红石/方块刻（该格式不支持保存）");
+  }
+  if (
+    lower.includes("pending_fluid_ticks") ||
+    lower.includes("pendingfluidticks") ||
+    lower.includes("fluid tick") ||
+    lower.includes("fluid_tick") ||
+    raw.includes("流体刻")
+  ) {
+    items.push("待执行流体刻（该格式不支持保存）");
+  }
+  if (lower.includes("unset_voxels") || lower.includes("unset") || raw.includes("未采集")) {
+    items.push("未采集空隙（将按空气格落盘，粘贴时可能覆盖原空隙）");
+  }
+  if (lower.includes("multi_palette") || raw.includes("多调色板")) {
+    items.push("多调色板信息（将合并为单一调色板）");
+  }
+  if (lower.includes("biomes") || raw.includes("群系")) {
+    items.push("生物群系数据（该格式不支持保存）");
+  }
+  if (lower.includes("schem_v2_entities")) {
+    items.push("实体数据（Sponge v2 支持有限）");
+  }
+  if (items.length === 0) {
+    items.push("待执行红石/流体刻或未采集空隙（目标格式规范不支持完整存储）");
+  }
+  return items;
+}
 
 const FACE_ORDER: readonly BoxFace[] = ["-x", "+x", "-y", "+y", "-z", "+z"];
 
@@ -184,6 +266,11 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
   const [recycleFirst, setRecycleFirst] = useState(
     () => (detail?.project.record.buildProfile ?? "survival_base") === "survival_base",
   );
+  const sourceFormat = useMemo<BlueprintFormat>(
+    () => (detail ? inferProjectSourceFormat(detail.project.record) : "litematic"),
+    [detail?.project.record.projectId, detail?.project.record.source],
+  );
+  const [exportFormat, setExportFormat] = useState<BlueprintFormat>(() => sourceFormat);
   const [exportPathInput, setExportPathInput] = useState("");
   const [confirmExternalBackup, setConfirmExternalBackup] = useState(false);
   const [showAllAudit, setShowAllAudit] = useState(false);
@@ -210,6 +297,10 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
   useEffect(() => {
     setRecycleFirst(profile === "survival_base");
   }, [profile]);
+
+  useEffect(() => {
+    setExportFormat(sourceFormat);
+  }, [detail?.project.record.projectId, sourceFormat]);
 
   // Automatically reset external-backup confirmation whenever project, revision, freshness, or preview changes!
   useEffect(() => {
@@ -268,6 +359,18 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
 
   if (!detail) return null;
   const record = detail.project.record;
+  const versionContext = wb.versionContext ?? resolveProjectVersionContext(detail);
+  const canWorldWriteBack = versionContext.capabilities.worldWriteBack !== false;
+  const versionCapabilityLabel = canWorldWriteBack
+    ? `MC ${record.versionId} · 全能力`
+    : versionContext.capabilities.sameVersionEdit && versionContext.capabilities.blueprintExport
+      ? `MC ${record.versionId} · 蓝图可改可导`
+      : `MC ${record.versionId} · 只读识别`;
+  const versionCapabilityTooltip = canWorldWriteBack
+    ? `Java ${record.versionId}（DataVersion ${record.dataVersion}）：支持同版无损翻新、多格式蓝图导出、单区域原存档直写与真机检验`
+    : versionContext.capabilities.sameVersionEdit && versionContext.capabilities.blueprintExport
+      ? `Java ${record.versionId}（DataVersion ${record.dataVersion}）：支持同版无损翻新与 .litematic / .schem / .nbt 蓝图导出，暂不开放原存档直写`
+      : `Java ${record.versionId}（DataVersion ${record.dataVersion}）：当前仅支持只读查看`;
   const activePlan = detail.activePlan;
   const audit = detail.detail.activeAudit;
   // Real-time BOM switching when toggling `recycleFirst`!
@@ -2246,12 +2349,43 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                 <strong style={{ fontSize: 13 }}>{t("export.title")}</strong>
                 <span className="rb-timing-tag export">仅导出生效</span>
               </div>
-              <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
-                生效版本：
-                {detail.project.activeIteration !== null
-                  ? `#${detail.project.activeIteration}`
-                  : "原版基准（尚未应用翻新版本）"}
-              </Caption1>
+              <div className="rb-row-between" style={{ gap: 6, flexWrap: "wrap" }}>
+                <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
+                  生效版本：
+                  {detail.project.activeIteration !== null
+                    ? `#${detail.project.activeIteration}`
+                    : "原版基准（尚未应用翻新版本）"}
+                </Caption1>
+                <Tooltip content={versionCapabilityTooltip} relationship="description">
+                  <Badge
+                    size="small"
+                    appearance="tint"
+                    color={canWorldWriteBack ? "success" : "informative"}
+                  >
+                    {versionCapabilityLabel}
+                  </Badge>
+                </Tooltip>
+              </div>
+              <Field label="导出格式" size="small">
+                <Dropdown
+                  size="small"
+                  aria-label="导出蓝图格式"
+                  disabled={highRiskWriteBackDisabled}
+                  value={EXPORT_FORMAT_LABELS[exportFormat]}
+                  selectedOptions={[exportFormat]}
+                  onOptionSelect={(_, d) => {
+                    const next = d.optionValue as BlueprintFormat;
+                    setExportFormat(next);
+                    wb.clearPendingLossyExport();
+                  }}
+                >
+                  {(["litematic", "schem", "nbt"] as const).map((fmt) => (
+                    <Option key={fmt} value={fmt}>
+                      {EXPORT_FORMAT_LABELS[fmt]}
+                    </Option>
+                  ))}
+                </Dropdown>
+              </Field>
               <Checkbox
                 checked={recycleFirst}
                 onChange={(_, d) => setRecycleFirst(Boolean(d.checked))}
@@ -2316,10 +2450,82 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                 appearance="primary"
                 disabled={highRiskWriteBackDisabled}
                 icon={<ArrowDownloadRegular />}
-                onClick={() => void wb.exportDelivery(recycleFirst, exportPathInput.trim() || undefined)}
+                onClick={() =>
+                  void wb.exportDelivery(recycleFirst, exportPathInput.trim() || undefined, {
+                    format: exportFormat,
+                  })
+                }
               >
-                {t("export.run")}
+                {EXPORT_BUTTON_LABELS[exportFormat]}
               </Button>
+              {wb.pendingLossyExport && (
+                <div
+                  role="alert"
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: "var(--borderRadiusMedium)",
+                    background: "var(--rb-lock-yellow-bg)",
+                    color: "var(--rb-lock-yellow-fg)",
+                    border: "1px solid var(--colorPaletteMarigoldBorderActive)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    fontSize: 12,
+                  }}
+                >
+                  <div className="rb-row" style={{ gap: 5 }}>
+                    <WarningRegular fontSize={15} style={{ flexShrink: 0 }} />
+                    <strong>
+                      {EXPORT_FORMAT_SHORT[wb.pendingLossyExport.format]} 格式无法完整保存以下字段
+                    </strong>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                    {describeLossyBlockedItems(wb.pendingLossyExport).map((item, idx) => (
+                      <Caption1 key={idx} style={{ color: "inherit", opacity: 0.94 }}>
+                        • {item}
+                      </Caption1>
+                    ))}
+                  </div>
+                  <Caption1 style={{ color: "inherit", opacity: 0.88 }}>
+                    如需完整保留待执行红石/流体刻与未采集空隙，建议改用 .litematic 无损导出；确认继续将按目标格式规范省略或展平上述字段。
+                  </Caption1>
+                  <div className="rb-row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    <Button
+                      size="small"
+                      appearance="primary"
+                      disabled={highRiskWriteBackDisabled}
+                      onClick={() => {
+                        const pending = wb.pendingLossyExport!;
+                        const rawPath = exportPathInput.trim() || pending.outputPath;
+                        const nextPath = replacePathExtToLitematic(rawPath);
+                        setExportFormat("litematic");
+                        if (nextPath && nextPath !== exportPathInput) {
+                          setExportPathInput(nextPath);
+                        }
+                        void wb.exportDelivery(recycleFirst, nextPath, {
+                          format: "litematic",
+                        });
+                      }}
+                    >
+                      改用 .litematic 无损导出
+                    </Button>
+                    <Button
+                      size="small"
+                      appearance="secondary"
+                      disabled={highRiskWriteBackDisabled}
+                      onClick={() => {
+                        const pending = wb.pendingLossyExport!;
+                        void wb.exportDelivery(recycleFirst, exportPathInput.trim() || undefined, {
+                          format: pending.format,
+                          allowFormatLossyFields: true,
+                        });
+                      }}
+                    >
+                      我已知晓，仍按所选格式导出
+                    </Button>
+                  </div>
+                </div>
+              )}
               {wb.lastExport && (
                 <div
                   style={{
@@ -2334,7 +2540,9 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                 >
                   <div className="rb-row-between">
                     <strong style={{ fontSize: 12.5 }}>
-                      导出完成（{(wb.lastExport.byteLength / 1024).toFixed(1)} KB）
+                      导出完成
+                      {wb.lastExport.format ? ` · ${EXPORT_FORMAT_SHORT[wb.lastExport.format]}` : ""}（
+                      {(wb.lastExport.byteLength / 1024).toFixed(1)} KB）
                     </strong>
                     <Tooltip content="复制导出文件路径" relationship="label">
                       <Button
@@ -2357,11 +2565,36 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                       单区子集提示：仅导出区域「{wb.lastExport.regionName}」（原蓝图共 {wb.lastExport.sourceRegionCount} 个区域，原文件未改动）。
                     </Caption1>
                   )}
+                  {wb.lastExport.formatLossWarnings && wb.lastExport.formatLossWarnings.length > 0 && (
+                    <div
+                      role="status"
+                      style={{
+                        marginTop: 4,
+                        padding: "6px 8px",
+                        borderRadius: "var(--borderRadiusMedium)",
+                        background: "var(--rb-lock-yellow-bg)",
+                        color: "var(--rb-lock-yellow-fg)",
+                        border: "1px solid var(--colorPaletteMarigoldBorderActive)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 3,
+                      }}
+                    >
+                      <strong style={{ fontSize: 11.5 }}>
+                        格式取舍提示（{wb.lastExport.formatLossWarnings.length} 项）
+                      </strong>
+                      {wb.lastExport.formatLossWarnings.map((w, idx) => (
+                        <Caption1 key={`${w.code}-${idx}`} style={{ color: "inherit", opacity: 0.94 }}>
+                          • {formatExportLossWarningLine(w)}
+                        </Caption1>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
 
-            {matchedWorldStatus?.worldSource && (
+            {matchedWorldStatus?.worldSource && canWorldWriteBack && (
               <div className="rb-section-card">
                 <div className="rb-row-between">
                   <strong style={{ fontSize: 13 }}>直接写回原存档（单区域 .mca）</strong>
@@ -2642,6 +2875,22 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                     </Caption1>
                   </div>
                 )}
+              </div>
+            )}
+
+            {!canWorldWriteBack && (
+              <div
+                role="status"
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: "var(--borderRadiusMedium)",
+                  background: "var(--colorNeutralBackground2)",
+                  border: "1px solid var(--colorNeutralStroke2)",
+                  color: "var(--colorNeutralForeground3)",
+                  fontSize: 12,
+                }}
+              >
+                MC {record.versionId} 当前仅开放蓝图读写，暂不开放原存档直写
               </div>
             )}
 

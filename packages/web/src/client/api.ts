@@ -1,29 +1,34 @@
-import type {
-  Bounds3,
-  BuildProfile,
-  CheckFinding,
-  DeliveryBom,
-  DimensionId,
-  ExportDeliveryReceipt,
-  GlobalResourcePackEntry,
-  GlobalWorkbenchSettings,
-  GroupToggleState,
-  HabitableStory,
-  PlanProposal,
-  PlayerApprovalBinding,
-  ProjectEdgePolicy,
-  ProjectId,
-  ProjectRecord,
-  Size3,
-  SurvivalPaletteFilter,
-  Vec3,
-  WorldAvailabilityState,
-  WorldWindowFreshnessCheck,
-  WorldWriteBackJournal,
-  WorldWriteBackPreview,
-  WorldWriteBackReceipt,
-  ZoneAnnotation,
-  ZoneIntentRule,
+import {
+  MC_1_21_11_VERSION_CONTEXT,
+  MC_26_2_VERSION_CONTEXT,
+  type BlueprintFormat,
+  type Bounds3,
+  type BuildProfile,
+  type CheckFinding,
+  type DeliveryBom,
+  type DimensionId,
+  type ExportDeliveryReceipt,
+  type ExportFormatLossWarning,
+  type GlobalResourcePackEntry,
+  type GlobalWorkbenchSettings,
+  type GroupToggleState,
+  type HabitableStory,
+  type PlanProposal,
+  type PlayerApprovalBinding,
+  type ProjectEdgePolicy,
+  type ProjectId,
+  type ProjectRecord,
+  type Size3,
+  type SurvivalPaletteFilter,
+  type Vec3,
+  type VersionContext,
+  type WorldAvailabilityState,
+  type WorldWindowFreshnessCheck,
+  type WorldWriteBackJournal,
+  type WorldWriteBackPreview,
+  type WorldWriteBackReceipt,
+  type ZoneAnnotation,
+  type ZoneIntentRule,
 } from "@renoblock/contracts";
 import { decodeBinaryScene, type DecodedBinaryScene } from "@renoblock/render/browser";
 
@@ -184,6 +189,7 @@ export interface AiSyncStatus {
 
 export interface ProjectDetailResponse {
   readonly project: PersistedProjectState;
+  readonly versionContext?: VersionContext;
   readonly activePlan?: PlanProposal;
   readonly annotations?: readonly ZoneAnnotation[];
   readonly approvalBinding?: PlayerApprovalBinding | null;
@@ -348,6 +354,87 @@ export interface SseEventMessage {
   readonly payload: Record<string, unknown>;
 }
 
+export const SUPPORTED_BLUEPRINT_EXT_RE = /\.(litematic|schem|nbt)$/i;
+
+export function isSupportedBlueprintFileName(nameOrPath: string): boolean {
+  return SUPPORTED_BLUEPRINT_EXT_RE.test(nameOrPath.trim());
+}
+
+export function inferBlueprintFormatFromFileName(nameOrPath?: string | null): BlueprintFormat {
+  const clean = (nameOrPath ?? "").trim().toLowerCase();
+  if (clean.endsWith(".schem")) return "schem";
+  if (clean.endsWith(".nbt")) return "nbt";
+  return "litematic";
+}
+
+export function inferProjectSourceFormat(record: ProjectRecord): BlueprintFormat {
+  if (record.source.mode === "embedded_schematic") {
+    if (record.source.originalFileName) {
+      return inferBlueprintFormatFromFileName(record.source.originalFileName);
+    }
+    return inferBlueprintFormatFromFileName(record.source.relativeBasePath);
+  }
+  return "litematic";
+}
+
+export function resolveProjectVersionContext(detail: ProjectDetailResponse): VersionContext {
+  if (detail.versionContext) return detail.versionContext;
+  const record = detail.project.record;
+  if (record.dataVersion === 4671) return MC_1_21_11_VERSION_CONTEXT;
+  if (record.dataVersion === 4903) return MC_26_2_VERSION_CONTEXT;
+  return {
+    edition: record.edition,
+    versionId: record.versionId,
+    dataVersion: record.dataVersion,
+    physicsSnapshotId: "inferred",
+    rulesVersion: MC_1_21_11_VERSION_CONTEXT.rulesVersion,
+    capabilities: {
+      identify: record.dataVersion > 0,
+      readOnly: true,
+      sameVersionEdit: false,
+      render: true,
+      blueprintExport: true,
+      worldWriteBack: false,
+      liveActionVerify: false,
+    },
+  };
+}
+
+const LOSS_WARNING_FALLBACK_LABELS: Readonly<Record<ExportFormatLossWarning["code"], string>> = {
+  PENDING_BLOCK_TICKS_UNSUPPORTED: "待执行红石/方块刻（该格式不支持保存）",
+  PENDING_FLUID_TICKS_UNSUPPORTED: "待执行流体刻（该格式不支持保存）",
+  UNSET_VOXELS_FLATTENED_TO_AIR: "未采集空隙（将按空气格落盘）",
+  MULTI_PALETTE_FLATTENED: "多调色板信息（将合并为单一调色板）",
+  BIOMES_UNSUPPORTED: "生物群系数据（该格式不支持保存）",
+  SCHEM_V2_ENTITIES_LIMITED: "实体数据（Sponge v2 支持有限）",
+};
+
+export function formatExportLossWarningLine(warning: ExportFormatLossWarning): string {
+  const label =
+    (warning.humanLabel && warning.humanLabel.trim()) ||
+    LOSS_WARNING_FALLBACK_LABELS[warning.code] ||
+    warning.message;
+  if (warning.affectedCount > 0 && !label.includes(String(warning.affectedCount))) {
+    return `${label}（涉及 ${warning.affectedCount} 处）`;
+  }
+  return label;
+}
+
+export class ExportFormatLossyBlockedError extends Error {
+  readonly targetFormat?: BlueprintFormat;
+  readonly warnings: readonly ExportFormatLossWarning[];
+  constructor(
+    message: string,
+    targetFormat?: BlueprintFormat,
+    warnings: readonly ExportFormatLossWarning[] = [],
+  ) {
+    super(message);
+    this.name = "ExportFormatLossyBlockedError";
+    this.targetFormat = targetFormat;
+    this.warnings = warnings;
+  }
+}
+
 export class RevisionConflictError extends Error {
   readonly currentRevision: number;
   readonly expectedRevision: number;
@@ -375,21 +462,38 @@ export class RenoblockApiClient {
 
   private async requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     const res = await fetch(url, init);
-    if (res.status === 409) {
+    if (!res.ok) {
       const errBody = (await res.json().catch(() => ({}))) as {
         message?: string;
+        error?: string;
         expectedRevision?: number;
         currentRevision?: number;
+        format?: BlueprintFormat;
+        targetFormat?: BlueprintFormat;
+        formatLossWarnings?: readonly ExportFormatLossWarning[];
+        warnings?: readonly ExportFormatLossWarning[];
       };
-      throw new RevisionConflictError(
-        errBody.message ?? "工程版本已被外部 AI 更新，请刷新后重试。",
-        errBody.expectedRevision ?? 0,
-        errBody.currentRevision ?? 0,
-      );
-    }
-    if (!res.ok) {
-      const errBody = (await res.json().catch(() => ({}))) as { message?: string; error?: string };
-      throw new Error(errBody.message ?? errBody.error ?? `HTTP ${res.status}`);
+      const rawMsg = errBody.message ?? errBody.error ?? `HTTP ${res.status}`;
+      if (
+        errBody.error === "EXPORT_FORMAT_LOSSY_BLOCKED" ||
+        rawMsg.includes("EXPORT_FORMAT_LOSSY_BLOCKED")
+      ) {
+        const warnings = Array.isArray(errBody.formatLossWarnings)
+          ? errBody.formatLossWarnings
+          : Array.isArray(errBody.warnings)
+            ? errBody.warnings
+            : [];
+        const fmt = errBody.format ?? errBody.targetFormat ?? warnings[0]?.targetFormat;
+        throw new ExportFormatLossyBlockedError(rawMsg, fmt, warnings);
+      }
+      if (res.status === 409) {
+        throw new RevisionConflictError(
+          errBody.message ?? "工程版本已被外部 AI 更新，请刷新后重试。",
+          errBody.expectedRevision ?? 0,
+          errBody.currentRevision ?? 0,
+        );
+      }
+      throw new Error(rawMsg);
     }
     return (await res.json()) as T;
   }
@@ -637,7 +741,14 @@ export class RenoblockApiClient {
 
   async exportDelivery(
     projectId: ProjectId,
-    opts: { outputPath?: string; recycleFirst?: boolean; expectedRevision?: number; allowDiagnosticDraft?: boolean },
+    opts: {
+      outputPath?: string;
+      recycleFirst?: boolean;
+      expectedRevision?: number;
+      allowDiagnosticDraft?: boolean;
+      format?: BlueprintFormat;
+      allowFormatLossyFields?: boolean;
+    },
   ): Promise<ExportDeliveryResponse> {
     return await this.requestJson(`/api/projects/${projectId}/export`, {
       method: "POST",

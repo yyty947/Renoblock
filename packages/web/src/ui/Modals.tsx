@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type DragEvent } from "react";
 import {
   Body1,
   Button,
@@ -25,7 +25,7 @@ import {
 } from "@fluentui/react-components";
 import { ArrowUploadRegular, CloudArrowDownRegular, CopyRegular, FolderOpenRegular } from "@fluentui/react-icons";
 import type { BuildProfile } from "@renoblock/contracts";
-import { renoblockApi, type SetupHostsResponse } from "../client/api.js";
+import { isSupportedBlueprintFileName, renoblockApi, type SetupHostsResponse } from "../client/api.js";
 import { browserPlatform } from "../client/platform.js";
 import { formatHostName } from "../i18n/mcLabels.js";
 import type { WorkbenchController } from "../state/useWorkbench.js";
@@ -56,6 +56,57 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
   const [newPath, setNewPath] = useState("");
   const [newName, setNewName] = useState("");
   const [newProfile, setNewProfile] = useState<BuildProfile>("survival_base");
+  const [blueprintDragOver, setBlueprintDragOver] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const blueprintFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!wb.newProjectModalOpen) {
+      setBlueprintDragOver(false);
+      setImportError(null);
+    }
+  }, [wb.newProjectModalOpen]);
+
+  const handlePickedBlueprintFile = async (file: File) => {
+    if (!isSupportedBlueprintFileName(file.name)) {
+      const msg = "仅支持 .litematic / .schem / .nbt 格式的蓝图文件，请重新选择。";
+      setImportError(msg);
+      wb.pushToast("warning", "不支持的蓝图格式", msg);
+      return;
+    }
+    setImportError(null);
+    setBlueprintDragOver(false);
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    wb.setNewProjectModalOpen(false);
+    await wb.uploadSchematicFile(file.name, bytes, newName.trim() || undefined, newProfile);
+    setNewName("");
+    setNewPath("");
+  };
+
+  const handleBlueprintDrop = async (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setBlueprintDragOver(false);
+    const file = e.dataTransfer.files?.[0];
+    if (!file) return;
+    await handlePickedBlueprintFile(file);
+  };
+
+  const handleImportPath = async () => {
+    const clean = newPath.trim().replace(/^["']|["']$/g, "");
+    if (!clean) {
+      setImportError("请先粘贴本机蓝图路径（支持 .litematic / .schem / .nbt）。");
+      return;
+    }
+    if (!isSupportedBlueprintFileName(clean)) {
+      setImportError("路径后缀不受支持，请输入 .litematic、.schem 或 .nbt 蓝图路径。");
+      return;
+    }
+    setImportError(null);
+    wb.setNewProjectModalOpen(false);
+    await wb.createProjectFromPath(clean, newName.trim() || undefined, newProfile);
+    setNewPath("");
+    setNewName("");
+  };
 
   useEffect(() => {
     if (!wb.setupModalOpen || setupData) return;
@@ -390,10 +441,13 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
 
       {/* 4. New / Import Project Dialog */}
       <Dialog open={wb.newProjectModalOpen} onOpenChange={(_, d) => wb.setNewProjectModalOpen(d.open)}>
-        <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 500 }}>
+        <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 520 }}>
           <DialogBody>
-            <DialogTitle>新建工程 / 导入 .litematic 蓝图</DialogTitle>
+            <DialogTitle>新建工程 / 导入蓝图（.litematic / .schem / .nbt）</DialogTitle>
             <DialogContent style={{ display: "flex", flexDirection: "column", gap: 12, paddingTop: 6 }}>
+              <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
+                同版无损支持 Java 1.21.11 与 26.2 蓝图（不做跨版本升级）
+              </Caption1>
               <Field label="显示名称（可选）">
                 <Input
                   value={newName}
@@ -412,46 +466,82 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                 </RadioGroup>
               </Field>
 
+              <input
+                ref={blueprintFileInputRef}
+                type="file"
+                accept=".litematic,.schem,.nbt"
+                aria-label="选择蓝图文件（.litematic / .schem / .nbt）"
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  if (file) void handlePickedBlueprintFile(file);
+                }}
+              />
+
               <Button
                 appearance="primary"
                 icon={<ArrowUploadRegular />}
-                onClick={async () => {
-                  const picked = await browserPlatform.pickSchematicFile();
-                  if (!picked) return;
-                  wb.setNewProjectModalOpen(false);
-                  await wb.uploadSchematicFile(picked.fileName, picked.bytes, newName.trim() || undefined, newProfile);
-                  setNewName("");
-                }}
+                onClick={() => blueprintFileInputRef.current?.click()}
               >
-                从电脑选择 .litematic 文件
+                从电脑选择蓝图文件（.litematic / .schem / .nbt）
               </Button>
+
+              <div
+                className={`rb-pack-dropzone ${blueprintDragOver ? "dragging" : ""}`}
+                style={{ padding: "12px 10px", cursor: "pointer" }}
+                role="button"
+                tabIndex={0}
+                aria-label="拖拽蓝图文件到此处，或按回车选择文件"
+                onClick={() => blueprintFileInputRef.current?.click()}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    blueprintFileInputRef.current?.click();
+                  }
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setBlueprintDragOver(true);
+                }}
+                onDragLeave={() => setBlueprintDragOver(false)}
+                onDrop={(e) => void handleBlueprintDrop(e)}
+              >
+                <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
+                  {blueprintDragOver
+                    ? "松开鼠标即可导入蓝图"
+                    : "也可直接拖入 .litematic / .schem / .nbt 蓝图文件到这里"}
+                </Caption1>
+              </div>
 
               <div className="rb-row">
                 <Input
                   style={{ flex: 1 }}
                   aria-label="本机绝对路径"
                   value={newPath}
-                  onChange={(_, d) => setNewPath(d.value)}
-                  placeholder="或粘贴本机绝对路径 C:\...\house.litematic"
+                  onChange={(_, d) => {
+                    setNewPath(d.value);
+                    if (importError) setImportError(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void handleImportPath();
+                  }}
+                  placeholder="或粘贴本机绝对路径 C:\...\house.litematic / .schem / .nbt"
                 />
                 <Button
                   appearance="outline"
                   icon={<FolderOpenRegular />}
-                  onClick={async () => {
-                    const clean = newPath.trim().replace(/^["']|["']$/g, "");
-                    if (!clean) {
-                      wb.pushToast("info", "请先粘贴本机 .litematic 路径");
-                      return;
-                    }
-                    wb.setNewProjectModalOpen(false);
-                    await wb.createProjectFromPath(clean, newName.trim() || undefined, newProfile);
-                    setNewPath("");
-                    setNewName("");
-                  }}
+                  onClick={() => void handleImportPath()}
                 >
                   导入路径
                 </Button>
               </div>
+
+              {importError && (
+                <Caption1 role="alert" style={{ color: "var(--colorPaletteRedForeground1)" }}>
+                  {importError}
+                </Caption1>
+              )}
             </DialogContent>
             <DialogActions>
               <Button appearance="secondary" onClick={() => wb.setNewProjectModalOpen(false)}>
