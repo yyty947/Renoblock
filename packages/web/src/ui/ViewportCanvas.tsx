@@ -380,8 +380,8 @@ export function ViewportCanvas({
                     );
                   }
                 })
-                .catch(() => {
-                  wbRef.current.pushToast("error", "智能吸选请求失败", "请确认本地工作台服务正常");
+                .catch((err) => {
+                  wbRef.current.showBlockingError("智能吸选请求失败", err);
                 });
               return;
             }
@@ -520,7 +520,7 @@ export function ViewportCanvas({
         eng.setSceneSlot("base", basePack.scene, basePack.atlasBitmap, isNewProject);
       } catch (err) {
         if (!ac.signal.aborted && seq === baseReqSeqRef.current) {
-          wb.pushToast("error", "原版 3D 场景加载失败", err instanceof Error ? err.message : String(err));
+          wb.showBlockingError("原版 3D 场景加载失败", err);
         }
       } finally {
         if (seq === baseReqSeqRef.current) setBaseLoading(false);
@@ -570,7 +570,7 @@ export function ViewportCanvas({
         });
       } catch (err) {
         if (!ac.signal.aborted && seq === currentReqSeqRef.current) {
-          wb.pushToast("error", "翻新 3D 场景加载失败", err instanceof Error ? err.message : String(err));
+          wb.showBlockingError("翻新 3D 场景加载失败", err);
         }
       } finally {
         if (seq === currentReqSeqRef.current) setCurrentLoading(false);

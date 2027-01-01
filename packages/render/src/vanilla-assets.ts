@@ -12,12 +12,30 @@ const MAX_EXTRACTED_BYTES = 64 * 1024 * 1024; // 64 MiB anti-zip-bomb hard cap
 
 export type AssetMirrorMode = "auto" | "mojang" | "bmclapi";
 
+export type VanillaAssetDownloadPhase =
+  | "manifest"
+  | "downloading"
+  | "verifying"
+  | "extracting"
+  | "done";
+
+export interface VanillaAssetDownloadProgress {
+  readonly versionId: string;
+  readonly phase: VanillaAssetDownloadPhase;
+  readonly source: "cache" | "mojang" | "bmclapi";
+  readonly percent?: number;
+  readonly loadedBytes?: number;
+  readonly totalBytes?: number;
+  readonly message: string;
+}
+
 export interface EnsureVanillaAssetsOptions {
   readonly versionId: string; // e.g. "1.21.11"
   readonly acceptMojangEula: boolean;
   readonly mirror?: AssetMirrorMode;
   readonly cacheDir?: string;
   readonly log?: (msg: string) => void;
+  readonly onProgress?: (progress: VanillaAssetDownloadProgress) => void;
 }
 
 export interface VanillaAssetsResult {
@@ -216,13 +234,20 @@ export function extractVanillaAssetsZipFromJar(jarBytes: Uint8Array): { zipBytes
  * - Downloads `client.jar` to temp, verifies SHA-1, extracts whitelisted assets ONLY, and deletes `client.jar` immediately.
  */
 export async function ensureVanillaAssets(options: EnsureVanillaAssetsOptions): Promise<VanillaAssetsResult> {
-  const { versionId, acceptMojangEula, mirror = "auto", log = () => {} } = options;
+  const { versionId, acceptMojangEula, mirror = "auto", log = () => {}, onProgress } = options;
   const cacheDir = options.cacheDir ?? getDefaultVanillaCacheDir();
 
   const cached = findValidCachedZip(cacheDir, versionId);
   if (cached) {
     const stat = fs.statSync(cached.path);
     const entries = unzipSync(new Uint8Array(fs.readFileSync(cached.path)));
+    onProgress?.({
+      versionId,
+      phase: "done",
+      source: "cache",
+      percent: 100,
+      message: "已命中本地原版贴图缓存",
+    });
     return {
       versionId,
       cacheZipPath: cached.path,
@@ -249,6 +274,13 @@ export async function ensureVanillaAssets(options: EnsureVanillaAssetsOptions): 
     const tmpJarPath = path.join(cacheDir, `.tmp_${versionId}_${process.pid}_${Date.now()}.jar`);
     try {
       const manifestUrl = source === "bmclapi" ? BMCLAPI_MANIFEST_URL : MOJANG_MANIFEST_URL;
+      const sourceLabel = source === "bmclapi" ? "BMCLAPI 国内加速源" : "Mojang 官方源";
+      onProgress?.({
+        versionId,
+        phase: "manifest",
+        source,
+        message: `正在连接 ${sourceLabel} 并获取 MC ${versionId} 版本清单…`,
+      });
       if (source === "bmclapi") {
         log("Downloading via BMCLAPI mirror (https://bmclapidoc.bangbang93.com/, SHA-1 verified against manifest)...");
       } else {
@@ -265,17 +297,89 @@ export async function ensureVanillaAssets(options: EnsureVanillaAssetsOptions): 
       const detail = (await detailRes.json()) as VersionDetail;
       const expectedSha1 = detail.downloads.client.sha1.toLowerCase();
       const jarUrl = source === "bmclapi" ? rewriteToBmclapi(detail.downloads.client.url) : detail.downloads.client.url;
+      const declaredSize = detail.downloads.client.size || 0;
 
-      log(`Downloading ${versionId} client.jar (${(detail.downloads.client.size / (1024 * 1024)).toFixed(1)} MB) from ${source}...`);
-      const jarRes = await fetchWithRedirects(jarUrl, 120_000);
-      const jarBytes = new Uint8Array(await jarRes.arrayBuffer());
+      log(`Downloading ${versionId} client.jar (${(declaredSize / (1024 * 1024)).toFixed(1)} MB) from ${source}...`);
+      onProgress?.({
+        versionId,
+        phase: "downloading",
+        source,
+        percent: 0,
+        loadedBytes: 0,
+        ...(declaredSize > 0 ? { totalBytes: declaredSize } : {}),
+        message:
+          declaredSize > 0
+            ? `正在下载原版客户端（0% · 0.0 / ${(declaredSize / (1024 * 1024)).toFixed(1)} MB）…`
+            : "正在下载原版客户端…",
+      });
+
+      const jarRes = await fetchWithRedirects(jarUrl, 180_000);
+      const headerLen = Number(jarRes.headers.get("content-length") ?? 0);
+      const totalBytes = Number.isFinite(headerLen) && headerLen > 0 ? headerLen : declaredSize;
+      let jarBytes: Uint8Array;
+      if (jarRes.body) {
+        const reader = jarRes.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let loadedBytes = 0;
+        let lastEmitMs = Date.now();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            chunks.push(value);
+            loadedBytes += value.byteLength;
+            const now = Date.now();
+            if (now - lastEmitMs >= 200) {
+              lastEmitMs = now;
+              const pct = totalBytes > 0 ? Math.min(100, Math.round((loadedBytes / totalBytes) * 100)) : undefined;
+              const loadedMb = (loadedBytes / (1024 * 1024)).toFixed(1);
+              const totalMb = totalBytes > 0 ? (totalBytes / (1024 * 1024)).toFixed(1) : null;
+              onProgress?.({
+                versionId,
+                phase: "downloading",
+                source,
+                ...(pct !== undefined ? { percent: pct } : {}),
+                loadedBytes,
+                ...(totalBytes > 0 ? { totalBytes } : {}),
+                message:
+                  pct !== undefined && totalMb
+                    ? `正在下载原版客户端（${pct}% · ${loadedMb} / ${totalMb} MB）…`
+                    : `正在下载原版客户端（已下载 ${loadedMb} MB）…`,
+              });
+            }
+          }
+        }
+        jarBytes = new Uint8Array(loadedBytes);
+        let offset = 0;
+        for (const c of chunks) {
+          jarBytes.set(c, offset);
+          offset += c.byteLength;
+        }
+      } else {
+        jarBytes = new Uint8Array(await jarRes.arrayBuffer());
+      }
       fs.writeFileSync(tmpJarPath, jarBytes);
 
+      onProgress?.({
+        versionId,
+        phase: "verifying",
+        source,
+        percent: 100,
+        loadedBytes: jarBytes.byteLength,
+        totalBytes: totalBytes > 0 ? totalBytes : jarBytes.byteLength,
+        message: "下载完成，正在校验文件完整性 (SHA-1)…",
+      });
       const actualSha1 = crypto.createHash("sha1").update(jarBytes).digest("hex").toLowerCase();
       if (actualSha1 !== expectedSha1) {
         throw new Error(`SHA-1 mismatch for ${versionId} client.jar: expected ${expectedSha1}, got ${actualSha1}`);
       }
 
+      onProgress?.({
+        versionId,
+        phase: "extracting",
+        source,
+        message: "正在提取方块贴图与模型缓存并清理临时文件…",
+      });
       const { zipBytes, entryCount } = extractVanillaAssetsZipFromJar(jarBytes);
       const finalName = `${versionId}_${expectedSha1.slice(0, 8)}.zip`;
       const finalPath = path.join(cacheDir, finalName);
@@ -284,6 +388,13 @@ export async function ensureVanillaAssets(options: EnsureVanillaAssetsOptions): 
       await renameFileWithRetry(tmpZipPath, finalPath);
 
       log(`Cached ${entryCount} vanilla assets (${(zipBytes.byteLength / (1024 * 1024)).toFixed(2)} MB) at ${finalPath} and deleted client.jar.`);
+      onProgress?.({
+        versionId,
+        phase: "done",
+        source,
+        percent: 100,
+        message: `原版贴图就绪（已提取 ${entryCount} 项纹理与模型）`,
+      });
       return {
         versionId,
         cacheZipPath: finalPath,

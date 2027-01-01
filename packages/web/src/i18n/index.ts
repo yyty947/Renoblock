@@ -23,6 +23,7 @@ const ZH_CN = {
   "empty.pickFile": "选择蓝图文件（.litematic / .schem / .nbt）",
   "empty.pastePath": "或粘贴本机蓝图绝对路径（.litematic / .schem / .nbt）",
   "empty.importPath": "从路径导入",
+  "empty.importWorld": "导入本地存档 (1.21.11)",
   "empty.connectAi": "连接外部 AI 助手（支持 Claude / Codex / Antigravity 等）",
   "empty.dropActive": "松开鼠标即可导入蓝图",
   "empty.sizeHint": "当前已验证 Java 1.21.11（4671）与 Java 26.2（4903）同版无损蓝图（单档 ≤ 16 MB，原文件保持只读，不做跨版本升级）",
@@ -79,6 +80,8 @@ const ZH_CN = {
   "rules.copyPrompt": "仅复制简短提示",
   "rules.exportMd": "导出修改单并复制给 AI",
   "rules.exportAllMd": "汇总全部工程修改单 (.md)",
+
+  "eula.url": "https://www.minecraft.net/zh-hans/eula",
 
   "export.title": "导出投影与施工材料单",
   "export.recycleFirst": "优先回收拆下的原方块（省料模式）",

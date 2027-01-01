@@ -1583,3 +1583,38 @@ test("P0-07 & World-Audit D: strict corrupt sections vs light-only boundary sect
     fs.rmSync(worldDir, { recursive: true, force: true });
   }
 });
+
+test("scanWorldRegionsProgressive extracts optional playerPos, playerDimension, and 1.21.9+ spawn.pos from level.dat", async () => {
+  const worldDir = fs.mkdtempSync(path.join(os.tmpdir(), "renoblock-level-pos-"));
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    const levelNbt = await NBT.write(
+      {
+        Data: {
+          LevelName: "PosHintWorld",
+          DataVersion: new NBT.Int32(4671),
+          Version: { Id: new NBT.Int32(4671), Name: "1.21.11" },
+          Player: {
+            Pos: [-192.4, 96.2, 128.9],
+            Dimension: "minecraft:overworld",
+          },
+          spawn: {
+            pos: new Int32Array([-208, 64, 108]),
+            dimension: "minecraft:overworld",
+          },
+        },
+      },
+      { endian: "big", compression: null, bedrockLevel: false },
+    );
+    fs.writeFileSync(path.join(worldDir, "level.dat"), gzipSync(levelNbt));
+
+    const scan = await scanWorldRegionsProgressive(worldDir);
+    assert.equal(scan.levelName, "PosHintWorld");
+    assert.equal(scan.dataVersion, 4671);
+    assert.deepEqual(scan.playerPos, { x: -193, y: 96, z: 128 });
+    assert.equal(scan.playerDimension, "minecraft:overworld");
+    assert.deepEqual(scan.spawnPos, { x: -208, y: 64, z: 108 });
+  } finally {
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});

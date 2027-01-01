@@ -305,6 +305,53 @@ export interface WorldWriteBackRollbackResponse {
   readonly rolledBackAtIso: string;
 }
 
+export interface WorldScanRegionSummary {
+  readonly fileName: string;
+  readonly rx: number;
+  readonly rz: number;
+  readonly fileSizeBytes: number;
+  readonly worldBoundsXZ: {
+    readonly minX: number;
+    readonly maxX: number;
+    readonly minZ: number;
+    readonly maxZ: number;
+  };
+  readonly populatedChunkSlots: number;
+  readonly emptyChunkSlots: number;
+  readonly corruptChunkSlots: number;
+}
+
+export interface WorldScanResponse {
+  readonly readOnly: true;
+  readonly candidateHintsOnly: true;
+  readonly worldDir: string;
+  readonly dimensionId: DimensionId;
+  readonly levelName?: string;
+  readonly dataVersion?: number;
+  readonly versionName?: string;
+  readonly playerPos?: Vec3;
+  readonly playerDimension?: DimensionId;
+  readonly spawnPos?: Vec3;
+  readonly regionCount: number;
+  readonly validRegionCount: number;
+  readonly populatedChunkSlots: number;
+  readonly emptyChunkSlots: number;
+  readonly corruptRegionCount: number;
+  readonly regionSummaries: readonly WorldScanRegionSummary[];
+  readonly elapsedMs: number;
+  readonly warnings: readonly string[];
+}
+
+export interface CreateProjectFromWorldResponse {
+  readonly previewOnly?: boolean;
+  readonly project?: PersistedProjectState;
+  readonly projectId: ProjectId | null;
+  readonly origin: Vec3;
+  readonly dimensionId: DimensionId;
+  readonly vanillaAssetsMissing?: boolean;
+  readonly warnings: readonly string[];
+}
+
 export interface WorldLiveReconcileResponse {
   readonly syncHeader: { readonly projectId: ProjectId; readonly currentRevision: number };
   readonly liveSourceKind: "litematic" | "world_mca";
@@ -712,6 +759,42 @@ export class RenoblockApiClient {
       method: "POST",
       headers: this.mutHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ autoMountPack }),
+    });
+  }
+
+  async pickNativeFolder(title?: string): Promise<{ cancelled: boolean; path?: string }> {
+    return await this.requestJson("/api/dialog/pick-folder", {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ autoMountPack: false, ...(title ? { title } : {}) }),
+    });
+  }
+
+  async scanWorld(opts: {
+    worldDir: string;
+    dimensionId?: DimensionId | string;
+    sampleRegions?: number;
+    inspectChunkHeaders?: boolean;
+  }): Promise<WorldScanResponse> {
+    return await this.requestJson<WorldScanResponse>("/api/world/scan", {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(opts),
+    });
+  }
+
+  async createProjectFromWorld(opts: {
+    worldDir: string;
+    dimensionId?: DimensionId | string;
+    bounds: Bounds3;
+    displayName?: string;
+    buildProfile?: BuildProfile;
+    skipRender?: boolean;
+  }): Promise<CreateProjectFromWorldResponse> {
+    return await this.requestJson<CreateProjectFromWorldResponse>("/api/projects/from-world", {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ ...opts, skipRender: opts.skipRender ?? true }),
     });
   }
 

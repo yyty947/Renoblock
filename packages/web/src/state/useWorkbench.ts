@@ -3,6 +3,7 @@ import type {
   BlueprintFormat,
   Bounds3,
   BuildProfile,
+  DimensionId,
   ExportFormatLossWarning,
   GlobalResourcePackEntry,
   GlobalWorkbenchSettings,
@@ -64,6 +65,23 @@ export interface ToastNotice {
   readonly leaving?: boolean;
 }
 
+export interface BlockingErrorState {
+  readonly title: string;
+  readonly summary: string;
+  readonly nextStep?: string;
+  readonly rawDetail?: string;
+}
+
+export interface AssetDownloadProgress {
+  readonly versionId: string;
+  readonly phase: "manifest" | "downloading" | "verifying" | "extracting" | "done";
+  readonly source?: string;
+  readonly percent?: number;
+  readonly loadedBytes?: number;
+  readonly totalBytes?: number;
+  readonly message: string;
+}
+
 function readHashProjectId(): ProjectId | null {
   if (typeof window === "undefined") return null;
   const m = /project=(proj_[0-9a-f]{8})/.exec(window.location.hash);
@@ -93,59 +111,220 @@ function applyDepthPadToBounds(base: Bounds3, dirs: readonly BoxFace[], pad: num
   return { min: { x: minX, y: minY, z: minZ }, max: { x: maxX, y: maxY, z: maxZ } };
 }
 
-function formatUserFacingError(raw: string): string {
-  if (raw.includes("APPROVAL_BINDING_INVALID")) {
-    return "当前成品或启用分组已变更，导出前请先重新点击批准当前成品。";
+function parseUserFacingError(raw: string, fallbackTitle: string): BlockingErrorState {
+  const cleanRaw = raw.trim();
+  const capMatch = /CAPABILITY_UNSUPPORTED:(\w+)(?::\s*Minecraft\s+([^\s(]+)\s*\(DataVersion\s+(\d+)\))?/i.exec(cleanRaw);
+  if (capMatch) {
+    const cap = capMatch[1] ?? "";
+    const ver = capMatch[2];
+    const dv = capMatch[3];
+    const detectedLabel = ver && dv ? `Minecraft Java ${ver}（DataVersion ${dv}）` : "该游戏版本";
+    if (cap === "sameVersionEdit") {
+      return {
+        title: "暂不支持该版本的蓝图翻新",
+        summary: `当前文件属于 ${detectedLabel}。Renoblock 为确保方块属性、红石机关与实体 100% 无损，坚持同版精修（不做跨版本自动转换），目前已完成验证的版本为 Java 1.21.11（DataVersion 4671）与 Java 26.2（DataVersion 4903）。`,
+        nextStep: "请先在受支持的高版本 Minecraft 中加载并重新保存蓝图，或使用 Chunker 等外部转换工具升级至 Java 1.21.11 / 26.2 后再导入。",
+        rawDetail: cleanRaw,
+      };
+    }
+    if (cap === "worldWriteBack") {
+      return {
+        title: "当前版本暂未开放原存档直写",
+        summary: `当前工程属于 ${detectedLabel}，暂不开放原存档 .mca 直写（目前原存档直写仅在 Java 1.21.11 上通过真机验证）。`,
+        nextStep: "请直接使用「导出」功能导出 .litematic / .schem / .nbt 蓝图，再在游戏内投影粘贴。",
+        rawDetail: cleanRaw,
+      };
+    }
+    if (cap === "liveActionVerify") {
+      return {
+        title: "当前版本暂未开放真机红石仿真",
+        summary: `当前工程属于 ${detectedLabel}，真机红石仿真目前仅支持 Java 1.21.11（DataVersion 4671）。`,
+        nextStep: "你仍可正常完成 3D 检查、AI 翻新与蓝图导出，并在游戏内手动验证红石机械。",
+        rawDetail: cleanRaw,
+      };
+    }
+    return {
+      title: "当前游戏版本暂不支持此操作",
+      summary: `${detectedLabel} 尚未通过该功能的同版无损验证。`,
+      nextStep: "请确认文件版本为 Java 1.21.11（4671）或 Java 26.2（4903）后再试。",
+      rawDetail: cleanRaw,
+    };
   }
-  if (raw.includes("APPROVAL_BLOCKED_AUDIT_FAILED")) {
-    return "当前成品还有未通过的体检或承诺问题，暂时无法批准交付。";
+  if (cleanRaw.includes("Unsupported Minecraft DataVersion")) {
+    const dvMatch = /DataVersion\s+(\d+)/i.exec(cleanRaw);
+    const dvHint = dvMatch ? `（DataVersion ${dvMatch[1]}）` : "";
+    return {
+      title: "暂不支持该游戏版本",
+      summary: `检测到的蓝图或存档版本${dvHint}尚未通过翻新验证。当前同版无损支持 Java 1.21.11（4671）与 Java 26.2（4903）蓝图，本地存档直写目前仅支持 Java 1.21.11（4671）。`,
+      nextStep: "请将蓝图或存档升级至受支持版本后重试。",
+      rawDetail: cleanRaw,
+    };
   }
-  if (raw.includes("EXPORT_BLOCKED_AUDIT_FAILED")) {
-    return "当前方案还有未修完的体检红灯问题，已阻止正式导出。请先在审阅栏查看并修复后再导出。";
+  if (cleanRaw.includes("WORLD_IN_USE_BY_MINECRAFT")) {
+    return {
+      title: "存档正被 Minecraft 占用",
+      summary: "检测到目标存档的 session.lock 正被游戏客户端或其他工具持有，为防止损坏存档，已暂停本次写入操作。",
+      nextStep: "请先在游戏内点击「保存并退回标题画面」（无需关闭整个游戏），再回来重试；或直接使用导出蓝图。",
+      rawDetail: cleanRaw,
+    };
   }
-  if (raw.includes("EXPORT_FILE_EXISTS")) {
-    return "目标导出文件已存在，为防覆盖原件已拦截，请换一个新的文件名再导出。";
+  if (cleanRaw.includes("WORLD_WINDOW_CONTAINS_UNSET_CHUNKS") || cleanRaw.includes("missing_chunk") || cleanRaw.includes("incompleteChunk")) {
+    return {
+      title: "选定坐标范围包含未生成或未完整加载的区块",
+      summary: "存档中该坐标区域存在尚未生成的空白区块，为避免写回时损坏地形边界，已阻止直接创建可写工程。",
+      nextStep: "请缩小 X / Z 坐标范围，使其完全落在已探索并生成的区块内后重试。",
+      rawDetail: cleanRaw,
+    };
   }
-  if (raw.includes("EXPORT_PROTECTED_PATH")) {
-    return "为保护原文件与存档安全，不允许写入原蓝图、工程底座或 .minecraft/saves 目录。";
+  if (cleanRaw.includes("WORLD_WINDOW_BUDGET_EXCEEDED") || cleanRaw.includes("exceeds max")) {
+    return {
+      title: "选定的存档区域过大",
+      summary: "所选坐标范围超出了单窗口安全体素或区块上限，直接加载可能导致内存与渲染压力过高。",
+      nextStep: "请收窄 X / Y / Z 坐标范围（建议单次导入核心建筑周围 ±16 至 ±64 格范围）后重试。",
+      rawDetail: cleanRaw,
+    };
   }
-  if (raw.includes("EXPORT_DIAGNOSTIC_PATH_ISOLATED")) {
-    return "未通过体检的诊断草稿只能保存在工程隔离导出目录内，不能写到外部路径。";
+  if (cleanRaw.includes("World directory does not exist") || cleanRaw.includes("Region directory not found")) {
+    return {
+      title: "未找到有效的 Minecraft 存档目录",
+      summary: "所选路径不存在，或该目录下缺少对应维度的 region 区域文件。",
+      nextStep: "请选择包含 level.dat 与 region 文件夹的具体存档根目录（例如 .minecraft/saves/你的存档名）。",
+      rawDetail: cleanRaw,
+    };
   }
-  if (raw.includes("EXPORT_REPLAY_FAILED") || raw.includes("SCRIPT_INTEGRITY_MISMATCH")) {
-    return "当前迭代脚本重放失败或文件已被外部改动，已阻止导出以免输出旧底稿。";
+  if (cleanRaw.includes("APPROVAL_BINDING_INVALID")) {
+    return {
+      title: "导出前需重新批准当前成品",
+      summary: "当前成品或已启用分组发生了变更，原有的批准记录已失效。",
+      nextStep: "请先在「审阅与体检」或底部栏重新点击「批准当前成品」，再执行导出。",
+      rawDetail: cleanRaw,
+    };
   }
-  if (raw.includes("BASE_INTEGRITY_MISMATCH")) {
-    return "工程底稿文件摘要与导入时不一致，请重新导入干净蓝图后再继续。";
+  if (cleanRaw.includes("APPROVAL_BLOCKED_AUDIT_FAILED") || cleanRaw.includes("EXPORT_BLOCKED_AUDIT_FAILED")) {
+    return {
+      title: "体检未通过，已阻止正式交付",
+      summary: "当前成品仍有未解决的生存或红石体检红灯问题，为避免导出的建筑不可玩，已拦截本次操作。",
+      nextStep: "请在右侧「审阅与体检」面板查看具体红灯项并修复后重试。",
+      rawDetail: cleanRaw,
+    };
   }
-  if (raw.includes("EXPORT_REVISION_REQUIRED")) {
-    return "缺少当前工程修订号，请刷新工程后再试。";
+  if (cleanRaw.includes("EXPORT_FILE_EXISTS")) {
+    return {
+      title: "目标导出文件已存在",
+      summary: "为防止意外覆盖已有蓝图文件，Renoblock 禁止直接覆盖同名目标文件。",
+      nextStep: "请更换一个新的输出文件名后再导出。",
+      rawDetail: cleanRaw,
+    };
   }
-  if (raw.includes("MULTI_REGION_UNSUPPORTED")) {
-    return "检测到多区域蓝图，当前版本不支持自动合并多区导出；请先选择单个区域或拆分后再导入。";
+  if (cleanRaw.includes("EXPORT_PROTECTED_PATH")) {
+    return {
+      title: "目标路径受保护，无法写入",
+      summary: "为保护原始文件与游戏存档安全，不允许直接导出到原蓝图、工程底稿目录或 .minecraft/saves 目录。",
+      nextStep: "请改为导出到桌面、下载目录或工程默认导出目录。",
+      rawDetail: cleanRaw,
+    };
   }
-  if (raw.includes("Unsupported Minecraft DataVersion")) {
-    return "该蓝图版本暂未通过翻新验证，当前同版无损支持 Java 1.21.11（DataVersion 4671）与 Java 26.2（DataVersion 4903）蓝图。";
+  if (cleanRaw.includes("EXPORT_DIAGNOSTIC_PATH_ISOLATED")) {
+    return {
+      title: "诊断草稿仅限保存在隔离目录",
+      summary: "未通过体检的诊断草稿不允许直接写出到外部路径。",
+      nextStep: "请留空自定义路径以保存到工程默认隔离目录，或先修复体检问题。",
+      rawDetail: cleanRaw,
+    };
   }
-  if (raw.includes("CAPABILITY_UNSUPPORTED:worldWriteBack")) {
-    return "当前蓝图版本仅开放蓝图读写，暂不开放原存档直写。";
+  if (cleanRaw.includes("EXPORT_REPLAY_FAILED") || cleanRaw.includes("SCRIPT_INTEGRITY_MISMATCH")) {
+    return {
+      title: "当前迭代脚本重放校验失败",
+      summary: "当前迭代脚本执行失败或文件已被外部篡改，已阻止导出以免输出错误或陈旧的底稿。",
+      nextStep: "请检查最近一次修改记录，或回滚到上一正常迭代后重试。",
+      rawDetail: cleanRaw,
+    };
   }
-  if (raw.includes("EXPORT_FORMAT_LOSSY_BLOCKED")) {
-    return "所选导出格式无法完整保存部分字段（如待执行红石/流体刻或未采集空隙），可在导出区选择改用 .litematic 无损导出或确认继续。";
+  if (cleanRaw.includes("BASE_INTEGRITY_MISMATCH")) {
+    return {
+      title: "工程底稿完整性校验失败",
+      summary: "工程原始底稿的摘要与导入时记录的不一致，可能已被外部工具修改或损坏。",
+      nextStep: "请重新导入一份干净的原始蓝图来创建新工程。",
+      rawDetail: cleanRaw,
+    };
   }
-  if (raw.includes("WRITEBACK_TX_ID_REQUIRED")) {
-    return "恢复或回滚存档直写时必须明确指定事务编号。";
+  if (cleanRaw.includes("EXPORT_REVISION_REQUIRED")) {
+    return {
+      title: "工程状态需要刷新",
+      summary: "缺少当前工程的最新修订号，无法确认导出目标版本。",
+      nextStep: "请刷新页面后重试导出。",
+      rawDetail: cleanRaw,
+    };
   }
-  if (raw.includes("EXTERNAL_BACKUP_CONFIRMATION_REQUIRED")) {
-    return "请先勾选确认你已自备完整存档总备份，且已在游戏内退回标题画面。";
+  if (cleanRaw.includes("MULTI_REGION_UNSUPPORTED")) {
+    return {
+      title: "暂不支持多区域合并蓝图",
+      summary: "检测到该 .litematic 包含多个独立选区，当前版本不支持自动合并多区读写。",
+      nextStep: "请在游戏内 Litematica 中只截取单个区域，或拆分为单区域蓝图后再导入。",
+      rawDetail: cleanRaw,
+    };
   }
-  if (raw.includes("WRITEBACK_PREVIEW_DIGEST") || raw.includes("CONFIRMATION_NONCE")) {
-    return "当前预检结果已过期或已被使用，请重新点击「预览写回检查」后再提交。";
+  if (cleanRaw.includes("EXPORT_FORMAT_LOSSY_BLOCKED")) {
+    return {
+      title: "目标格式无法无损保存全部字段",
+      summary: "所选导出格式无法完整保存部分高级数据（如待执行红石/流体刻、多变体调色板或未采集空隙）。",
+      nextStep: "建议改用 .litematic 无损格式导出，或在导出面板确认接受取舍后继续。",
+      rawDetail: cleanRaw,
+    };
   }
-  if (raw.includes("PENDING_RECOVERY") || raw.includes("PENDING_WRITEBACK")) {
-    return "存在未完成的存档直写事务，必须先恢复后才能继续当前操作。";
+  if (cleanRaw.includes("WRITEBACK_TX_ID_REQUIRED")) {
+    return {
+      title: "缺少直写事务编号",
+      summary: "恢复或回滚存档直写时必须明确指定对应的事务编号 (txId)。",
+      nextStep: "请刷新存档直写状态后，通过界面对应按钮重新触发。",
+      rawDetail: cleanRaw,
+    };
   }
-  return raw;
+  if (cleanRaw.includes("EXTERNAL_BACKUP_CONFIRMATION_REQUIRED")) {
+    return {
+      title: "请先完成备份与退出确认",
+      summary: "直写原存档前，需要先确认你已自备完整存档副本，且已在游戏内退回标题画面。",
+      nextStep: "请在写回确认区勾选相关确认项后再提交。",
+      rawDetail: cleanRaw,
+    };
+  }
+  if (cleanRaw.includes("WRITEBACK_PREVIEW_DIGEST") || cleanRaw.includes("CONFIRMATION_NONCE")) {
+    return {
+      title: "写回预检结果已失效",
+      summary: "工程内容或存档状态在预检后已发生变化，原有的预检凭证已过期或被使用。",
+      nextStep: "请重新点击「预览写回检查」，核对无误后再提交写回。",
+      rawDetail: cleanRaw,
+    };
+  }
+  if (cleanRaw.includes("PENDING_RECOVERY") || cleanRaw.includes("PENDING_WRITEBACK")) {
+    return {
+      title: "存在未收口的存档直写事务",
+      summary: "该工程有一笔尚未完成或中断的存档直写事务，为保障存档完整性，必须先恢复收口才能继续操作。",
+      nextStep: "请在右侧「导出 / 存档直写」卡片中点击「恢复中断事务」。",
+      rawDetail: cleanRaw,
+    };
+  }
+  if (cleanRaw.includes("Failed to obtain vanilla assets") || cleanRaw.includes("SHA-1 mismatch")) {
+    return {
+      title: "原版贴图下载失败",
+      summary: "从所选下载源获取或校验 Minecraft 原版资源包失败，可能是网络波动或下载源暂时不可达。",
+      nextStep: "请尝试切换为「BMCLAPI 国内加速」或「Mojang 官方源」后重新下载。",
+      rawDetail: cleanRaw,
+    };
+  }
+  if (cleanRaw.includes("Failed to fetch") || cleanRaw.includes("NetworkError") || cleanRaw.includes("ECONNREFUSED")) {
+    return {
+      title: "无法连接本地 Renoblock 服务",
+      summary: "浏览器无法与本地 19417 守护进程通信，服务可能尚未启动或刚刚重启。",
+      nextStep: "请确认本地 Renoblock 服务正在运行，稍候刷新页面重试。",
+      rawDetail: cleanRaw,
+    };
+  }
+  return {
+    title: fallbackTitle,
+    summary: cleanRaw || "操作未能完成，请查看技术详情或重试。",
+    rawDetail: cleanRaw || undefined,
+  };
 }
 
 function isAbortError(err: unknown): boolean {
@@ -291,9 +470,12 @@ export function useWorkbench() {
   const [cutawayOpen, setCutawayOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [eulaModalOpen, setEulaModalOpen] = useState(false);
+  const [assetDownloadProgress, setAssetDownloadProgress] = useState<AssetDownloadProgress | null>(null);
   const [setupModalOpen, setSetupModalOpen] = useState(false);
   const [themeModalOpen, setThemeModalOpen] = useState(false);
   const [newProjectModalOpen, setNewProjectModalOpen] = useState(false);
+  const [newProjectModalTab, setNewProjectModalTab] = useState<"blueprint" | "world">("blueprint");
+  const [blockingError, setBlockingError] = useState<BlockingErrorState | null>(null);
   const [lastExport, setLastExport] = useState<ExportDeliveryResponse | null>(null);
   const [pendingLossyExport, setPendingLossyExport] = useState<PendingLossyExportState | null>(null);
   const [worldWriteBackStatus, setWorldWriteBackStatus] = useState<WorldWriteBackStatusResponse | null>(null);
@@ -346,6 +528,20 @@ export function useWorkbench() {
   surfaceBaseBoundsRef.current = surfaceBaseBounds;
   const surfaceDepthDirsRef = useRef<readonly BoxFace[]>(surfaceDepthDirs);
   surfaceDepthDirsRef.current = surfaceDepthDirs;
+
+  const openNewProjectModal = useCallback((tab: "blueprint" | "world" = "blueprint") => {
+    setNewProjectModalTab(tab);
+    setNewProjectModalOpen(true);
+  }, []);
+
+  const showBlockingError = useCallback((fallbackTitle: string, errOrRaw: unknown) => {
+    const rawMsg = errOrRaw instanceof Error ? errOrRaw.message : String(errOrRaw ?? "");
+    setBlockingError(parseUserFacingError(rawMsg, fallbackTitle));
+  }, []);
+
+  const clearBlockingError = useCallback(() => {
+    setBlockingError(null);
+  }, []);
 
   const setToolMode = useCallback(
     (next: ViewportToolMode | ((prev: ViewportToolMode) => ViewportToolMode)) => {
@@ -784,7 +980,7 @@ export function useWorkbench() {
       } catch (err) {
         if (isAbortError(err)) return;
         if (reqId === detailReqSeqRef.current && activeProjectIdRef.current === pid) {
-          pushToast("error", "加载工程失败", err instanceof Error ? err.message : String(err));
+          showBlockingError("加载工程失败", err);
         }
       } finally {
         if (detailAbortRef.current === controller) {
@@ -796,7 +992,7 @@ export function useWorkbench() {
         }
       }
     },
-    [fetchWorldWriteBackStatus, pushToast],
+    [fetchWorldWriteBackStatus, showBlockingError],
   );
 
   // Initial bootstrap + SSE subscription (with full daemon-reconnect recovery & CSRF refresh!)
@@ -861,7 +1057,7 @@ export function useWorkbench() {
         await applyBootstrap(false);
       } catch (err) {
         if (alive) {
-          pushToast("error", "无法连接 Renoblock 守护进程", err instanceof Error ? err.message : String(err));
+          showBlockingError("无法连接 Renoblock 守护进程", err);
         }
       } finally {
         if (alive) setBootLoading(false);
@@ -924,10 +1120,27 @@ export function useWorkbench() {
           return;
         }
         if (ev.type === "assets.status") {
-          setVanillaAssets((prev) => (prev ? { ...prev, cached: Boolean(ev.payload.cached) } : prev));
-          setBaseSceneRevisionTick((n) => n + 1);
-          setSceneRevisionTick((n) => n + 1);
-          if (activeProjectIdRef.current) void loadProjectDetail(activeProjectIdRef.current, false);
+          const isCached = Boolean(ev.payload.cached);
+          const phase = typeof ev.payload.phase === "string" ? ev.payload.phase : undefined;
+          if (!isCached && phase) {
+            setAssetDownloadProgress({
+              versionId: typeof ev.payload.versionId === "string" ? ev.payload.versionId : "1.21.11",
+              phase: phase as AssetDownloadProgress["phase"],
+              ...(typeof ev.payload.source === "string" ? { source: ev.payload.source } : {}),
+              ...(typeof ev.payload.percent === "number" ? { percent: ev.payload.percent } : {}),
+              ...(typeof ev.payload.loadedBytes === "number" ? { loadedBytes: ev.payload.loadedBytes } : {}),
+              ...(typeof ev.payload.totalBytes === "number" ? { totalBytes: ev.payload.totalBytes } : {}),
+              message: typeof ev.payload.message === "string" ? ev.payload.message : "正在下载原版贴图…",
+            });
+            return;
+          }
+          setAssetDownloadProgress(null);
+          setVanillaAssets((prev) => (prev ? { ...prev, cached: isCached } : prev));
+          if (isCached) {
+            setBaseSceneRevisionTick((n) => n + 1);
+            setSceneRevisionTick((n) => n + 1);
+            if (activeProjectIdRef.current) void loadProjectDetail(activeProjectIdRef.current, false);
+          }
           return;
         }
         void refreshProjectsList().then((list) => {
@@ -1278,15 +1491,14 @@ export function useWorkbench() {
           pushToast("warning", "检测到外部 AI 刚更新了工程", "已为你同步最新状态，请再操作一次。");
           if (activeProjectIdRef.current) await loadProjectDetail(activeProjectIdRef.current, false);
         } else {
-          const rawMsg = err instanceof Error ? err.message : String(err);
-          pushToast("error", `${label}失败`, formatUserFacingError(rawMsg));
+          showBlockingError(`${label}失败`, err);
         }
         return null;
       } finally {
         setBusyMessage(null);
       }
     },
-    [loadProjectDetail, pushToast],
+    [loadProjectDetail, pushToast, showBlockingError],
   );
 
   const uploadSchematicFile = useCallback(
@@ -1334,6 +1546,49 @@ export function useWorkbench() {
       pushToast("success", "蓝图导入成功", `已创建工程「${res.project.record.displayName}」`);
     },
     [clearProjectTransientState, loadProjectDetail, pushToast, refreshProjectsList, runMutation],
+  );
+
+  const createProjectFromWorld = useCallback(
+    async (opts: {
+      worldDir: string;
+      dimensionId?: DimensionId | string;
+      bounds: Bounds3;
+      displayName?: string;
+      buildProfile?: BuildProfile;
+    }): Promise<boolean> => {
+      const cleanDir = opts.worldDir.trim().replace(/^["']|["']$/g, "");
+      if (!cleanDir) {
+        showBlockingError("无法导入本地存档", "World directory does not exist");
+        return false;
+      }
+      const res = await runMutation("从本地存档导入区域", () =>
+        renoblockApi.createProjectFromWorld({
+          worldDir: cleanDir,
+          dimensionId: opts.dimensionId,
+          bounds: opts.bounds,
+          displayName: opts.displayName,
+          buildProfile: opts.buildProfile,
+          skipRender: true,
+        }),
+      );
+      if (!res || res.previewOnly || !res.project) {
+        if (res?.previewOnly) {
+          showBlockingError("选定坐标范围无法直接创建工程", "WORLD_WINDOW_CONTAINS_UNSET_CHUNKS");
+        }
+        return false;
+      }
+      await refreshProjectsList();
+      const pid = res.project.record.projectId;
+      activeProjectIdRef.current = pid;
+      setActiveProjectId(pid);
+      clearProjectTransientState();
+      writeHashProjectId(pid);
+      void renoblockApi.setActiveWebUiProject(pid);
+      await loadProjectDetail(pid, true);
+      pushToast("success", "本地存档区域导入成功", `已创建工程「${res.project.record.displayName}」`);
+      return true;
+    },
+    [clearProjectTransientState, loadProjectDetail, pushToast, refreshProjectsList, runMutation, showBlockingError],
   );
 
   const patchActiveProject = useCallback(
@@ -1631,10 +1886,10 @@ export function useWorkbench() {
       setGlobalSettings(res);
       return res;
     } catch (err) {
-      pushToast("error", "读取全局设置失败", err instanceof Error ? err.message : String(err));
+      showBlockingError("读取全局设置失败", err);
       return null;
     }
-  }, [pushToast]);
+  }, [showBlockingError]);
 
   const updateGlobalSettings = useCallback(
     async (patch: { readonly allowAiBlueprintTextRead: boolean }): Promise<GlobalWorkbenchSettings | null> => {
@@ -1710,7 +1965,7 @@ export function useWorkbench() {
         (worldWriteBackStatusRef.current?.hasPendingRecovery ||
           (worldWriteBackStatusRef.current?.pendingTransactions.length ?? 0) > 0)
       ) {
-        pushToast("error", "禁止删除工程", "存在未完成的存档直写事务，必须先恢复后才能删除工程。");
+        showBlockingError("禁止删除工程", "PENDING_RECOVERY");
         return;
       }
       if (writeBackBusyRef.current) {
@@ -1820,23 +2075,33 @@ export function useWorkbench() {
 
   const downloadVanillaAssets = useCallback(
     async (mirror: "auto" | "mojang" | "bmclapi") => {
-      const res = await runMutation("下载原版材质（Mojang / BMCLAPI）", () =>
-        renoblockApi.downloadVanillaAssets({
-          versionId: detail?.project.record.versionId ?? "1.21.11",
-          acceptMojangEula: true,
-          mirror,
-        }),
-      );
-      if (!res) return false;
-      setVanillaAssets((prev) => (prev ? { ...prev, cached: true } : null));
-      setEulaModalOpen(false);
-      if (activeProjectIdRef.current) {
-        await loadProjectDetail(activeProjectIdRef.current, false);
-        setBaseSceneRevisionTick((n) => n + 1);
-        setSceneRevisionTick((n) => n + 1);
+      const versionId = detail?.project.record.versionId ?? "1.21.11";
+      setAssetDownloadProgress({
+        versionId,
+        phase: "manifest",
+        message: "正在连接下载源并获取版本清单…",
+      });
+      try {
+        const res = await runMutation("下载原版材质（Mojang / BMCLAPI）", () =>
+          renoblockApi.downloadVanillaAssets({
+            versionId,
+            acceptMojangEula: true,
+            mirror,
+          }),
+        );
+        if (!res) return false;
+        setVanillaAssets((prev) => (prev ? { ...prev, cached: true } : null));
+        setEulaModalOpen(false);
+        if (activeProjectIdRef.current) {
+          await loadProjectDetail(activeProjectIdRef.current, false);
+          setBaseSceneRevisionTick((n) => n + 1);
+          setSceneRevisionTick((n) => n + 1);
+        }
+        pushToast("success", "原版材质就绪", `来源：${res.mirrorUsed}（提取 ${res.extractedEntries} 项纹理模型）`);
+        return true;
+      } finally {
+        setAssetDownloadProgress(null);
       }
-      pushToast("success", "原版材质就绪", `来源：${res.mirrorUsed}（提取 ${res.extractedEntries} 项纹理模型）`);
-      return true;
     },
     [activeProjectId, detail?.project.record.versionId, loadProjectDetail, pushToast, runMutation],
   );
@@ -1909,14 +2174,13 @@ export function useWorkbench() {
           );
           return null;
         }
-        const rawMsg = err instanceof Error ? err.message : String(err);
-        pushToast("error", "导出蓝图与施工材料单失败", formatUserFacingError(rawMsg));
+        showBlockingError("导出蓝图与施工材料单失败", err);
         return null;
       } finally {
         setBusyMessage(null);
       }
     },
-    [loadProjectDetail, pushToast],
+    [loadProjectDetail, pushToast, showBlockingError],
   );
 
   const dismissWorldFreshnessBanner = useCallback(() => {
@@ -2042,8 +2306,7 @@ export function useWorkbench() {
         pushToast("warning", "检测到外部 AI 刚更新了工程", "已为你同步最新状态，请再操作一次。");
         if (activeProjectIdRef.current === pid) await loadProjectDetail(pid, false);
       } else {
-        const rawMsg = err instanceof Error ? err.message : String(err);
-        pushToast("error", "预检单区域 .mca 直写条件失败", formatUserFacingError(rawMsg));
+        showBlockingError("预检单区域 .mca 直写条件失败", err);
       }
       return null;
     } finally {
@@ -2054,7 +2317,7 @@ export function useWorkbench() {
         setBusyMessage((prev) => (prev === "预检单区域 .mca 直写条件" ? null : prev));
       }
     }
-  }, [loadProjectDetail, pushToast]);
+  }, [loadProjectDetail, pushToast, showBlockingError]);
 
   const commitWorldWriteBack = useCallback(async () => {
     const pid = activeProjectIdRef.current;
@@ -2092,16 +2355,7 @@ export function useWorkbench() {
         playerConfirmedExternalBackup: true,
       });
     } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      if (rawMsg.includes("WORLD_IN_USE_BY_MINECRAFT")) {
-        pushToast(
-          "warning",
-          "存档正被 Minecraft 占用",
-          "请先在游戏里点「保存并退回标题画面」（无需关闭游戏），再点重试；或直接使用上方导出 .litematic 蓝图。",
-        );
-      } else {
-        pushToast("error", "写回原存档失败", formatUserFacingError(rawMsg));
-      }
+      showBlockingError("写回原存档失败", err);
       writeBackBusyRef.current = false;
       setWriteBackBusy(false);
       setBusyMessage(null);
@@ -2175,7 +2429,7 @@ export function useWorkbench() {
       if (!pid || !curDetail || curDetail.project.record.projectId !== pid) return null;
       if (detailLoadingRef.current || writeBackBusyRef.current) return null;
       if (!cleanTxId) {
-        pushToast("error", "无法恢复事务", "恢复中断事务时必须明确指定事务编号 (txId)。");
+        showBlockingError("无法恢复事务", "WRITEBACK_TX_ID_REQUIRED");
         return null;
       }
 
@@ -2192,16 +2446,7 @@ export function useWorkbench() {
       try {
         res = await renoblockApi.recoverWorldWriteBack(pid, cleanTxId);
       } catch (err) {
-        const rawMsg = err instanceof Error ? err.message : String(err);
-        if (rawMsg.includes("WORLD_IN_USE_BY_MINECRAFT")) {
-          pushToast(
-            "warning",
-            "存档正被 Minecraft 占用",
-            "请先在游戏里点「保存并退回标题画面」，再点击恢复事务。",
-          );
-        } else {
-          pushToast("error", "恢复中断事务失败", formatUserFacingError(rawMsg));
-        }
+        showBlockingError("恢复中断事务失败", err);
         writeBackBusyRef.current = false;
         setWriteBackBusy(false);
         setBusyMessage(null);
@@ -2220,8 +2465,7 @@ export function useWorkbench() {
       }
 
       if (res.finalPhase === "manual_intervention_required") {
-        pushToast(
-          "error",
+        showBlockingError(
           `事务 ${res.txId} 需要人工核对处理`,
           res.note || "检测到现场或备份不一致，已保留证据并停止自动覆写，请人工核对后再进入存档。",
         );
@@ -2265,7 +2509,7 @@ export function useWorkbench() {
       if (!pid || !curDetail || curDetail.project.record.projectId !== pid) return null;
       if (detailLoadingRef.current || writeBackBusyRef.current) return null;
       if (!cleanTxId) {
-        pushToast("error", "无法回滚写回", "回滚存档直写时必须明确指定事务编号 (txId)。");
+        showBlockingError("无法回滚写回", "WRITEBACK_TX_ID_REQUIRED");
         return null;
       }
 
@@ -2282,16 +2526,7 @@ export function useWorkbench() {
       try {
         res = await renoblockApi.rollbackWorldWriteBack(pid, cleanTxId);
       } catch (err) {
-        const rawMsg = err instanceof Error ? err.message : String(err);
-        if (rawMsg.includes("WORLD_IN_USE_BY_MINECRAFT")) {
-          pushToast(
-            "warning",
-            "存档正被 Minecraft 占用",
-            "请先在游戏里点「保存并退回标题画面」，再点击回滚。",
-          );
-        } else {
-          pushToast("error", "回滚存档直写失败", formatUserFacingError(rawMsg));
-        }
+        showBlockingError("回滚存档直写失败", err);
         writeBackBusyRef.current = false;
         setWriteBackBusy(false);
         setBusyMessage(null);
@@ -2647,12 +2882,19 @@ export function useWorkbench() {
     setHelpOpen,
     eulaModalOpen,
     setEulaModalOpen,
+    assetDownloadProgress,
     setupModalOpen,
     setSetupModalOpen,
     themeModalOpen,
     setThemeModalOpen,
     newProjectModalOpen,
     setNewProjectModalOpen,
+    newProjectModalTab,
+    setNewProjectModalTab,
+    openNewProjectModal,
+    blockingError,
+    showBlockingError,
+    clearBlockingError,
     lastExport,
     pendingLossyExport,
     clearPendingLossyExport,
@@ -2676,6 +2918,7 @@ export function useWorkbench() {
     selectProject,
     uploadSchematicFile,
     createProjectFromPath,
+    createProjectFromWorld,
     patchActiveProject,
     toggleBlockBan,
     toggleGroupEnabled,

@@ -74,6 +74,14 @@ export function EmptyState({ wb }: EmptyStateProps) {
           <Button
             appearance="secondary"
             size="large"
+            icon={<FolderOpenRegular />}
+            onClick={() => wb.openNewProjectModal("world")}
+          >
+            {t("empty.importWorld")}
+          </Button>
+          <Button
+            appearance="outline"
+            size="large"
             icon={<PlugConnectedRegular />}
             onClick={() => wb.setSetupModalOpen(true)}
           >

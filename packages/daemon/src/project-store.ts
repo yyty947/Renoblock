@@ -5602,12 +5602,32 @@ export class ProjectStore {
       acceptMojangEula: opts.acceptMojangEula,
       mirror: opts.mirror ?? "auto",
       cacheDir: this.vanillaCacheDir,
+      onProgress: (ev) => {
+        if (ev.phase === "done") return;
+        this.events.emit("assets.status", {
+          cached: false,
+          versionId: ev.versionId,
+          phase: ev.phase,
+          source: ev.source,
+          ...(ev.percent !== undefined ? { percent: ev.percent } : {}),
+          ...(ev.loadedBytes !== undefined ? { loadedBytes: ev.loadedBytes } : {}),
+          ...(ev.totalBytes !== undefined ? { totalBytes: ev.totalBytes } : {}),
+          message: ev.message,
+        });
+      },
     });
     this.globalPacksGeneration++;
     this.packStackCache.clear();
     this.binarySceneCache.clear();
     this.atlasPngCache.clear();
-    this.events.emit("assets.status", { cached: true, versionId, mirrorUsed: res.mirrorUsed });
+    this.events.emit("assets.status", {
+      cached: true,
+      versionId,
+      phase: "done",
+      percent: 100,
+      mirrorUsed: res.mirrorUsed,
+      message: `原版贴图就绪（已提取 ${res.extractedEntries} 项纹理与模型）`,
+    });
     return {
       versionId: res.versionId,
       cacheZipPath: res.cacheZipPath,
@@ -6804,6 +6824,9 @@ export class ProjectStore {
     readonly levelName?: string;
     readonly dataVersion?: number;
     readonly versionName?: string;
+    readonly playerPos?: Vec3;
+    readonly playerDimension?: DimensionId;
+    readonly spawnPos?: Vec3;
     readonly regionCount: number;
     readonly validRegionCount: number;
     readonly populatedChunkSlots: number;
@@ -6874,6 +6897,9 @@ export class ProjectStore {
       ...(scan.levelName !== undefined ? { levelName: scan.levelName } : {}),
       ...(scan.dataVersion !== undefined ? { dataVersion: scan.dataVersion } : {}),
       ...(scan.versionName !== undefined ? { versionName: scan.versionName } : {}),
+      ...(scan.playerPos !== undefined ? { playerPos: scan.playerPos } : {}),
+      ...(scan.playerDimension !== undefined ? { playerDimension: scan.playerDimension } : {}),
+      ...(scan.spawnPos !== undefined ? { spawnPos: scan.spawnPos } : {}),
       regionCount: scan.regionCount,
       validRegionCount: scan.validRegionCount,
       populatedChunkSlots: scan.populatedChunkSlots,

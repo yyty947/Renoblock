@@ -3,7 +3,7 @@
 - **当前阶段**　**里程碑 D2（声明式多版本 Java `26.2` `dv=4903` + `.schem` v2/v3 & `.nbt` 多格式无损读写 + 7 项能力矩阵硬校验 + 多窗口契约预留，`D-33`）已全绿合入 `main` 并推送云端**（离线全量单测 + WebUI 构建 + `--strict-p0` 外部洁净单包 E2E 全绿，MCP 维持精确 9 工具）。
 - **唯一权威路线**　[IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)（三支柱战略 + 里程碑 C/D/E，`D-32` 已正式将巨构/整城多窗口验证提级入 D3）。WebUI 整体视觉主题冻结至 E。
 - **项目约定**　GPL-3.0-only，已验证波次及时同步至 `origin`。
-- **最后更新**　2027-01-01 22:25
+- **最后更新**　2027-01-01 23:05
 
 ## 并行目录占用锁（动手前先登记，完工必释放）
 
@@ -13,7 +13,7 @@
 
 ## 最近 5 项已完成里程碑
 
-1. **[2027-01-01] 里程碑 D2 声明式多版本（Java `26.2`）与 `.schem`/`.nbt` 多格式交付（`D-33`）**：生成真实 `data/mc-26.2/`（1,196 方块）离线快照与 7 项能力注册表（`4903` 开放蓝图编辑/渲染/导出，严格锁定 `worldWriteBack=false` / `liveActionVerify=false`）；落地 Sponge `.schem` v2/v3、原版结构稀疏 `.nbt`（`UNSET ≠ AIR`、`palettes[]`）、统一 `blueprint.ts` 与 `EXPORT_FORMAT_LOSSY_BLOCKED` 防丢门禁；实测 `地下之家.litematic`（`4903` 负尺寸 + 28 组挂画双坐标差异）全链路编辑导出与 `cave-complex.schem`（`2586` 只读识版）；全链路解除 `core`/`mesher`/`daemon`/`WebUI` 版本与格式硬编码，单包打包纳入 `data/mc-26.2/*`，预留 `WorldWorkzoneSpec`/`MultiWindowDeltaRef`。
+1. **[2027-01-01] 里程碑 D2 声明式多版本（Java `26.2`）与 `.schem`/`.nbt` 多格式交付（`D-33`）+ WebUI 实测 4 项体验收口**：生成真实 `data/mc-26.2/`（1,196 方块）离线快照与 7 项能力注册表（`4903` 开放蓝图编辑/渲染/导出，严格锁定 `worldWriteBack=false` / `liveActionVerify=false`）；落地 Sponge `.schem` v2/v3、原版结构稀疏 `.nbt`（`UNSET ≠ AIR`、`palettes[]`）、统一 `blueprint.ts` 与 `EXPORT_FORMAT_LOSSY_BLOCKED` 防丢门禁；实测 `地下之家.litematic` 与 `cave-complex.schem`；同步收口 4 项 WebUI 实测体验（中文 EULA 链接按语言切换、单行按钮排布 + 流式分阶段素材下载进度条、统一两级提示与 `CAPABILITY_UNSUPPORTED` 人话居中弹窗、新建工程「本地存档」扫描与快捷填框导入页签，231 单测 + 7/7 单包 E2E + 无头视觉验收全绿）。
 2. **[2027-01-01] 里程碑 D1 止血加固与活档续改闭环交付（`D-32`，`6281138`）**：清零 Codex 审计 8 项 P0 + P1-09～15 + 日常状态降噪 + 剩余施工材料单 + 标题栏三色存档灯与防串台，MC `1.21.11` 真机 5 步联测全绿。
 3. **[2027-01-01] Codex D1 独立审计与存档差异/整城交接归档（[D1_AUDIT_CODEX_20270101.md](D1_AUDIT_CODEX_20270101.md)、[WORLD_VS_BLUEPRINT_AUDIT_CODEX_20270101.md](WORLD_VS_BLUEPRINT_AUDIT_CODEX_20270101.md)、[WORLD_HANDOFF_CODEX_20270101.md](WORLD_HANDOFF_CODEX_20270101.md)）**。
 4. **[2026-12-31] 里程碑 D1 单版 `1.21.11` 离线 `.mca` 局部直写初版交付（`09dc00d..ff22035`）**。

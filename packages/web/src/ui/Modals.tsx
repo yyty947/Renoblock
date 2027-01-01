@@ -16,6 +16,7 @@ import {
   Input,
   Link,
   Option,
+  ProgressBar,
   Radio,
   RadioGroup,
   Spinner,
@@ -23,10 +24,23 @@ import {
   Tab,
   TabList,
 } from "@fluentui/react-components";
-import { ArrowUploadRegular, CloudArrowDownRegular, CopyRegular, FolderOpenRegular } from "@fluentui/react-icons";
-import type { BuildProfile } from "@renoblock/contracts";
-import { isSupportedBlueprintFileName, renoblockApi, type SetupHostsResponse } from "../client/api.js";
+import {
+  ArrowUploadRegular,
+  CloudArrowDownRegular,
+  CopyRegular,
+  ErrorCircleRegular,
+  FolderOpenRegular,
+  SearchRegular,
+} from "@fluentui/react-icons";
+import type { Bounds3, BuildProfile, DimensionId } from "@renoblock/contracts";
+import {
+  isSupportedBlueprintFileName,
+  renoblockApi,
+  type SetupHostsResponse,
+  type WorldScanResponse,
+} from "../client/api.js";
 import { browserPlatform } from "../client/platform.js";
+import { t } from "../i18n/index.js";
 import { formatHostName } from "../i18n/mcLabels.js";
 import type { WorkbenchController } from "../state/useWorkbench.js";
 import {
@@ -60,12 +74,143 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
   const [importError, setImportError] = useState<string | null>(null);
   const blueprintFileInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Thin local-world import state (D1 single-region window testing)
+  const [worldDir, setWorldDir] = useState("");
+  const [worldDimension, setWorldDimension] = useState<DimensionId>("minecraft:overworld");
+  const [worldScanning, setWorldScanning] = useState(false);
+  const [worldScan, setWorldScan] = useState<WorldScanResponse | null>(null);
+  const [worldMinX, setWorldMinX] = useState("-16");
+  const [worldMinY, setWorldMinY] = useState("60");
+  const [worldMinZ, setWorldMinZ] = useState("-16");
+  const [worldMaxX, setWorldMaxX] = useState("15");
+  const [worldMaxY, setWorldMaxY] = useState("96");
+  const [worldMaxZ, setWorldMaxZ] = useState("15");
+  const [worldImporting, setWorldImporting] = useState(false);
+
   useEffect(() => {
     if (!wb.newProjectModalOpen) {
       setBlueprintDragOver(false);
       setImportError(null);
     }
   }, [wb.newProjectModalOpen]);
+
+  const dimYRange = (dim: DimensionId): readonly [number, number] =>
+    dim === "minecraft:overworld" ? [-64, 319] : [0, 255];
+
+  const applyCenterQuickBounds = (cx: number, cy: number, cz: number, dim: DimensionId, halfXZ = 16) => {
+    const [yLow, yHigh] = dimYRange(dim);
+    setWorldMinX(String(Math.floor(cx - halfXZ)));
+    setWorldMaxX(String(Math.floor(cx + halfXZ - 1)));
+    setWorldMinY(String(Math.max(yLow, Math.floor(cy - 8))));
+    setWorldMaxY(String(Math.min(yHigh, Math.floor(cy + 24))));
+    setWorldMinZ(String(Math.floor(cz - halfXZ)));
+    setWorldMaxZ(String(Math.floor(cz + halfXZ - 1)));
+  };
+
+  const runWorldScan = async (dirInput?: string, dimOverride?: DimensionId) => {
+    const cleanDir = (dirInput ?? worldDir).trim().replace(/^["']|["']$/g, "");
+    const targetDim = dimOverride ?? worldDimension;
+    if (!cleanDir) {
+      setImportError("请先选择或粘贴本地存档根目录（包含 level.dat 与 region 文件夹）。");
+      return;
+    }
+    setImportError(null);
+    setWorldScanning(true);
+    try {
+      const scanned = await renoblockApi.scanWorld({
+        worldDir: cleanDir,
+        dimensionId: targetDim,
+        sampleRegions: 0,
+      });
+      setWorldScan(scanned);
+      if (scanned.playerPos && (!scanned.playerDimension || scanned.playerDimension === scanned.dimensionId)) {
+        applyCenterQuickBounds(scanned.playerPos.x, scanned.playerPos.y, scanned.playerPos.z, scanned.dimensionId);
+      } else if (scanned.spawnPos && scanned.dimensionId === "minecraft:overworld") {
+        applyCenterQuickBounds(scanned.spawnPos.x, scanned.spawnPos.y, scanned.spawnPos.z, scanned.dimensionId);
+      } else if (scanned.regionSummaries[0]) {
+        const b = scanned.regionSummaries[0].worldBoundsXZ;
+        const midX = Math.floor((b.minX + b.maxX) / 2);
+        const midZ = Math.floor((b.minZ + b.maxZ) / 2);
+        applyCenterQuickBounds(midX, 68, midZ, scanned.dimensionId);
+      }
+    } catch (err) {
+      setWorldScan(null);
+      wb.showBlockingError("扫描本地存档失败", err);
+    } finally {
+      setWorldScanning(false);
+    }
+  };
+
+  const handlePickWorldFolder = async () => {
+    try {
+      const picked = await renoblockApi.pickNativeFolder("选择 Minecraft 存档文件夹");
+      if (picked.cancelled || !picked.path) return;
+      setWorldDir(picked.path);
+      setImportError(null);
+      await runWorldScan(picked.path, worldDimension);
+    } catch (err) {
+      wb.showBlockingError("打开文件夹选择框失败", err);
+    }
+  };
+
+  const parsedWorldBounds = ((): { bounds: Bounds3; sx: number; sy: number; sz: number; volume: number } | null => {
+    const minX = Number(worldMinX.trim());
+    const minY = Number(worldMinY.trim());
+    const minZ = Number(worldMinZ.trim());
+    const maxX = Number(worldMaxX.trim());
+    const maxY = Number(worldMaxY.trim());
+    const maxZ = Number(worldMaxZ.trim());
+    if (
+      !Number.isInteger(minX) ||
+      !Number.isInteger(minY) ||
+      !Number.isInteger(minZ) ||
+      !Number.isInteger(maxX) ||
+      !Number.isInteger(maxY) ||
+      !Number.isInteger(maxZ)
+    ) {
+      return null;
+    }
+    if (minX > maxX || minY > maxY || minZ > maxZ) return null;
+    const sx = maxX - minX + 1;
+    const sy = maxY - minY + 1;
+    const sz = maxZ - minZ + 1;
+    return {
+      bounds: { min: { x: minX, y: minY, z: minZ }, max: { x: maxX, y: maxY, z: maxZ } },
+      sx,
+      sy,
+      sz,
+      volume: sx * sy * sz,
+    };
+  })();
+
+  const handleImportWorld = async () => {
+    const cleanDir = worldDir.trim().replace(/^["']|["']$/g, "");
+    if (!cleanDir) {
+      setImportError("请先选择或粘贴本地存档目录。");
+      return;
+    }
+    if (!parsedWorldBounds) {
+      setImportError("请输入合法的整数坐标范围，且最小坐标不得大于最大坐标。");
+      return;
+    }
+    setImportError(null);
+    setWorldImporting(true);
+    try {
+      const ok = await wb.createProjectFromWorld({
+        worldDir: cleanDir,
+        dimensionId: worldDimension,
+        bounds: parsedWorldBounds.bounds,
+        displayName: newName.trim() || undefined,
+        buildProfile: newProfile,
+      });
+      if (ok) {
+        wb.setNewProjectModalOpen(false);
+        setNewName("");
+      }
+    } finally {
+      setWorldImporting(false);
+    }
+  };
 
   const handlePickedBlueprintFile = async (file: File) => {
     if (!isSupportedBlueprintFileName(file.name)) {
@@ -113,7 +258,7 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
     void renoblockApi
       .getSetupHosts()
       .then((res) => setSetupData(res))
-      .catch((err) => wb.pushToast("error", "获取接入配置失败", err instanceof Error ? err.message : String(err)));
+      .catch((err) => wb.showBlockingError("获取接入配置失败", err));
   }, [wb.setupModalOpen, setupData, wb]);
 
   useEffect(() => {
@@ -131,23 +276,53 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
   const browserSurfaceChoice: "translucent" | "solid" =
     themeConfig.surfaceStyle === "solid" ? "solid" : "translucent";
 
+  const dlProg = wb.assetDownloadProgress;
+  const dlButtonLabel = (() => {
+    if (!dlProg) return "正在准备…";
+    if (dlProg.phase === "manifest") return "获取清单中…";
+    if (dlProg.phase === "downloading") {
+      return dlProg.percent !== undefined ? `下载中 ${dlProg.percent}%` : "下载中…";
+    }
+    if (dlProg.phase === "verifying") return "校验完整性…";
+    if (dlProg.phase === "extracting") return "提取贴图中…";
+    return "即将完成…";
+  })();
+  const dlBytesText = (() => {
+    if (!dlProg || dlProg.phase !== "downloading") return null;
+    if (typeof dlProg.loadedBytes !== "number") return null;
+    const loadedMb = (dlProg.loadedBytes / (1024 * 1024)).toFixed(1);
+    if (typeof dlProg.totalBytes === "number" && dlProg.totalBytes > 0) {
+      const totalMb = (dlProg.totalBytes / (1024 * 1024)).toFixed(1);
+      const pct = dlProg.percent !== undefined ? `${dlProg.percent}% · ` : "";
+      return `${pct}${loadedMb} / ${totalMb} MB`;
+    }
+    return `${loadedMb} MB`;
+  })();
+
   return (
     <>
       {/* 1. Lazy Mojang EULA + BMCLAPI Vanilla Asset Download Dialog */}
-      <Dialog open={wb.eulaModalOpen} onOpenChange={(_, d) => wb.setEulaModalOpen(d.open)}>
+      <Dialog
+        open={wb.eulaModalOpen}
+        onOpenChange={(_, d) => {
+          if (!d.open && downloadingAssets) return;
+          wb.setEulaModalOpen(d.open);
+        }}
+      >
         <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 520 }}>
           <DialogBody>
             <DialogTitle>下载 Minecraft 原版贴图与模型缓存</DialogTitle>
             <DialogContent style={{ display: "flex", flexDirection: "column", gap: 12, paddingTop: 6 }}>
               <Body1>
                 出于版权合规要求，软件安装包内不附带游戏原版素材。本机尚未缓存{" "}
-                <strong>MC {wb.detail?.project.record.versionId ?? "1.21.11"}</strong> 原版贴图——同意条款后将从官方源或
+                <strong>MC&nbsp;{wb.detail?.project.record.versionId ?? "1.21.11"}</strong> 原版贴图——同意条款后将从官方源或
                 BMCLAPI 加速源按需下载，仅提取方块纹理与模型到本地缓存并立即删除临时文件。
               </Body1>
 
               <Field label="下载来源">
                 <RadioGroup
                   layout="horizontal"
+                  disabled={downloadingAssets}
                   value={mirror}
                   onChange={(_, d) => setMirror(d.value as "auto" | "bmclapi" | "mojang")}
                 >
@@ -158,33 +333,72 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
               </Field>
 
               <Checkbox
+                disabled={downloadingAssets}
                 checked={eulaAccepted}
                 onChange={(_, d) => setEulaAccepted(Boolean(d.checked))}
                 label={
                   <span>
                     继续即代表我已阅读并同意{" "}
-                    <Link href="https://www.minecraft.net/en-us/eula" target="_blank" rel="noreferrer">
+                    <Link href={t("eula.url")} target="_blank" rel="noreferrer">
                       Minecraft 最终用户许可协议 (EULA)
                     </Link>
                   </span>
                 }
               />
+
+              {(downloadingAssets || dlProg) && (
+                <div
+                  className="rb-section-card"
+                  style={{ display: "flex", flexDirection: "column", gap: 6, padding: "10px 12px" }}
+                  aria-live="polite"
+                >
+                  <div className="rb-row-between" style={{ gap: 8 }}>
+                    <Caption1 style={{ fontWeight: 600 }}>
+                      {dlProg?.message ?? "正在准备下载原版资源…"}
+                    </Caption1>
+                    {dlBytesText && (
+                      <Caption1 className="rb-mono" style={{ color: "var(--colorNeutralForeground2)", whiteSpace: "nowrap" }}>
+                        {dlBytesText}
+                      </Caption1>
+                    )}
+                  </div>
+                  <ProgressBar
+                    value={
+                      dlProg?.phase === "downloading" && typeof dlProg.percent === "number"
+                        ? dlProg.percent / 100
+                        : undefined
+                    }
+                  />
+                </div>
+              )}
             </DialogContent>
-            <DialogActions>
-              <Button appearance="secondary" onClick={() => wb.setEulaModalOpen(false)}>
-                暂不下载（纯色占位预览）
+            <DialogActions
+              fluid
+              style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "nowrap" }}
+            >
+              <Button
+                appearance="secondary"
+                style={{ whiteSpace: "nowrap" }}
+                disabled={downloadingAssets}
+                onClick={() => wb.setEulaModalOpen(false)}
+              >
+                暂不下载（纯色预览）
               </Button>
               <Button
                 appearance="primary"
+                style={{ whiteSpace: "nowrap" }}
                 disabled={!eulaAccepted || downloadingAssets}
                 icon={downloadingAssets ? <Spinner size="tiny" /> : <CloudArrowDownRegular />}
                 onClick={async () => {
                   setDownloadingAssets(true);
-                  await wb.downloadVanillaAssets(mirror);
-                  setDownloadingAssets(false);
+                  try {
+                    await wb.downloadVanillaAssets(mirror);
+                  } finally {
+                    setDownloadingAssets(false);
+                  }
                 }}
               >
-                {downloadingAssets ? "正在提取原版贴图…" : "同意并下载缓存"}
+                {downloadingAssets ? dlButtonLabel : "同意并下载"}
               </Button>
             </DialogActions>
           </DialogBody>
@@ -439,20 +653,38 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
         </DialogSurface>
       </Dialog>
 
-      {/* 4. New / Import Project Dialog */}
+      {/* 4. New / Import Project Dialog (Blueprint + Local World Tabs) */}
       <Dialog open={wb.newProjectModalOpen} onOpenChange={(_, d) => wb.setNewProjectModalOpen(d.open)}>
-        <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 520 }}>
+        <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 560 }}>
           <DialogBody>
-            <DialogTitle>新建工程 / 导入蓝图（.litematic / .schem / .nbt）</DialogTitle>
-            <DialogContent style={{ display: "flex", flexDirection: "column", gap: 12, paddingTop: 6 }}>
-              <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
-                同版无损支持 Java 1.21.11 与 26.2 蓝图（不做跨版本升级）
-              </Caption1>
+            <DialogTitle>新建工程</DialogTitle>
+            <DialogContent
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 10,
+                paddingTop: 6,
+                overflowX: "hidden",
+                maxHeight: "calc(100vh - 180px)",
+              }}
+            >
+              <TabList
+                size="small"
+                selectedValue={wb.newProjectModalTab}
+                onTabSelect={(_, d) => {
+                  wb.setNewProjectModalTab(d.value as "blueprint" | "world");
+                  setImportError(null);
+                }}
+              >
+                <Tab value="blueprint">蓝图文件 (.litematic / .schem / .nbt)</Tab>
+                <Tab value="world">本地存档 (Java 1.21.11)</Tab>
+              </TabList>
+
               <Field label="显示名称（可选）">
                 <Input
                   value={newName}
                   onChange={(_, d) => setNewName(d.value)}
-                  placeholder="留空自动取蓝图文件名"
+                  placeholder={wb.newProjectModalTab === "world" ? "留空自动取存档与区域名称" : "留空自动取蓝图文件名"}
                 />
               </Field>
               <Field label="建筑模式">
@@ -466,76 +698,299 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                 </RadioGroup>
               </Field>
 
-              <input
-                ref={blueprintFileInputRef}
-                type="file"
-                accept=".litematic,.schem,.nbt"
-                aria-label="选择蓝图文件（.litematic / .schem / .nbt）"
-                style={{ display: "none" }}
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  e.target.value = "";
-                  if (file) void handlePickedBlueprintFile(file);
-                }}
-              />
+              {wb.newProjectModalTab === "blueprint" ? (
+                <>
+                  <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
+                    同版无损支持 Java 1.21.11（4671）与 Java 26.2（4903）蓝图（不做跨版本升级）
+                  </Caption1>
 
-              <Button
-                appearance="primary"
-                icon={<ArrowUploadRegular />}
-                onClick={() => blueprintFileInputRef.current?.click()}
-              >
-                从电脑选择蓝图文件（.litematic / .schem / .nbt）
-              </Button>
+                  <input
+                    ref={blueprintFileInputRef}
+                    type="file"
+                    accept=".litematic,.schem,.nbt"
+                    aria-label="选择蓝图文件（.litematic / .schem / .nbt）"
+                    style={{ display: "none" }}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = "";
+                      if (file) void handlePickedBlueprintFile(file);
+                    }}
+                  />
 
-              <div
-                className={`rb-pack-dropzone ${blueprintDragOver ? "dragging" : ""}`}
-                style={{ padding: "12px 10px", cursor: "pointer" }}
-                role="button"
-                tabIndex={0}
-                aria-label="拖拽蓝图文件到此处，或按回车选择文件"
-                onClick={() => blueprintFileInputRef.current?.click()}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    blueprintFileInputRef.current?.click();
-                  }
-                }}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setBlueprintDragOver(true);
-                }}
-                onDragLeave={() => setBlueprintDragOver(false)}
-                onDrop={(e) => void handleBlueprintDrop(e)}
-              >
-                <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
-                  {blueprintDragOver
-                    ? "松开鼠标即可导入蓝图"
-                    : "也可直接拖入 .litematic / .schem / .nbt 蓝图文件到这里"}
-                </Caption1>
-              </div>
+                  <Button
+                    appearance="primary"
+                    icon={<ArrowUploadRegular />}
+                    onClick={() => blueprintFileInputRef.current?.click()}
+                  >
+                    从电脑选择蓝图文件（.litematic / .schem / .nbt）
+                  </Button>
 
-              <div className="rb-row">
-                <Input
-                  style={{ flex: 1 }}
-                  aria-label="本机绝对路径"
-                  value={newPath}
-                  onChange={(_, d) => {
-                    setNewPath(d.value);
-                    if (importError) setImportError(null);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void handleImportPath();
-                  }}
-                  placeholder="或粘贴本机绝对路径 C:\...\house.litematic / .schem / .nbt"
-                />
-                <Button
-                  appearance="outline"
-                  icon={<FolderOpenRegular />}
-                  onClick={() => void handleImportPath()}
-                >
-                  导入路径
-                </Button>
-              </div>
+                  <div
+                    className={`rb-pack-dropzone ${blueprintDragOver ? "dragging" : ""}`}
+                    style={{ padding: "12px 10px", cursor: "pointer" }}
+                    role="button"
+                    tabIndex={0}
+                    aria-label="拖拽蓝图文件到此处，或按回车选择文件"
+                    onClick={() => blueprintFileInputRef.current?.click()}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        blueprintFileInputRef.current?.click();
+                      }
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setBlueprintDragOver(true);
+                    }}
+                    onDragLeave={() => setBlueprintDragOver(false)}
+                    onDrop={(e) => void handleBlueprintDrop(e)}
+                  >
+                    <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
+                      {blueprintDragOver
+                        ? "松开鼠标即可导入蓝图"
+                        : "也可直接拖入 .litematic / .schem / .nbt 蓝图文件到这里"}
+                    </Caption1>
+                  </div>
+
+                  <div className="rb-row">
+                    <Input
+                      style={{ flex: 1 }}
+                      aria-label="本机绝对路径"
+                      value={newPath}
+                      onChange={(_, d) => {
+                        setNewPath(d.value);
+                        if (importError) setImportError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void handleImportPath();
+                      }}
+                      placeholder="或粘贴本机绝对路径 C:\...\house.litematic / .schem / .nbt"
+                    />
+                    <Button
+                      appearance="outline"
+                      icon={<FolderOpenRegular />}
+                      onClick={() => void handleImportPath()}
+                    >
+                      导入路径
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
+                    仅支持同版 Java 1.21.11（DataVersion 4671）存档单区域提取与直写。打开前请先退出该存档并自行保留一份完整备份（Renoblock 不会替你复制整份存档）。
+                  </Caption1>
+
+                  <Field label="本地存档目录（含 level.dat 与 region）">
+                    <div className="rb-row" style={{ gap: 6 }}>
+                      <Input
+                        style={{ flex: 1, minWidth: 0 }}
+                        input={{ style: { minWidth: 0 } }}
+                        aria-label="本地存档目录路径"
+                        value={worldDir}
+                        onChange={(_, d) => {
+                          setWorldDir(d.value);
+                          if (worldScan && worldScan.worldDir !== d.value.trim()) setWorldScan(null);
+                          if (importError) setImportError(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") void runWorldScan();
+                        }}
+                        placeholder="如 C:\...\saves\MyWorld_copy"
+                      />
+                      <Button
+                        appearance="outline"
+                        icon={<FolderOpenRegular />}
+                        style={{ whiteSpace: "nowrap" }}
+                        onClick={() => void handlePickWorldFolder()}
+                      >
+                        选目录
+                      </Button>
+                      <Button
+                        appearance="secondary"
+                        icon={worldScanning ? <Spinner size="tiny" /> : <SearchRegular />}
+                        style={{ whiteSpace: "nowrap" }}
+                        disabled={worldScanning || !worldDir.trim()}
+                        onClick={() => void runWorldScan()}
+                      >
+                        扫描
+                      </Button>
+                    </div>
+                  </Field>
+
+                  <Field label="目标维度">
+                    <RadioGroup
+                      layout="horizontal"
+                      value={worldDimension}
+                      onChange={(_, d) => {
+                        const nextDim = d.value as DimensionId;
+                        setWorldDimension(nextDim);
+                        if (worldDir.trim()) void runWorldScan(worldDir, nextDim);
+                      }}
+                    >
+                      <Radio value="minecraft:overworld" label="主世界" />
+                      <Radio value="minecraft:the_nether" label="下界" />
+                      <Radio value="minecraft:the_end" label="末地" />
+                    </RadioGroup>
+                  </Field>
+
+                  {worldScan && (
+                    <div
+                      className="rb-section-card"
+                      style={{ display: "flex", flexDirection: "column", gap: 6, padding: "8px 10px" }}
+                    >
+                      <div className="rb-row-between" style={{ gap: 8 }}>
+                        <strong style={{ fontSize: 12.5 }}>
+                          {worldScan.levelName || "未命名存档"}
+                        </strong>
+                        <Caption1 className="rb-mono" style={{ color: "var(--colorNeutralForeground2)" }}>
+                          {worldScan.versionName ? `MC ${worldScan.versionName}` : "未知版本"}
+                          {worldScan.dataVersion ? ` (dv=${worldScan.dataVersion})` : ""}
+                        </Caption1>
+                      </div>
+                      <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
+                        有效区域 {worldScan.validRegionCount} 个 · 已生成区块 {worldScan.populatedChunkSlots} 个（耗时 {Math.round(worldScan.elapsedMs)} ms）
+                      </Caption1>
+                      {worldScan.dataVersion !== undefined && worldScan.dataVersion !== 4671 && (
+                        <Caption1 style={{ color: "var(--colorPaletteRedForeground1)" }}>
+                          检测到该存档 DataVersion 为 {worldScan.dataVersion}，当前本地存档提取与直写仅支持 Java 1.21.11（4671）。
+                        </Caption1>
+                      )}
+                      <div className="rb-row" style={{ flexWrap: "wrap", gap: 6, marginTop: 2 }}>
+                        {worldScan.playerPos && (
+                          <Button
+                            size="small"
+                            appearance="outline"
+                            style={{ fontSize: 12, minHeight: 26, height: "auto", padding: "3px 9px" }}
+                            onClick={() => {
+                              const targetDim = worldScan.playerDimension ?? worldDimension;
+                              if (targetDim !== worldDimension) setWorldDimension(targetDim);
+                              applyCenterQuickBounds(
+                                worldScan.playerPos!.x,
+                                worldScan.playerPos!.y,
+                                worldScan.playerPos!.z,
+                                targetDim,
+                              );
+                            }}
+                          >
+                            填玩家下线点 ±16 格 ({worldScan.playerPos.x}, {worldScan.playerPos.y}, {worldScan.playerPos.z})
+                          </Button>
+                        )}
+                        {worldScan.spawnPos && worldDimension === "minecraft:overworld" && (
+                          <Button
+                            size="small"
+                            appearance="outline"
+                            style={{ fontSize: 12, minHeight: 26, height: "auto", padding: "3px 9px" }}
+                            onClick={() =>
+                              applyCenterQuickBounds(
+                                worldScan.spawnPos!.x,
+                                worldScan.spawnPos!.y,
+                                worldScan.spawnPos!.z,
+                                "minecraft:overworld",
+                              )
+                            }
+                          >
+                            填出生点 ±16 格 ({worldScan.spawnPos.x}, {worldScan.spawnPos.y}, {worldScan.spawnPos.z})
+                          </Button>
+                        )}
+                        {worldScan.regionSummaries[0] && (
+                          <Button
+                            size="small"
+                            appearance="outline"
+                            style={{ fontSize: 12, minHeight: 26, height: "auto", padding: "3px 9px" }}
+                            onClick={() => {
+                              const b = worldScan.regionSummaries[0]!.worldBoundsXZ;
+                              applyCenterQuickBounds(
+                                Math.floor((b.minX + b.maxX) / 2),
+                                68,
+                                Math.floor((b.minZ + b.maxZ) / 2),
+                                worldDimension,
+                              );
+                            }}
+                          >
+                            填首片已加载区块 (32×32)
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <Field
+                    label={
+                      parsedWorldBounds
+                        ? `提取坐标范围（${parsedWorldBounds.sx}×${parsedWorldBounds.sy}×${parsedWorldBounds.sz} · ${parsedWorldBounds.volume.toLocaleString()} 格）`
+                        : "提取坐标范围（请输入整数，且最小坐标 ≤ 最大坐标）"
+                    }
+                  >
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "34px repeat(3, minmax(0, 1fr))",
+                        gap: 6,
+                        alignItems: "center",
+                        width: "100%",
+                      }}
+                    >
+                      <Caption1 style={{ color: "var(--colorNeutralForeground2)", whiteSpace: "nowrap" }}>最小</Caption1>
+                      <Input
+                        size="small"
+                        style={{ minWidth: 0, width: "100%" }}
+                        input={{ style: { minWidth: 0, width: "100%" } }}
+                        aria-label="最小 X"
+                        value={worldMinX}
+                        onChange={(_, d) => setWorldMinX(d.value)}
+                        contentBefore="X"
+                      />
+                      <Input
+                        size="small"
+                        style={{ minWidth: 0, width: "100%" }}
+                        input={{ style: { minWidth: 0, width: "100%" } }}
+                        aria-label="最小 Y"
+                        value={worldMinY}
+                        onChange={(_, d) => setWorldMinY(d.value)}
+                        contentBefore="Y"
+                      />
+                      <Input
+                        size="small"
+                        style={{ minWidth: 0, width: "100%" }}
+                        input={{ style: { minWidth: 0, width: "100%" } }}
+                        aria-label="最小 Z"
+                        value={worldMinZ}
+                        onChange={(_, d) => setWorldMinZ(d.value)}
+                        contentBefore="Z"
+                      />
+                      <Caption1 style={{ color: "var(--colorNeutralForeground2)", whiteSpace: "nowrap" }}>最大</Caption1>
+                      <Input
+                        size="small"
+                        style={{ minWidth: 0, width: "100%" }}
+                        input={{ style: { minWidth: 0, width: "100%" } }}
+                        aria-label="最大 X"
+                        value={worldMaxX}
+                        onChange={(_, d) => setWorldMaxX(d.value)}
+                        contentBefore="X"
+                      />
+                      <Input
+                        size="small"
+                        style={{ minWidth: 0, width: "100%" }}
+                        input={{ style: { minWidth: 0, width: "100%" } }}
+                        aria-label="最大 Y"
+                        value={worldMaxY}
+                        onChange={(_, d) => setWorldMaxY(d.value)}
+                        contentBefore="Y"
+                      />
+                      <Input
+                        size="small"
+                        style={{ minWidth: 0, width: "100%" }}
+                        input={{ style: { minWidth: 0, width: "100%" } }}
+                        aria-label="最大 Z"
+                        value={worldMaxZ}
+                        onChange={(_, d) => setWorldMaxZ(d.value)}
+                        contentBefore="Z"
+                      />
+                    </div>
+                  </Field>
+                </>
+              )}
 
               {importError && (
                 <Caption1 role="alert" style={{ color: "var(--colorPaletteRedForeground1)" }}>
@@ -543,9 +998,105 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                 </Caption1>
               )}
             </DialogContent>
-            <DialogActions>
-              <Button appearance="secondary" onClick={() => wb.setNewProjectModalOpen(false)}>
+            <DialogActions fluid style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "nowrap" }}>
+              <Button appearance="secondary" style={{ whiteSpace: "nowrap" }} onClick={() => wb.setNewProjectModalOpen(false)}>
                 取消
+              </Button>
+              {wb.newProjectModalTab === "world" && (
+                <Button
+                  appearance="primary"
+                  style={{ whiteSpace: "nowrap" }}
+                  disabled={worldImporting || !worldDir.trim() || !parsedWorldBounds}
+                  icon={worldImporting ? <Spinner size="tiny" /> : <FolderOpenRegular />}
+                  onClick={() => void handleImportWorld()}
+                >
+                  {worldImporting ? "正在读取存档区域…" : "导入存档区域"}
+                </Button>
+              )}
+            </DialogActions>
+          </DialogBody>
+        </DialogSurface>
+      </Dialog>
+
+      {/* 5. Unified Tier-2 Centered Blocking Error Dialog (single consistent style for all blocking errors) */}
+      <Dialog
+        open={Boolean(wb.blockingError)}
+        onOpenChange={(_, d) => {
+          if (!d.open) wb.clearBlockingError();
+        }}
+      >
+        <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 480 }}>
+          <DialogBody>
+            <DialogTitle>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                <ErrorCircleRegular
+                  fontSize={20}
+                  style={{ color: "var(--colorPaletteRedForeground1)", flexShrink: 0 }}
+                />
+                <span>{wb.blockingError?.title ?? "操作未能完成"}</span>
+              </span>
+            </DialogTitle>
+            <DialogContent style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 6 }}>
+              <Body1 style={{ overflowWrap: "anywhere" }}>{wb.blockingError?.summary}</Body1>
+
+              {wb.blockingError?.nextStep && (
+                <div
+                  className="rb-section-card"
+                  style={{ padding: "8px 10px", background: "var(--colorNeutralBackground2)" }}
+                >
+                  <Caption1 style={{ color: "var(--colorNeutralForeground1)" }}>
+                    <strong>建议处理：</strong>
+                    {wb.blockingError.nextStep}
+                  </Caption1>
+                </div>
+              )}
+
+              {wb.blockingError?.rawDetail && wb.blockingError.rawDetail !== wb.blockingError.summary && (
+                <details>
+                  <summary
+                    style={{
+                      cursor: "pointer",
+                      fontSize: 12,
+                      color: "var(--colorNeutralForeground2)",
+                      userSelect: "none",
+                    }}
+                  >
+                    查看技术详情
+                  </summary>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
+                    <pre
+                      className="rb-mono"
+                      style={{
+                        margin: 0,
+                        padding: 8,
+                        borderRadius: "var(--borderRadiusMedium)",
+                        background: "var(--colorNeutralBackground2)",
+                        whiteSpace: "pre-wrap",
+                        overflowWrap: "anywhere",
+                        maxHeight: 140,
+                        overflowY: "auto",
+                        fontSize: 11.5,
+                      }}
+                    >
+                      {wb.blockingError.rawDetail}
+                    </pre>
+                    <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                      <Button
+                        size="small"
+                        appearance="subtle"
+                        icon={<CopyRegular />}
+                        onClick={() => void copyText(wb.blockingError?.rawDetail ?? "", "技术详情")}
+                      >
+                        复制技术详情
+                      </Button>
+                    </div>
+                  </div>
+                </details>
+              )}
+            </DialogContent>
+            <DialogActions fluid style={{ display: "flex", justifyContent: "flex-end" }}>
+              <Button appearance="primary" onClick={() => wb.clearBlockingError()}>
+                知道了
               </Button>
             </DialogActions>
           </DialogBody>

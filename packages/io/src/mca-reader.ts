@@ -128,6 +128,9 @@ export interface WorldLevelMetadata {
   readonly levelName?: string;
   readonly dataVersion?: number;
   readonly versionName?: string;
+  readonly playerPos?: Vec3;
+  readonly playerDimension?: DimensionId;
+  readonly spawnPos?: Vec3;
 }
 
 export interface RegionCoord {
@@ -229,6 +232,9 @@ export interface ScanWorldRegionsResult {
   readonly levelName?: string;
   readonly dataVersion?: number;
   readonly versionName?: string;
+  readonly playerPos?: Vec3;
+  readonly playerDimension?: DimensionId;
+  readonly spawnPos?: Vec3;
   readonly regionCount: number;
   /** Explicit total region denominator (always equal to total `.mca` files in dimension, unaffected by pagination). */
   readonly totalRegionCount: number;
@@ -555,10 +561,60 @@ async function readWorldLevelDat(
     const dataVersion = dvPrimary > 0 ? dvPrimary : dvFallback > 0 ? dvFallback : undefined;
     const versionName =
       typeof versionObj?.Name === "string" ? versionObj.Name : undefined;
+    let playerPos: Vec3 | undefined;
+    let playerDimension: DimensionId | undefined;
+    const playerObj =
+      data.Player && typeof data.Player === "object"
+        ? (data.Player as Record<string, unknown>)
+        : undefined;
+    if (playerObj && Array.isArray(playerObj.Pos) && playerObj.Pos.length >= 3) {
+      const px = toNum(playerObj.Pos[0], Number.NaN);
+      const py = toNum(playerObj.Pos[1], Number.NaN);
+      const pz = toNum(playerObj.Pos[2], Number.NaN);
+      if (Number.isFinite(px) && Number.isFinite(py) && Number.isFinite(pz)) {
+        playerPos = { x: Math.floor(px), y: Math.floor(py), z: Math.floor(pz) };
+      }
+    }
+    if (playerObj && playerObj.Dimension !== undefined) {
+      if (typeof playerObj.Dimension === "string" && playerObj.Dimension.trim()) {
+        playerDimension = normalizeDimensionId(playerObj.Dimension);
+      } else {
+        const legacyDim = toNum(playerObj.Dimension, Number.NaN);
+        if (legacyDim === -1) playerDimension = "minecraft:the_nether";
+        else if (legacyDim === 1) playerDimension = "minecraft:the_end";
+        else if (legacyDim === 0) playerDimension = "minecraft:overworld";
+      }
+    }
+    let spawnPos: Vec3 | undefined;
+    const spawnObj =
+      data.spawn && typeof data.spawn === "object"
+        ? (data.spawn as Record<string, unknown>)
+        : undefined;
+    if (spawnObj && spawnObj.pos && typeof (spawnObj.pos as { length?: number }).length === "number") {
+      const arr = spawnObj.pos as ArrayLike<unknown>;
+      if (arr.length >= 3) {
+        const sx = toNum(arr[0], Number.NaN);
+        const sy = toNum(arr[1], Number.NaN);
+        const sz = toNum(arr[2], Number.NaN);
+        if (Number.isFinite(sx) && Number.isFinite(sy) && Number.isFinite(sz)) {
+          spawnPos = { x: Math.floor(sx), y: Math.floor(sy), z: Math.floor(sz) };
+        }
+      }
+    } else if (data.SpawnX !== undefined && data.SpawnY !== undefined && data.SpawnZ !== undefined) {
+      const sx = toNum(data.SpawnX, Number.NaN);
+      const sy = toNum(data.SpawnY, Number.NaN);
+      const sz = toNum(data.SpawnZ, Number.NaN);
+      if (Number.isFinite(sx) && Number.isFinite(sy) && Number.isFinite(sz)) {
+        spawnPos = { x: Math.floor(sx), y: Math.floor(sy), z: Math.floor(sz) };
+      }
+    }
     return {
       ...(levelName !== undefined ? { levelName } : {}),
       ...(dataVersion !== undefined ? { dataVersion } : {}),
       ...(versionName !== undefined ? { versionName } : {}),
+      ...(playerPos !== undefined ? { playerPos } : {}),
+      ...(playerDimension !== undefined ? { playerDimension } : {}),
+      ...(spawnPos !== undefined ? { spawnPos } : {}),
     };
   } catch (err) {
     warnings.push(`Failed to parse level.dat: ${err instanceof Error ? err.message : String(err)}`);
@@ -1234,6 +1290,9 @@ export async function scanWorldRegionsProgressive(
       ...(levelMeta.levelName !== undefined ? { levelName: levelMeta.levelName } : {}),
       ...(levelMeta.dataVersion !== undefined ? { dataVersion: levelMeta.dataVersion } : {}),
       ...(levelMeta.versionName !== undefined ? { versionName: levelMeta.versionName } : {}),
+      ...(levelMeta.playerPos !== undefined ? { playerPos: levelMeta.playerPos } : {}),
+      ...(levelMeta.playerDimension !== undefined ? { playerDimension: levelMeta.playerDimension } : {}),
+      ...(levelMeta.spawnPos !== undefined ? { spawnPos: levelMeta.spawnPos } : {}),
       regionCount: 0,
       totalRegionCount: 0,
       sampledRegionCount: 0,
@@ -1886,6 +1945,9 @@ export async function scanWorldRegionsProgressive(
     ...(levelMeta.levelName !== undefined ? { levelName: levelMeta.levelName } : {}),
     ...(inferredDataVersion !== undefined ? { dataVersion: inferredDataVersion } : {}),
     ...(levelMeta.versionName !== undefined ? { versionName: levelMeta.versionName } : {}),
+    ...(levelMeta.playerPos !== undefined ? { playerPos: levelMeta.playerPos } : {}),
+    ...(levelMeta.playerDimension !== undefined ? { playerDimension: levelMeta.playerDimension } : {}),
+    ...(levelMeta.spawnPos !== undefined ? { spawnPos: levelMeta.spawnPos } : {}),
     regionCount: regionFiles.length,
     totalRegionCount: regionFiles.length,
     sampledRegionCount: sampleTargets.length,

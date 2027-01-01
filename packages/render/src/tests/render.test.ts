@@ -60,6 +60,23 @@ test("vanilla-assets enforces EULA opt-in, Zip-Slip rejection, and whitelist-onl
   assert.equal(Boolean(extracted["net/minecraft/Main.class"]), false);
   assert.equal(Boolean(extracted["../zipslip.txt"]), false);
   assert.equal(Boolean(extracted["assets/minecraft/textures/block/stone.png"]), true);
+
+  // Verify cache-hit triggers onProgress("done") cleanly without network access
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "renoblock-cache-hit-"));
+  try {
+    fs.writeFileSync(path.join(cacheDir, "1.21.11_deadbeef.zip"), zipBytes);
+    const events: string[] = [];
+    const hit = await ensureVanillaAssets({
+      versionId: "1.21.11",
+      acceptMojangEula: false,
+      cacheDir,
+      onProgress: (ev) => events.push(`${ev.phase}:${ev.source}:${ev.percent}`),
+    });
+    assert.equal(hit.fromCache, true);
+    assert.deepEqual(events, ["done:cache:100"]);
+  } finally {
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
 });
 
 test("OKLab circular roughness penalizes noisy textures & visualDrift flags major pack swaps", () => {
