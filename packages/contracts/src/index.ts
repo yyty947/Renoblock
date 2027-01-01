@@ -789,10 +789,36 @@ export type WorldWriteBackTxPhase =
   | "prepared"
   | "staged"
   | "replacing"
+  | "rolling_back"
   | "committed"
   | "aborted"
   | "rolled_back"
   | "manual_intervention_required";
+
+export type WorldAvailabilityLight = "green" | "yellow" | "red";
+
+export type WorldAvailabilityReasonCode =
+  | "SAFE_TO_ENTER"
+  | "WRITEBACK_IN_PROGRESS"
+  | "PENDING_RECOVERY"
+  | "MANUAL_INTERVENTION_REQUIRED"
+  | "WORLD_LOCKED_EXTERNALLY"
+  | "WORLD_IDENTITY_UNVERIFIED"
+  | "DAEMON_DISCONNECTED";
+
+export interface WorldAvailabilityState {
+  readonly light: WorldAvailabilityLight;
+  readonly worldDir: string;
+  readonly worldName: string;
+  readonly dimensionId?: DimensionId;
+  readonly reasonCode: WorldAvailabilityReasonCode;
+  readonly summary: string;
+  readonly detail: string;
+  readonly nextAction?: string;
+  readonly pendingTxIds?: readonly string[];
+  readonly affectedRegionFiles?: readonly string[];
+  readonly checkedAtIso: string;
+}
 
 export interface StaleModLodCacheNotice {
   readonly mod: "voxy" | "distant_horizons";
@@ -811,10 +837,13 @@ export interface WorldWriteBackPreview {
   readonly readOnly: true;
   readonly eligible: boolean;
   readonly previewDigest: string;
+  readonly confirmationNonce?: string;
   readonly projectId: ProjectId;
   readonly revision: number;
   readonly worldDir: string;
+  readonly worldName?: string;
   readonly dimensionId: DimensionId;
+  readonly bounds?: Bounds3;
   readonly dataVersion: number;
   readonly targetRegionFile: string | null;
   readonly targetRegionCoord: { readonly rx: number; readonly rz: number } | null;
@@ -836,11 +865,13 @@ export interface WorldWriteBackJournal {
   readonly previewDigest: string;
   readonly phase: WorldWriteBackTxPhase;
   readonly worldDir: string;
+  readonly worldIdentityFingerprint?: string;
   readonly dimensionId: DimensionId;
   readonly targetRegionFile: string;
   readonly targetMcaPath: string;
   readonly backupMcaPath: string;
   readonly sameVolBackupPath: string;
+  readonly sameVolRollbackBackupPath?: string;
   readonly stagedTmpPath: string;
   readonly originalMcaSha256: string;
   readonly stagedNewMcaSha256?: string;
@@ -866,7 +897,7 @@ export interface WorldWindowRegionStamp {
 
 export interface WorldWindowFreshnessCheck {
   readonly checkedAtIso: string;
-  readonly status: "fresh" | "changed" | "missing_region" | "no_stamp";
+  readonly status: "fresh" | "changed" | "missing_region" | "no_stamp" | "unknown";
   readonly changedChunks: readonly {
     readonly cx: number;
     readonly cz: number;

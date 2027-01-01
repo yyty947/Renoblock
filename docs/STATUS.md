@@ -1,15 +1,19 @@
 # Renoblock 实时项目看板（唯一活状态 · 严控 <= 80 行）
 
-- **当前阶段**　D1 已实现并启用 Java 1.21.11 离线直写。`ff22035` 独立审计发现 8 组阻断项，尚待修复复验。建议暂缓真实存档写回，先读[主 Agent 存档交接](WORLD_HANDOFF_CODEX_20270101.md)。
-- **唯一权威路线**　[IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)（三支柱战略 + 里程碑 C/D/E，以真实产品可靠好用为准绳）。WebUI 整体视觉主题冻结至 E。
+- **当前阶段**　**Wave D1-Hardening（`D-32` 4 路 `/swarm` 并行清零 Codex 8 项 P0 + P1-09 续改闭环 + 日常降噪/剩余材料单 + 标题栏三色存档灯与防串台）执行中**；修复验收完成前执行端严禁放行未过审真实存档直写。
+- **唯一权威路线**　[IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)（三支柱战略 + 里程碑 C/D/E，`D-32` 已正式将巨构/整城多窗口验证提级入 D3）。WebUI 整体视觉主题冻结至 E。
 - **项目约定**　GPL-3.0-only，已验证波次及时同步至 `origin`。
-- **最后更新**　2027-01-01 16:23
+- **最后更新**　2027-01-01 19:50
 
 ## 并行目录占用锁（动手前先登记，完工必释放）
 
 | 会话 / Worker | 独占目录或文件 | 任务简述 | 状态 |
 |---|---|---|---|
-| _（当前无活跃目录锁）_ | — | D1 审计与存档交接文档已整理，待主 Agent 接手 | 空闲 |
+| `d1-io-safety` | `packages/io/src/{mca-reader,mca-writer}.ts`、`packages/io/src/tests/{d1-mca-writer,wave2-mca-reader}.test.ts` | P0-01/07/08、P1-13/15、实体截断/混版/框外支撑/回滚现场安全校验 | 进行中 |
+| `d1-core-ledger` | `packages/core/src/{ledger,audit,locks}.ts`、`packages/core/src/tests/{wave2-memory-transfer,d1-return-loop}.test.ts` | P1-09 稳定摘要、日常状态降噪、剩余施工材料单、统一暗点判定 | 进行中 |
+| `d1-daemon-tx` | `packages/daemon/src/{world-lock,world-writeback,project-store,http-server,cli}.ts`、`packages/daemon/src/tests/d1-world-writeback.test.ts` | P0-01..06、P1-09..14、跨进程工程锁、写后推进基线、独立历史回看、世界三色可用性汇总与 SSE | 进行中 |
+| `d1-webui-ux` | `packages/web/src/{client/api,state/useWorkbench,ui/TopBar,ui/RightInspector}.ts(x)` | P0-06 切工程同步清态+AbortController、标题栏三色存档指示器、重连刷新与 P1-14 修复 | 进行中 |
+| `verifier` | 只读复核（无写锁） | 逐项对抗复验 8 项 P0、P1-09、日常降噪与全仓回归 | 就绪 |
 
 ## 最近 5 项已完成里程碑
 
