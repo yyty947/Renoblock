@@ -2712,27 +2712,25 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
                     )}
                   </div>
                 )}
-                <div className="rb-row" style={{ gap: 6, flexWrap: "wrap" }}>
-                  <Button
-                    size="small"
-                    appearance="secondary"
-                    disabled={highRiskWriteBackDisabled}
-                    onClick={() => {
-                      setConfirmExternalBackup(false);
-                      void wb.previewWorldWriteBack();
-                    }}
-                  >
-                    预览写回检查
-                  </Button>
-                  <Button
-                    size="small"
-                    appearance="subtle"
-                    disabled={highRiskWriteBackDisabled}
-                    onClick={() => void wb.reconcileLiveWorldSite()}
-                  >
-                    检查游戏内手改
-                  </Button>
-                </div>
+                <Button
+                  appearance="primary"
+                  icon={<ArrowUploadRegular />}
+                  disabled={highRiskWriteBackDisabled}
+                  onClick={() => {
+                    setConfirmExternalBackup(false);
+                    void wb.previewWorldWriteBack();
+                  }}
+                >
+                  预览写回检查
+                </Button>
+                <Button
+                  size="small"
+                  appearance="secondary"
+                  disabled={highRiskWriteBackDisabled}
+                  onClick={() => void wb.reconcileLiveWorldSite()}
+                >
+                  检查游戏内手改
+                </Button>
 
                 {matchedWorldPreview && (
                   <div

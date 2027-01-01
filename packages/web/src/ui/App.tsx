@@ -43,6 +43,11 @@ export function App() {
     typeof window !== "undefined" ? Boolean(window.matchMedia?.("(prefers-color-scheme: dark)").matches) : false,
   );
   const [pendingRollbackIter, setPendingRollbackIter] = useState<number | null>(null);
+  const lastRollbackIterRef = useRef<number>(0);
+  if (pendingRollbackIter !== null) {
+    lastRollbackIterRef.current = pendingRollbackIter;
+  }
+  const displayRollbackIter = pendingRollbackIter ?? lastRollbackIterRef.current;
   const [panelSizes, setPanelSizes] = useState<StoredPanelSizes>(() => loadStoredPanelSizes());
   const [resizingAxis, setResizingAxis] = useState<"none" | "inspector" | "dock">("none");
   const viewportApiRef = useRef<ViewportImperativeApi | null>(null);
@@ -315,7 +320,7 @@ export function App() {
           <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 420 }}>
             <DialogBody>
               <DialogTitle>
-                {pendingRollbackIter === 0 ? "确认回滚到原版基准？" : `确认回滚并生效迭代 #${pendingRollbackIter}？`}
+                {displayRollbackIter === 0 ? "确认回滚到原版基准？" : `确认回滚并生效迭代 #${displayRollbackIter}？`}
               </DialogTitle>
               <DialogContent>
                 <Body1>

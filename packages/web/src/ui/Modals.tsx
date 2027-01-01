@@ -276,6 +276,12 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
   const browserSurfaceChoice: "translucent" | "solid" =
     themeConfig.surfaceStyle === "solid" ? "solid" : "translucent";
 
+  const lastBlockingErrorRef = useRef(wb.blockingError);
+  if (wb.blockingError) {
+    lastBlockingErrorRef.current = wb.blockingError;
+  }
+  const displayBlockingError = wb.blockingError ?? lastBlockingErrorRef.current;
+
   const dlProg = wb.assetDownloadProgress;
   const dlButtonLabel = (() => {
     if (!dlProg) return "正在准备…";
@@ -1033,25 +1039,25 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                   fontSize={20}
                   style={{ color: "var(--colorPaletteRedForeground1)", flexShrink: 0 }}
                 />
-                <span>{wb.blockingError?.title ?? "操作未能完成"}</span>
+                <span>{displayBlockingError?.title ?? "操作未能完成"}</span>
               </span>
             </DialogTitle>
             <DialogContent style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 6 }}>
-              <Body1 style={{ overflowWrap: "anywhere" }}>{wb.blockingError?.summary}</Body1>
+              <Body1 style={{ overflowWrap: "anywhere" }}>{displayBlockingError?.summary}</Body1>
 
-              {wb.blockingError?.nextStep && (
+              {displayBlockingError?.nextStep && (
                 <div
                   className="rb-section-card"
                   style={{ padding: "8px 10px", background: "var(--colorNeutralBackground2)" }}
                 >
                   <Caption1 style={{ color: "var(--colorNeutralForeground1)" }}>
                     <strong>建议处理：</strong>
-                    {wb.blockingError.nextStep}
+                    {displayBlockingError.nextStep}
                   </Caption1>
                 </div>
               )}
 
-              {wb.blockingError?.rawDetail && wb.blockingError.rawDetail !== wb.blockingError.summary && (
+              {displayBlockingError?.rawDetail && displayBlockingError.rawDetail !== displayBlockingError.summary && (
                 <details>
                   <summary
                     style={{
@@ -1078,14 +1084,14 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                         fontSize: 11.5,
                       }}
                     >
-                      {wb.blockingError.rawDetail}
+                      {displayBlockingError.rawDetail}
                     </pre>
                     <div style={{ display: "flex", justifyContent: "flex-end" }}>
                       <Button
                         size="small"
                         appearance="subtle"
                         icon={<CopyRegular />}
-                        onClick={() => void copyText(wb.blockingError?.rawDetail ?? "", "技术详情")}
+                        onClick={() => void copyText(displayBlockingError?.rawDetail ?? "", "技术详情")}
                       >
                         复制技术详情
                       </Button>
