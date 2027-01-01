@@ -19,7 +19,7 @@ import {
   type Vec3,
   type VoxelPresenceValue,
 } from "@renoblock/contracts";
-import { loadMc12111Snapshot, type McVersionSnapshot } from "@renoblock/io";
+import { loadVersionSnapshotOrFallbackReadOnly, type McVersionSnapshot } from "@renoblock/io";
 import {
   canonicalizeForHash,
   computeCanonicalIrContentDigest,
@@ -960,7 +960,7 @@ export function reconcileConstructionLedger(
   params: ReconcileConstructionLedgerParams,
 ): ConstructionLedgerReport {
   const { lastConfirmedBaseIr, previousPatch, currentLiveSiteIr } = params;
-  const snapshot = params.snapshot ?? loadMc12111Snapshot();
+  const snapshot = params.snapshot ?? loadVersionSnapshotOrFallbackReadOnly(lastConfirmedBaseIr.dataVersion);
 
   const dimensionId = params.dimensionId ?? previousPatch.baseSiteIdentity.dimensionId;
   const baseSourceSha = params.baseSourceFileSha256 ?? previousPatch.baseSiteIdentity.sourceFileSha256;

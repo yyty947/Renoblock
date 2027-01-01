@@ -20,7 +20,11 @@ import {
   type UndergroundVoid,
   type Vec3,
 } from "@renoblock/contracts";
-import { getBlockPhysics, loadMc12111Snapshot, type McVersionSnapshot } from "@renoblock/io";
+import {
+  getBlockPhysics,
+  loadVersionSnapshotOrFallbackReadOnly,
+  type McVersionSnapshot,
+} from "@renoblock/io";
 import { getBlockOklabWithPack, type PackOklabLookup } from "./palette-families.js";
 import { isPost114BlockId } from "./audit.js";
 
@@ -555,7 +559,7 @@ function computeStyleDna(
 
 export function extractHardFactSkeleton(
   ir: CanonicalVoxelIR,
-  snapshot: McVersionSnapshot = loadMc12111Snapshot(),
+  snapshot: McVersionSnapshot = loadVersionSnapshotOrFallbackReadOnly(ir.dataVersion),
   options: ExtractSkeletonOptions = {},
 ): SkeletonTopologyJSON {
   const { size, presence, palette, paletteIndices } = ir;

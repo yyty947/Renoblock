@@ -23,7 +23,12 @@ import {
   type Vec3,
   type ZoneIntentRule,
 } from "@renoblock/contracts";
-import { getBlockPhysics, loadMc12111Snapshot, type McVersionSnapshot } from "@renoblock/io";
+import {
+  getBlockPhysics,
+  loadMc12111Snapshot,
+  loadVersionSnapshotOrFallbackReadOnly,
+  type McVersionSnapshot,
+} from "@renoblock/io";
 import { extractHardFactSkeleton } from "./skeleton.js";
 
 const DIRS6: readonly [number, number, number][] = [
@@ -1160,7 +1165,7 @@ function isNbtTruthyFlag(v: unknown): boolean {
  */
 export function computeTopologicalPermissionMask(
   ir: CanonicalVoxelIR,
-  snapshot: McVersionSnapshot = loadMc12111Snapshot(),
+  snapshot: McVersionSnapshot = loadVersionSnapshotOrFallbackReadOnly(ir.dataVersion),
   options?: ComputeLockOptions,
 ): LockComputationResult {
   const { size, presence, palette, paletteIndices } = ir;
@@ -2394,7 +2399,7 @@ export function createBaseAnalysisSnapshot(
   ir: CanonicalVoxelIR,
   options: BuildSnapshotOptions = {},
 ): { readonly snapshot: BaseAnalysisSnapshot; readonly lockResult: LockComputationResult } {
-  const mcSnap = options.snapshot ?? loadMc12111Snapshot();
+  const mcSnap = options.snapshot ?? loadVersionSnapshotOrFallbackReadOnly(ir.dataVersion);
   const buildProfile: BuildProfile = options.buildProfile ?? "survival_base";
   const palettePolicy: PalettePolicy = {
     excludeSurvivalUnobtainable: options.palettePolicy?.excludeSurvivalUnobtainable ?? (buildProfile === "survival_base"),

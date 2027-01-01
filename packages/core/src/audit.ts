@@ -21,7 +21,7 @@ import {
 import {
   getBlockPhysics,
   isCanonicalAirBlockId,
-  loadMc12111Snapshot,
+  loadVersionSnapshotOrFallbackReadOnly,
   type McVersionSnapshot,
 } from "@renoblock/io";
 import {
@@ -55,7 +55,7 @@ function makeFingerprint(ruleId: string, pos: Vec3, causeSignature: string): Def
  */
 export function computeBlockLight3D(
   ir: CanonicalVoxelIR,
-  snapshot: McVersionSnapshot = loadMc12111Snapshot(),
+  snapshot: McVersionSnapshot = loadVersionSnapshotOrFallbackReadOnly(ir.dataVersion),
 ): Uint8Array {
   const { size, presence, palette, paletteIndices } = ir;
   const vol = size.x * size.y * size.z;
@@ -172,7 +172,7 @@ function resolveEffectiveHasSkyLight(
  */
 export function computeSkyColumnLight(
   ir: CanonicalVoxelIR,
-  snapshot: McVersionSnapshot = loadMc12111Snapshot(),
+  snapshot: McVersionSnapshot = loadVersionSnapshotOrFallbackReadOnly(ir.dataVersion),
   opts?: DarkSpotDimensionOptions,
 ): Uint8Array {
   const { size, presence, palette, paletteIndices } = ir;
@@ -225,7 +225,7 @@ export function computeSpawnableDarkSpots(
   ir: CanonicalVoxelIR,
   blockLight: Uint8Array,
   skyLight: Uint8Array,
-  snapshot: McVersionSnapshot = loadMc12111Snapshot(),
+  snapshot: McVersionSnapshot = loadVersionSnapshotOrFallbackReadOnly(ir.dataVersion),
   opts?: DarkSpotDimensionOptions,
 ): SpawnableDarkSpotSet {
   const { size, presence, palette, paletteIndices } = ir;
@@ -453,7 +453,7 @@ function computeReachableFunctionalKeys(ir: CanonicalVoxelIR, snapshot: McVersio
 
 export function collectBaseDefectFingerprints(
   ir: CanonicalVoxelIR,
-  snapshot: McVersionSnapshot = loadMc12111Snapshot(),
+  snapshot: McVersionSnapshot = loadVersionSnapshotOrFallbackReadOnly(ir.dataVersion),
 ): Set<DefectFingerprint> {
   const dummySnap: BaseAnalysisSnapshot = {
     baseVolumeHash: "",
@@ -508,7 +508,7 @@ export function auditSurvival(
   editedIr: CanonicalVoxelIR,
   baseSnapshot: BaseAnalysisSnapshot,
   editedIndices: ReadonlySet<number>,
-  snapshot: McVersionSnapshot = loadMc12111Snapshot(),
+  snapshot: McVersionSnapshot = loadVersionSnapshotOrFallbackReadOnly(editedIr.dataVersion),
   opts: AuditSurvivalOptions = {},
 ): VerifyAndDeliveryReport {
   const { size, presence, palette, paletteIndices } = editedIr;

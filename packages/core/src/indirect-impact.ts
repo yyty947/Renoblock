@@ -10,7 +10,7 @@ import {
 } from "@renoblock/contracts";
 import {
   createBoundedPaletteInterner,
-  loadMc12111Snapshot,
+  loadVersionSnapshotOrFallbackReadOnly,
   type McVersionSnapshot,
 } from "@renoblock/io";
 import { getHumanLabelForRule, isRedstoneComponent, type LockComputationResult } from "./locks.js";
@@ -226,7 +226,7 @@ export function settleIndirectConnections(
     boundaryTruncated = false,
     maxWallColumnHeight = 128,
     groupIdsByIndex,
-    snapshot = loadMc12111Snapshot(),
+    snapshot = loadVersionSnapshotOrFallbackReadOnly(directIr.dataVersion),
     baseOffset = { x: 0, y: 0, z: 0 },
   } = params;
 

@@ -21,7 +21,7 @@ import {
 } from "@renoblock/contracts";
 import {
   getBlockPhysics,
-  loadMc12111Snapshot,
+  loadVersionSnapshotOrFallbackReadOnly,
   transformBlockStateD4,
   transformedSize,
   transformHorizontalDir,
@@ -1020,7 +1020,7 @@ interface CandidateEvalOp {
  */
 export function planExemplarTransfer(params: PlanExemplarTransferParams): ExemplarTransferPlan {
   const { targetIr, targetLocks, triple, targetAnchor } = params;
-  const snapshot = params.snapshot ?? loadMc12111Snapshot();
+  const snapshot = params.snapshot ?? loadVersionSnapshotOrFallbackReadOnly(targetIr.dataVersion);
   const d4: TransformD4 = params.transformD4 ?? { rotY: 0, mirrorX: false };
   const outGroupId = params.groupId ?? `exemplar_transfer/${triple.exemplarId}`;
 

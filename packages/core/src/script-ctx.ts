@@ -43,7 +43,7 @@ import {
   getBlockPhysics,
   isCanonicalAirBlockId,
   isValidBlockState,
-  loadMc12111Snapshot,
+  loadVersionSnapshot,
   normalizeTransientStates,
   transformBlockStateD4,
   transformVoxelPos,
@@ -443,7 +443,7 @@ export function materializeGroupedPatch(
     throw new Error(`Unsupported GroupedPatchArtifact schemaVersion: ${String((patchArtifact as { schemaVersion?: unknown })?.schemaVersion)}`);
   }
 
-  const mcSnapshot = options.snapshot ?? loadMc12111Snapshot();
+  const mcSnapshot = options.snapshot ?? loadVersionSnapshot(baseIr.dataVersion);
   const baseLock = lockResult ?? computeTopologicalPermissionMask(baseIr, mcSnapshot);
 
   // 1. Strict baseSiteIdentity compositeDigest verification
@@ -1215,7 +1215,7 @@ export function materialize(
   groups: readonly IntentPatchGroup[],
   enabledGroupIds?: ReadonlySet<string>,
   lockResult?: LockComputationResult,
-  mcSnapshot: McVersionSnapshot = loadMc12111Snapshot(),
+  mcSnapshot: McVersionSnapshot = loadVersionSnapshot(baseIr.dataVersion),
 ): MaterializeResult {
   const activeGroups = [...groups]
     .filter((g) => !enabledGroupIds || enabledGroupIds.has(g.groupId))
@@ -1507,7 +1507,7 @@ export function trialRevertGroup(
   groups: readonly IntentPatchGroup[],
   groupIdToRemove: string,
   lockResult?: LockComputationResult,
-  mcSnapshot: McVersionSnapshot = loadMc12111Snapshot(),
+  mcSnapshot: McVersionSnapshot = loadVersionSnapshot(baseIr.dataVersion),
   precomputedBeforeMat?: MaterializeResult,
   options?: {
     readonly currentlyEnabledGroupIds?: ReadonlySet<string>;
@@ -1681,7 +1681,7 @@ export function trialRevertGroupedPatch(
   patchArtifact: GroupedPatchArtifact,
   groupIdToRemove: string,
   lockResult?: LockComputationResult,
-  mcSnapshot: McVersionSnapshot = loadMc12111Snapshot(),
+  mcSnapshot: McVersionSnapshot = loadVersionSnapshot(baseIr.dataVersion),
   precomputedBeforeMat?: MaterializeResult,
   options?: {
     readonly baseSiteIdentity?: SiteIdentityDigest;
@@ -1948,7 +1948,7 @@ export class RenoblockScriptContext {
     baseIr: CanonicalVoxelIR,
     snapshot: BaseAnalysisSnapshot,
     seed = 42,
-    mcSnapshot: McVersionSnapshot = loadMc12111Snapshot(),
+    mcSnapshot: McVersionSnapshot = loadVersionSnapshot(baseIr.dataVersion),
     lockResult?: LockComputationResult,
   ) {
     this.base = baseIr;
