@@ -2057,7 +2057,7 @@ export function computeBaseVolumeHash(ir: CanonicalVoxelIR): string {
 }
 
 /** Deterministic canonical serializer handling raw NBT values (BigInt, TypedArrays, nbtify boxed Numbers, sorted object keys). */
-function canonicalizeForHash(val: unknown): string {
+export function canonicalizeForHash(val: unknown): string {
   if (val === null) return "null";
   if (val === undefined) return "undefined";
   const t = typeof val;
@@ -2140,13 +2140,171 @@ export function computeSidecarHash(sidecar: RawNbtSidecar): string {
   return h.digest("hex");
 }
 
+export interface CanonicalIrContentDigestOptions {
+  readonly dimensionId?: DimensionId;
+  readonly worldBounds?: Bounds3;
+}
+
+export interface SiteIdentityDigestOptions {
+  /**
+   * When true, computes `compositeDigest` (and returned `sourceFileSha256`) purely from
+   * `computeCanonicalIrContentDigest` — ZERO dependency on volatile `.litematic` export timestamps
+   * or raw file SHA-256 bytes.
+   */
+  readonly contentOnly?: boolean;
+  readonly worldBounds?: Bounds3;
+}
+
+/**
+ * P1-09: Pure deterministic SHA-256 over canonical voxel grid + canonical `sidecarHash`
+ * + `dataVersion` + `dimensionId` + optional `worldBounds` + frame origin/signedSize/negativeShift.
+ * Invariant to palette ordering, unused/duplicate palette entries, volatile `.litematic` export
+ * timestamps (`TimeCreated` / `TimeModified`), and `sourceFileSha256`.
+ */
+export function computeCanonicalIrContentDigest(
+  ir: CanonicalVoxelIR,
+  opts?: CanonicalIrContentDigestOptions,
+): string {
+  const vol = ir.size.x * ir.size.y * ir.size.z;
+  const oldToCanon = new Int32Array(ir.palette.length).fill(-1);
+  const canonPalette: string[] = [];
+  const canonStateToId = new Map<string, number>();
+
+  const CHUNK_VOXELS = 4096;
+  const presChunk = Buffer.allocUnsafe(CHUNK_VOXELS);
+  const idxChunk = Buffer.allocUnsafe(CHUNK_VOXELS * 4);
+  const voxelHash = crypto.createHash("sha256");
+
+  let chunkLen = 0;
+  const flushChunk = () => {
+    if (chunkLen === 0) return;
+    voxelHash.update(presChunk.subarray(0, chunkLen));
+    voxelHash.update(idxChunk.subarray(0, chunkLen * 4));
+    chunkLen = 0;
+  };
+
+  for (let i = 0; i < vol; i++) {
+    let pres = ir.presence[i]!;
+    let cid = 0;
+    if (pres === VoxelPresence.BLOCK) {
+      const oldPi = ir.paletteIndices[i]!;
+      const mapped = oldPi < oldToCanon.length ? oldToCanon[oldPi]! : -1;
+      if (mapped === -2) {
+        pres = VoxelPresence.AIR;
+        cid = 0;
+      } else if (mapped >= 0) {
+        cid = mapped;
+      } else {
+        const spec = ir.palette[oldPi];
+        if (spec && spec.blockId === "minecraft:air") {
+          if (oldPi < oldToCanon.length) oldToCanon[oldPi] = -2;
+          pres = VoxelPresence.AIR;
+          cid = 0;
+        } else {
+          const stateStr = spec ? spec.stateStr : `__invalid_palette_idx_${oldPi}__`;
+          const existing = canonStateToId.get(stateStr);
+          if (existing !== undefined) {
+            cid = existing;
+          } else {
+            cid = canonPalette.length;
+            canonPalette.push(stateStr);
+            canonStateToId.set(stateStr, cid);
+          }
+          if (oldPi < oldToCanon.length) oldToCanon[oldPi] = cid;
+        }
+      }
+    }
+    presChunk[chunkLen] = pres;
+    idxChunk.writeUInt32LE(cid, chunkLen * 4);
+    chunkLen++;
+    if (chunkLen === CHUNK_VOXELS) flushChunk();
+  }
+  flushChunk();
+
+  const gridHash = crypto.createHash("sha256");
+  gridHash.update(`grid_v1|${ir.size.x}x${ir.size.y}x${ir.size.z}|pal:${canonPalette.length}\n`);
+  for (const s of canonPalette) {
+    gridHash.update(`${s.length}:${s}\n`);
+  }
+  gridHash.update(voxelHash.digest());
+  const canonicalGridDigest = gridHash.digest("hex");
+
+  const sidecarHash = computeSidecarHash(ir.sidecar);
+  const frameOrigin: Vec3 = {
+    x: ir.originalFrame.originalPosition.x,
+    y: ir.originalFrame.originalPosition.y,
+    z: ir.originalFrame.originalPosition.z,
+  };
+  const frameSignedSize: Vec3 = {
+    x: ir.originalFrame.originalSignedSize.x,
+    y: ir.originalFrame.originalSignedSize.y,
+    z: ir.originalFrame.originalSignedSize.z,
+  };
+  const negativeShift: Vec3 = {
+    x: ir.originalFrame.negativeShift.x,
+    y: ir.originalFrame.negativeShift.y,
+    z: ir.originalFrame.negativeShift.z,
+  };
+  const origMinCorner: Vec3 = {
+    x: frameSignedSize.x < 0 ? frameOrigin.x + frameSignedSize.x + 1 : frameOrigin.x,
+    y: frameSignedSize.y < 0 ? frameOrigin.y + frameSignedSize.y + 1 : frameOrigin.y,
+    z: frameSignedSize.z < 0 ? frameOrigin.z + frameSignedSize.z + 1 : frameOrigin.z,
+  };
+  const effectiveMinCorner: Vec3 = {
+    x: origMinCorner.x + negativeShift.x,
+    y: origMinCorner.y + negativeShift.y,
+    z: origMinCorner.z + negativeShift.z,
+  };
+  const wb = opts?.worldBounds;
+  const worldBoundsStr = wb
+    ? `${wb.min.x},${wb.min.y},${wb.min.z}..${wb.max.x},${wb.max.y},${wb.max.z}`
+    : "";
+
+  const h = crypto.createHash("sha256");
+  h.update(
+    [
+      "canonical_ir_v1",
+      ir.edition,
+      String(ir.dataVersion),
+      opts?.dimensionId ?? "",
+      worldBoundsStr,
+      `${frameOrigin.x},${frameOrigin.y},${frameOrigin.z}`,
+      `${frameSignedSize.x},${frameSignedSize.y},${frameSignedSize.z}`,
+      `${negativeShift.x},${negativeShift.y},${negativeShift.z}`,
+      `${effectiveMinCorner.x},${effectiveMinCorner.y},${effectiveMinCorner.z}`,
+      `${ir.size.x}x${ir.size.y}x${ir.size.z}`,
+      canonicalGridDigest,
+      sidecarHash,
+    ].join("|"),
+  );
+  return h.digest("hex");
+}
+
+/**
+ * Companion helper returning a timestamp-free `SiteIdentityDigest` whose `compositeDigest`
+ * and `sourceFileSha256` are purely derived from `computeCanonicalIrContentDigest`.
+ * Repeated world live reconciliations at different wall-clock times always yield 100% identical digests.
+ */
+export function computeStableSiteIdentityDigest(
+  ir: CanonicalVoxelIR,
+  opts?: CanonicalIrContentDigestOptions,
+): SiteIdentityDigest {
+  const contentDigest = computeCanonicalIrContentDigest(ir, opts);
+  return computeSiteIdentityDigest(ir, contentDigest, opts?.dimensionId, {
+    contentOnly: true,
+    worldBounds: opts?.worldBounds,
+  });
+}
+
 /**
  * Computes semantic `SiteIdentityDigest` binding voxel geometry + sidecar NBT + source file SHA-256 + coordinate frame.
+ * Pass `{ contentOnly: true }` to compute a wall-clock/sourceFileSha256-independent digest via `computeCanonicalIrContentDigest`.
  */
 export function computeSiteIdentityDigest(
   ir: CanonicalVoxelIR,
   sourceFileSha256: string,
   dimensionId?: DimensionId,
+  opts?: SiteIdentityDigestOptions,
 ): SiteIdentityDigest {
   const geometryHash = computeBaseVolumeHash(ir);
   const sidecarHash = computeSidecarHash(ir.sidecar);
@@ -2175,6 +2333,23 @@ export function computeSiteIdentityDigest(
     y: origMinCorner.y + negativeShift.y,
     z: origMinCorner.z + negativeShift.z,
   };
+
+  if (opts?.contentOnly) {
+    const contentDigest = computeCanonicalIrContentDigest(ir, {
+      dimensionId,
+      worldBounds: opts.worldBounds,
+    });
+    return {
+      geometryHash,
+      sidecarHash,
+      sourceFileSha256: contentDigest,
+      dataVersion: ir.dataVersion,
+      ...(dimensionId !== undefined ? { dimensionId } : {}),
+      frameOrigin,
+      frameSignedSize,
+      compositeDigest: contentDigest,
+    };
+  }
 
   const h = crypto.createHash("sha256");
   h.update(

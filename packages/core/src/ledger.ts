@@ -7,6 +7,7 @@ import {
   voxelIndex,
   VoxelPresence,
   type BlockStateSpec,
+  type Bounds3,
   type CanonicalVoxelIR,
   type CompactPatchOp,
   type DimensionId,
@@ -19,13 +20,20 @@ import {
   type VoxelPresenceValue,
 } from "@renoblock/contracts";
 import { loadMc12111Snapshot, type McVersionSnapshot } from "@renoblock/io";
-import { computeSidecarHash, computeSiteIdentityDigest } from "./locks.js";
+import {
+  canonicalizeForHash,
+  computeCanonicalIrContentDigest,
+  computeSidecarHash,
+  computeSiteIdentityDigest,
+  computeStableSiteIdentityDigest,
+} from "./locks.js";
 import { postEditSnap2Hop } from "./update-shape.js";
 
 export type VoxelLedgerStatus =
   | "built_as_planned"
   | "unbuilt_pending"
   | "player_hand_edited"
+  | "runtime_state_only"
   | "permanently_rejected_respected"
   | "temporarily_hidden"
   | "ambiguous_conflict";
@@ -54,6 +62,7 @@ export interface GroupLedgerProgress {
   readonly builtAsPlannedCount: number;
   readonly unbuiltPendingCount: number;
   readonly playerHandEditedCount: number;
+  readonly runtimeStateOnlyCount: number;
   readonly permanentlyRejectedRespectedCount: number;
   readonly temporarilyHiddenCount: number;
   readonly ambiguousConflictCount: number;
@@ -65,6 +74,8 @@ export interface ConstructionLedgerSummary {
   readonly builtAsPlannedCount: number;
   readonly unbuiltPendingCount: number;
   readonly playerHandEditedCount: number;
+  readonly architecturalHandEditCount: number;
+  readonly runtimeStateOnlyCount: number;
   readonly permanentlyRejectedRespectedCount: number;
   readonly temporarilyHiddenCount: number;
   readonly ambiguousConflictCount: number;
@@ -85,11 +96,14 @@ export interface ConstructionLedgerReport {
   readonly frameAligned: boolean;
   readonly baseSiteDigest: string;
   readonly liveSiteDigest: string;
+  readonly baseContentDigest: string;
+  readonly liveContentDigest: string;
   readonly baseSiteIdentity: SiteIdentityDigest;
   readonly liveSiteIdentity: SiteIdentityDigest;
   readonly entries: readonly VoxelLedgerEntry[];
   readonly groupProgress: Readonly<Record<string, GroupLedgerProgress>>;
   readonly protectedHandEditPositions: readonly Vec3[];
+  readonly runtimeStateOnlyPositions: readonly Vec3[];
   readonly permanentlyRejectedGroupIds: readonly string[];
   readonly temporarilyHiddenGroupIds: readonly string[];
   readonly ambiguousConflicts: readonly VoxelLedgerEntry[];
@@ -107,6 +121,13 @@ export interface ReconcileConstructionLedgerParams {
   readonly baseSourceFileSha256?: string;
   readonly liveSourceFileSha256?: string;
   readonly dimensionId?: DimensionId;
+  readonly worldBounds?: Bounds3;
+  /**
+   * When true, computes `liveSiteIdentity` / `liveSiteDigest` from pure canonical content
+   * (`computeStableSiteIdentityDigest`) so repeated world reconciliations yield identical digests
+   * regardless of `.litematic` timestamps or `liveSourceFileSha256`.
+   */
+  readonly stableLiveContentDigest?: boolean;
   readonly snapshot?: McVersionSnapshot;
 }
 
@@ -133,6 +154,410 @@ const HORIZ4: readonly (readonly [number, number])[] = [
 const FENCE_PANE_CONN_PROPS = new Set<string>(["north", "south", "east", "west"]);
 const WALL_CONN_PROPS = new Set<string>(["north", "south", "east", "west", "up"]);
 const STAIR_CONN_PROPS = new Set<string>(["shape"]);
+
+// World-Audit B: Strict allowlists for harmless daily-play living-world runtime state deltas.
+const RUNTIME_AGE_GROWTH_BLOCKS = new Set<string>([
+  "minecraft:wheat",
+  "minecraft:carrots",
+  "minecraft:potatoes",
+  "minecraft:beetroots",
+  "minecraft:nether_wart",
+  "minecraft:cocoa",
+  "minecraft:sweet_berry_bush",
+  "minecraft:torchflower_crop",
+  "minecraft:pitcher_crop",
+  "minecraft:melon_stem",
+  "minecraft:pumpkin_stem",
+  "minecraft:sugar_cane",
+  "minecraft:cactus",
+  "minecraft:bamboo",
+  "minecraft:bamboo_sapling",
+  "minecraft:kelp",
+  "minecraft:weeping_vines",
+  "minecraft:twisting_vines",
+  "minecraft:cave_vines",
+  "minecraft:chorus_flower",
+  "minecraft:mangrove_propagule",
+]);
+
+const RUNTIME_LIT_BLOCKS = new Set<string>([
+  "minecraft:furnace",
+  "minecraft:smoker",
+  "minecraft:blast_furnace",
+  "minecraft:campfire",
+  "minecraft:soul_campfire",
+  "minecraft:candle",
+  "minecraft:candle_cake",
+]);
+
+const RUNTIME_SNOWY_BLOCKS = new Set<string>([
+  "minecraft:grass_block",
+  "minecraft:mycelium",
+  "minecraft:podzol",
+]);
+
+const RUNTIME_BEEHIVE_BLOCKS = new Set<string>([
+  "minecraft:beehive",
+  "minecraft:bee_nest",
+]);
+
+const RUNTIME_CONTAINER_BE_IDS = new Set<string>([
+  "minecraft:chest",
+  "minecraft:trapped_chest",
+  "minecraft:barrel",
+  "minecraft:shulker_box",
+  "minecraft:copper_chest",
+  "minecraft:hopper",
+  "minecraft:dispenser",
+  "minecraft:dropper",
+  "minecraft:crafter",
+  "minecraft:furnace",
+  "minecraft:blast_furnace",
+  "minecraft:smoker",
+  "minecraft:brewing_stand",
+  "minecraft:chiseled_bookshelf",
+  "minecraft:decorated_pot",
+  "minecraft:campfire",
+  "minecraft:soul_campfire",
+  "minecraft:beehive",
+  "minecraft:bee_nest",
+]);
+
+const BASE_CONTAINER_RUNTIME_NBT_KEYS = new Set<string>(["Items"]);
+const FURNACE_RUNTIME_NBT_KEYS = new Set<string>([
+  "Items",
+  "BurnTime",
+  "CookTime",
+  "CookTimeTotal",
+  "lit_time_remaining",
+  "lit_total_time",
+  "cooking_time_spent",
+  "cooking_total_time",
+  "RecipesUsed",
+  "recipes_used",
+]);
+const BREWING_RUNTIME_NBT_KEYS = new Set<string>(["Items", "BrewTime", "Fuel"]);
+const HOPPER_RUNTIME_NBT_KEYS = new Set<string>(["Items", "TransferCooldown"]);
+const CRAFTER_RUNTIME_NBT_KEYS = new Set<string>(["Items", "crafting_ticks_remaining", "triggered"]);
+const CAMPFIRE_RUNTIME_NBT_KEYS = new Set<string>(["Items", "CookingTimes", "CookingTotalTimes"]);
+const BEEHIVE_RUNTIME_NBT_KEYS = new Set<string>(["bees", "Bees", "flower_pos"]);
+const BOOKSHELF_RUNTIME_NBT_KEYS = new Set<string>(["Items", "last_interacted_slot"]);
+const DECORATED_POT_RUNTIME_NBT_KEYS = new Set<string>(["item"]);
+
+const NON_MOBILE_FIXTURE_ENTITY_IDS = new Set<string>([
+  "minecraft:painting",
+  "minecraft:item_frame",
+  "minecraft:glow_item_frame",
+  "minecraft:leash_knot",
+  "minecraft:armor_stand",
+  "minecraft:end_crystal",
+  "minecraft:block_display",
+  "minecraft:item_display",
+  "minecraft:text_display",
+  "minecraft:interaction",
+  "minecraft:marker",
+  "minecraft:minecart",
+  "minecraft:chest_minecart",
+  "minecraft:hopper_minecart",
+  "minecraft:furnace_minecart",
+  "minecraft:tnt_minecart",
+  "minecraft:command_block_minecart",
+  "minecraft:spawner_minecart",
+]);
+
+const MOBILE_LIVING_ENTITY_IDS = new Set<string>([
+  // Passive / livestock / pets / villagers / golems
+  "minecraft:cow",
+  "minecraft:mooshroom",
+  "minecraft:sheep",
+  "minecraft:pig",
+  "minecraft:chicken",
+  "minecraft:rabbit",
+  "minecraft:horse",
+  "minecraft:donkey",
+  "minecraft:mule",
+  "minecraft:llama",
+  "minecraft:trader_llama",
+  "minecraft:camel",
+  "minecraft:sniffer",
+  "minecraft:wolf",
+  "minecraft:cat",
+  "minecraft:ocelot",
+  "minecraft:fox",
+  "minecraft:parrot",
+  "minecraft:axolotl",
+  "minecraft:frog",
+  "minecraft:tadpole",
+  "minecraft:turtle",
+  "minecraft:panda",
+  "minecraft:polar_bear",
+  "minecraft:goat",
+  "minecraft:bee",
+  "minecraft:strider",
+  "minecraft:armadillo",
+  "minecraft:bat",
+  "minecraft:squid",
+  "minecraft:glow_squid",
+  "minecraft:cod",
+  "minecraft:salmon",
+  "minecraft:pufferfish",
+  "minecraft:tropical_fish",
+  "minecraft:dolphin",
+  "minecraft:allay",
+  "minecraft:villager",
+  "minecraft:wandering_trader",
+  "minecraft:iron_golem",
+  "minecraft:snow_golem",
+  "minecraft:happy_ghast",
+  "minecraft:copper_golem",
+  // Neutral / hostile wandering mobs
+  "minecraft:zombie",
+  "minecraft:zombie_villager",
+  "minecraft:skeleton",
+  "minecraft:creeper",
+  "minecraft:spider",
+  "minecraft:cave_spider",
+  "minecraft:enderman",
+  "minecraft:witch",
+  "minecraft:slime",
+  "minecraft:magma_cube",
+  "minecraft:drowned",
+  "minecraft:husk",
+  "minecraft:stray",
+  "minecraft:bogged",
+  "minecraft:breeze",
+  "minecraft:phantom",
+  "minecraft:pillager",
+  "minecraft:vindicator",
+  "minecraft:evoker",
+  "minecraft:ravager",
+  "minecraft:vex",
+  "minecraft:piglin",
+  "minecraft:piglin_brute",
+  "minecraft:zombified_piglin",
+  "minecraft:hoglin",
+  "minecraft:zoglin",
+  "minecraft:blaze",
+  "minecraft:ghast",
+  "minecraft:wither_skeleton",
+  "minecraft:silverfish",
+  "minecraft:endermite",
+  "minecraft:guardian",
+  "minecraft:elder_guardian",
+  "minecraft:warden",
+  "minecraft:creaking",
+  "minecraft:skeleton_horse",
+  "minecraft:zombie_horse",
+]);
+
+function allowedHarmlessRuntimeBlockProps(blockId: string): ReadonlySet<string> | null {
+  const props = new Set<string>();
+  if (RUNTIME_AGE_GROWTH_BLOCKS.has(blockId)) {
+    props.add("age");
+  }
+  if (blockId.endsWith("_sapling") || blockId === "minecraft:bamboo" || blockId === "minecraft:mangrove_propagule") {
+    props.add("stage");
+  }
+  if (
+    (blockId.endsWith("_door") && blockId !== "minecraft:iron_door") ||
+    (blockId.endsWith("_trapdoor") && blockId !== "minecraft:iron_trapdoor") ||
+    blockId.endsWith("_fence_gate") ||
+    blockId === "minecraft:barrel"
+  ) {
+    props.add("open");
+  }
+  if (
+    RUNTIME_LIT_BLOCKS.has(blockId) ||
+    blockId.endsWith("_candle") ||
+    blockId.endsWith("_candle_cake")
+  ) {
+    props.add("lit");
+  }
+  if (blockId === "minecraft:farmland") {
+    props.add("moisture");
+  }
+  if (RUNTIME_SNOWY_BLOCKS.has(blockId)) {
+    props.add("snowy");
+  }
+  if (blockId === "minecraft:composter") {
+    props.add("level");
+  }
+  if (blockId === "minecraft:cake") {
+    props.add("bites");
+  }
+  if (RUNTIME_BEEHIVE_BLOCKS.has(blockId)) {
+    props.add("honey_level");
+  }
+  return props.size > 0 ? props : null;
+}
+
+/**
+ * Returns true iff both values are BLOCKs with the exact same `blockId` and EVERY differing property
+ * is strictly a harmless in-game runtime/living-world state property (crop `age`, door/trapdoor/gate `open`,
+ * furnace/campfire/candle `lit`, farmland `moisture`, grass `snowy`, composter `level`, cake `bites`,
+ * beehive `honey_level`, sapling `stage`). Rejects any rotation, facing, half, hinge, waterlogged, powered,
+ * redstone, or blockId changes!
+ */
+function isHarmlessRuntimeBlockStateDiff(a: NormalizedVoxelValue, b: NormalizedVoxelValue): boolean {
+  if (a.presence !== VoxelPresence.BLOCK || b.presence !== VoxelPresence.BLOCK) return false;
+  if (!a.stateStr || !b.stateStr) return false;
+  if (a.stateStr === b.stateStr) return false;
+  const specA = parseStateStr(a.stateStr);
+  const specB = parseStateStr(b.stateStr);
+  if (specA.blockId !== specB.blockId) return false;
+  const allowed = allowedHarmlessRuntimeBlockProps(specA.blockId);
+  if (!allowed) return false;
+
+  const keys = new Set<string>([...Object.keys(specA.properties), ...Object.keys(specB.properties)]);
+  let hasRuntimeDiff = false;
+  for (const k of keys) {
+    if (specA.properties[k] !== specB.properties[k]) {
+      if (!allowed.has(k)) return false;
+      hasRuntimeDiff = true;
+    }
+  }
+  return hasRuntimeDiff;
+}
+
+function isRuntimeContainerBeId(beId: string): boolean {
+  return (
+    RUNTIME_CONTAINER_BE_IDS.has(beId) ||
+    beId.endsWith("_shulker_box") ||
+    beId.endsWith("_copper_chest")
+  );
+}
+
+function getAllowedRuntimeBeNbtKeys(beId: string): ReadonlySet<string> {
+  if (beId === "minecraft:furnace" || beId === "minecraft:blast_furnace" || beId === "minecraft:smoker") {
+    return FURNACE_RUNTIME_NBT_KEYS;
+  }
+  if (beId === "minecraft:brewing_stand") return BREWING_RUNTIME_NBT_KEYS;
+  if (beId === "minecraft:hopper") return HOPPER_RUNTIME_NBT_KEYS;
+  if (beId === "minecraft:crafter") return CRAFTER_RUNTIME_NBT_KEYS;
+  if (beId === "minecraft:campfire" || beId === "minecraft:soul_campfire") return CAMPFIRE_RUNTIME_NBT_KEYS;
+  if (beId === "minecraft:beehive" || beId === "minecraft:bee_nest") return BEEHIVE_RUNTIME_NBT_KEYS;
+  if (beId === "minecraft:chiseled_bookshelf") return BOOKSHELF_RUNTIME_NBT_KEYS;
+  if (beId === "minecraft:decorated_pot") return DECORATED_POT_RUNTIME_NBT_KEYS;
+  return BASE_CONTAINER_RUNTIME_NBT_KEYS;
+}
+
+function stripAllowedNbtKeys(
+  rawNbt: unknown,
+  allowedKeys: ReadonlySet<string>,
+): Record<string, unknown> | null {
+  if (typeof rawNbt !== "object" || rawNbt === null || Array.isArray(rawNbt)) return null;
+  const obj = rawNbt as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(obj)) {
+    if (allowedKeys.has(k)) continue;
+    out[k] = obj[k];
+  }
+  return out;
+}
+
+function isHarmlessContainerBeChange(
+  baseBEs: readonly RawNbtSidecar["blockEntities"][number][],
+  liveBEs: readonly RawNbtSidecar["blockEntities"][number][],
+  baseVal: NormalizedVoxelValue,
+  liveVal: NormalizedVoxelValue,
+): boolean {
+  if (baseVal.presence !== VoxelPresence.BLOCK || liveVal.presence !== VoxelPresence.BLOCK) return false;
+  if (baseBEs.length !== 1 || liveBEs.length !== 1) return false;
+  const b = baseBEs[0]!;
+  const l = liveBEs[0]!;
+  if (b.meta.id !== l.meta.id) return false;
+  if (!vec3Eq(b.pos, l.pos)) return false;
+  if (b.meta.hasSignText !== l.meta.hasSignText) return false;
+  if (!isRuntimeContainerBeId(b.meta.id)) return false;
+
+  const allowedKeys = getAllowedRuntimeBeNbtKeys(b.meta.id);
+  const strippedBase = stripAllowedNbtKeys(b.rawNbt, allowedKeys);
+  const strippedLive = stripAllowedNbtKeys(l.rawNbt, allowedKeys);
+  if (!strippedBase || !strippedLive) return false;
+  return canonicalizeForHash(strippedBase) === canonicalizeForHash(strippedLive);
+}
+
+function isNonHangingMobileEntity(ent: RawNbtSidecar["entities"][number]): boolean {
+  const id = ent.meta.id;
+  if (NON_MOBILE_FIXTURE_ENTITY_IDS.has(id)) return false;
+  if (id.endsWith("_boat") || id.endsWith("_chest_boat") || id.endsWith("_raft") || id.endsWith("_chest_raft")) {
+    return false;
+  }
+  if (id.endsWith("_minecart") || id.endsWith("_display")) return false;
+  if (ent.meta.anchor.kind === "block_pos" || ent.meta.anchor.kind === "legacy_tile") {
+    return false;
+  }
+  return MOBILE_LIVING_ENTITY_IDS.has(id);
+}
+
+function doesMobileEntityCollideWithActiveOps(
+  ent: RawNbtSidecar["entities"][number],
+  activeOwnershipByKey: ReadonlyMap<string, VoxelOwnership>,
+): boolean {
+  const ap = ent.meta.anchor.pos;
+  const p = ent.meta.pos;
+  const minX = Number.isInteger(p.x) ? ap.x : Math.min(ap.x, Math.floor(p.x - 0.45));
+  const maxX = Number.isInteger(p.x) ? ap.x : Math.max(ap.x, Math.floor(p.x + 0.45));
+  const minZ = Number.isInteger(p.z) ? ap.z : Math.min(ap.z, Math.floor(p.z - 0.45));
+  const maxZ = Number.isInteger(p.z) ? ap.z : Math.max(ap.z, Math.floor(p.z + 0.45));
+  const bodyHeight = Math.max(2, Math.ceil(ent.meta.boundingSize?.y ?? 2));
+  const maxY = ap.y + bodyHeight - 1;
+
+  for (let cx = minX; cx <= maxX; cx++) {
+    for (let cz = minZ; cz <= maxZ; cz++) {
+      for (let cy = ap.y; cy <= maxY; cy++) {
+        if (activeOwnershipByKey.has(posKey(cx, cy, cz))) {
+          return true;
+        }
+      }
+      const floorOp = activeOwnershipByKey.get(posKey(cx, ap.y - 1, cz));
+      if (floorOp && floorOp.planned.presence === VoxelPresence.AIR) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function canonicalizeEntityBucket(items: readonly RawNbtSidecar["entities"][number][]): string {
+  return items.map((item) => canonicalizeForHash(item)).sort().join("\n");
+}
+
+function isHarmlessMobileEntityChange(
+  baseEnts: readonly RawNbtSidecar["entities"][number][],
+  liveEnts: readonly RawNbtSidecar["entities"][number][],
+  activeOwnershipByKey: ReadonlyMap<string, VoxelOwnership>,
+): boolean {
+  const baseStatic: RawNbtSidecar["entities"][number][] = [];
+  const liveStatic: RawNbtSidecar["entities"][number][] = [];
+  const liveMobile: RawNbtSidecar["entities"][number][] = [];
+
+  for (const ent of baseEnts) {
+    if (!isNonHangingMobileEntity(ent)) {
+      baseStatic.push(ent);
+    }
+  }
+  for (const ent of liveEnts) {
+    if (!isNonHangingMobileEntity(ent)) {
+      liveStatic.push(ent);
+    } else {
+      liveMobile.push(ent);
+    }
+  }
+
+  // Any hanging/static fixture entity change (painting, item_frame, armor_stand, minecart, etc.) is NEVER harmless!
+  if (canonicalizeEntityBucket(baseStatic) !== canonicalizeEntityBucket(liveStatic)) {
+    return false;
+  }
+
+  // Any live mobile entity colliding with an active planned op (body, head, or demolished floor) is NEVER harmless!
+  for (const ent of liveMobile) {
+    if (doesMobileEntityCollideWithActiveOps(ent, activeOwnershipByKey)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function isVanillaAirId(blockId: string): boolean {
   return (
@@ -293,8 +718,28 @@ function extractTickPos(tick: unknown): Vec3 | null {
   return null;
 }
 
+interface PositionSidecarBucket {
+  readonly pos: Vec3;
+  readonly hash: string;
+  readonly beHash: string;
+  readonly entHash: string;
+  readonly pbtHash: string;
+  readonly pftHash: string;
+  readonly blockEntities: readonly RawNbtSidecar["blockEntities"][number][];
+  readonly entities: readonly RawNbtSidecar["entities"][number][];
+  readonly pendingBlockTicks: readonly unknown[];
+  readonly pendingFluidTicks: readonly unknown[];
+}
+
+const EMPTY_SIDECAR_HASH = computeSidecarHash({
+  blockEntities: [],
+  entities: [],
+  pendingBlockTicks: [],
+  pendingFluidTicks: [],
+});
+
 function buildPositionSidecarHashes(sidecar: RawNbtSidecar): {
-  readonly byPos: Map<string, { readonly pos: Vec3; readonly hash: string }>;
+  readonly byPos: Map<string, PositionSidecarBucket>;
   readonly unpositionedHash: string;
 } {
   const beByPos = new Map<string, { readonly pos: Vec3; readonly items: RawNbtSidecar["blockEntities"][number][] }>();
@@ -360,20 +805,51 @@ function buildPositionSidecarHashes(sidecar: RawNbtSidecar): {
     ...pbtByPos.keys(),
     ...pftByPos.keys(),
   ]);
-  const byPos = new Map<string, { readonly pos: Vec3; readonly hash: string }>();
+  const byPos = new Map<string, PositionSidecarBucket>();
   for (const key of allKeys) {
     const beBucket = beByPos.get(key);
     const entBucket = entByPos.get(key);
     const pbtBucket = pbtByPos.get(key);
     const pftBucket = pftByPos.get(key);
     const pos = beBucket?.pos ?? entBucket?.pos ?? pbtBucket?.pos ?? pftBucket!.pos;
+    const blockEntities = beBucket?.items ?? [];
+    const entities = entBucket?.items ?? [];
+    const pendingBlockTicks = pbtBucket?.items ?? [];
+    const pendingFluidTicks = pftBucket?.items ?? [];
     const hash = computeSidecarHash({
-      blockEntities: beBucket?.items ?? [],
-      entities: entBucket?.items ?? [],
-      pendingBlockTicks: pbtBucket?.items ?? [],
-      pendingFluidTicks: pftBucket?.items ?? [],
+      blockEntities,
+      entities,
+      pendingBlockTicks,
+      pendingFluidTicks,
     });
-    byPos.set(key, { pos, hash });
+    const beHash =
+      blockEntities.length === 0
+        ? EMPTY_SIDECAR_HASH
+        : computeSidecarHash({ blockEntities, entities: [], pendingBlockTicks: [], pendingFluidTicks: [] });
+    const entHash =
+      entities.length === 0
+        ? EMPTY_SIDECAR_HASH
+        : computeSidecarHash({ blockEntities: [], entities, pendingBlockTicks: [], pendingFluidTicks: [] });
+    const pbtHash =
+      pendingBlockTicks.length === 0
+        ? EMPTY_SIDECAR_HASH
+        : computeSidecarHash({ blockEntities: [], entities: [], pendingBlockTicks, pendingFluidTicks: [] });
+    const pftHash =
+      pendingFluidTicks.length === 0
+        ? EMPTY_SIDECAR_HASH
+        : computeSidecarHash({ blockEntities: [], entities: [], pendingBlockTicks: [], pendingFluidTicks });
+    byPos.set(key, {
+      pos,
+      hash,
+      beHash,
+      entHash,
+      pbtHash,
+      pftHash,
+      blockEntities,
+      entities,
+      pendingBlockTicks,
+      pendingFluidTicks,
+    });
   }
 
   const unpositionedHash = computeSidecarHash({
@@ -490,8 +966,31 @@ export function reconcileConstructionLedger(
   const baseSourceSha = params.baseSourceFileSha256 ?? previousPatch.baseSiteIdentity.sourceFileSha256;
   const liveSourceSha = params.liveSourceFileSha256 ?? baseSourceSha;
 
-  const baseSiteIdentity = computeSiteIdentityDigest(lastConfirmedBaseIr, baseSourceSha, dimensionId);
-  const liveSiteIdentity = computeSiteIdentityDigest(currentLiveSiteIr, liveSourceSha, dimensionId);
+  const baseContentDigest = computeCanonicalIrContentDigest(lastConfirmedBaseIr, {
+    dimensionId,
+    worldBounds: params.worldBounds,
+  });
+  const liveContentDigest = computeCanonicalIrContentDigest(currentLiveSiteIr, {
+    dimensionId,
+    worldBounds: params.worldBounds,
+  });
+
+  const legacyBaseIdentity = computeSiteIdentityDigest(lastConfirmedBaseIr, baseSourceSha, dimensionId);
+  const stableBaseIdentity = computeStableSiteIdentityDigest(lastConfirmedBaseIr, {
+    dimensionId,
+    worldBounds: params.worldBounds,
+  });
+  const useStableBaseIdentity =
+    legacyBaseIdentity.compositeDigest !== previousPatch.baseSiteIdentity.compositeDigest &&
+    stableBaseIdentity.compositeDigest === previousPatch.baseSiteIdentity.compositeDigest;
+  const baseSiteIdentity = useStableBaseIdentity ? stableBaseIdentity : legacyBaseIdentity;
+  const liveSiteIdentity =
+    params.stableLiveContentDigest === true || useStableBaseIdentity
+      ? computeStableSiteIdentityDigest(currentLiveSiteIr, {
+          dimensionId,
+          worldBounds: params.worldBounds,
+        })
+      : computeSiteIdentityDigest(currentLiveSiteIr, liveSourceSha, dimensionId);
   const baseSiteDigest = baseSiteIdentity.compositeDigest;
   const liveSiteDigest = liveSiteIdentity.compositeDigest;
 
@@ -643,6 +1142,7 @@ export function reconcileConstructionLedger(
         builtAsPlannedCount: 0,
         unbuiltPendingCount: 0,
         playerHandEditedCount: 0,
+        runtimeStateOnlyCount: 0,
         permanentlyRejectedRespectedCount: 0,
         temporarilyHiddenCount: 0,
         ambiguousConflictCount: 0,
@@ -654,11 +1154,14 @@ export function reconcileConstructionLedger(
       frameAligned: false,
       baseSiteDigest,
       liveSiteDigest,
+      baseContentDigest,
+      liveContentDigest,
       baseSiteIdentity,
       liveSiteIdentity,
       entries: [conflictEntry],
       groupProgress: emptyProgress,
       protectedHandEditPositions: [],
+      runtimeStateOnlyPositions: [],
       permanentlyRejectedGroupIds,
       temporarilyHiddenGroupIds,
       ambiguousConflicts: [conflictEntry],
@@ -667,6 +1170,8 @@ export function reconcileConstructionLedger(
         builtAsPlannedCount: 0,
         unbuiltPendingCount: 0,
         playerHandEditedCount: 0,
+        architecturalHandEditCount: 0,
+        runtimeStateOnlyCount: 0,
         permanentlyRejectedRespectedCount: 0,
         temporarilyHiddenCount: 0,
         ambiguousConflictCount: 1,
@@ -863,6 +1368,7 @@ export function reconcileConstructionLedger(
     builtAsPlannedCount: number;
     unbuiltPendingCount: number;
     playerHandEditedCount: number;
+    runtimeStateOnlyCount: number;
     permanentlyRejectedRespectedCount: number;
     temporarilyHiddenCount: number;
     ambiguousConflictCount: number;
@@ -878,6 +1384,7 @@ export function reconcileConstructionLedger(
       builtAsPlannedCount: 0,
       unbuiltPendingCount: 0,
       playerHandEditedCount: 0,
+      runtimeStateOnlyCount: 0,
       permanentlyRejectedRespectedCount: 0,
       temporarilyHiddenCount: 0,
       ambiguousConflictCount: 0,
@@ -886,12 +1393,14 @@ export function reconcileConstructionLedger(
 
   const entries: VoxelLedgerEntry[] = [];
   const protectedHandEditPositions: Vec3[] = [];
+  const runtimeStateOnlyPositions: Vec3[] = [];
   const ambiguousConflicts: VoxelLedgerEntry[] = [];
   const blockingReasonSet = new Set<string>();
 
   let builtAsPlannedCount = 0;
   let unbuiltPendingCount = 0;
   let playerHandEditedCount = 0;
+  let runtimeStateOnlyCount = 0;
   let permanentlyRejectedRespectedCount = 0;
   let temporarilyHiddenCount = 0;
   let ambiguousConflictCount = 0;
@@ -937,6 +1446,41 @@ export function reconcileConstructionLedger(
       : { presence: VoxelPresence.UNSET, stateStr: null };
 
     const blockUnchanged = voxelValuesEqual(baseVal, liveVal);
+    const harmlessBlockRuntimeDiff = !blockUnchanged && isHarmlessRuntimeBlockStateDiff(baseVal, liveVal);
+
+    // Inspect per-component sidecar delta to separate harmless container inventory / wandering mobile entities
+    // (on voxels NOT owned by or colliding with any active planned op) from blocking sidecar conflicts.
+    const bSidecar = baseSidecarByKey.get(key);
+    const lSidecar = liveSidecarByKey.get(key);
+    const beChanged = sidecarChanged && (bSidecar?.beHash ?? EMPTY_SIDECAR_HASH) !== (lSidecar?.beHash ?? EMPTY_SIDECAR_HASH);
+    const entChanged = sidecarChanged && (bSidecar?.entHash ?? EMPTY_SIDECAR_HASH) !== (lSidecar?.entHash ?? EMPTY_SIDECAR_HASH);
+    const pbtChanged = sidecarChanged && (bSidecar?.pbtHash ?? EMPTY_SIDECAR_HASH) !== (lSidecar?.pbtHash ?? EMPTY_SIDECAR_HASH);
+    const pftChanged = sidecarChanged && (bSidecar?.pftHash ?? EMPTY_SIDECAR_HASH) !== (lSidecar?.pftHash ?? EMPTY_SIDECAR_HASH);
+    const globalUnpositionedAtPos = globalUnpositionedSidecarChanged && pos.x === 0 && pos.y === 0 && pos.z === 0;
+
+    let harmlessSidecarRuntime = !sidecarChanged;
+    if (sidecarChanged) {
+      if (
+        activeOwner === undefined &&
+        !globalUnpositionedAtPos &&
+        !pbtChanged &&
+        !pftChanged &&
+        (!beChanged || isHarmlessContainerBeChange(bSidecar?.blockEntities ?? [], lSidecar?.blockEntities ?? [], baseVal, liveVal)) &&
+        (!entChanged || isHarmlessMobileEntityChange(bSidecar?.entities ?? [], lSidecar?.entities ?? [], activeOwnershipByKey))
+      ) {
+        harmlessSidecarRuntime = true;
+      } else {
+        harmlessSidecarRuntime = false;
+      }
+    }
+
+    const resolveRuntimeOnlyReason = (): string => {
+      if (harmlessBlockRuntimeDiff && sidecarChanged) return "runtime_block_and_sidecar_state_only";
+      if (harmlessBlockRuntimeDiff) return "runtime_block_state_only";
+      if (beChanged && entChanged) return "runtime_container_and_entity_state_only";
+      if (beChanged) return "runtime_container_inventory_only";
+      return "runtime_entity_moved";
+    };
 
     let status: VoxelLedgerStatus;
     let reason: string | undefined;
@@ -950,7 +1494,7 @@ export function reconcileConstructionLedger(
     } else if (effectiveOwner?.invalidPlannedState) {
       status = "ambiguous_conflict";
       reason = "invalid_planned_state_index";
-    } else if (sidecarChanged && (blockUnchanged || effectiveOwner !== undefined)) {
+    } else if (sidecarChanged && !harmlessSidecarRuntime && (blockUnchanged || harmlessBlockRuntimeDiff || effectiveOwner !== undefined)) {
       status = "ambiguous_conflict";
       reason = "sidecar_modified";
     } else if (activeOwner) {
@@ -963,6 +1507,8 @@ export function reconcileConstructionLedger(
         isStrictAutoConnectionDiff(planned, liveVal) &&
         (voxelValuesEqual(liveVal, readNormalizedVoxel(builtSettledIr, idx)) ||
           voxelValuesEqual(liveVal, expectedFullVal));
+      const plannedKeepsBlockRole =
+        voxelValuesEqual(planned, baseVal) || isHarmlessRuntimeBlockStateDiff(baseVal, planned);
 
       if (matchesDirectPlanned || matchesSettledDirectPlanned) {
         status = "built_as_planned";
@@ -973,6 +1519,9 @@ export function reconcileConstructionLedger(
         }
       } else if (blockUnchanged) {
         status = "unbuilt_pending";
+      } else if (harmlessBlockRuntimeDiff && plannedKeepsBlockRole) {
+        status = "runtime_state_only";
+        reason = "runtime_block_state_only";
       } else {
         // Check if player manually built a permanently_rejected overlapping group's distinct target!
         const permRejectedOnPos = permanentlyRejectedTargetsByKey.get(key);
@@ -990,21 +1539,27 @@ export function reconcileConstructionLedger(
       const planned = inactiveOwner.planned;
       const derivedMatch = !blockUnchanged ? matchesDerivedAutoConnection(pos, idx, baseVal, liveVal) : null;
       if (inactiveOwner.decisionState === "permanently_rejected") {
-        if (blockUnchanged) {
+        if (!blockUnchanged && voxelValuesEqual(liveVal, planned)) {
+          status = "ambiguous_conflict";
+          reason = "permanently_rejected_manually_built";
+        } else if (blockUnchanged && !sidecarChanged) {
           status = "permanently_rejected_respected";
+        } else if ((blockUnchanged || harmlessBlockRuntimeDiff) && harmlessSidecarRuntime) {
+          status = "runtime_state_only";
+          reason = resolveRuntimeOnlyReason();
         } else if (derivedMatch) {
           status = "permanently_rejected_respected";
           note = "derived_connection_match";
-        } else if (voxelValuesEqual(liveVal, planned)) {
-          status = "ambiguous_conflict";
-          reason = "permanently_rejected_manually_built";
         } else {
           status = "player_hand_edited";
         }
       } else {
         // temporarily_hidden or deferred
-        if (blockUnchanged) {
+        if (blockUnchanged && !sidecarChanged) {
           status = "temporarily_hidden";
+        } else if ((blockUnchanged || harmlessBlockRuntimeDiff) && harmlessSidecarRuntime) {
+          status = "runtime_state_only";
+          reason = resolveRuntimeOnlyReason();
         } else if (derivedMatch) {
           status = "temporarily_hidden";
           note = "derived_connection_match";
@@ -1013,15 +1568,23 @@ export function reconcileConstructionLedger(
         }
       }
     } else {
-      // Untouched directly by previousPatch: check if strictly explained by vanilla auto-connection settlement!
-      const derivedMatch = !blockUnchanged ? matchesDerivedAutoConnection(pos, idx, baseVal, liveVal) : null;
-      if (derivedMatch) {
-        status = "built_as_planned";
-        note = "derived_connection_match";
-        plannedPresence = derivedMatch.presence;
-        plannedStateStr = derivedMatch.stateStr;
+      // Untouched directly by previousPatch:
+      // 1) Separate harmless in-game runtime/living-world state deltas from architectural hand-edits.
+      // 2) Check if strictly explained by vanilla auto-connection settlement.
+      // 3) Otherwise treat as a genuine architectural player hand-edit!
+      if ((blockUnchanged || harmlessBlockRuntimeDiff) && harmlessSidecarRuntime) {
+        status = "runtime_state_only";
+        reason = resolveRuntimeOnlyReason();
       } else {
-        status = "player_hand_edited";
+        const derivedMatch = !blockUnchanged ? matchesDerivedAutoConnection(pos, idx, baseVal, liveVal) : null;
+        if (derivedMatch) {
+          status = "built_as_planned";
+          note = "derived_connection_match";
+          plannedPresence = derivedMatch.presence;
+          plannedStateStr = derivedMatch.stateStr;
+        } else {
+          status = "player_hand_edited";
+        }
       }
     }
 
@@ -1055,6 +1618,10 @@ export function reconcileConstructionLedger(
         playerHandEditedCount++;
         protectedHandEditPositions.push(pos);
         break;
+      case "runtime_state_only":
+        runtimeStateOnlyCount++;
+        runtimeStateOnlyPositions.push(pos);
+        break;
       case "permanently_rejected_respected":
         permanentlyRejectedRespectedCount++;
         break;
@@ -1082,6 +1649,9 @@ export function reconcileConstructionLedger(
             break;
           case "player_hand_edited":
             gc.playerHandEditedCount++;
+            break;
+          case "runtime_state_only":
+            gc.runtimeStateOnlyCount++;
             break;
           case "permanently_rejected_respected":
             gc.permanentlyRejectedRespectedCount++;
@@ -1113,6 +1683,7 @@ export function reconcileConstructionLedger(
       builtAsPlannedCount: gc.builtAsPlannedCount,
       unbuiltPendingCount: gc.unbuiltPendingCount,
       playerHandEditedCount: gc.playerHandEditedCount,
+      runtimeStateOnlyCount: gc.runtimeStateOnlyCount,
       permanentlyRejectedRespectedCount: gc.permanentlyRejectedRespectedCount,
       temporarilyHiddenCount: gc.temporarilyHiddenCount,
       ambiguousConflictCount: gc.ambiguousConflictCount,
@@ -1127,11 +1698,14 @@ export function reconcileConstructionLedger(
     frameAligned: true,
     baseSiteDigest,
     liveSiteDigest,
+    baseContentDigest,
+    liveContentDigest,
     baseSiteIdentity,
     liveSiteIdentity,
     entries,
     groupProgress,
     protectedHandEditPositions,
+    runtimeStateOnlyPositions,
     permanentlyRejectedGroupIds,
     temporarilyHiddenGroupIds,
     ambiguousConflicts,
@@ -1140,6 +1714,8 @@ export function reconcileConstructionLedger(
       builtAsPlannedCount,
       unbuiltPendingCount,
       playerHandEditedCount,
+      architecturalHandEditCount: playerHandEditedCount,
+      runtimeStateOnlyCount,
       permanentlyRejectedRespectedCount,
       temporarilyHiddenCount,
       ambiguousConflictCount,

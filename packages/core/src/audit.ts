@@ -1,5 +1,6 @@
 import {
   coordsFromIndex,
+  normalizeDimensionId,
   PermissionCode,
   posKey,
   voxelIndex,
@@ -11,6 +12,7 @@ import {
   type CheckFinding,
   type DefectFingerprint,
   type DeliveryBom,
+  type DimensionId,
   type HorizontalDir,
   type PaletteMetricsSummary,
   type Vec3,
@@ -120,18 +122,66 @@ export function computeBlockLight3D(
   return light;
 }
 
+export interface DarkSpotDimensionOptions {
+  readonly dimensionId?: DimensionId | string;
+  readonly hasSkyLight?: boolean;
+}
+
+const RENOBLOCK_WORLD_EXTRACT_DESC_RE = /^Read-only world extract \(([^)]+)\)$/;
+
+/**
+ * Resolves effective skylight availability consistently across `computeSkyColumnLight`,
+ * `computeSpawnableDarkSpots`, and `auditSurvival` (World-Audit A):
+ * - Explicit `opts.hasSkyLight` takes precedence.
+ * - Explicit `opts.dimensionId` disables skylight for `minecraft:the_nether` & `minecraft:the_end`.
+ * - Falls back to Renoblock world-extract dimension provenance in `ir.originalFrame.metadata`
+ *   (so Nether/End world projects never split into WebUI `nightOnly` vs AI `enclosed`).
+ */
+function resolveEffectiveHasSkyLight(
+  ir: CanonicalVoxelIR,
+  opts?: DarkSpotDimensionOptions,
+): boolean {
+  if (opts?.hasSkyLight !== undefined) return opts.hasSkyLight;
+  let rawDim: string | undefined = opts?.dimensionId;
+  if (rawDim === undefined && ir.originalFrame.metadata) {
+    const meta = ir.originalFrame.metadata;
+    if (typeof meta.dimensionId === "string" && meta.dimensionId.trim().length > 0) {
+      rawDim = meta.dimensionId;
+    } else if (typeof meta.dimension === "string" && meta.dimension.trim().length > 0) {
+      rawDim = meta.dimension;
+    } else if (meta.Author === "Renoblock" && typeof meta.Description === "string") {
+      const m = RENOBLOCK_WORLD_EXTRACT_DESC_RE.exec(meta.Description.trim());
+      if (m?.[1]) rawDim = m[1];
+    }
+  }
+  if (rawDim !== undefined) {
+    try {
+      const norm = normalizeDimensionId(rawDim);
+      if (norm === "minecraft:the_nether" || norm === "minecraft:the_end") return false;
+    } catch {
+      // Ignore malformed dimension strings and keep skylight enabled by default
+    }
+  }
+  return true;
+}
+
 /**
  * 12-line top-down skylight column pass (`0..15`): passes cleanly through glass (`lightBlock === 0`),
  * softly attenuates through water/leaves (`lightBlock === 1`), and drops to `0` under solid roofs.
+ * Returns all-zero skylight when `hasSkyLight === false` (e.g. Nether / End).
  */
 export function computeSkyColumnLight(
   ir: CanonicalVoxelIR,
   snapshot: McVersionSnapshot = loadMc12111Snapshot(),
+  opts?: DarkSpotDimensionOptions,
 ): Uint8Array {
   const { size, presence, palette, paletteIndices } = ir;
   const sx = size.x, sy = size.y, sz = size.z;
   const layer = sx * sz;
   const skyLight = new Uint8Array(sx * sy * sz);
+  if (!resolveEffectiveHasSkyLight(ir, opts)) {
+    return skyLight;
+  }
   const palLightBlock = new Uint8Array(palette.length);
   for (let p = 0; p < palette.length; p++) {
     palLightBlock[p] = getBlockPhysics(snapshot, palette[p]!).lightBlock;
@@ -159,25 +209,30 @@ export interface SpawnableDarkSpotSet {
   readonly threshold: number; // 1 for dataVersion >= 2860 (1.18+), 8 for <= 1.17
   readonly count: number;
   readonly enclosedCount: number; // skyExposed === 0 (spawns anytime!)
-  readonly nightOnlyCount: number; // skyExposed === 1 (spawns at night only)
+  readonly nightOnlyCount: number; // skyExposed === 1 (spawns at night only; ALWAYS 0 when hasSkyLight === false)
   readonly coords: Int32Array; // packed [fx, fy, fz, ...] floor block coordinates
   readonly skyExposed: Uint8Array; // 1 = night-only, 0 = enclosed
+  readonly hasSkyLight?: boolean;
 }
 
 /**
  * Uncapped spawnable dark-spot finder for MiniHUD-style 3D overlays (zero 64-item cap, zero edit-only filter!).
  * Returns floor block coordinates `(fx, fy, fz)` where air at `fy+1` and `fy+2` allows mob spawns.
+ * Respects `hasSkyLight` / `dimensionId` (World-Audit A): in Nether / End (`hasSkyLight === false`),
+ * `nightOnlyCount` is ALWAYS `0` and all spawnable dark spots count under `enclosedCount` / `count`.
  */
 export function computeSpawnableDarkSpots(
   ir: CanonicalVoxelIR,
   blockLight: Uint8Array,
   skyLight: Uint8Array,
   snapshot: McVersionSnapshot = loadMc12111Snapshot(),
+  opts?: DarkSpotDimensionOptions,
 ): SpawnableDarkSpotSet {
   const { size, presence, palette, paletteIndices } = ir;
   const sx = size.x, sy = size.y, sz = size.z;
   const layer = sx * sz;
   const threshold = ir.dataVersion >= 2860 ? 1 : 8;
+  const effectiveHasSkyLight = resolveEffectiveHasSkyLight(ir, opts);
 
   const palValidSpawn = new Uint8Array(palette.length);
   for (let p = 0; p < palette.length; p++) {
@@ -217,7 +272,7 @@ export function computeSpawnableDarkSpots(
         coords[cOff] = x;
         coords[cOff + 1] = y;
         coords[cOff + 2] = z;
-        const exposed = skyLight[up1]! > 0 ? 1 : 0;
+        const exposed = effectiveHasSkyLight && skyLight[up1]! > 0 ? 1 : 0;
         skyExposed[count] = exposed;
         if (exposed === 1) nightOnlyCount++;
         else enclosedCount++;
@@ -233,6 +288,7 @@ export function computeSpawnableDarkSpots(
     nightOnlyCount,
     coords: coords.subarray(0, count * 3),
     skyExposed: skyExposed.subarray(0, count),
+    hasSkyLight: effectiveHasSkyLight,
   };
 }
 
@@ -433,6 +489,9 @@ export interface AuditSurvivalOptions {
   readonly precomputedBlockLight?: Uint8Array;
   /** Optional user-banned blocklist checked identically across active audit and trialRevertGroup. */
   readonly bannedBlockIds?: readonly string[];
+  /** Optional dimension context so Nether / End dark-spot checks disable skylight consistently. */
+  readonly dimensionId?: DimensionId | string;
+  readonly hasSkyLight?: boolean;
 }
 
 /**
@@ -2933,7 +2992,10 @@ export function auditSurvival(
     // --- CHECK 15 (Wave 4A B9): NEW_INDOOR_DARK_SPOTS inside changedBounds ± 8 ---
     {
       const baseLight = computeBlockLight3D(baseIr, snapshot);
-      const afterSkyLight = computeSkyColumnLight(editedIr, snapshot);
+      const afterSkyLight = computeSkyColumnLight(editedIr, snapshot, {
+        dimensionId: opts.dimensionId,
+        hasSkyLight: opts.hasSkyLight,
+      });
       const dMinX = Math.max(0, chMinX - 8), dMaxX = Math.min(size.x - 1, chMaxX + 8);
       const dMinY = Math.max(0, chMinY - 8), dMaxY = Math.min(size.y - 3, chMaxY + 8);
       const dMinZ = Math.max(0, chMinZ - 8), dMaxZ = Math.min(size.z - 1, chMaxZ + 8);
@@ -3180,92 +3242,69 @@ function detectInPlaceTool(fromId: string, toId: string): "axe_strip" | "honeyco
   return null;
 }
 
-/**
- * Computes survival DeliveryBom with in-place tool conversions (`axe_strip`/`honeycomb_wax`/`shovel_path`)
- * and strict yield-accurate `Recycle-First` net material deduction (never allows reverse crafting,
- * Silk-Touch-required drops without disclosure, or partial-batch under-reporting!).
- */
-export function computeDeliveryBom(
-  baseIr: CanonicalVoxelIR,
-  editedIr: CanonicalVoxelIR,
-  recycleFirst = true,
-  baseOffset: Vec3 = { x: 0, y: 0, z: 0 },
-): DeliveryBom {
-  const demolishMap = new Map<string, { count: number; hazard?: "waterlogged" | "gravity" }>();
-  const toolMap = new Map<string, { fromBlockId: string; toBlockId: string; tool: "axe_strip" | "honeycomb_wax" | "shovel_path"; count: number }>();
-  const placeMap = new Map<string, number>();
+function accumulateBomVoxelDelta(
+  oldSpec: BlockStateSpec | null,
+  newSpec: BlockStateSpec | null,
+  demolishMap: Map<string, { count: number; hazard?: "waterlogged" | "gravity" }>,
+  toolMap: Map<string, { fromBlockId: string; toBlockId: string; tool: "axe_strip" | "honeycomb_wax" | "shovel_path"; count: number }>,
+  placeMap: Map<string, number>,
+): void {
+  if ((oldSpec?.stateStr ?? "AIR") === (newSpec?.stateStr ?? "AIR")) return;
+  const oldId = oldSpec?.blockId ?? null;
+  const newId = newSpec?.blockId ?? null;
+  if (oldId && newId && oldId === newId && oldSpec && newSpec) {
+    const oldCnt = itemCountForBlockSpec(oldSpec);
+    const newCnt = itemCountForBlockSpec(newSpec);
+    if (newCnt > oldCnt) {
+      placeMap.set(newId, (placeMap.get(newId) ?? 0) + (newCnt - oldCnt));
+    } else if (oldCnt > newCnt) {
+      const cur = demolishMap.get(oldId) ?? { count: 0 };
+      cur.count += oldCnt - newCnt;
+      demolishMap.set(oldId, cur);
+    }
+    return;
+  }
 
-  const { size: eSize } = editedIr;
-  const { size: bSize } = baseIr;
-  const ox = baseOffset.x, oy = baseOffset.y, oz = baseOffset.z;
-
-  const itemCountForSpec = itemCountForBlockSpec;
-
-  for (let ey = 0; ey < eSize.y; ey++) {
-    for (let ez = 0; ez < eSize.z; ez++) {
-      for (let ex = 0; ex < eSize.x; ex++) {
-        const ei = voxelIndex(ex, ey, ez, eSize);
-        const rawNewSpec = editedIr.presence[ei] === VoxelPresence.BLOCK ? editedIr.palette[editedIr.paletteIndices[ei]!]! : null;
-        const newSpec = rawNewSpec && !isCanonicalAirBlockId(rawNewSpec.blockId) ? rawNewSpec : null;
-        const bx = ex - ox, by = ey - oy, bz = ez - oz;
-        let oldSpec = null;
-        if (bx >= 0 && by >= 0 && bz >= 0 && bx < bSize.x && by < bSize.y && bz < bSize.z) {
-          const bi = voxelIndex(bx, by, bz, bSize);
-          const rawOldSpec = baseIr.presence[bi] === VoxelPresence.BLOCK ? baseIr.palette[baseIr.paletteIndices[bi]!]! : null;
-          oldSpec = rawOldSpec && !isCanonicalAirBlockId(rawOldSpec.blockId) ? rawOldSpec : null;
-        }
-        if ((oldSpec?.stateStr ?? "AIR") === (newSpec?.stateStr ?? "AIR")) continue;
-        const oldId = oldSpec?.blockId ?? null;
-        const newId = newSpec?.blockId ?? null;
-        if (oldId && newId && oldId === newId && oldSpec && newSpec) {
-          const oldCnt = itemCountForSpec(oldSpec);
-          const newCnt = itemCountForSpec(newSpec);
-          if (newCnt > oldCnt) {
-            placeMap.set(newId, (placeMap.get(newId) ?? 0) + (newCnt - oldCnt));
-          } else if (oldCnt > newCnt) {
-            const cur = demolishMap.get(oldId) ?? { count: 0 };
-            cur.count += oldCnt - newCnt;
-            demolishMap.set(oldId, cur);
-          }
-          continue;
-        }
-
-        if (oldId && newId) {
-          const tool = detectInPlaceTool(oldId, newId);
-          if (tool) {
-            const k = `${oldId}->${newId}`;
-            const cur = toolMap.get(k) ?? { fromBlockId: oldId, toBlockId: newId, tool, count: 0 };
-            cur.count++;
-            toolMap.set(k, cur);
-            continue;
-          }
-        }
-
-        if (oldId && oldSpec) {
-          const cnt = itemCountForSpec(oldSpec);
-          if (cnt > 0) {
-            const hazard: "waterlogged" | "gravity" | undefined =
-              oldSpec.properties.waterlogged === "true"
-                ? "waterlogged"
-                : oldId === "minecraft:sand" || oldId === "minecraft:gravel" || oldId.endsWith("_concrete_powder")
-                  ? "gravity"
-                  : undefined;
-            const cur = demolishMap.get(oldId) ?? { count: 0 };
-            cur.count += cnt;
-            if (hazard && !cur.hazard) cur.hazard = hazard;
-            demolishMap.set(oldId, cur);
-          }
-        }
-        if (newId && newSpec) {
-          const cnt = itemCountForSpec(newSpec);
-          if (cnt > 0) {
-            placeMap.set(newId, (placeMap.get(newId) ?? 0) + cnt);
-          }
-        }
-      }
+  if (oldId && newId) {
+    const tool = detectInPlaceTool(oldId, newId);
+    if (tool) {
+      const k = `${oldId}->${newId}`;
+      const cur = toolMap.get(k) ?? { fromBlockId: oldId, toBlockId: newId, tool, count: 0 };
+      cur.count++;
+      toolMap.set(k, cur);
+      return;
     }
   }
 
+  if (oldId && oldSpec) {
+    const cnt = itemCountForBlockSpec(oldSpec);
+    if (cnt > 0) {
+      const hazard: "waterlogged" | "gravity" | undefined =
+        oldSpec.properties.waterlogged === "true"
+          ? "waterlogged"
+          : oldId === "minecraft:sand" || oldId === "minecraft:gravel" || oldId.endsWith("_concrete_powder")
+            ? "gravity"
+            : undefined;
+      const cur = demolishMap.get(oldId) ?? { count: 0 };
+      cur.count += cnt;
+      if (hazard && !cur.hazard) cur.hazard = hazard;
+      demolishMap.set(oldId, cur);
+    }
+  }
+  if (newId && newSpec) {
+    const cnt = itemCountForBlockSpec(newSpec);
+    if (cnt > 0) {
+      placeMap.set(newId, (placeMap.get(newId) ?? 0) + cnt);
+    }
+  }
+}
+
+function finalizeDeliveryBom(
+  demolishMap: Map<string, { count: number; hazard?: "waterlogged" | "gravity" }>,
+  toolMap: Map<string, { fromBlockId: string; toBlockId: string; tool: "axe_strip" | "honeycomb_wax" | "shovel_path"; count: number }>,
+  placeMap: Map<string, number>,
+  recycleFirst: boolean,
+): DeliveryBom {
   let recycleSavingsCount = 0;
   let silkTouchConditionalCount = 0;
   const directPool = new Map<string, number>();
@@ -3378,6 +3417,134 @@ export function computeDeliveryBom(
         }
       : {}),
   };
+}
+
+/**
+ * Computes survival DeliveryBom with in-place tool conversions (`axe_strip`/`honeycomb_wax`/`shovel_path`)
+ * and strict yield-accurate `Recycle-First` net material deduction (never allows reverse crafting,
+ * Silk-Touch-required drops without disclosure, or partial-batch under-reporting!).
+ */
+export function computeDeliveryBom(
+  baseIr: CanonicalVoxelIR,
+  editedIr: CanonicalVoxelIR,
+  recycleFirst = true,
+  baseOffset: Vec3 = { x: 0, y: 0, z: 0 },
+): DeliveryBom {
+  const demolishMap = new Map<string, { count: number; hazard?: "waterlogged" | "gravity" }>();
+  const toolMap = new Map<string, { fromBlockId: string; toBlockId: string; tool: "axe_strip" | "honeycomb_wax" | "shovel_path"; count: number }>();
+  const placeMap = new Map<string, number>();
+
+  const { size: eSize } = editedIr;
+  const { size: bSize } = baseIr;
+  const ox = baseOffset.x, oy = baseOffset.y, oz = baseOffset.z;
+
+  for (let ey = 0; ey < eSize.y; ey++) {
+    for (let ez = 0; ez < eSize.z; ez++) {
+      for (let ex = 0; ex < eSize.x; ex++) {
+        const ei = voxelIndex(ex, ey, ez, eSize);
+        const rawNewSpec = editedIr.presence[ei] === VoxelPresence.BLOCK ? editedIr.palette[editedIr.paletteIndices[ei]!]! : null;
+        const newSpec = rawNewSpec && !isCanonicalAirBlockId(rawNewSpec.blockId) ? rawNewSpec : null;
+        const bx = ex - ox, by = ey - oy, bz = ez - oz;
+        let oldSpec: BlockStateSpec | null = null;
+        if (bx >= 0 && by >= 0 && bz >= 0 && bx < bSize.x && by < bSize.y && bz < bSize.z) {
+          const bi = voxelIndex(bx, by, bz, bSize);
+          const rawOldSpec = baseIr.presence[bi] === VoxelPresence.BLOCK ? baseIr.palette[baseIr.paletteIndices[bi]!]! : null;
+          oldSpec = rawOldSpec && !isCanonicalAirBlockId(rawOldSpec.blockId) ? rawOldSpec : null;
+        }
+        accumulateBomVoxelDelta(oldSpec, newSpec, demolishMap, toolMap, placeMap);
+      }
+    }
+  }
+
+  return finalizeDeliveryBom(demolishMap, toolMap, placeMap, recycleFirst);
+}
+
+export interface RemainingDeliveryBomOptions {
+  /** Optional base-anchored positions to skip (e.g. preserved player hand-edits not yet absorbed into `targetIr`). */
+  readonly ignoreBasePositions?: readonly Vec3[] | ReadonlySet<string>;
+}
+
+/**
+ * World-Audit C: Computes exact remaining survival `DeliveryBom` (`netPlace`, `inPlaceToolConvert`,
+ * `demolish`, `recycleSavingsCount`) directly from the player's **actual live site** (`currentLiveIr`)
+ * to `targetIr`. Re-evaluates demolish & Recycle-First against currently standing live blocks
+ * (NEVER multiplies total BOM by a completion percentage and NEVER assumes already-demolished blocks
+ * are still in the player's inventory!). Skips UNSET/SKIP unknown-coverage voxels safely.
+ */
+export function computeRemainingDeliveryBom(
+  currentLiveIr: CanonicalVoxelIR,
+  targetIr: CanonicalVoxelIR,
+  recycleFirst = true,
+  baseOffset: Vec3 = { x: 0, y: 0, z: 0 },
+  opts?: RemainingDeliveryBomOptions,
+): DeliveryBom {
+  const demolishMap = new Map<string, { count: number; hazard?: "waterlogged" | "gravity" }>();
+  const toolMap = new Map<string, { fromBlockId: string; toBlockId: string; tool: "axe_strip" | "honeycomb_wax" | "shovel_path"; count: number }>();
+  const placeMap = new Map<string, number>();
+
+  let ignoreKeys: ReadonlySet<string> | null = null;
+  if (opts?.ignoreBasePositions) {
+    if (Array.isArray(opts.ignoreBasePositions)) {
+      const s = new Set<string>();
+      for (const p of opts.ignoreBasePositions) {
+        s.add(posKey(p.x, p.y, p.z));
+      }
+      ignoreKeys = s;
+    } else {
+      ignoreKeys = opts.ignoreBasePositions as ReadonlySet<string>;
+    }
+  }
+
+  const { size: tSize } = targetIr;
+  const { size: lSize } = currentLiveIr;
+  const ox = baseOffset.x, oy = baseOffset.y, oz = baseOffset.z;
+
+  for (let ty = 0; ty < tSize.y; ty++) {
+    for (let tz = 0; tz < tSize.z; tz++) {
+      for (let tx = 0; tx < tSize.x; tx++) {
+        const ti = voxelIndex(tx, ty, tz, tSize);
+        const tPres = targetIr.presence[ti]!;
+        if (tPres === VoxelPresence.UNSET || tPres === VoxelPresence.SKIP) continue;
+
+        const lx = tx - ox, ly = ty - oy, lz = tz - oz;
+        if (ignoreKeys && ignoreKeys.has(posKey(lx, ly, lz))) continue;
+
+        let liveSpec: BlockStateSpec | null = null;
+        if (lx >= 0 && ly >= 0 && lz >= 0 && lx < lSize.x && ly < lSize.y && lz < lSize.z) {
+          const li = voxelIndex(lx, ly, lz, lSize);
+          const lPres = currentLiveIr.presence[li]!;
+          if (lPres === VoxelPresence.UNSET || lPres === VoxelPresence.SKIP) continue;
+          const rawLiveSpec = lPres === VoxelPresence.BLOCK ? currentLiveIr.palette[currentLiveIr.paletteIndices[li]!]! : null;
+          liveSpec = rawLiveSpec && !isCanonicalAirBlockId(rawLiveSpec.blockId) ? rawLiveSpec : null;
+        }
+
+        const rawTargetSpec = tPres === VoxelPresence.BLOCK ? targetIr.palette[targetIr.paletteIndices[ti]!]! : null;
+        const targetSpec = rawTargetSpec && !isCanonicalAirBlockId(rawTargetSpec.blockId) ? rawTargetSpec : null;
+
+        accumulateBomVoxelDelta(liveSpec, targetSpec, demolishMap, toolMap, placeMap);
+      }
+    }
+  }
+
+  // Handle any live blocks outside a trimmed `targetIr` bounding box (implicitly demolished to air)
+  for (let ly = 0; ly < lSize.y; ly++) {
+    const ty = ly + oy;
+    for (let lz = 0; lz < lSize.z; lz++) {
+      const tz = lz + oz;
+      for (let lx = 0; lx < lSize.x; lx++) {
+        const tx = lx + ox;
+        if (tx >= 0 && ty >= 0 && tz >= 0 && tx < tSize.x && ty < tSize.y && tz < tSize.z) continue;
+        if (ignoreKeys && ignoreKeys.has(posKey(lx, ly, lz))) continue;
+        const li = voxelIndex(lx, ly, lz, lSize);
+        if (currentLiveIr.presence[li] !== VoxelPresence.BLOCK) continue;
+        const rawLiveSpec = currentLiveIr.palette[currentLiveIr.paletteIndices[li]!]!;
+        if (isCanonicalAirBlockId(rawLiveSpec.blockId)) continue;
+        accumulateBomVoxelDelta(rawLiveSpec, null, demolishMap, toolMap, placeMap);
+      }
+    }
+  }
+
+  return finalizeDeliveryBom(demolishMap, toolMap, placeMap, recycleFirst);
 }
 
 const EXACT_114_BLOCKS = new Set<string>([

@@ -164,7 +164,7 @@ test("Wave 2 Ledger (1): B2-Hard overlapping 3D bounds (>=70 voxels), per-voxel 
     }
   }
   // Lantern positions start as air (y=6)
-  // Chest at (9, 1, 8): identical block state in base & live, ONLY BE Items NBT changes in live!
+  // Untouched chest at (9, 1, 8): identical block state in base & live, ONLY container Items NBT changed -> runtime_state_only (World-Audit B)!
   base.set(9, 1, 8, "minecraft:chest", { facing: "north", type: "single", waterlogged: "false" });
   live.set(9, 1, 8, "minecraft:chest", { facing: "north", type: "single", waterlogged: "false" });
 
@@ -190,6 +190,26 @@ test("Wave 2 Ledger (1): B2-Hard overlapping 3D bounds (>=70 voxels), per-voxel 
       id: "minecraft:chest",
       Items: [{ Slot: 0, id: "minecraft:diamond", count: 16 }],
     },
+  });
+
+  // Non-container BE (sign) at (9, 1, 6): identical block state, sign text NBT changed -> STILL ambiguous_conflict!
+  base.set(9, 1, 6, "minecraft:oak_sign", { rotation: "0", waterlogged: "false" });
+  live.set(9, 1, 6, "minecraft:oak_sign", { rotation: "0", waterlogged: "false" });
+  const signMetaBase: DesensitizedBlockEntityMeta = {
+    id: "minecraft:sign",
+    pos: { x: 9, y: 1, z: 6 },
+    isNonEmpty: false,
+    hasSignText: true,
+  };
+  base.blockEntities.push({
+    pos: { x: 9, y: 1, z: 6 },
+    meta: signMetaBase,
+    rawNbt: { id: "minecraft:sign", front_text: { messages: ['"Old"'] } },
+  });
+  live.blockEntities.push({
+    pos: { x: 9, y: 1, z: 6 },
+    meta: signMetaBase,
+    rawNbt: { id: "minecraft:sign", front_text: { messages: ['"Edited"'] } },
   });
 
   const patchPalette: BlockStateSpec[] = [
@@ -386,13 +406,23 @@ test("Wave 2 Ledger (1): B2-Hard overlapping 3D bounds (>=70 voxels), per-voxel 
   }
   assert.equal(report.summary.playerHandEditedCount, 8);
 
-  // Verify BE-only chest change is flagged as ambiguous_conflict with reason "sidecar_modified"
+  // Verify untouched chest inventory-only change is classified as non-blocking runtime_state_only (World-Audit B)
   const chestEntry = entryByKey.get(posKey(9, 1, 8));
-  assert.ok(chestEntry, "BE-modified chest must appear in ledger");
-  assert.equal(chestEntry.status, "ambiguous_conflict");
-  assert.equal(chestEntry.reason, "sidecar_modified");
+  assert.ok(chestEntry, "Untouched chest inventory change must appear in ledger");
+  assert.equal(chestEntry.status, "runtime_state_only");
+  assert.equal(chestEntry.reason, "runtime_container_inventory_only");
   assert.equal(chestEntry.sidecarChanged, true);
-  assert.equal(protectedKeys.has(posKey(9, 1, 8)), true);
+  assert.equal(protectedKeys.has(posKey(9, 1, 8)), false);
+  assert.equal(report.summary.runtimeStateOnlyCount, 1);
+  assert.equal(report.summary.architecturalHandEditCount, 8);
+
+  // Verify non-container BE-only sign change is STILL flagged as ambiguous_conflict with reason "sidecar_modified"
+  const signEntry = entryByKey.get(posKey(9, 1, 6));
+  assert.ok(signEntry, "BE-modified sign must appear in ledger");
+  assert.equal(signEntry.status, "ambiguous_conflict");
+  assert.equal(signEntry.reason, "sidecar_modified");
+  assert.equal(signEntry.sidecarChanged, true);
+  assert.equal(protectedKeys.has(posKey(9, 1, 6)), true);
   assert.equal(report.protectedHandEditPositions.length, 9);
   assert.equal(report.ambiguousConflicts.length, 1);
   assert.equal(report.summary.hasBlockingConflicts, true);
