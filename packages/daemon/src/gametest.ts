@@ -13,7 +13,7 @@ import {
   type CardinalDir,
   type Vec3,
 } from "@renoblock/contracts";
-import { assertSupportedRenovationVersion } from "@renoblock/io";
+import { assertVersionCapability } from "@renoblock/io";
 import { getHangingEntityFootprint, isRedstoneComponent } from "@renoblock/core";
 
 const MOJANG_MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
@@ -2111,7 +2111,7 @@ export async function buildGameTestStructureAndFunction(
 }> {
   const testId = sanitizeId(spec.testId);
   const { ir } = spec;
-  assertSupportedRenovationVersion(ir.dataVersion, `gametest(${testId})`);
+  assertVersionCapability(ir.dataVersion, "liveActionVerify", `gametest(${testId})`);
   assertNoUntrustedControlBlocks(ir, testId);
 
   const { x: sx, y: sy, z: sz } = ir.size;
@@ -2445,7 +2445,7 @@ export async function buildMultiTileGameTestArtifacts(
 ): Promise<MultiTileGameTestArtifacts> {
   const testId = sanitizeId(spec.testId);
   const { ir } = spec;
-  assertSupportedRenovationVersion(ir.dataVersion, `gametest(${testId})`);
+  assertVersionCapability(ir.dataVersion, "liveActionVerify", `gametest(${testId})`);
   assertNoUntrustedControlBlocks(ir, testId);
 
   const splitPlan = chooseTileSplits(ir, GAMETEST_MAX_SINGLE_TILE);
@@ -3032,7 +3032,7 @@ export async function runHeadlessGameTests(opts: {
       throw new Error(`Duplicate sanitized GameTest ID "${tid}" in suite`);
     }
     seenIds.add(tid);
-    assertSupportedRenovationVersion(b.ir.dataVersion, `gametest(${tid})`);
+    assertVersionCapability(b.ir.dataVersion, "liveActionVerify", `gametest(${tid})`);
     assertNoUntrustedControlBlocks(b.ir, tid);
   }
 

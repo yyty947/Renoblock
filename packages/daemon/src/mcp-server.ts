@@ -11,7 +11,12 @@ import {
 import type { Bounds3, GroupToggleState, HorizontalDir, TransformD4, ZoneIntentRule } from "@renoblock/contracts";
 import { ConflictRevisionStaleError } from "./concurrency.js";
 import { loadGuideContent, type GuideTopic } from "./guides.js";
-import type { OverviewSection, ProjectStore, SavedImageArtifact } from "./project-store.js";
+import {
+  ExportFormatLossyBlockedError,
+  type OverviewSection,
+  type ProjectStore,
+  type SavedImageArtifact,
+} from "./project-store.js";
 
 export interface McpRequestContext {
   readonly client: string;
@@ -181,6 +186,22 @@ function formatToolError(err: unknown): CallToolResult {
       content: [{ type: "text", text: JSON.stringify(err.toPayload()) }],
     };
   }
+  if (err instanceof ExportFormatLossyBlockedError) {
+    return {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            error: "EXPORT_FORMAT_LOSSY_BLOCKED",
+            message: err.message,
+            format: err.targetFormat,
+            formatLossWarnings: err.warnings,
+          }),
+        },
+      ],
+    };
+  }
   const message = err instanceof Error ? err.message : String(err);
   return {
     isError: true,
@@ -221,7 +242,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     {
       title: "Manage Renoblock Projects & Read-Only World Windows",
       description:
-        "List projects, inspect full project overview + renders, create a project from a .litematic file, scan a read-only .mca world (scan_world), extract a clean world window with automatic out-of-box boundary lock injection (create_from_world), or configure profile/zoneRules/survivalFilter/displayName. Never deletes projects and never writes to world directories.",
+        "List projects, inspect full project overview + renders, create a project from a .litematic / .schem / .nbt blueprint file, scan a read-only .mca world (scan_world), extract a clean world window with automatic out-of-box boundary lock injection (create_from_world), or configure profile/zoneRules/survivalFilter/displayName. Never deletes projects and never writes to world directories.",
       inputSchema: {
         action: z.enum(["list", "overview", "create", "configure", "scan_world", "create_from_world"]),
         projectId: z.string().optional(),
@@ -457,6 +478,7 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
               isActiveInWebUi: store.getActiveWebUiProject() === args.projectId,
               buildProfile: ov.state.record.buildProfile,
               versionId: ov.state.record.versionId,
+              versionContext: ov.versionContext,
               settingsOrigin: ov.settingsOrigin,
               workspaceScriptInSync: ov.workspaceScriptInSync,
               zoneRules: ov.state.record.zoneRules,
@@ -1032,17 +1054,19 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     },
   );
 
-  // 8. export_delivery (.litematic + Recycle-First BOM JSON/Markdown)
+  // 8. export_delivery (.litematic / .schem / .nbt + Recycle-First BOM JSON/Markdown)
   server.registerTool(
     "export_delivery",
     {
-      title: "Export Aligned .litematic and Survival BOM",
+      title: "Export Aligned Blueprint (.litematic / .schem / .nbt) and Survival BOM",
       description:
-        "Export the current materialized build (respecting active groups, auto-trimmed air bounds, and exact negativeShift alignment) as a lossless .litematic alongside Recycle-First survival BOM (JSON & Markdown).",
+        "Export the current materialized build (respecting active groups, auto-trimmed air bounds, and exact alignment) as a lossless .litematic, Sponge .schem, or Vanilla Structure .nbt alongside Recycle-First survival BOM (JSON & Markdown). Blocks lossy format conversions with EXPORT_FORMAT_LOSSY_BLOCKED unless allowFormatLossyFields=true.",
       inputSchema: {
         projectId: z.string().min(1),
         expectedRevision: z.number().int().min(1),
         outputPath: z.string().optional(),
+        format: z.enum(["litematic", "schem", "nbt"]).optional(),
+        allowFormatLossyFields: z.boolean().optional(),
         recycleFirst: z.boolean().optional(),
         allowDiagnosticDraft: z.boolean().optional(),
       },
@@ -1054,6 +1078,8 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
           projectId: args.projectId,
           expectedRevision: args.expectedRevision,
           outputPath: args.outputPath,
+          format: args.format,
+          allowFormatLossyFields: args.allowFormatLossyFields,
           recycleFirst: args.recycleFirst,
           allowDiagnosticDraft: args.allowDiagnosticDraft,
         });

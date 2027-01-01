@@ -6,7 +6,6 @@ import {
   isApprovalBindingValid,
   isValidProjectId,
   makeBlockState,
-  MC_1_21_11_VERSION_CONTEXT,
   PermissionCode,
   posKey,
   resolveZoneIntentRule,
@@ -14,6 +13,7 @@ import {
   VoxelPresence,
   type BaseAnalysisSnapshot,
   type BlockStateSpec,
+  type BlueprintFormat,
   type Bounds3,
   type BuildProfile,
   type CanonicalVoxelIR,
@@ -26,6 +26,7 @@ import {
   type DeliveryKind,
   type DimensionId,
   type ExportDeliveryReceipt,
+  type ExportFormatLossWarning,
   type GlobalResourcePackEntry,
   type GlobalWorkbenchSettings,
   type GroupDecisionRecord,
@@ -68,19 +69,24 @@ import {
   type ZoneIntentRule,
 } from "@renoblock/contracts";
 import {
-  assertSupportedRenovationVersion,
+  assertVersionCapability,
   captureWorldWindowStamp,
+  checkBlueprintExportCompatibility,
   checkWorldWindowFreshness,
   DEFAULT_MAX_VOXELS,
+  detectBlueprintFormat,
   extractWorldWindowToIr,
   getVersionContext,
   isCanonicalAirBlockId,
   isValidBlockState,
-  loadMc12111Snapshot,
+  loadVersionSnapshot,
+  loadVersionSnapshotOrFallbackReadOnly,
+  readBlueprint,
   readLitematic,
   resolveDimensionSubdirs,
   scanWorldRegionsProgressive,
   traceOutOfBoxBoundaryDeps,
+  writeBlueprint,
   writeLitematic,
   type BoundaryDependency,
   type ExtractWorldWindowResult,
@@ -220,6 +226,34 @@ import { runScriptInWorker, writeWorkerCache } from "./script-runner.js";
 import { stripRawSidecarForWorker } from "./script-worker.js";
 
 export { stripRawSidecarForWorker };
+
+export class ExportFormatLossyBlockedError extends Error {
+  readonly code = "EXPORT_FORMAT_LOSSY_BLOCKED" as const;
+  readonly targetFormat: BlueprintFormat;
+  readonly warnings: readonly ExportFormatLossWarning[];
+
+  constructor(
+    targetFormat: BlueprintFormat,
+    warnings: readonly ExportFormatLossWarning[],
+    message?: string,
+  ) {
+    const summary = warnings.map((w) => `${w.code}(${w.affectedCount})`).join(", ");
+    super(
+      message ??
+        `EXPORT_FORMAT_LOSSY_BLOCKED: Refusing to silently drop data when exporting to ".${targetFormat}": [${summary}]. Pass { allowFormatLossyFields: true } explicitly to acknowledge lossy export.`,
+    );
+    this.name = "ExportFormatLossyBlockedError";
+    this.targetFormat = targetFormat;
+    this.warnings = warnings;
+  }
+}
+
+function inferBlueprintFormatFromRelPath(relPath: string): BlueprintFormat {
+  const lower = relPath.trim().toLowerCase();
+  if (lower.endsWith(".schem")) return "schem";
+  if (lower.endsWith(".nbt")) return "nbt";
+  return "litematic";
+}
 
 export interface IterationRecord {
   readonly iteration: number;
@@ -2722,14 +2756,16 @@ function validateExternalPatchEnvelope(params: {
   };
 }
 
-async function verifyExportedLitematicReadBack(
+async function verifyExportedBlueprintReadBack(
   filePath: string,
   expectedIr: CanonicalVoxelIR,
+  targetFormat: BlueprintFormat,
 ): Promise<void> {
   const readBytes = new Uint8Array(fs.readFileSync(filePath));
-  const reRead = await readLitematic(readBytes, {
+  const reRead = await readBlueprint(readBytes, {
+    format: targetFormat,
     regionName: expectedIr.originalFrame.regionName,
-    requireSupportedDataVersion: true,
+    requireSupportedDataVersion: false,
   });
   if (reRead.dataVersion !== expectedIr.dataVersion) {
     throw new Error(
@@ -2745,17 +2781,31 @@ async function verifyExportedLitematicReadBack(
       `EXPORT_READBACK_MISMATCH: size ${reRead.size.x}x${reRead.size.y}x${reRead.size.z} != expected ${expectedIr.size.x}x${expectedIr.size.y}x${expectedIr.size.z}.`,
     );
   }
-  const expMin = computeEffectiveMinCorner(expectedIr.originalFrame);
-  const gotMin = computeEffectiveMinCorner(reRead.originalFrame);
-  if (gotMin.x !== expMin.x || gotMin.y !== expMin.y || gotMin.z !== expMin.z) {
-    throw new Error(
-      `EXPORT_READBACK_MISMATCH: origin min-corner (${gotMin.x},${gotMin.y},${gotMin.z}) != expected (${expMin.x},${expMin.y},${expMin.z}).`,
-    );
+  if (targetFormat === "litematic" || targetFormat === "schem") {
+    const expMin = computeEffectiveMinCorner(expectedIr.originalFrame);
+    const gotMin = computeEffectiveMinCorner(reRead.originalFrame);
+    if (gotMin.x !== expMin.x || gotMin.y !== expMin.y || gotMin.z !== expMin.z) {
+      throw new Error(
+        `EXPORT_READBACK_MISMATCH: origin min-corner (${gotMin.x},${gotMin.y},${gotMin.z}) != expected (${expMin.x},${expMin.y},${expMin.z}).`,
+      );
+    }
   }
   const vol = expectedIr.size.x * expectedIr.size.y * expectedIr.size.z;
   let expNonAir = 0;
   let gotNonAir = 0;
   for (let i = 0; i < vol; i++) {
+    if (targetFormat === "nbt") {
+      const expUnset =
+        expectedIr.presence[i] === VoxelPresence.UNSET || expectedIr.presence[i] === VoxelPresence.SKIP;
+      const gotUnset =
+        reRead.presence[i] === VoxelPresence.UNSET || reRead.presence[i] === VoxelPresence.SKIP;
+      if (expUnset !== gotUnset) {
+        const p = coordsFromIndex(i, expectedIr.size);
+        throw new Error(
+          `EXPORT_READBACK_MISMATCH: sparse UNSET mismatch at (${p.x},${p.y},${p.z}) (expected unset=${expUnset}, got=${gotUnset}).`,
+        );
+      }
+    }
     const expSpec =
       expectedIr.presence[i] === VoxelPresence.BLOCK ? expectedIr.palette[expectedIr.paletteIndices[i]!] : undefined;
     const expBlock = Boolean(expSpec && !AIR_BLOCK_IDS.has(expSpec.blockId));
@@ -3268,15 +3318,17 @@ export async function compareSchematicsReadOnly(
   const baseSha = crypto.createHash("sha256").update(baseBytes).digest("hex");
   const candSha = crypto.createHash("sha256").update(candBytes).digest("hex");
 
-  const mcSnapshot = loadMc12111Snapshot();
-  const baseIr = await readLitematic(baseBytes, {
+  const baseIr = await readBlueprint(baseBytes, {
+    fileName: path.basename(absBase),
     regionName: opts.baseRegionName,
     requireSupportedDataVersion: true,
   });
-  const candidateIr = await readLitematic(candBytes, {
+  const candidateIr = await readBlueprint(candBytes, {
+    fileName: path.basename(absCand),
     regionName: opts.candidateRegionName,
     requireSupportedDataVersion: true,
   });
+  const mcSnapshot = loadVersionSnapshot(baseIr.dataVersion);
 
   const baseSiteIdentity = computeSiteIdentityDigest(baseIr, baseSha);
   const candidateSiteIdentity = computeSiteIdentityDigest(candidateIr, candSha);
@@ -4914,7 +4966,6 @@ export class ProjectStore {
   readonly homeDir: string;
   readonly vanillaCacheDir: string;
   readonly events: EventHub;
-  private readonly mcSnapshot: McVersionSnapshot;
   private readonly mutex = new KeyedMutex();
   private readonly idempotencyByProject = new Map<ProjectId, IdempotencyRing<unknown>>();
   private readonly cacheByProject = new Map<ProjectId, LoadedProjectCache>();
@@ -4953,11 +5004,16 @@ export class ProjectStore {
     this.homeDir = path.resolve(opts.homeDir);
     this.vanillaCacheDir = opts.vanillaCacheDir ?? getDefaultVanillaCacheDir();
     this.events = opts.eventHub ?? new EventHub();
-    this.mcSnapshot = loadMc12111Snapshot();
     this.browserUnavailable = Boolean(opts.disableBrowserRender);
     fs.mkdirSync(getProjectsRoot(this.homeDir), { recursive: true });
     this.globalPacks = this.readGlobalPacksFromDisk();
     this.globalSettings = this.readGlobalSettingsFromDisk();
+  }
+
+  private getSnapshotForVersion(dataVersion: number, readOnly = false): McVersionSnapshot {
+    return readOnly
+      ? loadVersionSnapshotOrFallbackReadOnly(dataVersion)
+      : loadVersionSnapshot(dataVersion);
   }
 
   private getGlobalSettingsPath(): string {
@@ -5689,7 +5745,8 @@ export class ProjectStore {
     relativeBasePath: string,
     baseSha256: string,
   ): Promise<string> {
-    const relPath = `source/snapshots/base_${baseSha256.slice(0, 16)}.litematic`;
+    const ext = inferBlueprintFormatFromRelPath(relativeBasePath);
+    const relPath = `source/snapshots/base_${baseSha256.slice(0, 16)}.${ext}`;
     const dstPath = assertPathInside(projectDir, path.join(projectDir, relPath));
     if (!fs.existsSync(dstPath)) {
       const srcPath = assertPathInside(projectDir, path.join(projectDir, relativeBasePath));
@@ -5763,9 +5820,10 @@ export class ProjectStore {
   } {
     if (!cache.baseBlockLight || !cache.baseSkyLight || !cache.baseDarkSpots) {
       const dimOpts = dimensionId ? { dimensionId } : undefined;
-      const bl = computeBlockLight3D(cache.baseIr, this.mcSnapshot);
-      const sl = computeSkyColumnLight(cache.baseIr, this.mcSnapshot, dimOpts);
-      const ds = computeSpawnableDarkSpots(cache.baseIr, bl, sl, this.mcSnapshot, dimOpts);
+      const mcSnapshot = this.getSnapshotForVersion(cache.baseIr.dataVersion, true);
+      const bl = computeBlockLight3D(cache.baseIr, mcSnapshot);
+      const sl = computeSkyColumnLight(cache.baseIr, mcSnapshot, dimOpts);
+      const ds = computeSpawnableDarkSpots(cache.baseIr, bl, sl, mcSnapshot, dimOpts);
       cache.baseBlockLight = bl;
       cache.baseSkyLight = sl;
       cache.baseDarkSpots = ds;
@@ -5802,11 +5860,12 @@ export class ProjectStore {
     const dimensionId = this.getProjectDimensionId(state);
     const effectivePacks = this.resolveEffectivePackPaths(state);
     const palettePolicy = buildPalettePolicy(record.buildProfile, record.survivalFilter);
+    const mcSnapshot = this.getSnapshotForVersion(baseIr.dataVersion, true);
     const baseBuilt = createBaseAnalysisSnapshot(baseIr, {
       buildProfile: record.buildProfile,
       palettePolicy,
       baseDefectFingerprints,
-      snapshot: this.mcSnapshot,
+      snapshot: mcSnapshot,
       customPackPaths: effectivePacks,
     });
 
@@ -5828,7 +5887,7 @@ export class ProjectStore {
         ...(packOklabLookup !== undefined ? { packOklabLookup, packOverriddenRatio } : {}),
         ...(dimensionId ? { dimensionId } : {}),
       } as Parameters<typeof extractHardFactSkeleton>[2];
-      effectiveSkeleton = extractHardFactSkeleton(baseIr, this.mcSnapshot, skelOpts);
+      effectiveSkeleton = extractHardFactSkeleton(baseIr, mcSnapshot, skelOpts);
     }
 
     const allClusters = [...effectiveSkeleton.clusters, ...effectiveSkeleton.smallClusters];
@@ -5984,12 +6043,14 @@ export class ProjectStore {
           `BASE_INTEGRITY_MISMATCH: Project base schematic on disk (${actualBaseSha.slice(0, 12)}) does not match recorded SHA-256 (${record.source.sha256.slice(0, 12)}).`,
         );
       }
-      const baseIr = await readLitematic(baseBytes, {
+      const baseIr = await readBlueprint(baseBytes, {
+        fileName: record.source.relativeBasePath,
         regionName: state.selectedRegionName,
         requireSupportedDataVersion: true,
       });
-      assertSupportedRenovationVersion(record.dataVersion, `project ${record.projectId}`);
-      const baseDefectFingerprints = collectBaseDefectFingerprints(baseIr, this.mcSnapshot);
+      assertVersionCapability(record.dataVersion, "sameVersionEdit", `project ${record.projectId}`);
+      const mcSnapshot = this.getSnapshotForVersion(baseIr.dataVersion);
+      const baseDefectFingerprints = collectBaseDefectFingerprints(baseIr, mcSnapshot);
       const built = this.buildBaseSnapshotWithPacks(baseIr, state, baseDefectFingerprints);
       const workerCachePath = path.join(projectDir, "analysis", ".worker_cache.v8");
       await writeWorkerCache(workerCachePath, {
@@ -6213,6 +6274,7 @@ export class ProjectStore {
     }
 
     const resurrection = findRejectedDiffResurrections(state, groups, enabledSet, cache.baseIr);
+    const mcSnapshot = this.getSnapshotForVersion(cache.baseIr.dataVersion);
 
     let mat: MaterializeResult;
     let activeImpact: PatchMaterializationImpact | undefined;
@@ -6222,7 +6284,7 @@ export class ProjectStore {
         baseSiteIdentity,
         enabledGroupIds: enabledSet,
         ...(applySurvivalFilterInMat ? { survivalFilter: state.record.survivalFilter } : {}),
-        snapshot: this.mcSnapshot,
+        snapshot: mcSnapshot,
         boundaryTruncated,
         maxExpandBlocks: state.record.maxExpandBlocks,
         preSkippedCount: activeWorkerPre,
@@ -6232,7 +6294,7 @@ export class ProjectStore {
         patchArtifact: cache.activePatchArtifact,
         materialization: patchMat,
         lockResult: cache.lockResult,
-        mcSnapshot: this.mcSnapshot,
+        mcSnapshot,
         enabledGroupIds: enabledSet,
         ...(applySurvivalFilterInMat ? { survivalFilter: state.record.survivalFilter } : {}),
       });
@@ -6248,7 +6310,7 @@ export class ProjectStore {
       });
       mat = { ...patchMat, impact: activeImpact } as MaterializeGroupedPatchResult;
     } else {
-      mat = materialize(cache.baseSnapshot, cache.baseIr, groups, enabledSet, cache.lockResult, this.mcSnapshot);
+      mat = materialize(cache.baseSnapshot, cache.baseIr, groups, enabledSet, cache.lockResult, mcSnapshot);
       const fallbackDigest = computeSiteIdentityDigest(
         mat.ir,
         baseSiteIdentity.sourceFileSha256,
@@ -6285,10 +6347,10 @@ export class ProjectStore {
 
     const dimId = this.getProjectDimensionId(state);
     const dimOpts = dimId ? { dimensionId: dimId } : undefined;
-    const blockLight = computeBlockLight3D(mat.ir, this.mcSnapshot);
-    const skyLight = computeSkyColumnLight(mat.ir, this.mcSnapshot, dimOpts);
-    const darkSpots = computeSpawnableDarkSpots(mat.ir, blockLight, skyLight, this.mcSnapshot, dimOpts);
-    const rawAudit = auditSurvival(cache.baseIr, mat.ir, cache.baseSnapshot, mat.editedIndices, this.mcSnapshot, {
+    const blockLight = computeBlockLight3D(mat.ir, mcSnapshot);
+    const skyLight = computeSkyColumnLight(mat.ir, mcSnapshot, dimOpts);
+    const darkSpots = computeSpawnableDarkSpots(mat.ir, blockLight, skyLight, mcSnapshot, dimOpts);
+    const rawAudit = auditSurvival(cache.baseIr, mat.ir, cache.baseSnapshot, mat.editedIndices, mcSnapshot, {
       baseOffset: mat.baseOffset,
       precomputedBlockLight: blockLight,
       bannedBlockIds: state.record.survivalFilter.bannedBlockIds,
@@ -6550,7 +6612,12 @@ export class ProjectStore {
     });
   }
 
-  /** Creates a project directly from uploaded raw `.litematic` bytes (zero temp-file leaks; 16 MiB cap). */
+  /** Alias for `createProject` supporting `.litematic`, Sponge `.schem`, and Structure `.nbt` paths. */
+  async createProjectFromPath(opts: Parameters<ProjectStore["createProject"]>[0]) {
+    return await this.createProject(opts);
+  }
+
+  /** Creates a project directly from uploaded raw `.litematic` / `.schem` / `.nbt` bytes (zero temp-file leaks; 16 MiB cap). */
   async createProjectFromBytes(opts: {
     readonly rawBytes: Uint8Array;
     readonly originalFileName: string;
@@ -6593,8 +6660,15 @@ export class ProjectStore {
       );
     }
 
-    // Validate DataVersion (1.21.11 / 4671) & reject silent multi-region truncation upfront before creating project directory!
-    const parsedIr = await readLitematic(rawBytes, {
+    // Auto-detect blueprint format (.litematic | .schem | .nbt), validate sameVersionEdit capability & reject silent multi-region truncation upfront!
+    const cleanOrigFileName = opts.originalFileName?.trim() || undefined;
+    const sourceFormat = detectBlueprintFormat({
+      fileName: cleanOrigFileName,
+      bytes: rawBytes,
+    });
+    const parsedIr = await readBlueprint(rawBytes, {
+      format: sourceFormat,
+      fileName: cleanOrigFileName,
       regionName: opts.regionName,
       requireSupportedDataVersion: true,
     });
@@ -6602,14 +6676,14 @@ export class ProjectStore {
 
     const projectId = allocateProjectId(this.homeDir);
     const projectDir = getProjectDir(this.homeDir, projectId);
-    const baseRelPath = "source/base.litematic";
+    const baseRelPath = `source/base.${sourceFormat}`;
     const baseDstPath = path.join(projectDir, baseRelPath);
     await atomicWriteBytes(baseDstPath, rawBytes);
 
     const now = new Date().toISOString();
-    const origName = path.basename(opts.originalFileName || `${projectId}.litematic`);
+    const origName = path.basename(opts.originalFileName || `${projectId}.${sourceFormat}`);
     const displayName =
-      opts.displayName?.trim() || origName.replace(/\.litematic$/i, "") || projectId;
+      opts.displayName?.trim() || origName.replace(/\.(litematic|schem|nbt)$/i, "") || projectId;
     const buildProfile: BuildProfile = opts.buildProfile ?? "survival_base";
     const actor = opts.actor ?? "mcp:unknown";
     const settingsOrigin: ProjectSettingsOrigin = {
@@ -6892,7 +6966,6 @@ export class ProjectStore {
     const extracted = await extractWorldWindowToIr(opts.worldDir, opts.bounds, {
       dimensionId: opts.dimensionId,
       maxVoxels: budget.limits.maxVoxels,
-      snapshot: this.mcSnapshot,
     });
     const boundaryDeps = await traceOutOfBoxBoundaryDeps(opts.worldDir, opts.bounds, {
       dimensionId: opts.dimensionId,
@@ -6944,8 +7017,8 @@ export class ProjectStore {
       );
     }
 
-    // Validate same-version renovation compatibility (1.21.11 / DV 4671) & World-Audit D lossless entity/era guards
-    assertSupportedRenovationVersion(extracted.ir.dataVersion, "create_from_world");
+    // Enforce honest world capability gate: never let 26.2 blueprint capability open unverified 26.1+ world editing!
+    assertVersionCapability(extracted.ir.dataVersion, "worldWriteBack", "create_from_world");
     if ((extracted.corruptEntityChunkCount ?? 0) > 0) {
       throw new Error(
         `WORLD_ENTITIES_CORRUPT: Refusing formal project creation because ${extracted.corruptEntityChunkCount} chunk(s) in entities/ could not be decoded cleanly (cannot guarantee lossless entity preservation).`,
@@ -7187,7 +7260,8 @@ export class ProjectStore {
     let beforeIr: CanonicalVoxelIR;
     if (opts.beforeSchematicPath) {
       const resolvedBefore = this.resolveInputFilePath(state, opts.beforeSchematicPath, "beforeSchematicPath");
-      beforeIr = await readLitematic(new Uint8Array(fs.readFileSync(resolvedBefore)), {
+      beforeIr = await readBlueprint(new Uint8Array(fs.readFileSync(resolvedBefore)), {
+        fileName: path.basename(resolvedBefore),
         requireSupportedDataVersion: true,
       });
     } else {
@@ -7197,7 +7271,8 @@ export class ProjectStore {
     let afterIr: CanonicalVoxelIR;
     if (opts.afterSchematicPath) {
       const resolvedAfter = this.resolveInputFilePath(state, opts.afterSchematicPath, "afterSchematicPath");
-      afterIr = await readLitematic(new Uint8Array(fs.readFileSync(resolvedAfter)), {
+      afterIr = await readBlueprint(new Uint8Array(fs.readFileSync(resolvedAfter)), {
+        fileName: path.basename(resolvedAfter),
         requireSupportedDataVersion: true,
       });
     } else {
@@ -7213,6 +7288,7 @@ export class ProjectStore {
     }
 
     // Evaluate target conflicts against CURRENT active materialized IR & locks when active iteration exists!
+    const exemplarSnapshot = this.getSnapshotForVersion(cache.baseIr.dataVersion, true);
     let targetIr: CanonicalVoxelIR = cache.baseIr;
     let targetLocks: LockComputationResult = cache.lockResult;
     if (state.activeIteration !== null && cache.activeSnapshot) {
@@ -7221,7 +7297,7 @@ export class ProjectStore {
         cache.activeSnapshot.mat.ir,
         cache.activeSnapshot.mat.baseOffset,
       );
-      const rawActiveLocks = computeTopologicalPermissionMask(targetIr, this.mcSnapshot, {
+      const rawActiveLocks = computeTopologicalPermissionMask(targetIr, exemplarSnapshot, {
         buildProfile: state.record.buildProfile,
       });
       const allClusters = [
@@ -7266,7 +7342,7 @@ export class ProjectStore {
       transformD4: opts.transformD4,
       targetDoNotCopyBounds: opts.targetDoNotCopyBounds,
       groupId: opts.groupId,
-      snapshot: this.mcSnapshot,
+      snapshot: exemplarSnapshot,
       projectId: state.record.projectId,
       expectedRevision: state.record.revision,
       baseSiteIdentity: targetSiteIdentity,
@@ -7518,7 +7594,8 @@ export class ProjectStore {
     if (opts.liveSchematicPath && opts.liveSchematicPath.trim()) {
       const resolvedLive = this.resolveInputFilePath(state, opts.liveSchematicPath, "liveSchematicPath");
       const liveBytes = new Uint8Array(fs.readFileSync(resolvedLive));
-      const liveIr = await readLitematic(liveBytes, {
+      const liveIr = await readBlueprint(liveBytes, {
+        fileName: path.basename(resolvedLive),
         regionName: opts.liveRegionName,
         requireSupportedDataVersion: true,
       });
@@ -7532,7 +7609,7 @@ export class ProjectStore {
       const extracted = await extractWorldWindowToIr(worldDir, bounds, {
         dimensionId,
         maxVoxels: budget.limits.maxVoxels,
-        snapshot: this.mcSnapshot,
+        snapshot: this.getSnapshotForVersion(state.record.dataVersion, true),
       });
       const unsetCheck = analyzeWorldWindowUnsetCoverage(extracted, bounds);
       if (unsetCheck.hasUnsetOrIncomplete) {
@@ -7627,7 +7704,7 @@ export class ProjectStore {
       ...(dimId ? { dimensionId: dimId } : {}),
       ...(state.worldSource?.bounds ? { worldBounds: state.worldSource.bounds } : {}),
       stableLiveContentDigest: true,
-      snapshot: this.mcSnapshot,
+      snapshot: this.getSnapshotForVersion(cache.baseIr.dataVersion, true),
     });
 
     const remainingBom =
@@ -7760,7 +7837,7 @@ export class ProjectStore {
         ...(acceptDimId ? { dimensionId: acceptDimId } : {}),
         ...(state.worldSource?.bounds ? { worldBounds: state.worldSource.bounds } : {}),
         stableLiveContentDigest: true,
-        snapshot: this.mcSnapshot,
+        snapshot: this.getSnapshotForVersion(cache.baseIr.dataVersion),
       });
 
       if (!report.frameAligned) {
@@ -8020,11 +8097,14 @@ export class ProjectStore {
           },
         };
 
-        const rebasedBaseBytes = await writeLitematic(rebasedBaseIr, {
+        const baseFormat = inferBlueprintFormatFromRelPath(state.record.source.relativeBasePath);
+        const rebasedBaseBytes = await writeBlueprint(rebasedBaseIr, {
+          format: baseFormat,
           preserveOriginalSignedFrame: true,
         });
         const rebasedBaseSha = crypto.createHash("sha256").update(rebasedBaseBytes).digest("hex");
-        const reloadedBaseIr = await readLitematic(rebasedBaseBytes, {
+        const reloadedBaseIr = await readBlueprint(rebasedBaseBytes, {
+          format: baseFormat,
           regionName: state.selectedRegionName,
           requireSupportedDataVersion: true,
         });
@@ -8311,6 +8391,7 @@ export class ProjectStore {
       );
     }
     const state = this.readPersistedState(opts.projectId);
+    assertVersionCapability(state.record.dataVersion, "liveActionVerify", `gametest(${opts.projectId})`);
     const cache = await this.ensureProjectCache(state);
     const target: "current" | "base" =
       opts.target === "base" || state.activeIteration === null ? "base" : "current";
@@ -8653,6 +8734,7 @@ export class ProjectStore {
     readonly sections?: readonly OverviewSection[];
   }): Promise<{
     readonly state: PersistedProjectState;
+    readonly versionContext: VersionContext;
     readonly syncHeader: ProjectSyncHeader;
     readonly approvalBindingStatus: { readonly valid: boolean; readonly reason?: string };
     readonly settingsOrigin: ProjectSettingsOrigin;
@@ -8808,6 +8890,7 @@ export class ProjectStore {
 
     return {
       state,
+      versionContext: getVersionContext(state.record.dataVersion),
       syncHeader,
       approvalBindingStatus,
       settingsOrigin,
@@ -9383,12 +9466,7 @@ export class ProjectStore {
       }))
       .sort((a, b) => a.pos.y - b.pos.y || a.pos.z - b.pos.z || a.pos.x - b.pos.x || a.id.localeCompare(b.id));
 
-    const versionContext: VersionContext = {
-      ...MC_1_21_11_VERSION_CONTEXT,
-      edition: state.record.edition,
-      versionId: state.record.versionId,
-      dataVersion: state.record.dataVersion,
-    };
+    const versionContext: VersionContext = getVersionContext(state.record.dataVersion);
 
     const projectDir = getProjectDir(this.homeDir, projectId);
     const targetTag: "base" | "current" = useCurrent ? "current" : "base";
@@ -9522,7 +9600,8 @@ export class ProjectStore {
     const resolvedCand = this.resolveInputFilePath(state, candidateLitematicPath, "candidateLitematicPath");
     const candBytes = new Uint8Array(fs.readFileSync(resolvedCand));
     const candSha = crypto.createHash("sha256").update(candBytes).digest("hex");
-    const candidateIr = await readLitematic(candBytes, {
+    const candidateIr = await readBlueprint(candBytes, {
+      fileName: path.basename(resolvedCand),
       regionName: opts?.candidateRegionName,
       requireSupportedDataVersion: true,
     });
@@ -9543,10 +9622,11 @@ export class ProjectStore {
       groupId: opts?.groupId,
     });
 
+    const mcSnapshot = this.getSnapshotForVersion(cache.baseIr.dataVersion, true);
     const rawMaterialization = materializeGroupedPatch(cache.baseIr, patchArtifact, cache.lockResult, {
       baseSiteIdentity,
       survivalFilter: state.record.survivalFilter,
-      snapshot: this.mcSnapshot,
+      snapshot: mcSnapshot,
       boundaryTruncated: opts?.boundaryTruncated ?? false,
       maxWallColumnHeight: opts?.maxWallColumnHeight ?? 128,
       maxExpandBlocks: state.record.maxExpandBlocks,
@@ -9556,7 +9636,7 @@ export class ProjectStore {
       patchArtifact,
       materialization: rawMaterialization,
       lockResult: cache.lockResult,
-      mcSnapshot: this.mcSnapshot,
+      mcSnapshot,
       survivalFilter: state.record.survivalFilter,
     });
     const impact = enrichImpactWithConstraints(rawMaterialization.impact, {
@@ -9571,7 +9651,7 @@ export class ProjectStore {
       materialization.ir,
       cache.baseSnapshot,
       materialization.editedIndices,
-      this.mcSnapshot,
+      mcSnapshot,
       {
         baseOffset: materialization.baseOffset,
         bannedBlockIds: state.record.survivalFilter.bannedBlockIds,
@@ -10006,6 +10086,7 @@ export class ProjectStore {
         );
       }
       const rawPoints = inspectPoints(ir, lockForTarget ?? cache.lockResult, opts.points, coordOffset, cache.baseIr.size);
+      const pointSnapshot = this.getSnapshotForVersion(ir.dataVersion, true);
       const enrichedPoints = rawPoints.map((pt) => {
         if (!pt.lock) return pt;
         const allowedOps = computeAllowedOpsForPoint(
@@ -10013,7 +10094,7 @@ export class ProjectStore {
           pt.lock.reason,
           pt.blockId,
           pt.properties,
-          this.mcSnapshot,
+          pointSnapshot,
         );
         const humanLabel = describeLockReasonZh(pt.lock.level, pt.lock.reason);
         return {
@@ -10055,9 +10136,10 @@ export class ProjectStore {
     if (opts.mode === "dark_spots") {
       const dimensionId = this.getProjectDimensionId(state);
       const dimOpts = dimensionId ? { dimensionId } : undefined;
-      const bl = useCurrent && snap ? snap.blockLight : computeBlockLight3D(ir, this.mcSnapshot);
-      const sl = useCurrent && snap ? snap.skyLight : computeSkyColumnLight(ir, this.mcSnapshot, dimOpts);
-      const ds = useCurrent && snap ? snap.darkSpots : computeSpawnableDarkSpots(ir, bl, sl, this.mcSnapshot, dimOpts);
+      const darkSpotSnapshot = this.getSnapshotForVersion(ir.dataVersion, true);
+      const bl = useCurrent && snap ? snap.blockLight : computeBlockLight3D(ir, darkSpotSnapshot);
+      const sl = useCurrent && snap ? snap.skyLight : computeSkyColumnLight(ir, darkSpotSnapshot, dimOpts);
+      const ds = useCurrent && snap ? snap.darkSpots : computeSpawnableDarkSpots(ir, bl, sl, darkSpotSnapshot, dimOpts);
       const res = queryDarkSpots(ds, {
         bbox: opts.bbox,
         minY: opts.minY,
@@ -10810,7 +10892,10 @@ export class ProjectStore {
               "candidateLitematicPath",
             );
             const candBytes = new Uint8Array(fs.readFileSync(resolvedCand));
-            const candidateIr = await readLitematic(candBytes, { requireSupportedDataVersion: true });
+            const candidateIr = await readBlueprint(candBytes, {
+              fileName: path.basename(resolvedCand),
+              requireSupportedDataVersion: true,
+            });
             const builtCand = buildDiffPatchFromCandidateIr({
               projectId: opts.projectId,
               expectedRevision: opts.expectedRevision,
@@ -10880,13 +10965,14 @@ export class ProjectStore {
           intentGroups.map((g) => g.groupId).filter((id) => !preservedDisabledSet.has(id)),
         );
 
+        const patchMcSnapshot = this.getSnapshotForVersion(cache.baseIr.dataVersion);
         let rawFullMat: MaterializeGroupedPatchResult;
         try {
           rawFullMat = materializeGroupedPatch(cache.baseIr, patchArtifact, cache.lockResult, {
             baseSiteIdentity,
             ...(preservedDisabledSet.size > 0 ? { enabledGroupIds: enabledAfterPreserve } : {}),
             survivalFilter: state.record.survivalFilter,
-            snapshot: this.mcSnapshot,
+            snapshot: patchMcSnapshot,
             boundaryTruncated: opts.boundaryTruncated ?? false,
             maxExpandBlocks: state.record.maxExpandBlocks,
           });
@@ -10910,7 +10996,7 @@ export class ProjectStore {
           patchArtifact,
           materialization: rawFullMat,
           lockResult: cache.lockResult,
-          mcSnapshot: this.mcSnapshot,
+          mcSnapshot: patchMcSnapshot,
           ...(preservedDisabledSet.size > 0 ? { enabledGroupIds: enabledAfterPreserve } : {}),
           survivalFilter: state.record.survivalFilter,
         });
@@ -10924,15 +11010,15 @@ export class ProjectStore {
 
         const applyDimId = this.getProjectDimensionId(state);
         const applyDimOpts = applyDimId ? { dimensionId: applyDimId } : undefined;
-        const blockLight = computeBlockLight3D(fullMat.ir, this.mcSnapshot);
-        const skyLight = computeSkyColumnLight(fullMat.ir, this.mcSnapshot, applyDimOpts);
-        const darkSpots = computeSpawnableDarkSpots(fullMat.ir, blockLight, skyLight, this.mcSnapshot, applyDimOpts);
+        const blockLight = computeBlockLight3D(fullMat.ir, patchMcSnapshot);
+        const skyLight = computeSkyColumnLight(fullMat.ir, patchMcSnapshot, applyDimOpts);
+        const darkSpots = computeSpawnableDarkSpots(fullMat.ir, blockLight, skyLight, patchMcSnapshot, applyDimOpts);
         const rawAudit = auditSurvival(
           cache.baseIr,
           fullMat.ir,
           cache.baseSnapshot,
           fullMat.editedIndices,
-          this.mcSnapshot,
+          patchMcSnapshot,
           {
             baseOffset: fullMat.baseOffset,
             precomputedBlockLight: blockLight,
@@ -11952,6 +12038,7 @@ export class ProjectStore {
       const baseSiteIdentity = this.getBaseSiteIdentity(state, cache);
       const t0 = performance.now();
       const activeMatRef = cache.activeSnapshot?.mat;
+      const trialAllSnapshot = this.getSnapshotForVersion(cache.baseIr.dataVersion);
       const results: TrialRevertDetailedResult[] = cache.activeGroups
         .filter((g) => enabledSet.has(g.groupId))
         .map((g) =>
@@ -11962,7 +12049,7 @@ export class ProjectStore {
                 cache.activePatchArtifact,
                 g.groupId,
                 cache.lockResult,
-                this.mcSnapshot,
+                trialAllSnapshot,
                 activeMatRef,
                 {
                   baseSiteIdentity,
@@ -11976,7 +12063,7 @@ export class ProjectStore {
                 cache.activeGroups!,
                 g.groupId,
                 cache.lockResult,
-                this.mcSnapshot,
+                trialAllSnapshot,
                 activeMatRef,
                 {
                   currentlyEnabledGroupIds: enabledSet,
@@ -12040,6 +12127,7 @@ export class ProjectStore {
       const baseSiteIdentity = this.getBaseSiteIdentity(state, cache);
       const t0 = performance.now();
       const activeMatRef = cache.activeSnapshot?.mat;
+      const trialSnapshot = this.getSnapshotForVersion(cache.baseIr.dataVersion);
       const trial: TrialRevertDetailedResult = cache.activePatchArtifact
         ? trialRevertGroupedPatch(
             cache.baseSnapshot,
@@ -12047,7 +12135,7 @@ export class ProjectStore {
             cache.activePatchArtifact,
             opts.groupId,
             cache.lockResult,
-            this.mcSnapshot,
+            trialSnapshot,
             activeMatRef,
             {
               baseSiteIdentity,
@@ -12061,7 +12149,7 @@ export class ProjectStore {
             cache.activeGroups,
             opts.groupId,
             cache.lockResult,
-            this.mcSnapshot,
+            trialSnapshot,
             activeMatRef,
             {
               currentlyEnabledGroupIds: enabledSet,
@@ -12379,6 +12467,8 @@ export class ProjectStore {
   async exportDelivery(opts: {
     readonly projectId: ProjectId;
     readonly outputPath?: string;
+    readonly format?: BlueprintFormat;
+    readonly allowFormatLossyFields?: boolean;
     readonly recycleFirst?: boolean;
     readonly expectedRevision: number;
     readonly allowDiagnosticDraft?: boolean;
@@ -12398,10 +12488,22 @@ export class ProjectStore {
       if (opts.allowDiagnosticDraft !== undefined && typeof opts.allowDiagnosticDraft !== "boolean") {
         throw new Error("EXPORT_INVALID_OPTION: `allowDiagnosticDraft` must be a strict boolean.");
       }
+      if (
+        opts.format !== undefined &&
+        opts.format !== "litematic" &&
+        opts.format !== "schem" &&
+        opts.format !== "nbt"
+      ) {
+        throw new Error('EXPORT_INVALID_OPTION: `format` must be "litematic", "schem", or "nbt".');
+      }
+      if (opts.allowFormatLossyFields !== undefined && typeof opts.allowFormatLossyFields !== "boolean") {
+        throw new Error("EXPORT_INVALID_OPTION: `allowFormatLossyFields` must be a strict boolean.");
+      }
       const allowDiagnosticDraft = opts.allowDiagnosticDraft === true;
+      const allowFormatLossyFields = opts.allowFormatLossyFields === true;
       const state = this.readPersistedState(opts.projectId);
       this.checkExpectedRevision(state, opts.expectedRevision);
-      assertSupportedRenovationVersion(state.record.dataVersion, "export_delivery");
+      assertVersionCapability(state.record.dataVersion, "blueprintExport", "export_delivery");
       const cache = await this.ensureProjectCache(state);
       const syncHeader = this.buildSyncHeader(state);
       const snap = cache.activeSnapshot;
@@ -12487,6 +12589,16 @@ export class ProjectStore {
 
       const ir = snap ? snap.mat.ir : cache.baseIr;
       const baseOffset = snap ? snap.mat.baseOffset : { x: 0, y: 0, z: 0 };
+      const sourceFormat: BlueprintFormat =
+        state.record.source.mode === "embedded_schematic"
+          ? inferBlueprintFormatFromRelPath(state.record.source.relativeBasePath)
+          : "litematic";
+      const targetFormat: BlueprintFormat = opts.format ?? sourceFormat;
+      const formatLossWarnings = checkBlueprintExportCompatibility(ir, targetFormat);
+      if (formatLossWarnings.length > 0 && !allowFormatLossyFields) {
+        throw new ExportFormatLossyBlockedError(targetFormat, formatLossWarnings);
+      }
+
       const activeGroupIds = snap ? [...snap.enabledGroupIds] : [];
       const disabledGroupIds = snap ? [...snap.disabledGroupIds] : [];
       const recycleFirst = opts.recycleFirst ?? state.record.survivalFilter.recycleFirst ?? true;
@@ -12499,9 +12611,10 @@ export class ProjectStore {
       const rand4 = crypto.randomBytes(2).toString("hex");
       const kindSuffix = deliveryKind === "diagnostic_draft" ? "_DRAFT" : "";
       const deliveryId = `${state.record.projectId}_r${state.record.revision}_${stampMs}_${rand4}${kindSuffix}`;
-      let litematicPath = opts.outputPath
+      const targetExt = `.${targetFormat}`;
+      let outputPath = opts.outputPath
         ? path.resolve(opts.outputPath)
-        : path.join(exportsDir, `${deliveryId}.litematic`);
+        : path.join(exportsDir, `${deliveryId}${targetExt}`);
 
       // Realpath-aware non-destructive guardrails (defeats Windows junctions, parent/sibling project overwrites, and browser-upload original overwrites!)
       const normReal = (p: string) => {
@@ -12514,20 +12627,21 @@ export class ProjectStore {
         child === dir || child.startsWith(dir + path.sep);
 
       if (deliveryKind === "diagnostic_draft") {
-        const rawTargetNorm = normReal(litematicPath);
+        const rawTargetNorm = normReal(outputPath);
         if (!isInsideDir(rawTargetNorm, exportsDirNorm)) {
           throw new Error(
             "EXPORT_DIAGNOSTIC_PATH_ISOLATED: Unverified or unapproved diagnostic drafts can only be written inside the project's isolated exports directory.",
           );
         }
-        // Always enforce `_DRAFT.litematic` filename suffix so a draft can NEVER masquerade as a verified deliverable!
-        if (!/_DRAFT\.litematic$/i.test(litematicPath)) {
-          const stripped = litematicPath.replace(/\.litematic$/i, "");
-          litematicPath = `${stripped}_DRAFT.litematic`;
+        // Always enforce `_DRAFT.<ext>` filename suffix so a draft can NEVER masquerade as a verified deliverable!
+        const draftSuffixRe = new RegExp(`_DRAFT\\.${targetFormat}$`, "i");
+        if (!draftSuffixRe.test(outputPath)) {
+          const stripped = outputPath.replace(/\.(litematic|schem|nbt)$/i, "");
+          outputPath = `${stripped}_DRAFT${targetExt}`;
         }
       }
 
-      const targetRealNorm = normReal(litematicPath);
+      const targetRealNorm = normReal(outputPath);
       if (isInsideDir(targetRealNorm, projectsRootNorm) && !isInsideDir(targetRealNorm, exportsDirNorm)) {
         throw new Error(
           "EXPORT_PROTECTED_PATH: Refusing to write inside protected Renoblock project storage (own/parent/sibling project files).",
@@ -12541,7 +12655,7 @@ export class ProjectStore {
           );
         }
       }
-      if (/[\\/]\.minecraft[\\/]saves(?:[\\/]|$)/i.test(litematicPath) || /[\\/]\.minecraft[\\/]saves(?:[\\/]|$)/i.test(targetRealNorm)) {
+      if (/[\\/]\.minecraft[\\/]saves(?:[\\/]|$)/i.test(outputPath) || /[\\/]\.minecraft[\\/]saves(?:[\\/]|$)/i.test(targetRealNorm)) {
         throw new Error("EXPORT_PROTECTED_PATH: Refusing to write directly inside read-only .minecraft/saves.");
       }
       // P1-10: Reject ANY outputPath resolving (via realpath) inside ANY project's linked `worldSource.worldDir`!
@@ -12554,16 +12668,18 @@ export class ProjectStore {
         }
       }
       // Strict new-file-only policy (S1/P1): NEVER silently overwrite an existing file (protects browser-uploaded or cloned-parent originals!).
-      if (fs.existsSync(litematicPath)) {
+      if (fs.existsSync(outputPath)) {
         throw new Error(
-          `EXPORT_FILE_EXISTS: Target output path already exists (${litematicPath}). Refusing to overwrite existing files; choose a new output filename.`,
+          `EXPORT_FILE_EXISTS: Target output path already exists (${outputPath}). Refusing to overwrite existing files; choose a new output filename.`,
         );
       }
 
       const bomJsonPath = path.join(exportsDir, `${deliveryId}_bom.json`);
       const bomMarkdownPath = path.join(exportsDir, `${deliveryId}_bom.md`);
 
-      const litematicBytes = await writeLitematic(ir, {
+      const blueprintBytes = await writeBlueprint(ir, {
+        format: targetFormat,
+        allowFormatLossyFields,
         name: `${state.record.displayName} (Renoblock r${state.record.revision}${deliveryKind === "diagnostic_draft" ? " DRAFT" : ""})`,
         author: "Renoblock",
       });
@@ -12585,12 +12701,14 @@ export class ProjectStore {
         revision: state.record.revision,
         dataVersion: ir.dataVersion,
         versionId: ir.versionId,
+        format: targetFormat,
+        ...(formatLossWarnings.length > 0 ? { formatLossWarnings } : {}),
         regionName: ir.originalFrame.regionName,
         sourceRegionCount: ir.originalFrame.sourceRegionCount ?? 1,
         deliveryKind,
-        litematicPath,
-        outputPath: litematicPath,
-        byteLength: litematicBytes.byteLength,
+        litematicPath: outputPath,
+        outputPath,
+        byteLength: blueprintBytes.byteLength,
         bomJsonPath,
         bomMarkdownPath,
         exportedSize: ir.size,
@@ -12604,13 +12722,13 @@ export class ProjectStore {
         newRegressionsCount,
       };
 
-      // P0-05: Write .litematic to a temp file, read back via readLitematic & verify 1:1 against active IR BEFORE atomic rename & receipt!
-      fs.mkdirSync(path.dirname(litematicPath), { recursive: true });
-      const tmpVerifyPath = `${litematicPath}.verify_${process.pid}_${crypto.randomBytes(3).toString("hex")}.tmp`;
-      fs.writeFileSync(tmpVerifyPath, litematicBytes);
+      // P0-05: Write blueprint to a sibling temp file, read back via readBlueprint & verify 1:1 against active IR BEFORE atomic rename & receipt!
+      fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+      const tmpVerifyPath = `${outputPath}.verify_${process.pid}_${crypto.randomBytes(3).toString("hex")}.tmp`;
+      fs.writeFileSync(tmpVerifyPath, blueprintBytes);
       try {
-        await verifyExportedLitematicReadBack(tmpVerifyPath, ir);
-        await renameFileWithRetry(tmpVerifyPath, litematicPath);
+        await verifyExportedBlueprintReadBack(tmpVerifyPath, ir, targetFormat);
+        await renameFileWithRetry(tmpVerifyPath, outputPath);
       } catch (err) {
         fs.rmSync(tmpVerifyPath, { force: true });
         throw err;
@@ -12621,6 +12739,8 @@ export class ProjectStore {
           projectId: opts.projectId,
           revision: state.record.revision,
           dataVersion: ir.dataVersion,
+          format: targetFormat,
+          ...(formatLossWarnings.length > 0 ? { formatLossWarnings } : {}),
           regionName: ir.originalFrame.regionName,
           sourceRegionCount: receipt.sourceRegionCount,
           status: deliveryKind,
@@ -12774,11 +12894,13 @@ export class ProjectStore {
           `HISTORICAL_BASE_SNAPSHOT_MISMATCH: Historical iteration #${iteration} base snapshot hash mismatch.`,
         );
       }
-      histBaseIr = await readLitematic(snapBytes, {
+      histBaseIr = await readBlueprint(snapBytes, {
+        fileName: iterRec.baseSnapshotRelPath,
         regionName: state.selectedRegionName,
         requireSupportedDataVersion: true,
       });
-      const histDefects = collectBaseDefectFingerprints(histBaseIr, this.mcSnapshot);
+      const histBaseSnapshotMc = this.getSnapshotForVersion(histBaseIr.dataVersion, true);
+      const histDefects = collectBaseDefectFingerprints(histBaseIr, histBaseSnapshotMc);
       const histBuilt = this.buildBaseSnapshotWithPacks(histBaseIr, state, histDefects);
       histBaseSnapshot = histBuilt.snapshot;
       histLockResult = histBuilt.lockResult;
@@ -12822,11 +12944,12 @@ export class ProjectStore {
       }
       const patchArtifact = JSON.parse(rawPatchBytes.toString("utf8")) as GroupedPatchArtifact;
       const trustedProducer = iterRec.producer ?? patchArtifact.producer;
+      const histMcSnapshot = this.getSnapshotForVersion(histBaseIr.dataVersion, true);
       mat = materializeGroupedPatch(histBaseIr, patchArtifact, histLockResult, {
         baseSiteIdentity: histBaseSiteIdentity,
         ...(rejectedSet.size > 0 ? { disabledGroupIds: rejectedSet } : {}),
         ...(trustedProducer !== "script_apply" ? { survivalFilter: state.record.survivalFilter } : {}),
-        snapshot: this.mcSnapshot,
+        snapshot: histMcSnapshot,
         boundaryTruncated: Boolean(iterRec.boundaryTruncated),
         maxExpandBlocks: state.record.maxExpandBlocks,
       });
@@ -12852,7 +12975,7 @@ export class ProjectStore {
         workerRes.groups,
         enabledSet,
         histLockResult,
-        this.mcSnapshot,
+        this.getSnapshotForVersion(histBaseIr.dataVersion, true),
       );
       groups = workerRes.groups;
     }
@@ -12861,9 +12984,10 @@ export class ProjectStore {
     const diffMask = computeChangedVoxelMask(histBaseIr, mat.ir, mat.baseOffset);
     const histDimId = this.getProjectDimensionId(state);
     const histDimOpts = histDimId ? { dimensionId: histDimId } : undefined;
-    const blockLight = computeBlockLight3D(mat.ir, this.mcSnapshot);
-    const skyLight = computeSkyColumnLight(mat.ir, this.mcSnapshot, histDimOpts);
-    const darkSpots = computeSpawnableDarkSpots(mat.ir, blockLight, skyLight, this.mcSnapshot, histDimOpts);
+    const histLightSnapshot = this.getSnapshotForVersion(mat.ir.dataVersion, true);
+    const blockLight = computeBlockLight3D(mat.ir, histLightSnapshot);
+    const skyLight = computeSkyColumnLight(mat.ir, histLightSnapshot, histDimOpts);
+    const darkSpots = computeSpawnableDarkSpots(mat.ir, blockLight, skyLight, histLightSnapshot, histDimOpts);
     const entry: HistoricalPreviewEntry = {
       mat,
       blockLight,
@@ -13012,6 +13136,7 @@ export class ProjectStore {
 
     return {
       project: state,
+      versionContext: getVersionContext(state.record.dataVersion),
       activePlan,
       annotations: state.record.annotations ?? [],
       settingsOrigin: this.getEffectiveSettingsOrigin(state.record),
@@ -14407,7 +14532,7 @@ export class ProjectStore {
       baseIr: baseIrForWorld,
       targetIr: targetIrForWorld,
       baseOffset,
-      snapshot: this.mcSnapshot,
+      snapshot: this.getSnapshotForVersion(state.record.dataVersion),
       extraBlockers: gateBlockers,
     });
 
@@ -14458,7 +14583,7 @@ export class ProjectStore {
     const liveExt = await extractWorldWindowToIr(worldDir, bounds, {
       dimensionId,
       maxVoxels: budget.limits.maxVoxels,
-      snapshot: this.mcSnapshot,
+      snapshot: this.getSnapshotForVersion(freshState.record.dataVersion),
     });
     const rebasedBaseBytes = await writeLitematic(liveExt.ir, { preserveOriginalSignedFrame: true });
     const rebasedBaseSha = crypto.createHash("sha256").update(rebasedBaseBytes).digest("hex");
@@ -14640,7 +14765,7 @@ export class ProjectStore {
           targetIr: targetIrForWorld,
           baseOffset: snap.mat.baseOffset,
           expectedPreviewDigest: expectedDigest,
-          snapshot: this.mcSnapshot,
+          snapshot: this.getSnapshotForVersion(state.record.dataVersion),
           onVerifyProjectStateInLock: async () => {
             // P0-03: Re-read persisted project.json AFTER acquiring cross-process project lock AND session.lock!
             const diskState = this.readPersistedState(opts.projectId);

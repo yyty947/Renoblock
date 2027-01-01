@@ -6,7 +6,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { Bounds3, BuildProfile, ProjectId, TransformD4, Vec3 } from "@renoblock/contracts";
 import {
   extractWorldWindowToIr,
-  readLitematic,
+  readBlueprint,
   scanWorldRegionsProgressive,
   traceOutOfBoxBoundaryDeps,
   writeLitematic,
@@ -87,10 +87,10 @@ Usage:
   renoblock player <group-decide|approve|configure|global-settings|exemplar-confirm> [--project <proj_id>] [--home <dir>] [--port 19417]
   renoblock world <scan|extract|trace> --world <worldDir> [--dimension <dim>] [--bounds <x0,y0,z0,x1,y1,z1>] [--out <file.litematic>] [--create-project] [--max-trace-depth <n>] [--sample-regions <n>]
   renoblock world <writeback|status|recover|rollback> --project <proj_id> [--dry-run | --commit --confirm-backup --preview-digest <sha> --expected-revision <n>] [--tx <txId>] [--home <dir>] [--port 19417]
-  renoblock compare <base.litematic> <candidate.litematic> [--profile survival_base|creative_landmark] [--boundary-truncated]
-  renoblock ledger <reconcile|accept-live> --project <proj_id> [--live <live.litematic>] [--accept-live] [--lock-hand-edits] [--lock] [--protect-mode advisory|lock] [--home <dir>] [--port 19417]
+  renoblock compare <base.litematic|.schem|.nbt> <candidate.litematic|.schem|.nbt> [--profile survival_base|creative_landmark] [--boundary-truncated]
+  renoblock ledger <reconcile|accept-live> --project <proj_id> [--live <live.litematic|.schem|.nbt>] [--accept-live] [--lock-hand-edits] [--lock] [--protect-mode advisory|lock] [--home <dir>] [--port 19417]
   renoblock exemplar <preview|confirm> --project <proj_id> [--exemplar-bounds <x0,y0,z0,x1,y1,z1> --target-anchor <x,y,z> | --patch <patchPath>] [--before <path>] [--after <path>] [--rot-y <0|90|180|270>] [--mirror-x] [--home <dir>] [--port 19417]
-  renoblock gametest (--project <proj_id> [--target current|base] | --schematic <file.litematic> [--region <name>]) [--contract <jsonOrFile>] [--test-id <id>] [--accept-mojang-eula] [--mirror auto|mojang|bmclapi] [--workdir <dir>]
+  renoblock gametest (--project <proj_id> [--target current|base] | --schematic <file.litematic|.schem|.nbt> [--region <name>]) [--contract <jsonOrFile>] [--test-id <id>] [--accept-mojang-eula] [--mirror auto|mojang|bmclapi] [--workdir <dir>]
 `);
 }
 
@@ -809,7 +809,7 @@ async function cmdCompare(
   const candPath = typeof flags.candidate === "string" ? flags.candidate : positionals[1] ?? "";
   if (!basePath || !candPath) {
     throw new Error(
-      "Usage: renoblock compare <base.litematic> <candidate.litematic> [--profile survival_base|creative_landmark] [--boundary-truncated]",
+      "Usage: renoblock compare <base.litematic|.schem|.nbt> <candidate.litematic|.schem|.nbt> [--profile survival_base|creative_landmark] [--boundary-truncated]",
     );
   }
   const baseAbs = path.resolve(basePath);
@@ -1175,7 +1175,7 @@ async function cmdGametest(flags: Readonly<Record<string, string | boolean>>): P
   const schematicPath = typeof flags.schematic === "string" ? flags.schematic : "";
   if (!projectId && !schematicPath) {
     throw new Error(
-      "Usage: renoblock gametest (--project <proj_id> [--target current|base] | --schematic <file.litematic> [--region <name>]) [--contract <jsonOrFile>] [--accept-mojang-eula] [--mirror auto|mojang|bmclapi]",
+      "Usage: renoblock gametest (--project <proj_id> [--target current|base] | --schematic <file.litematic|.schem|.nbt> [--region <name>]) [--contract <jsonOrFile>] [--accept-mojang-eula] [--mirror auto|mojang|bmclapi]",
     );
   }
   const actionContract = parseContractArg(flags.contract);
@@ -1255,7 +1255,8 @@ async function cmdGametest(flags: Readonly<Record<string, string | boolean>>): P
   }
 
   const abs = path.resolve(schematicPath);
-  const ir = await readLitematic(new Uint8Array(fs.readFileSync(abs)), {
+  const ir = await readBlueprint(new Uint8Array(fs.readFileSync(abs)), {
+    fileName: path.basename(abs),
     regionName: typeof flags.region === "string" ? flags.region : undefined,
     requireSupportedDataVersion: true,
   });

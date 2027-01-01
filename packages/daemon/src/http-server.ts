@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type {
+  BlueprintFormat,
   Bounds3,
   BuildProfile,
   GroupToggleState,
@@ -30,7 +31,7 @@ import {
   getProjectDir,
   type DaemonRuntimeInfo,
 } from "./paths.js";
-import { ProjectStore, type HandEditProtectMode } from "./project-store.js";
+import { ExportFormatLossyBlockedError, ProjectStore, type HandEditProtectMode } from "./project-store.js";
 import { buildCopyPasteAiPrompt, getHostSetupPlan, SUPPORTED_HOSTS } from "./setup.js";
 
 export const DAEMON_VERSION = "0.1.0-alpha.1";
@@ -739,7 +740,7 @@ export class RenoblockDaemonServer {
 
       if (pathname === "/api/projects/upload" && method === "POST") {
         const rawBytes = await readRawBody(req, MAX_SCHEMATIC_UPLOAD_BYTES);
-        const fileName = decodeHeaderFilename(req.headers["x-renoblock-filename"], "upload.litematic");
+        const fileName = decodeHeaderFilename(req.headers["x-renoblock-filename"], "");
         const displayName = decodeHeaderFilename(req.headers["x-renoblock-display-name"], "");
         const profileRaw = req.headers["x-renoblock-profile"];
         const buildProfile: BuildProfile =
@@ -765,24 +766,29 @@ export class RenoblockDaemonServer {
         return;
       }
 
-      if (pathname === "/api/projects" && method === "POST") {
+      if ((pathname === "/api/projects" || pathname === "/api/projects/from-path") && method === "POST") {
         const body = (await readJsonBody(req)) as {
           schematicPath?: string;
+          filePath?: string;
+          path?: string;
+          regionName?: string;
           displayName?: string;
           buildProfile?: BuildProfile;
           customPackPaths?: string[];
           renderOverview?: boolean;
         };
-        if (!body.schematicPath) {
+        const schematicPath = body.schematicPath ?? body.filePath ?? body.path;
+        if (!schematicPath) {
           sendJson(res, 400, { error: "BAD_REQUEST", message: "schematicPath is required" });
           return;
         }
         const created = await this.store.createProject({
-          schematicPath: body.schematicPath,
+          schematicPath,
+          regionName: body.regionName,
           displayName: body.displayName,
           buildProfile: body.buildProfile,
           customPackPaths: body.customPackPaths,
-          actor: "webui",
+          actor,
           renderOverview: body.renderOverview ?? false,
         });
         sendJson(res, 201, {
@@ -1090,6 +1096,25 @@ export class RenoblockDaemonServer {
           });
           return;
         }
+        if (
+          body.format !== undefined &&
+          body.format !== "litematic" &&
+          body.format !== "schem" &&
+          body.format !== "nbt"
+        ) {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: 'EXPORT_INVALID_OPTION: format must be "litematic", "schem", or "nbt".',
+          });
+          return;
+        }
+        if (body.allowFormatLossyFields !== undefined && typeof body.allowFormatLossyFields !== "boolean") {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "EXPORT_INVALID_OPTION: allowFormatLossyFields must be a boolean.",
+          });
+          return;
+        }
         if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision) || body.expectedRevision < 1) {
           sendJson(res, 400, {
             error: "BAD_REQUEST",
@@ -1100,6 +1125,8 @@ export class RenoblockDaemonServer {
         const result = await this.store.exportDelivery({
           projectId,
           outputPath: body.outputPath,
+          format: body.format as BlueprintFormat | undefined,
+          allowFormatLossyFields: body.allowFormatLossyFields as boolean | undefined,
           recycleFirst: body.recycleFirst,
           expectedRevision: body.expectedRevision,
           allowDiagnosticDraft: body.allowDiagnosticDraft,
@@ -1493,6 +1520,15 @@ export class RenoblockDaemonServer {
 
       sendJson(res, 404, { error: "NOT_FOUND", message: `Unknown project route ${method} ${pathname}` });
     } catch (err) {
+      if (err instanceof ExportFormatLossyBlockedError) {
+        sendJson(res, 400, {
+          error: "EXPORT_FORMAT_LOSSY_BLOCKED",
+          message: err.message,
+          format: err.targetFormat,
+          formatLossWarnings: err.warnings,
+        });
+        return;
+      }
       if (err instanceof PayloadTooLargeError) {
         sendJson(res, 413, { error: "PAYLOAD_TOO_LARGE", message: err.message });
         return;

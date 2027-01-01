@@ -14,7 +14,7 @@ import {
   type IntentPatchGroup,
   type RejectedOpDetail,
 } from "@renoblock/contracts";
-import { assertSupportedRenovationVersion, loadMc12111Snapshot } from "@renoblock/io";
+import { assertVersionCapability, loadVersionSnapshot } from "@renoblock/io";
 import { RenoblockScriptContext, type AutoLightDiagnostics, type LockComputationResult } from "@renoblock/core";
 
 export interface WorkerCachePayload {
@@ -141,6 +141,12 @@ export function stripRawSidecarForWorker(baseIr: CanonicalVoxelIR): CanonicalVox
       ...(baseIr.originalFrame.litematicSubVersion !== undefined
         ? { litematicSubVersion: baseIr.originalFrame.litematicSubVersion }
         : {}),
+      ...(baseIr.originalFrame.schemVersion !== undefined
+        ? { schemVersion: baseIr.originalFrame.schemVersion }
+        : {}),
+      ...(baseIr.originalFrame.paletteCount !== undefined
+        ? { paletteCount: baseIr.originalFrame.paletteCount }
+        : {}),
       regionName: baseIr.originalFrame.regionName,
       ...(baseIr.originalFrame.sourceRegionCount !== undefined
         ? { sourceRegionCount: baseIr.originalFrame.sourceRegionCount }
@@ -232,8 +238,8 @@ async function main(): Promise<void> {
     const payload = v8.deserialize(fs.readFileSync(cachePath)) as WorkerCachePayload;
     const sanitizedBaseIr = stripRawSidecarForWorker(payload.baseIr);
     const sanitizedSnapshot = stripBaseSnapshotForWorker(payload.baseSnapshot);
-    assertSupportedRenovationVersion(sanitizedBaseIr.dataVersion, "script-worker");
-    const mcSnapshot = loadMc12111Snapshot();
+    assertVersionCapability(sanitizedBaseIr.dataVersion, "sameVersionEdit", "script-worker");
+    const mcSnapshot = loadVersionSnapshot(sanitizedBaseIr.dataVersion);
     const ctx = new RenoblockScriptContext(sanitizedBaseIr, sanitizedSnapshot, seed, mcSnapshot, payload.lockResult);
 
     // Track real rejected op coordinates & reasons (compatible with both f9bb728 core & post-merge w25-core-io)
