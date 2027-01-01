@@ -109,10 +109,28 @@ export interface RawNbtSidecar {
   readonly pendingFluidTicks: ReadonlyArray<unknown>;
 }
 
+export type BlueprintFormat = "litematic" | "schem" | "nbt";
+
+export interface ExportFormatLossWarning {
+  readonly code:
+    | "PENDING_BLOCK_TICKS_UNSUPPORTED"
+    | "PENDING_FLUID_TICKS_UNSUPPORTED"
+    | "UNSET_VOXELS_FLATTENED_TO_AIR"
+    | "MULTI_PALETTE_FLATTENED"
+    | "BIOMES_UNSUPPORTED"
+    | "SCHEM_V2_ENTITIES_LIMITED";
+  readonly targetFormat: BlueprintFormat;
+  readonly affectedCount: number;
+  readonly message: string;
+  readonly humanLabel: string;
+}
+
 export interface OriginalSchematicFrame {
-  readonly format: "litematic" | "schem" | "nbt";
+  readonly format: BlueprintFormat;
   readonly sourceDataVersion: number;
   readonly litematicVersion?: number; readonly litematicSubVersion?: number;
+  readonly schemVersion?: 2 | 3;
+  readonly paletteCount?: number;
   readonly regionName: string;
   readonly sourceRegionCount?: number;
   readonly sourceRegionNames?: readonly string[];
@@ -327,6 +345,8 @@ export interface ExportDeliveryReceipt {
   readonly revision: number;
   readonly dataVersion: number;
   readonly versionId: string;
+  readonly format?: BlueprintFormat;
+  readonly formatLossWarnings?: readonly ExportFormatLossWarning[];
   readonly regionName: string;
   readonly sourceRegionCount: number;
   readonly deliveryKind: DeliveryKind;
@@ -570,6 +590,29 @@ export const MC_1_21_11_VERSION_CONTEXT: VersionContext = {
     blueprintExport: true,
     worldWriteBack: true, // Unlocked after D1 single-file atomic + live MC 1.21.11 verification
     liveActionVerify: true,
+  },
+};
+
+/**
+ * Java 26.2 (DataVersion 4903) — D2 declarative capability context.
+ * Backed by authentic offline `data/mc-26.2/` (misode/mcmeta@26.2-summary + net.minestom:data:26.2-rv3).
+ * Strictly separates blueprint capabilities from world/GameTest: `worldWriteBack` & `liveActionVerify`
+ * stay FALSE until Java 26.1+ migrated dimension dirs / UUID playerdata & 26.2 server GameTest are verified!
+ */
+export const MC_26_2_VERSION_CONTEXT: VersionContext = {
+  edition: "java",
+  versionId: "26.2",
+  dataVersion: 4903,
+  physicsSnapshotId: "mc-26.2-dv4903-v1",
+  rulesVersion: "d32-v1",
+  capabilities: {
+    identify: true,
+    readOnly: true,
+    sameVersionEdit: true,
+    render: true,
+    blueprintExport: true,
+    worldWriteBack: false,
+    liveActionVerify: false,
   },
 };
 
@@ -925,4 +968,23 @@ export interface WorldWriteBackReceipt {
   readonly crossChunkLightNotice?: string;
   readonly staleModLodCaches: readonly StaleModLodCacheNotice[];
   readonly committedAtIso: string;
+}
+
+/** Milestone D2/D3 multi-workzone & multi-window schema readiness (D-32). */
+export interface WorldWorkzoneSpec {
+  readonly workzoneId: string;
+  readonly label: string;
+  readonly dimensionId: DimensionId;
+  readonly bounds: Bounds3;
+  readonly dataVersion: number;
+  readonly createdAtIso: string;
+  readonly lastSyncedWorldStamp?: readonly WorldWindowRegionStamp[];
+}
+
+export interface MultiWindowDeltaRef {
+  readonly workzoneId: string;
+  readonly windowBounds: Bounds3;
+  readonly patchRelPath: string;
+  readonly baseSiteDigest: string;
+  readonly revision: number;
 }

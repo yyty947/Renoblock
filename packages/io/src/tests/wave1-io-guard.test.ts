@@ -395,11 +395,29 @@ test("getVersionContext returns MC_1_21_11_VERSION_CONTEXT for 4671 and read-onl
   assert.equal(supported.capabilities.worldWriteBack, true);
   assert.equal(supported.capabilities.liveActionVerify, true);
 
-  for (const dv of [4903, 3465]) {
+  // D2: Java 26.2 (dv=4903) has authentic offline snapshot for blueprints, while worldWriteBack & liveActionVerify STAY FALSE!
+  const v262 = getVersionContext(4903);
+  assert.equal(v262.edition, "java");
+  assert.equal(v262.versionId, "26.2");
+  assert.equal(v262.dataVersion, 4903);
+  assert.equal(v262.capabilities.identify, true);
+  assert.equal(v262.capabilities.readOnly, true);
+  assert.equal(v262.capabilities.sameVersionEdit, true);
+  assert.equal(v262.capabilities.render, true);
+  assert.equal(v262.capabilities.blueprintExport, true);
+  assert.equal(v262.capabilities.worldWriteBack, false);
+  assert.equal(v262.capabilities.liveActionVerify, false);
+
+  for (const [dv, expectedLabel] of [
+    [2586, "1.16.5"],
+    [3465, "1.20.1"],
+    [4780, "26.1"],
+    [99999, "dv-99999"],
+  ] as const) {
     const unsupported = getVersionContext(dv);
     assert.equal(unsupported.edition, "java");
     assert.equal(unsupported.dataVersion, dv);
-    assert.equal(unsupported.versionId, `dv-${dv}`);
+    assert.equal(unsupported.versionId, expectedLabel);
     assert.equal(unsupported.capabilities.identify, true);
     assert.equal(unsupported.capabilities.readOnly, true);
     assert.equal(unsupported.capabilities.sameVersionEdit, false);
@@ -420,9 +438,11 @@ test("getVersionContext returns MC_1_21_11_VERSION_CONTEXT for 4671 and read-onl
 
   // Confirm existing snapshot exports stay 100% intact
   assert.equal(isSupportedRenovationDataVersion(4671), true);
-  assert.equal(isSupportedRenovationDataVersion(4903), false);
+  assert.equal(isSupportedRenovationDataVersion(4903), true);
+  assert.equal(isSupportedRenovationDataVersion(3465), false);
   assert.doesNotThrow(() => assertSupportedRenovationVersion(4671));
-  assert.throws(() => assertSupportedRenovationVersion(4903), /Unsupported Minecraft DataVersion 4903/);
+  assert.doesNotThrow(() => assertSupportedRenovationVersion(4903));
+  assert.throws(() => assertSupportedRenovationVersion(3465), /Unsupported Minecraft DataVersion 3465/);
   const snap = loadMc12111Snapshot();
   assert.equal(isValidBlockState(snap, makeBlockState("minecraft:stone")), true);
   assert.equal(getBlockPhysics(snap, makeBlockState("minecraft:stone")).occludes, true);

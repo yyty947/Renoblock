@@ -30,6 +30,9 @@ const REQUIRED_DATA_FILES = [
   "data/mc-1.21.11/blocks-physics.json",
   "data/mc-1.21.11/blocks-whitelist.json",
   "data/mc-1.21.11/item-categories.json",
+  "data/mc-26.2/blocks-physics.json",
+  "data/mc-26.2/blocks-whitelist.json",
+  "data/mc-26.2/item-categories.json",
 ];
 
 const REQUIRED_SKILL_FILES = [

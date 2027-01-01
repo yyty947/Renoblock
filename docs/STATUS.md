@@ -1,15 +1,18 @@
 # Renoblock 实时项目看板（唯一活状态 · 严控 <= 80 行）
 
-- **当前阶段**　**里程碑 D1 止血与活档续改闭环（`D-32`）已全绿合入 `main` 并推送云端**（Codex 8 项 P0 + P1-09～15 + 存档差异审计 A～E + 标题栏三色存档灯与切工程防串台全部闭环；**211/211 离线单测 + WebUI 构建 + 7/7 `--strict-p0` 外部洁净单包 E2E + MC `1.21.11` 服务端 5 步真机联测全绿**）。
+- **当前阶段**　**里程碑 D2（声明式多版本 `26.2` `dv=4903` 真实离线物理快照 + `.schem` v2/v3 & `.nbt` 多格式无损读写 + 7 项能力矩阵逐入口硬校验 + 多窗口接口预留）启动执行中**。
 - **唯一权威路线**　[IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)（三支柱战略 + 里程碑 C/D/E，`D-32` 已正式将巨构/整城多窗口验证提级入 D3）。WebUI 整体视觉主题冻结至 E。
 - **项目约定**　GPL-3.0-only，已验证波次及时同步至 `origin`。
-- **最后更新**　2027-01-01 20:30
+- **最后更新**　2027-01-01 21:45
 
 ## 并行目录占用锁（动手前先登记，完工必释放）
 
 | 会话 / Worker | 独占目录或文件 | 任务简述 | 状态 |
 |---|---|---|---|
-| _（当前无活跃目录锁）_ | — | D1-Hardening 4 路 `/swarm` 锁已全部释放，准备进入里程碑 D2 | 空闲 |
+| `d2-io-formats` | `packages/io/src/{schem,structure-nbt,blueprint,litematic,mca-reader,index}.ts`、`packages/io/src/tests/{d2-multi-format-version,wave2-mca-reader}.test.ts` | `.schem` v2/v3、`.nbt` 稀疏 `UNSET`/多调色板、统一蓝图读写、`地下之家.litematic` `4903` 回环与 `26.1+` 维度路径 | 进行中 |
+| `d2-core-multiver` | `packages/core/src/{audit,locks,ledger,exemplar,indirect-impact,script-ctx,skeleton}.ts`、`packages/core/src/tests/d2-multiver-core.test.ts` | 核心分析/锁/审计/账本/脚本上下文解除 `1.21.11` 硬编码，原生兼容 `26.2` 新增方块 | 进行中 |
+| `d2-webui-formats` | `packages/web/src/{client/api,state/useWorkbench,ui/Modals,ui/RightInspector}.ts(x)` | 多格式上传（`.litematic`/`.schem`/`.nbt`）、导出格式切换、版本能力徽标与仅限支持直写版本显示 D1 卡片 | 进行中 |
+| `verifier` | 只读复核（无写锁） | D2 全量交叉复核与边界反例核验 | 就绪 |
 
 ## 最近 5 项已完成里程碑
 

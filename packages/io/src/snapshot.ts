@@ -3,9 +3,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   MC_1_21_11_VERSION_CONTEXT,
+  MC_26_2_VERSION_CONTEXT,
   type BlockPhysicsPredicate,
   type BlockStateSpec,
   type ItemCategoryBucket,
+  type VersionCapabilityMatrix,
   type VersionContext,
 } from "@renoblock/contracts";
 
@@ -65,19 +67,57 @@ const UNKNOWN_MOD_PREDICATE: BlockPhysicsPredicate = {
 
 export const SUPPORTED_RENOVATION_DATA_VERSION = 4671;
 export const SUPPORTED_RENOVATION_VERSION_ID = "1.21.11";
+export const MC_26_2_DATA_VERSION = 4903;
+
+/** Known Java Edition release DataVersions for honest read-only identification (no fake capability inheritance!). */
+export const KNOWN_JAVA_DATA_VERSIONS: Readonly<Record<number, string>> = {
+  2586: "1.16.5",
+  2730: "1.17.1",
+  2975: "1.18.2",
+  3120: "1.19.2",
+  3337: "1.19.4",
+  3465: "1.20.1",
+  3700: "1.20.4",
+  3839: "1.20.6",
+  3953: "1.21",
+  3955: "1.21.1",
+  4082: "1.21.3",
+  4189: "1.21.4",
+  4325: "1.21.5",
+  4440: "1.21.8",
+  4556: "1.21.10",
+  4671: "1.21.11",
+  4780: "26.1",
+  4903: "26.2",
+};
+
+interface BundledSnapshotDescriptor {
+  readonly dataVersion: number;
+  readonly versionDirName: string;
+  readonly context: VersionContext;
+}
+
+const BUNDLED_SNAPSHOTS: ReadonlyMap<number, BundledSnapshotDescriptor> = new Map([
+  [4671, { dataVersion: 4671, versionDirName: "mc-1.21.11", context: MC_1_21_11_VERSION_CONTEXT }],
+  [4903, { dataVersion: 4903, versionDirName: "mc-26.2", context: MC_26_2_VERSION_CONTEXT }],
+]);
+
+export function listBundledVersionContexts(): readonly VersionContext[] {
+  return [...BUNDLED_SNAPSHOTS.values()].map((d) => d.context);
+}
 
 export function isSupportedRenovationDataVersion(dataVersion: number): boolean {
-  return dataVersion === SUPPORTED_RENOVATION_DATA_VERSION;
+  return getVersionContext(dataVersion).capabilities.sameVersionEdit;
 }
 
 export function getVersionContext(dataVersion: number): VersionContext {
-  if (dataVersion === SUPPORTED_RENOVATION_DATA_VERSION) {
-    return MC_1_21_11_VERSION_CONTEXT;
-  }
   const normalizedDv = Number.isFinite(dataVersion) ? Math.trunc(dataVersion) : 0;
+  const bundled = BUNDLED_SNAPSHOTS.get(normalizedDv);
+  if (bundled) return bundled.context;
+  const knownVersionId = KNOWN_JAVA_DATA_VERSIONS[normalizedDv];
   return {
     edition: "java",
-    versionId: `dv-${normalizedDv}`,
+    versionId: knownVersionId ?? `dv-${normalizedDv}`,
     dataVersion: normalizedDv,
     physicsSnapshotId: "unsupported",
     rulesVersion: MC_1_21_11_VERSION_CONTEXT.rulesVersion,
@@ -93,15 +133,37 @@ export function getVersionContext(dataVersion: number): VersionContext {
   };
 }
 
+export function assertVersionCapability(
+  dataVersion: number,
+  capability: keyof VersionCapabilityMatrix,
+  context = "renovation",
+): VersionContext {
+  const vc = getVersionContext(dataVersion);
+  if (!vc.capabilities[capability]) {
+    const supported = listBundledVersionContexts()
+      .filter((c) => c.capabilities[capability])
+      .map((c) => `${c.versionId} (dv=${c.dataVersion})`)
+      .join(", ");
+    throw new Error(
+      `CAPABILITY_UNSUPPORTED:${capability}: Minecraft ${vc.versionId} (DataVersion ${vc.dataVersion}) does not support "${capability}" for ${context}. Currently verified versions for "${capability}": [${supported || "none"}].`,
+    );
+  }
+  return vc;
+}
+
 export function assertSupportedRenovationVersion(dataVersion: number, context = "renovation"): void {
   if (!isSupportedRenovationDataVersion(dataVersion)) {
+    const supported = listBundledVersionContexts()
+      .filter((c) => c.capabilities.sameVersionEdit)
+      .map((c) => `Java ${c.versionId} (DataVersion ${c.dataVersion})`)
+      .join(", ");
     throw new Error(
-      `Unsupported Minecraft DataVersion ${dataVersion} for ${context}. Verified renovation in v0.1a currently supports only Java ${SUPPORTED_RENOVATION_VERSION_ID} (DataVersion ${SUPPORTED_RENOVATION_DATA_VERSION}).`,
+      `Unsupported Minecraft DataVersion ${dataVersion} (${getVersionContext(dataVersion).versionId}) for ${context}. Verified same-version renovation currently supports: ${supported}.`,
     );
   }
 }
 
-let cached12111: McVersionSnapshot | null = null;
+const snapshotCache = new Map<number, McVersionSnapshot>();
 
 function resolveDataDir(versionDirName: string): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
@@ -116,13 +178,30 @@ function resolveDataDir(versionDirName: string): string {
   throw new Error(`Could not locate offline MC data snapshot directory: data/${versionDirName}`);
 }
 
-export function loadMc12111Snapshot(): McVersionSnapshot {
-  if (cached12111) return cached12111;
-  const dir = resolveDataDir("mc-1.21.11");
+/**
+ * Loads the authentic offline block whitelist, physics predicates & item categories for a bundled
+ * Minecraft DataVersion (`4671` -> 1.21.11, `4903` -> 26.2). NEVER silently substitutes another version!
+ */
+export function loadVersionSnapshot(dataVersion: number): McVersionSnapshot {
+  const normalizedDv = Number.isFinite(dataVersion) ? Math.trunc(dataVersion) : 0;
+  const cached = snapshotCache.get(normalizedDv);
+  if (cached) return cached;
+  const desc = BUNDLED_SNAPSHOTS.get(normalizedDv);
+  if (!desc) {
+    throw new Error(
+      `UNSUPPORTED_SNAPSHOT_VERSION: No bundled offline physics/whitelist snapshot exists for DataVersion ${normalizedDv} (${getVersionContext(normalizedDv).versionId}).`,
+    );
+  }
+  const dir = resolveDataDir(desc.versionDirName);
   const wl = JSON.parse(fs.readFileSync(path.join(dir, "blocks-whitelist.json"), "utf8")) as RawWhitelistFile;
   const ph = JSON.parse(fs.readFileSync(path.join(dir, "blocks-physics.json"), "utf8")) as RawPhysicsFile;
   const ic = JSON.parse(fs.readFileSync(path.join(dir, "item-categories.json"), "utf8")) as RawItemCategoriesFile;
-  cached12111 = {
+  if (wl.dataVersion !== desc.dataVersion || ph.dataVersion !== desc.dataVersion) {
+    throw new Error(
+      `CORRUPT_SNAPSHOT_VERSION: data/${desc.versionDirName} declares dv=${wl.dataVersion}/${ph.dataVersion}, expected ${desc.dataVersion}.`,
+    );
+  }
+  const snap: McVersionSnapshot = {
     versionId: wl.versionId,
     dataVersion: wl.dataVersion,
     blocks: wl.blocks,
@@ -130,7 +209,24 @@ export function loadMc12111Snapshot(): McVersionSnapshot {
     physicsByBlock: ph.blocks,
     itemCategories: ic.items,
   };
-  return cached12111;
+  snapshotCache.set(normalizedDv, snap);
+  return snap;
+}
+
+/**
+ * Returns the bundled snapshot when available, or falls back to 1.21.11 strictly for read-only
+ * diagnostic helpers on unbundled legacy blueprints (NEVER use for edit whitelisting!).
+ */
+export function loadVersionSnapshotOrFallbackReadOnly(dataVersion: number): McVersionSnapshot {
+  const normalizedDv = Number.isFinite(dataVersion) ? Math.trunc(dataVersion) : 0;
+  if (BUNDLED_SNAPSHOTS.has(normalizedDv)) {
+    return loadVersionSnapshot(normalizedDv);
+  }
+  return loadVersionSnapshot(SUPPORTED_RENOVATION_DATA_VERSION);
+}
+
+export function loadMc12111Snapshot(): McVersionSnapshot {
+  return loadVersionSnapshot(SUPPORTED_RENOVATION_DATA_VERSION);
 }
 
 export function isCanonicalAirBlockId(blockId: string): boolean {
