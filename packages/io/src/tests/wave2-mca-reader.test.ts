@@ -212,33 +212,125 @@ function resolveLocalRealWorld(worldName: string): string | null {
 // Synthetic Self-Contained Unit Tests (Always Run)
 // ---------------------------------------------------------------------------
 
-test("resolveDimensionSubdirs maps overworld, nether, end, custom dimensions, and rejects unsafe paths", () => {
+test("resolveDimensionSubdirs maps overworld, nether, end, custom dimensions for legacy (<4780) and Java 26.1+ (>=4780), and rejects unsafe paths", () => {
   const root = path.resolve("/fake/world");
-  assert.deepEqual(resolveDimensionSubdirs(root), {
-    dimensionId: "minecraft:overworld",
-    regionDir: path.join(root, "region"),
-    entitiesDir: path.join(root, "entities"),
-    poiDir: path.join(root, "poi"),
-  });
-  assert.deepEqual(resolveDimensionSubdirs(root, "the_nether"), {
-    dimensionId: "minecraft:the_nether",
-    regionDir: path.join(root, "DIM-1", "region"),
-    entitiesDir: path.join(root, "DIM-1", "entities"),
-    poiDir: path.join(root, "DIM-1", "poi"),
-  });
-  assert.deepEqual(resolveDimensionSubdirs(root, "minecraft:the_end"), {
-    dimensionId: "minecraft:the_end",
-    regionDir: path.join(root, "DIM1", "region"),
-    entitiesDir: path.join(root, "DIM1", "entities"),
-    poiDir: path.join(root, "DIM1", "poi"),
-  });
-  assert.deepEqual(resolveDimensionSubdirs(root, "twilightforest:twilight_forest"), {
-    dimensionId: "twilightforest:twilight_forest",
-    regionDir: path.join(root, "dimensions", "twilightforest", "twilight_forest", "region"),
-    entitiesDir: path.join(root, "dimensions", "twilightforest", "twilight_forest", "entities"),
-    poiDir: path.join(root, "dimensions", "twilightforest", "twilight_forest", "poi"),
-  });
+  // Legacy (undefined and <4780, e.g., 1.21.11 dv=4671)
+  for (const legacyDv of [undefined, 4671, 4779] as const) {
+    assert.deepEqual(resolveDimensionSubdirs(root, undefined, legacyDv), {
+      dimensionId: "minecraft:overworld",
+      regionDir: path.join(root, "region"),
+      entitiesDir: path.join(root, "entities"),
+      poiDir: path.join(root, "poi"),
+    });
+    assert.deepEqual(resolveDimensionSubdirs(root, "the_nether", legacyDv), {
+      dimensionId: "minecraft:the_nether",
+      regionDir: path.join(root, "DIM-1", "region"),
+      entitiesDir: path.join(root, "DIM-1", "entities"),
+      poiDir: path.join(root, "DIM-1", "poi"),
+    });
+    assert.deepEqual(resolveDimensionSubdirs(root, "minecraft:the_end", legacyDv), {
+      dimensionId: "minecraft:the_end",
+      regionDir: path.join(root, "DIM1", "region"),
+      entitiesDir: path.join(root, "DIM1", "entities"),
+      poiDir: path.join(root, "DIM1", "poi"),
+    });
+    assert.deepEqual(resolveDimensionSubdirs(root, "twilightforest:twilight_forest", legacyDv), {
+      dimensionId: "twilightforest:twilight_forest",
+      regionDir: path.join(root, "dimensions", "twilightforest", "twilight_forest", "region"),
+      entitiesDir: path.join(root, "dimensions", "twilightforest", "twilight_forest", "entities"),
+      poiDir: path.join(root, "dimensions", "twilightforest", "twilight_forest", "poi"),
+    });
+  }
+
+  // Java 26.1+ (>=4780, e.g., 26.1 dv=4780 and 26.2 dv=4903): ALL dimensions under dimensions/<ns>/<path>/
+  for (const modernDv of [4780, 4903] as const) {
+    assert.deepEqual(resolveDimensionSubdirs(root, undefined, modernDv), {
+      dimensionId: "minecraft:overworld",
+      regionDir: path.join(root, "dimensions", "minecraft", "overworld", "region"),
+      entitiesDir: path.join(root, "dimensions", "minecraft", "overworld", "entities"),
+      poiDir: path.join(root, "dimensions", "minecraft", "overworld", "poi"),
+    });
+    assert.deepEqual(resolveDimensionSubdirs(root, "the_nether", modernDv), {
+      dimensionId: "minecraft:the_nether",
+      regionDir: path.join(root, "dimensions", "minecraft", "the_nether", "region"),
+      entitiesDir: path.join(root, "dimensions", "minecraft", "the_nether", "entities"),
+      poiDir: path.join(root, "dimensions", "minecraft", "the_nether", "poi"),
+    });
+    assert.deepEqual(resolveDimensionSubdirs(root, "minecraft:the_end", modernDv), {
+      dimensionId: "minecraft:the_end",
+      regionDir: path.join(root, "dimensions", "minecraft", "the_end", "region"),
+      entitiesDir: path.join(root, "dimensions", "minecraft", "the_end", "entities"),
+      poiDir: path.join(root, "dimensions", "minecraft", "the_end", "poi"),
+    });
+    assert.deepEqual(resolveDimensionSubdirs(root, "twilightforest:twilight_forest", modernDv), {
+      dimensionId: "twilightforest:twilight_forest",
+      regionDir: path.join(root, "dimensions", "twilightforest", "twilight_forest", "region"),
+      entitiesDir: path.join(root, "dimensions", "twilightforest", "twilight_forest", "entities"),
+      poiDir: path.join(root, "dimensions", "twilightforest", "twilight_forest", "poi"),
+    });
+  }
+
   assert.throws(() => resolveDimensionSubdirs(root, "mod:../escape"), RangeError);
+  assert.throws(() => resolveDimensionSubdirs(root, "mod:../escape", 4903), RangeError);
+});
+
+test("synthetic .mca: Java 26.2 (dv=4903) migrated dimensions/minecraft/{overworld,the_nether}/ scanned & extracted cleanly", async () => {
+  const worldDir = makeTempWorldDir("java262-migrated-dims");
+  try {
+    const owRegionDir = path.join(worldDir, "dimensions", "minecraft", "overworld", "region");
+    const netherRegionDir = path.join(worldDir, "dimensions", "minecraft", "the_nether", "region");
+    fs.mkdirSync(owRegionDir, { recursive: true });
+    fs.mkdirSync(netherRegionDir, { recursive: true });
+    await writeSyntheticLevelDat(worldDir, "Java262World", 4903, "26.2");
+
+    const owChunk = {
+      DataVersion: new NBT.Int32(4903),
+      Status: "minecraft:full",
+      xPos: new NBT.Int32(0),
+      zPos: new NBT.Int32(0),
+      sections: [makeSection(4, [{ lx: 1, ly: 0, lz: 1, Name: "minecraft:cinnabar_bricks" }])],
+    };
+    const netherChunk = {
+      DataVersion: new NBT.Int32(4903),
+      Status: "minecraft:full",
+      xPos: new NBT.Int32(0),
+      zPos: new NBT.Int32(0),
+      sections: [makeSection(4, [{ lx: 2, ly: 0, lz: 2, Name: "minecraft:sulfur" }])],
+    };
+    fs.writeFileSync(
+      path.join(owRegionDir, "r.0.0.mca"),
+      await buildSyntheticMcaBuffer([{ lx: 0, lz: 0, compressionType: 2, nbt: owChunk }]),
+    );
+    fs.writeFileSync(
+      path.join(netherRegionDir, "r.0.0.mca"),
+      await buildSyntheticMcaBuffer([{ lx: 0, lz: 0, compressionType: 2, nbt: netherChunk }]),
+    );
+
+    const owScan = await scanWorldRegionsProgressive(worldDir);
+    assert.equal(owScan.dataVersion, 4903);
+    assert.equal(owScan.regionCount, 1);
+    assert.equal(owScan.regionDir, owRegionDir);
+
+    const owExt = await extractWorldWindowToIr(worldDir, {
+      min: { x: 0, y: 64, z: 0 },
+      max: { x: 3, y: 65, z: 3 },
+    });
+    assert.equal(owExt.ir.dataVersion, 4903);
+    assert.equal(owExt.ir.versionId, "26.2");
+    const cinnIdx = voxelIndex(1, 0, 1, owExt.ir.size);
+    assert.equal(owExt.ir.palette[owExt.ir.paletteIndices[cinnIdx]!]!.blockId, "minecraft:cinnabar_bricks");
+
+    const netherExt = await extractWorldWindowToIr(
+      worldDir,
+      { min: { x: 0, y: 64, z: 0 }, max: { x: 3, y: 65, z: 3 } },
+      { dimensionId: "minecraft:the_nether" },
+    );
+    assert.equal(netherExt.dimensionId, "minecraft:the_nether");
+    const sulfIdx = voxelIndex(2, 0, 2, netherExt.ir.size);
+    assert.equal(netherExt.ir.palette[netherExt.ir.paletteIndices[sulfIdx]!]!.blockId, "minecraft:sulfur");
+  } finally {
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
 });
 
 test("synthetic .mca: missing chunk slot -> missing_slot & VoxelPresence.UNSET (never AIR)", async () => {

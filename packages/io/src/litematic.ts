@@ -5,11 +5,13 @@ import {
   voxelIndex,
   VoxelPresence,
   type BlockStateSpec,
+  type BlueprintFormat,
   type CanonicalVoxelIR,
   type CardinalDir,
   type DesensitizedBlockEntityMeta,
   type DesensitizedEntityMeta,
   type EntityPosAnchor,
+  type ExportFormatLossWarning,
   type ItemCategoryBucket,
   type OriginalSchematicFrame,
   type RawNbtSidecar,
@@ -18,10 +20,11 @@ import {
 } from "@renoblock/contracts";
 import { DEFAULT_MAX_DECOMPRESSED_BYTES, gunzipConcatSafe, gzipCompress } from "./gzip.js";
 import {
-  assertSupportedRenovationVersion,
+  assertVersionCapability,
   classifyItem,
+  getVersionContext,
   isCanonicalAirBlockId,
-  loadMc12111Snapshot,
+  loadVersionSnapshotOrFallbackReadOnly,
   type McVersionSnapshot,
 } from "./snapshot.js";
 
@@ -268,7 +271,7 @@ function readVec3Int(obj: Record<string, unknown> | undefined): Vec3 {
   return { x: toNum(obj?.x), y: toNum(obj?.y), z: toNum(obj?.z) };
 }
 
-function computeMinCorner(position: Vec3, signedSize: Vec3): Vec3 {
+export function computeMinCorner(position: Vec3, signedSize: Vec3): Vec3 {
   return {
     x: signedSize.x < 0 ? position.x + signedSize.x + 1 : position.x,
     y: signedSize.y < 0 ? position.y + signedSize.y + 1 : position.y,
@@ -276,7 +279,7 @@ function computeMinCorner(position: Vec3, signedSize: Vec3): Vec3 {
   };
 }
 
-function computeAbsSize(signedSize: Vec3): Size3 {
+export function computeAbsSize(signedSize: Vec3): Size3 {
   return { x: Math.abs(signedSize.x), y: Math.abs(signedSize.y), z: Math.abs(signedSize.z) };
 }
 
@@ -397,7 +400,7 @@ function hasNonEmptySignLines(textCompound: unknown): boolean {
   return false;
 }
 
-function desensitizeBlockEntity(
+export function desensitizeBlockEntity(
   rawTe: Record<string, unknown>,
   snapshot: McVersionSnapshot,
 ): DesensitizedBlockEntityMeta {
@@ -446,7 +449,7 @@ function parseIntArrayPos(val: unknown): Vec3 | null {
   return null;
 }
 
-function normalizeEntityFromFirstCorner(
+export function normalizeEntityFromFirstCorner(
   clonedEnt: Record<string, unknown>,
   firstCornerOffset: Vec3,
 ): DesensitizedEntityMeta {
@@ -523,6 +526,15 @@ function normalizeEntityFromFirstCorner(
     };
   }
 
+  // Recursively normalize nested Passengers into the same coordinate frame when shifting.
+  if ((dx !== 0 || dy !== 0 || dz !== 0) && Array.isArray(clonedEnt.Passengers)) {
+    for (const passenger of clonedEnt.Passengers) {
+      if (passenger && typeof passenger === "object" && !Array.isArray(passenger)) {
+        shiftEntityInNbt(passenger as Record<string, unknown>, dx, dy, dz, undefined, 1);
+      }
+    }
+  }
+
   let facing: CardinalDir | undefined;
   const rawFacing = clonedEnt.facing ?? clonedEnt.Facing;
   if (rawFacing !== undefined) {
@@ -534,7 +546,7 @@ function normalizeEntityFromFirstCorner(
   return { id, pos, anchor, ...(facing ? { facing } : {}) };
 }
 
-function deepCloneNbt<T>(val: T): T {
+export function deepCloneNbt<T>(val: T): T {
   if (val === null || typeof val !== "object") return val;
   if (val instanceof NBT.Int8) return new NBT.Int8(val.valueOf()) as unknown as T;
   if (val instanceof NBT.Int16) return new NBT.Int16(val.valueOf()) as unknown as T;
@@ -1016,8 +1028,8 @@ export async function readLitematic(
   const inflated = gunzipConcatSafe(bytes, maxBytes);
   const header = inspectLitematicHeaderFromInflated(inflated);
 
-  if (options.requireSupportedDataVersion) {
-    assertSupportedRenovationVersion(header.dataVersion, "litematic import");
+  if (options.requireSupportedDataVersion !== false) {
+    assertVersionCapability(header.dataVersion, "sameVersionEdit", "litematic import");
   }
   if (header.regionNames.length === 0) throw new Error("Litematic file contains no regions");
 
@@ -1057,7 +1069,7 @@ export async function readLitematic(
     );
   }
 
-  const snapshot = options.snapshot ?? loadMc12111Snapshot();
+  const snapshot = options.snapshot ?? loadVersionSnapshotOrFallbackReadOnly(header.dataVersion);
   const parsed = await NBT.read(inflated, { endian: "big", compression: null, bedrockLevel: false });
   const root = parsed.data as Record<string, unknown>;
 
@@ -1141,10 +1153,11 @@ export async function readLitematic(
     metadata: deepCloneNbt((root.Metadata ?? {}) as Record<string, unknown>),
   };
 
+  const versionCtx = getVersionContext(dataVersion);
   const sidecar: RawNbtSidecar = { blockEntities, entities, pendingBlockTicks, pendingFluidTicks };
   return {
-    edition: "java",
-    versionId: dataVersion === 4671 ? "1.21.11" : `dv-${dataVersion}`,
+    edition: versionCtx.edition,
+    versionId: versionCtx.versionId,
     dataVersion,
     size,
     palette,
@@ -1161,13 +1174,15 @@ function shiftIntPosInNbt(nbt: Record<string, unknown>, dx: number, dy: number, 
   if (nbt.z !== undefined) nbt.z = new NBT.Int32(toNum(nbt.z) + dz);
 }
 
-function shiftEntityInNbt(
+export function shiftEntityInNbt(
   nbt: Record<string, unknown>,
   dx: number,
   dy: number,
   dz: number,
   legacyTileSynced?: boolean,
+  depth = 0,
 ): void {
+  if (depth > 32) return;
   if (Array.isArray(nbt.Pos) && nbt.Pos.length >= 3) {
     nbt.Pos = [toNum(nbt.Pos[0]) + dx, toNum(nbt.Pos[1]) + dy, toNum(nbt.Pos[2]) + dz];
   }
@@ -1191,6 +1206,182 @@ function shiftEntityInNbt(
     nbt.TileY = new NBT.Int32(toNum(nbt.TileY) + dy);
     nbt.TileZ = new NBT.Int32(toNum(nbt.TileZ) + dz);
   }
+  if (Array.isArray(nbt.Passengers)) {
+    for (const passenger of nbt.Passengers) {
+      if (passenger && typeof passenger === "object" && !Array.isArray(passenger)) {
+        shiftEntityInNbt(passenger as Record<string, unknown>, dx, dy, dz, undefined, depth + 1);
+      }
+    }
+  }
+}
+
+export function hasBlueprintBiomesMetadata(
+  metadata: Readonly<Record<string, unknown>> | undefined,
+): boolean {
+  if (!metadata) return false;
+  return (
+    metadata.__renoblockBiomes !== undefined ||
+    metadata.Biomes !== undefined ||
+    metadata.BiomeData !== undefined ||
+    metadata.BiomePalette !== undefined
+  );
+}
+
+/**
+ * Computes honest, deterministic format-loss warnings BEFORE exporting a `CanonicalVoxelIR`
+ * to `.litematic`, `.schem`, or `.nbt` so lossless sidecar/sparse/palette/biome data is NEVER silently dropped.
+ */
+export function checkBlueprintExportCompatibility(
+  ir: CanonicalVoxelIR,
+  targetFormat: BlueprintFormat,
+  opts?: { readonly schemVersion?: 2 | 3 },
+): readonly ExportFormatLossWarning[] {
+  const warnings: ExportFormatLossWarning[] = [];
+  const pendingBlockTickCount = ir.sidecar.pendingBlockTicks.length;
+  const pendingFluidTickCount = ir.sidecar.pendingFluidTicks.length;
+  let unsetVoxelCount = 0;
+  for (let i = 0; i < ir.presence.length; i++) {
+    const p = ir.presence[i]!;
+    if (p === VoxelPresence.UNSET || p === VoxelPresence.SKIP) unsetVoxelCount++;
+  }
+  const paletteCount = ir.originalFrame.paletteCount ?? 1;
+  const hasBiomes = hasBlueprintBiomesMetadata(ir.originalFrame.metadata);
+
+  if (targetFormat === "schem") {
+    const schemVersion = opts?.schemVersion ?? 3;
+    if (pendingBlockTickCount > 0) {
+      warnings.push({
+        code: "PENDING_BLOCK_TICKS_UNSUPPORTED",
+        targetFormat,
+        affectedCount: pendingBlockTickCount,
+        message: `Sponge .schem does not support PendingBlockTicks (${pendingBlockTickCount} scheduled block tick(s) would be dropped).`,
+        humanLabel: `Sponge .schem 不支持待执行方块计划刻（将丢失 ${pendingBlockTickCount} 条）`,
+      });
+    }
+    if (pendingFluidTickCount > 0) {
+      warnings.push({
+        code: "PENDING_FLUID_TICKS_UNSUPPORTED",
+        targetFormat,
+        affectedCount: pendingFluidTickCount,
+        message: `Sponge .schem does not support PendingFluidTicks (${pendingFluidTickCount} scheduled fluid tick(s) would be dropped).`,
+        humanLabel: `Sponge .schem 不支持待执行流体计划刻（将丢失 ${pendingFluidTickCount} 条）`,
+      });
+    }
+    if (unsetVoxelCount > 0) {
+      warnings.push({
+        code: "UNSET_VOXELS_FLATTENED_TO_AIR",
+        targetFormat,
+        affectedCount: unsetVoxelCount,
+        message: `Sponge .schem is dense and cannot distinguish UNSET/SKIP voids from air (${unsetVoxelCount} voxel(s) would be flattened to minecraft:air).`,
+        humanLabel: `Sponge .schem 不支持稀疏留空（${unsetVoxelCount} 格未设置体素将被压平为空气）`,
+      });
+    }
+    if (paletteCount > 1) {
+      warnings.push({
+        code: "MULTI_PALETTE_FLATTENED",
+        targetFormat,
+        affectedCount: paletteCount,
+        message: `Sponge .schem supports only a single palette (${paletteCount} structure palettes would be flattened to the active palette).`,
+        humanLabel: `Sponge .schem 仅支持单套调色板（原 ${paletteCount} 套调色板将被合并为当前套）`,
+      });
+    }
+    if (schemVersion === 2 && ir.sidecar.entities.length > 0) {
+      let extraFieldEntityCount = 0;
+      for (const ent of ir.sidecar.entities) {
+        if (ent.rawNbt && typeof ent.rawNbt === "object" && !Array.isArray(ent.rawNbt)) {
+          const keys = Object.keys(ent.rawNbt as Record<string, unknown>);
+          if (keys.some((k) => k !== "id" && k !== "Id" && k !== "Pos")) {
+            extraFieldEntityCount++;
+          }
+        }
+      }
+      if (extraFieldEntityCount > 0) {
+        warnings.push({
+          code: "SCHEM_V2_ENTITIES_LIMITED",
+          targetFormat,
+          affectedCount: extraFieldEntityCount,
+          message: `Sponge .schem v2 flattens entity NBT without v3 Data isolation (${extraFieldEntityCount} entity/entities carry extended NBT fields). Prefer Sponge v3 for lossless entity export.`,
+          humanLabel: `Sponge .schem v2 对扩展实体字段支持有限（涉及 ${extraFieldEntityCount} 个实体，建议导出 v3）`,
+        });
+      }
+    }
+  } else if (targetFormat === "nbt") {
+    if (pendingBlockTickCount > 0) {
+      warnings.push({
+        code: "PENDING_BLOCK_TICKS_UNSUPPORTED",
+        targetFormat,
+        affectedCount: pendingBlockTickCount,
+        message: `Vanilla Structure .nbt does not support PendingBlockTicks (${pendingBlockTickCount} scheduled block tick(s) would be dropped).`,
+        humanLabel: `原版结构 .nbt 不支持待执行方块计划刻（将丢失 ${pendingBlockTickCount} 条）`,
+      });
+    }
+    if (pendingFluidTickCount > 0) {
+      warnings.push({
+        code: "PENDING_FLUID_TICKS_UNSUPPORTED",
+        targetFormat,
+        affectedCount: pendingFluidTickCount,
+        message: `Vanilla Structure .nbt does not support PendingFluidTicks (${pendingFluidTickCount} scheduled fluid tick(s) would be dropped).`,
+        humanLabel: `原版结构 .nbt 不支持待执行流体计划刻（将丢失 ${pendingFluidTickCount} 条）`,
+      });
+    }
+    if (hasBiomes) {
+      warnings.push({
+        code: "BIOMES_UNSUPPORTED",
+        targetFormat,
+        affectedCount: 1,
+        message: "Vanilla Structure .nbt does not support embedded biome data (Biomes would be dropped).",
+        humanLabel: "原版结构 .nbt 不支持群系数据（将丢失原有群系信息）",
+      });
+    }
+  } else if (targetFormat === "litematic") {
+    if (hasBiomes) {
+      warnings.push({
+        code: "BIOMES_UNSUPPORTED",
+        targetFormat,
+        affectedCount: 1,
+        message: "Litematica .litematic does not support embedded biome data (Biomes would be dropped).",
+        humanLabel: "Litematica .litematic 不支持群系数据（将丢失原有群系信息）",
+      });
+    }
+    if (paletteCount > 1) {
+      warnings.push({
+        code: "MULTI_PALETTE_FLATTENED",
+        targetFormat,
+        affectedCount: paletteCount,
+        message: `Litematica .litematic supports only a single palette per region (${paletteCount} structure palettes would be flattened to the active palette).`,
+        humanLabel: `Litematica .litematic 仅支持单套调色板（原 ${paletteCount} 套调色板将被合并为当前套）`,
+      });
+    }
+    if (unsetVoxelCount > 0) {
+      warnings.push({
+        code: "UNSET_VOXELS_FLATTENED_TO_AIR",
+        targetFormat,
+        affectedCount: unsetVoxelCount,
+        message: `Litematica .litematic is dense and cannot distinguish UNSET/SKIP voids from air (${unsetVoxelCount} voxel(s) would be flattened to minecraft:air).`,
+        humanLabel: `Litematica .litematic 不支持稀疏留空（${unsetVoxelCount} 格未设置体素将被压平为空气）`,
+      });
+    }
+  }
+
+  return warnings;
+}
+
+export function assertBlueprintExportCompatible(
+  ir: CanonicalVoxelIR,
+  targetFormat: BlueprintFormat,
+  opts?: { readonly schemVersion?: 2 | 3; readonly allowFormatLossyFields?: boolean },
+): readonly ExportFormatLossWarning[] {
+  const warnings = checkBlueprintExportCompatibility(ir, targetFormat, {
+    ...(opts?.schemVersion !== undefined ? { schemVersion: opts.schemVersion } : {}),
+  });
+  if (warnings.length > 0 && opts?.allowFormatLossyFields !== true) {
+    const summary = warnings.map((w) => `${w.code}(${w.affectedCount})`).join(", ");
+    throw new Error(
+      `EXPORT_FORMAT_LOSSY_BLOCKED: Refusing to silently drop data when exporting to ".${targetFormat}": [${summary}]. ` +
+      `Pass { allowFormatLossyFields: true } explicitly to acknowledge lossy export.`,
+    );
+  }
+  return warnings;
 }
 
 /**

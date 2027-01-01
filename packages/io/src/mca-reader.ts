@@ -36,8 +36,9 @@ import {
 } from "./litematic.js";
 import {
   classifyItem,
+  getVersionContext,
   isCanonicalAirBlockId,
-  loadMc12111Snapshot,
+  loadVersionSnapshotOrFallbackReadOnly,
   SUPPORTED_RENOVATION_DATA_VERSION,
   SUPPORTED_RENOVATION_VERSION_ID,
   type McVersionSnapshot,
@@ -349,37 +350,50 @@ function dimensionYLimits(dimensionId: DimensionId): readonly [number, number] {
   return [-64, 319];
 }
 
+/** Java Edition 26.1+ DataVersion threshold where all dimensions moved under `dimensions/<ns>/<path>/`. */
+export const JAVA_26_1_MIGRATED_DIMENSION_DATA_VERSION = 4780;
+
 /**
  * Resolves read-only `region/`, `entities/`, and `poi/` subdirectories for any standard or custom dimension.
+ * - Legacy (`dataVersion === undefined || dataVersion < 4780`): `region/`, `DIM-1/region`, `DIM1/region`, `dimensions/<ns>/<path>/region`.
+ * - Java 26.1+ (`dataVersion >= 4780`): ALL dimensions (overworld/nether/end/custom) live under `dimensions/<ns>/<path>/{region,entities,poi}`.
  */
 export function resolveDimensionSubdirs(
   worldDir: string,
   dimensionId?: DimensionId | string,
+  dataVersion?: number,
 ): DimensionSubdirs {
   const normalized = normalizeDimensionId(dimensionId ?? "minecraft:overworld");
-  if (normalized === "minecraft:overworld") {
-    return {
-      dimensionId: normalized,
-      regionDir: path.join(worldDir, "region"),
-      entitiesDir: path.join(worldDir, "entities"),
-      poiDir: path.join(worldDir, "poi"),
-    };
-  }
-  if (normalized === "minecraft:the_nether") {
-    return {
-      dimensionId: normalized,
-      regionDir: path.join(worldDir, "DIM-1", "region"),
-      entitiesDir: path.join(worldDir, "DIM-1", "entities"),
-      poiDir: path.join(worldDir, "DIM-1", "poi"),
-    };
-  }
-  if (normalized === "minecraft:the_end") {
-    return {
-      dimensionId: normalized,
-      regionDir: path.join(worldDir, "DIM1", "region"),
-      entitiesDir: path.join(worldDir, "DIM1", "entities"),
-      poiDir: path.join(worldDir, "DIM1", "poi"),
-    };
+  const useMigrated261Layout =
+    dataVersion !== undefined &&
+    Number.isFinite(dataVersion) &&
+    dataVersion >= JAVA_26_1_MIGRATED_DIMENSION_DATA_VERSION;
+
+  if (!useMigrated261Layout) {
+    if (normalized === "minecraft:overworld") {
+      return {
+        dimensionId: normalized,
+        regionDir: path.join(worldDir, "region"),
+        entitiesDir: path.join(worldDir, "entities"),
+        poiDir: path.join(worldDir, "poi"),
+      };
+    }
+    if (normalized === "minecraft:the_nether") {
+      return {
+        dimensionId: normalized,
+        regionDir: path.join(worldDir, "DIM-1", "region"),
+        entitiesDir: path.join(worldDir, "DIM-1", "entities"),
+        poiDir: path.join(worldDir, "DIM-1", "poi"),
+      };
+    }
+    if (normalized === "minecraft:the_end") {
+      return {
+        dimensionId: normalized,
+        regionDir: path.join(worldDir, "DIM1", "region"),
+        entitiesDir: path.join(worldDir, "DIM1", "entities"),
+        poiDir: path.join(worldDir, "DIM1", "poi"),
+      };
+    }
   }
 
   const colonIdx = normalized.indexOf(":");
@@ -1179,9 +1193,13 @@ export async function scanWorldRegionsProgressive(
     throw new Error(`World directory does not exist: ${resolvedWorldDir}`);
   }
 
+  const warnings: string[] = [];
+  const levelMeta = await readWorldLevelDat(resolvedWorldDir, warnings);
+
   const { dimensionId, regionDir, entitiesDir } = resolveDimensionSubdirs(
     resolvedWorldDir,
     options.dimensionId,
+    levelMeta.dataVersion,
   );
   const [dimMinY, dimMaxY] = dimensionYLimits(dimensionId);
   const maxChunkBytes = options.maxChunkDecompressedBytes ?? DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES;
@@ -1189,9 +1207,6 @@ export async function scanWorldRegionsProgressive(
     1,
     options.maxChunksPerRegion ?? DEFAULT_MAX_CHUNKS_PER_REGION_SAMPLE,
   );
-
-  const warnings: string[] = [];
-  const levelMeta = await readWorldLevelDat(resolvedWorldDir, warnings);
 
   if (!fs.existsSync(regionDir) || !fs.statSync(regionDir).isDirectory()) {
     warnings.push(`Region directory not found for ${dimensionId}: ${regionDir}`);
@@ -1944,14 +1959,16 @@ export async function extractWorldWindowToIr(
     `world window [${bounds.min.x},${bounds.min.y},${bounds.min.z}]..[${bounds.max.x},${bounds.max.y},${bounds.max.z}]`,
   );
 
+  const warnings: string[] = [];
+  const levelMeta = await readWorldLevelDat(resolvedWorldDir, warnings);
+
   const { dimensionId, regionDir, entitiesDir } = resolveDimensionSubdirs(
     resolvedWorldDir,
     options.dimensionId,
+    levelMeta.dataVersion,
   );
   const includeEntities = options.includeEntities !== false;
   const maxChunkBytes = options.maxChunkDecompressedBytes ?? DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES;
-  const warnings: string[] = [];
-  const levelMeta = await readWorldLevelDat(resolvedWorldDir, warnings);
 
   const loadTerrainRegion = createReadOnlyRegionCache(regionDir);
   const loadEntitiesRegion = createReadOnlyRegionCache(entitiesDir);
@@ -2001,7 +2018,11 @@ export async function extractWorldWindowToIr(
 
   let cachedSnapshot: McVersionSnapshot | null = options.snapshot ?? null;
   const getSnapshot = (): McVersionSnapshot => {
-    if (!cachedSnapshot) cachedSnapshot = loadMc12111Snapshot();
+    if (!cachedSnapshot) {
+      cachedSnapshot = loadVersionSnapshotOrFallbackReadOnly(
+        detectedDataVersion ?? SUPPORTED_RENOVATION_DATA_VERSION,
+      );
+    }
     return cachedSnapshot;
   };
 
@@ -2359,7 +2380,7 @@ export async function extractWorldWindowToIr(
   const finalVersionId =
     finalDataVersion === SUPPORTED_RENOVATION_DATA_VERSION
       ? SUPPORTED_RENOVATION_VERSION_ID
-      : (levelMeta.versionName ?? `dv-${finalDataVersion}`);
+      : (levelMeta.versionName ?? getVersionContext(finalDataVersion).versionId);
   const resolvedRegionName =
     options.regionName ??
     `${levelMeta.levelName ?? path.basename(resolvedWorldDir)}_${bounds.min.x}_${bounds.min.y}_${bounds.min.z}`;
@@ -2505,7 +2526,12 @@ export async function traceOutOfBoxBoundaryDeps(
     throw new RangeError(`Invalid maxTraceDepth ${maxTraceDepth}: must be an integer >= 1`);
   }
   const maxChunkBytes = options.maxChunkDecompressedBytes ?? DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES;
-  const { regionDir } = resolveDimensionSubdirs(resolvedWorldDir, options.dimensionId);
+  const levelMeta = await readWorldLevelDat(resolvedWorldDir, []);
+  const { regionDir } = resolveDimensionSubdirs(
+    resolvedWorldDir,
+    options.dimensionId,
+    levelMeta.dataVersion,
+  );
 
   const loadRegion = createReadOnlyRegionCache(regionDir);
   const chunkCache = new Map<string, LazyChunkRecord>();

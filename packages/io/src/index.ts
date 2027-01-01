@@ -2,5 +2,8 @@ export * from "./gzip.js";
 export * from "./snapshot.js";
 export * from "./d4.js";
 export * from "./litematic.js";
+export * from "./schem.js";
+export * from "./structure-nbt.js";
+export * from "./blueprint.js";
 export * from "./mca-reader.js";
 export * from "./mca-writer.js";
