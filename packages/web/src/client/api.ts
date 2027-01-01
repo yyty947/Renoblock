@@ -306,9 +306,11 @@ export interface WorldLiveReconcileResponse {
   readonly canAutoContinue: boolean;
   readonly liveSiteDigest: string;
   readonly protectedHandEditPositions: readonly Vec3[];
+  readonly remainingBom?: DeliveryBom | null;
   readonly summary: {
     readonly builtAsPlannedCount: number;
     readonly playerHandEditedCount: number;
+    readonly runtimeStateOnlyCount?: number;
     readonly unbuiltPendingCount: number;
     readonly ambiguousConflictCount: number;
   };

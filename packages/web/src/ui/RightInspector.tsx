@@ -662,10 +662,22 @@ export function RightInspector({ wb, viewportApiRef }: RightInspectorProps) {
             已按方案落位 {wb.worldReconcilePreview.summary.builtAsPlannedCount} 格 · 亲手新改{" "}
             {wb.worldReconcilePreview.summary.playerHandEditedCount} 格 · 待建{" "}
             {wb.worldReconcilePreview.summary.unbuiltPendingCount} 格
+            {(wb.worldReconcilePreview.summary.runtimeStateOnlyCount ?? 0) > 0
+              ? ` · 已自动过滤日常变化 ${wb.worldReconcilePreview.summary.runtimeStateOnlyCount} 处`
+              : ""}
             {wb.worldReconcilePreview.summary.ambiguousConflictCount > 0
               ? ` · 冲突 ${wb.worldReconcilePreview.summary.ambiguousConflictCount} 格`
               : ""}
           </Caption1>
+          {wb.worldReconcilePreview.remainingBom && (
+            <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
+              按当前实景剩余施工估算：需新备{" "}
+              {wb.worldReconcilePreview.remainingBom.netPlace.reduce((acc, item) => acc + item.count, 0)} 格
+              {wb.worldReconcilePreview.remainingBom.demolish.length > 0
+                ? ` · 待拆 ${wb.worldReconcilePreview.remainingBom.demolish.reduce((acc, item) => acc + item.count, 0)} 格`
+                : ""}
+            </Caption1>
+          )}
           <div className="rb-row" style={{ gap: 6, flexWrap: "wrap" }}>
             {!reconcileHasHandEdits && reconcileHasCompletedProgress ? (
               <Button

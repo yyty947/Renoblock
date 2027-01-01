@@ -93,9 +93,11 @@ import {
   auditSurvival,
   collectBaseDefectFingerprints,
   computeBlockLight3D,
+  computeCanonicalIrContentDigest,
   computeCompactWriteDiff,
   computeDeliveryBom,
   computeNaturalHeightmap,
+  computeRemainingDeliveryBom,
   computeSiteIdentityDigest,
   computeSkyColumnLight,
   computeSpawnableDarkSpots,
@@ -4808,32 +4810,12 @@ async function withProjectFileLock<T>(projectDir: string, fn: () => Promise<T>):
 function computeDeterministicLiveSiteSourceDigest(
   ir: CanonicalVoxelIR,
   dimensionId?: DimensionId,
+  worldBounds?: Bounds3,
 ): string {
-  const sidecarOnly = computeSiteIdentityDigest(ir, "", dimensionId).sidecarHash;
-  const h = crypto.createHash("sha256");
-  h.update("live_site_content_v1|");
-  h.update(
-    JSON.stringify({
-      edition: ir.edition,
-      dataVersion: ir.dataVersion,
-      dimensionId: dimensionId ?? "",
-      size: ir.size,
-      origin: ir.originalFrame.originalPosition,
-      signedSize: ir.originalFrame.originalSignedSize,
-      negativeShift: ir.originalFrame.negativeShift,
-      palette: ir.palette.map((s) => s.stateStr),
-      sidecarHash: sidecarOnly,
-    }),
-  );
-  h.update("|");
-  h.update(ir.presence);
-  h.update("|");
-  const idxBytes = Buffer.allocUnsafe(ir.paletteIndices.length * 2);
-  for (let i = 0; i < ir.paletteIndices.length; i++) {
-    idxBytes.writeUInt16LE(ir.paletteIndices[i]!, i * 2);
-  }
-  h.update(idxBytes);
-  return h.digest("hex");
+  return computeCanonicalIrContentDigest(ir, {
+    ...(dimensionId ? { dimensionId } : {}),
+    ...(worldBounds ? { worldBounds } : {}),
+  });
 }
 
 function extractWorldAirVariants(ir: CanonicalVoxelIR): {
@@ -5774,15 +5756,16 @@ export class ProjectStore {
     };
   }
 
-  private ensureBaseLightCache(cache: LoadedProjectCache): {
+  private ensureBaseLightCache(cache: LoadedProjectCache, dimensionId?: DimensionId): {
     readonly blockLight: Uint8Array;
     readonly skyLight: Uint8Array;
     readonly darkSpots: SpawnableDarkSpotSet;
   } {
     if (!cache.baseBlockLight || !cache.baseSkyLight || !cache.baseDarkSpots) {
+      const dimOpts = dimensionId ? { dimensionId } : undefined;
       const bl = computeBlockLight3D(cache.baseIr, this.mcSnapshot);
-      const sl = computeSkyColumnLight(cache.baseIr, this.mcSnapshot);
-      const ds = computeSpawnableDarkSpots(cache.baseIr, bl, sl, this.mcSnapshot);
+      const sl = computeSkyColumnLight(cache.baseIr, this.mcSnapshot, dimOpts);
+      const ds = computeSpawnableDarkSpots(cache.baseIr, bl, sl, this.mcSnapshot, dimOpts);
       cache.baseBlockLight = bl;
       cache.baseSkyLight = sl;
       cache.baseDarkSpots = ds;
@@ -5868,7 +5851,7 @@ export class ProjectStore {
 
   private getBaseSiteIdentity(state: PersistedProjectState, cache: LoadedProjectCache): SiteIdentityDigest {
     const sourceSha = state.record.source.mode === "embedded_schematic" ? state.record.source.sha256 : "";
-    return computeSiteIdentityDigest(cache.baseIr, sourceSha);
+    return computeSiteIdentityDigest(cache.baseIr, sourceSha, this.getProjectDimensionId(state));
   }
 
   private computeCurrentApprovalTarget(
@@ -6300,13 +6283,16 @@ export class ProjectStore {
       }
     }
 
+    const dimId = this.getProjectDimensionId(state);
+    const dimOpts = dimId ? { dimensionId: dimId } : undefined;
     const blockLight = computeBlockLight3D(mat.ir, this.mcSnapshot);
-    const skyLight = computeSkyColumnLight(mat.ir, this.mcSnapshot);
-    const darkSpots = computeSpawnableDarkSpots(mat.ir, blockLight, skyLight, this.mcSnapshot);
+    const skyLight = computeSkyColumnLight(mat.ir, this.mcSnapshot, dimOpts);
+    const darkSpots = computeSpawnableDarkSpots(mat.ir, blockLight, skyLight, this.mcSnapshot, dimOpts);
     const rawAudit = auditSurvival(cache.baseIr, mat.ir, cache.baseSnapshot, mat.editedIndices, this.mcSnapshot, {
       baseOffset: mat.baseOffset,
       precomputedBlockLight: blockLight,
       bannedBlockIds: state.record.survivalFilter.bannedBlockIds,
+      ...(dimId ? { dimensionId: dimId } : {}),
     });
     const audit = activeImpact
       ? mergeImpactIntoAuditReport(rawAudit, activeImpact, resurrection.findings)
@@ -7573,8 +7559,8 @@ export class ProjectStore {
       const liveIr = await readLitematic(liveBytes, {
         requireSupportedDataVersion: true,
       });
-      // P1-09: Deterministic timestamp-free digest over canonical IR + sidecarHash + dataVersion + dimensionId + frame!
-      const liveSha = computeDeterministicLiveSiteSourceDigest(liveIr, dimensionId);
+      // P1-09: Deterministic timestamp-free digest over canonical IR + sidecarHash + dataVersion + dimensionId + worldBounds + frame!
+      const liveSha = computeDeterministicLiveSiteSourceDigest(liveIr, dimensionId, bounds);
       return { liveIr, liveSha, liveSourceKind: "world_mca", liveAirVariants };
     }
     throw new Error(opts.requireErrorPrefix);
@@ -7602,6 +7588,7 @@ export class ProjectStore {
     readonly temporarilyHiddenGroupIds: ConstructionLedgerReport["temporarilyHiddenGroupIds"];
     readonly ambiguousConflicts: ConstructionLedgerReport["ambiguousConflicts"];
     readonly groupProgress: ConstructionLedgerReport["groupProgress"];
+    readonly remainingBom: DeliveryBom | null;
     readonly summary: ConstructionLedgerReport["summary"];
   }> {
     const state = this.readPersistedState(opts.projectId);
@@ -7626,6 +7613,7 @@ export class ProjectStore {
         groups: cache.activeGroups ?? [],
       });
 
+    const dimId = this.getProjectDimensionId(state);
     const report = reconcileConstructionLedger({
       lastConfirmedBaseIr: cache.baseIr,
       previousPatch,
@@ -7636,8 +7624,21 @@ export class ProjectStore {
       currentLiveSiteIr: liveIr,
       baseSourceFileSha256: baseSiteIdentity.sourceFileSha256,
       liveSourceFileSha256: liveSha,
+      ...(dimId ? { dimensionId: dimId } : {}),
+      ...(state.worldSource?.bounds ? { worldBounds: state.worldSource.bounds } : {}),
+      stableLiveContentDigest: true,
       snapshot: this.mcSnapshot,
     });
+
+    const remainingBom =
+      report.frameAligned && cache.activeSnapshot
+        ? computeRemainingDeliveryBom(
+            liveIr,
+            cache.activeSnapshot.mat.ir,
+            state.record.survivalFilter.recycleFirst ?? true,
+            cache.activeSnapshot.mat.baseOffset,
+          )
+        : null;
 
     return {
       syncHeader,
@@ -7652,6 +7653,7 @@ export class ProjectStore {
       temporarilyHiddenGroupIds: report.temporarilyHiddenGroupIds,
       ambiguousConflicts: report.ambiguousConflicts,
       groupProgress: report.groupProgress,
+      remainingBom,
       summary: report.summary,
     };
   }
@@ -7744,6 +7746,7 @@ export class ProjectStore {
           groups: cache.activeGroups ?? [],
         });
 
+      const acceptDimId = this.getProjectDimensionId(state);
       const report = reconcileConstructionLedger({
         lastConfirmedBaseIr: cache.baseIr,
         previousPatch,
@@ -7754,6 +7757,9 @@ export class ProjectStore {
         currentLiveSiteIr: liveIr,
         baseSourceFileSha256: baseSiteIdentity.sourceFileSha256,
         liveSourceFileSha256: liveSha,
+        ...(acceptDimId ? { dimensionId: acceptDimId } : {}),
+        ...(state.worldSource?.bounds ? { worldBounds: state.worldSource.bounds } : {}),
+        stableLiveContentDigest: true,
         snapshot: this.mcSnapshot,
       });
 
@@ -8022,7 +8028,11 @@ export class ProjectStore {
           regionName: state.selectedRegionName,
           requireSupportedDataVersion: true,
         });
-        const rebasedBaseSiteIdentity = computeSiteIdentityDigest(reloadedBaseIr, rebasedBaseSha);
+        const rebasedBaseSiteIdentity = computeSiteIdentityDigest(
+          reloadedBaseIr,
+          rebasedBaseSha,
+          this.getProjectDimensionId(state),
+        );
         nextBaseSiteDigest = rebasedBaseSiteIdentity.compositeDigest;
 
         // Atomically update ONLY `<projectDir>/source/base.litematic` (NEVER user's original schematic!)
@@ -9310,8 +9320,9 @@ export class ProjectStore {
     const ir = useCurrent ? snap!.mat.ir : cache.baseIr;
     const baseOffset = useCurrent ? snap!.mat.baseOffset : { x: 0, y: 0, z: 0 };
     const sourceSha = state.record.source.mode === "embedded_schematic" ? state.record.source.sha256 : "";
-    const baseSiteIdentity = computeSiteIdentityDigest(cache.baseIr, sourceSha);
-    const siteIdentity = useCurrent ? computeSiteIdentityDigest(ir, sourceSha) : baseSiteIdentity;
+    const wsDimId = this.getProjectDimensionId(state);
+    const baseSiteIdentity = computeSiteIdentityDigest(cache.baseIr, sourceSha, wsDimId);
+    const siteIdentity = useCurrent ? computeSiteIdentityDigest(ir, sourceSha, wsDimId) : baseSiteIdentity;
 
     const vol = ir.size.x * ir.size.y * ir.size.z;
     const alignedPermMask = new Uint8Array(vol);
@@ -9516,7 +9527,11 @@ export class ProjectStore {
       requireSupportedDataVersion: true,
     });
     const baseSiteIdentity = this.getBaseSiteIdentity(state, cache);
-    const candidateSiteIdentity = computeSiteIdentityDigest(candidateIr, candSha);
+    const candidateSiteIdentity = computeSiteIdentityDigest(
+      candidateIr,
+      candSha,
+      this.getProjectDimensionId(state),
+    );
 
     const { patchArtifact, sidecarDiff } = buildDiffPatchFromCandidateIr({
       projectId,
@@ -10039,9 +10054,10 @@ export class ProjectStore {
 
     if (opts.mode === "dark_spots") {
       const dimensionId = this.getProjectDimensionId(state);
+      const dimOpts = dimensionId ? { dimensionId } : undefined;
       const bl = useCurrent && snap ? snap.blockLight : computeBlockLight3D(ir, this.mcSnapshot);
-      const sl = useCurrent && snap ? snap.skyLight : computeSkyColumnLight(ir, this.mcSnapshot);
-      const ds = useCurrent && snap ? snap.darkSpots : computeSpawnableDarkSpots(ir, bl, sl, this.mcSnapshot);
+      const sl = useCurrent && snap ? snap.skyLight : computeSkyColumnLight(ir, this.mcSnapshot, dimOpts);
+      const ds = useCurrent && snap ? snap.darkSpots : computeSpawnableDarkSpots(ir, bl, sl, this.mcSnapshot, dimOpts);
       const res = queryDarkSpots(ds, {
         bbox: opts.bbox,
         minY: opts.minY,
@@ -10906,9 +10922,11 @@ export class ProjectStore {
         });
         const fullMat: MaterializeGroupedPatchResult = { ...rawFullMat, impact: enrichedImpact };
 
+        const applyDimId = this.getProjectDimensionId(state);
+        const applyDimOpts = applyDimId ? { dimensionId: applyDimId } : undefined;
         const blockLight = computeBlockLight3D(fullMat.ir, this.mcSnapshot);
-        const skyLight = computeSkyColumnLight(fullMat.ir, this.mcSnapshot);
-        const darkSpots = computeSpawnableDarkSpots(fullMat.ir, blockLight, skyLight, this.mcSnapshot);
+        const skyLight = computeSkyColumnLight(fullMat.ir, this.mcSnapshot, applyDimOpts);
+        const darkSpots = computeSpawnableDarkSpots(fullMat.ir, blockLight, skyLight, this.mcSnapshot, applyDimOpts);
         const rawAudit = auditSurvival(
           cache.baseIr,
           fullMat.ir,
@@ -10919,6 +10937,7 @@ export class ProjectStore {
             baseOffset: fullMat.baseOffset,
             precomputedBlockLight: blockLight,
             bannedBlockIds: state.record.survivalFilter.bannedBlockIds,
+            ...(applyDimId ? { dimensionId: applyDimId } : {}),
           },
         );
         const effectiveAudit = mergeImpactIntoAuditReport(rawAudit, enrichedImpact, [
@@ -12763,7 +12782,11 @@ export class ProjectStore {
       const histBuilt = this.buildBaseSnapshotWithPacks(histBaseIr, state, histDefects);
       histBaseSnapshot = histBuilt.snapshot;
       histLockResult = histBuilt.lockResult;
-      histBaseSiteIdentity = computeSiteIdentityDigest(histBaseIr, snapSha);
+      histBaseSiteIdentity = computeSiteIdentityDigest(
+        histBaseIr,
+        snapSha,
+        this.getProjectDimensionId(state),
+      );
     }
 
     let mat: MaterializeResult;
@@ -12836,9 +12859,11 @@ export class ProjectStore {
 
     const enabledGroupIds = groups.map((g) => g.groupId).filter((id) => !rejectedSet.has(id));
     const diffMask = computeChangedVoxelMask(histBaseIr, mat.ir, mat.baseOffset);
+    const histDimId = this.getProjectDimensionId(state);
+    const histDimOpts = histDimId ? { dimensionId: histDimId } : undefined;
     const blockLight = computeBlockLight3D(mat.ir, this.mcSnapshot);
-    const skyLight = computeSkyColumnLight(mat.ir, this.mcSnapshot);
-    const darkSpots = computeSpawnableDarkSpots(mat.ir, blockLight, skyLight, this.mcSnapshot);
+    const skyLight = computeSkyColumnLight(mat.ir, this.mcSnapshot, histDimOpts);
+    const darkSpots = computeSpawnableDarkSpots(mat.ir, blockLight, skyLight, this.mcSnapshot, histDimOpts);
     const entry: HistoricalPreviewEntry = {
       mat,
       blockLight,

@@ -1453,6 +1453,7 @@ test("Wave 2.5 · P0-13 & P1-11 & P1-04: hot maxExpandBlocks tighten, historical
     rev = it3.syncHeader.currentRevision;
 
     const histBefore = await daemon.store.getBinaryScene(pid, { iter: 2 });
+    const activeBefore = await daemon.store.getBinaryScene(pid);
     const rej = await daemon.store.manageGroups({
       projectId: pid,
       action: "toggle",
@@ -1463,15 +1464,21 @@ test("Wave 2.5 · P0-13 & P1-11 & P1-04: hot maxExpandBlocks tighten, historical
     });
     rev = (rej.syncHeader as { currentRevision: number }).currentRevision;
     const histAfter = await daemon.store.getBinaryScene(pid, { iter: 2 });
+    const activeAfter = await daemon.store.getBinaryScene(pid);
+    assert.equal(
+      Buffer.compare(Buffer.from(histBefore.bytes), Buffer.from(histAfter.bytes)),
+      0,
+      "P1-09 historical immutability: snapshotted historical iter #2 MUST stay unchanged when today's active build rejects grp/a",
+    );
     assert.notEqual(
-      histBefore.bytes,
-      histAfter.bytes,
-      "Historical preview outer cache MUST NOT return stale reference after rejecting grp/a",
+      activeBefore.bytes,
+      activeAfter.bytes,
+      "Active scene cache MUST invalidate immediately after rejecting grp/a",
     );
     assert.equal(
-      Buffer.compare(Buffer.from(histBefore.bytes), Buffer.from(histAfter.bytes)) !== 0,
+      Buffer.compare(Buffer.from(activeBefore.bytes), Buffer.from(activeAfter.bytes)) !== 0,
       true,
-      "Historical preview bytes MUST reflect newly rejected grp/a",
+      "Active scene bytes MUST reflect newly rejected grp/a",
     );
 
     // 3. P1-04: MCP inspect_space(mode="compare_candidate") is strictly read-only (zero revision mutation!)

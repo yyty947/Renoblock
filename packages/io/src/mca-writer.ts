@@ -3821,7 +3821,11 @@ export async function auditLiveWorldSafetyForRollback(opts: {
       const fullAabbCells = collectAabbProtectedCells(pp.x, pp.y, pp.z, 0.60, 1.80);
       const bodyAabbCells = collectAabbBodyCells(pp.x, pp.y, pp.z, 0.60, 1.80);
       const hitChange = fullAabbCells.find((c) => restoredChangesMap.has(posKey(c.x, c.y, c.z)));
-      const hitSolid = bodyAabbCells.find((c) => isRestoredCellSolidBlocking(c));
+      // Only flag solid-body overlap on cells whose restored state ACTUALLY differs from live state
+      // (avoids false positives on players standing on unchanged bottom slabs, farmland, dirt_path, soul_sand, or mud!).
+      const hitSolid = bodyAabbCells.find(
+        (c) => restoredChangesMap.has(posKey(c.x, c.y, c.z)) && isRestoredCellSolidBlocking(c),
+      );
       const hit = hitChange ?? hitSolid;
       if (hit) {
         blockers.push({
@@ -3845,6 +3849,7 @@ export async function auditLiveWorldSafetyForRollback(opts: {
     changedPosMap: restoredChangesMap,
     inlineChunkEntities,
     extraSolidBodyCheck: (pos) =>
+      restoredChangesMap.has(posKey(pos.x, pos.y, pos.z)) &&
       pos.x >= opts.worldBounds.min.x &&
       pos.x <= opts.worldBounds.max.x &&
       pos.y >= opts.worldBounds.min.y &&
