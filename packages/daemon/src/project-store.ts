@@ -55,6 +55,9 @@ import {
   type Vec3,
   type VerifyAndDeliveryReport,
   type VersionContext,
+  type WorldAvailabilityLight,
+  type WorldAvailabilityReasonCode,
+  type WorldAvailabilityState,
   type WorldWindowFreshnessCheck,
   type WorldWindowRegionStamp,
   type WorldWriteBackBlocker,
@@ -70,6 +73,8 @@ import {
   checkWorldWindowFreshness,
   DEFAULT_MAX_VOXELS,
   extractWorldWindowToIr,
+  getVersionContext,
+  isCanonicalAirBlockId,
   isValidBlockState,
   loadMc12111Snapshot,
   readLitematic,
@@ -179,6 +184,13 @@ import {
   type StatelessSyncHeader,
 } from "./concurrency.js";
 import {
+  normalizePathForCompare,
+  resolveRealPathWithAncestors,
+  WorldLockBusyError,
+} from "./world-lock.js";
+import {
+  assertWorldWriteBackPathsSafe,
+  computeWorldIdentityFingerprint,
   detectPendingWorldWriteBacks,
   executeSingleRegionWriteBackTransaction,
   listWorldWriteBackJournals,
@@ -186,6 +198,7 @@ import {
   recoverWorldWriteBackTransaction,
   rollbackWorldWriteBackTransaction,
   type WorldWriteBackDebugFault,
+  type WorldWriteBackDebugHooks,
   type WorldWriteBackRecoveryResult,
   type WorldWriteBackRollbackResult,
 } from "./world-writeback.js";
@@ -217,6 +230,18 @@ export interface IterationRecord {
   readonly activePlanId?: string | null;
   readonly patchRelPath?: string;
   readonly patchSha256?: string;
+  /** Original pre-rebase patch path preserved for read-only historical replay (P1-09). */
+  readonly historicalPatchRelPath?: string;
+  readonly historicalPatchSha256?: string;
+  /** Immutable base schematic snapshot & digest at iteration creation time for history independence (P1-09). */
+  readonly baseSnapshotRelPath?: string;
+  readonly baseSnapshotSha256?: string;
+  readonly baseSiteDigest?: string;
+  /** Enabled / disabled group snapshot at iteration creation time so later toggles never mutate history (P1-09). */
+  readonly enabledGroupIdsSnapshot?: readonly string[];
+  readonly disabledGroupIdsSnapshot?: readonly string[];
+  /** Set when this iteration was committed directly to the live world via D1 write-back. */
+  readonly committedTxId?: string;
   readonly producer?: PatchProducerKind;
   readonly auditRelPath: string;
   readonly renderRelPaths: readonly string[];
@@ -337,6 +362,20 @@ export interface PersistedProjectState {
     readonly bounds: Bounds3;
     /** Lightweight stat + 4KB header chunk-timestamp baseline captured on create / live-sync / D1 write-back. */
     readonly lastSyncedWorldStamp?: readonly WorldWindowRegionStamp[];
+    /** Sparse world air-variant sidecar (`cave_air`/`void_air`) preserving exact air subtypes across `.litematic` roundtrips (P1-09). */
+    readonly airVariantsRelPath?: string;
+    /** Latest committed D1 write-back transaction ID & post-commit baseline SHA-256 (P1-09). */
+    readonly lastCommittedTxId?: string;
+    readonly lastCommittedBaseSha256?: string;
+    /** Snapshot pointer enabling `rollbackWorldWriteBack` to cleanly restore the pre-commit working baseline. */
+    readonly preCommitRollbackRestore?: {
+      readonly txId: string;
+      readonly preCommitBaseSnapshotRelPath: string;
+      readonly preCommitBaseSha256: string;
+      readonly preCommitBaseSizeBytes: number;
+      readonly preCommitAirVariantsRelPath?: string;
+      readonly preCommitActiveIteration: number | null;
+    };
   };
   /** Count of out-of-box boundary dependency traces stopped before confirmed natural_end during `create_from_world`. */
   readonly unverifiedBoundaryDepsCount?: number;
@@ -373,6 +412,11 @@ interface HistoricalPreviewEntry {
   readonly skyLight: Uint8Array;
   readonly darkSpots: SpawnableDarkSpotSet;
   readonly groups: readonly IntentPatchGroup[];
+  readonly baseIr: CanonicalVoxelIR;
+  readonly lockResult: LockComputationResult;
+  readonly baseSiteDigest: string;
+  readonly enabledGroupIds: readonly string[];
+  readonly diffChangedCount: number;
   readonly analysisKey: string;
   readonly rejectedKey: string;
 }
@@ -4650,6 +4694,233 @@ function projectExpandedIrToBaseFrame(
   };
 }
 
+interface WorldAirVariantsFile {
+  readonly schemaVersion: 1;
+  readonly baseSha256: string;
+  readonly size: Size3;
+  readonly caveAirIndices: readonly number[];
+  readonly voidAirIndices: readonly number[];
+}
+
+interface PendingWriteBackNonceEntry {
+  readonly nonce: string;
+  readonly projectId: ProjectId;
+  readonly revision: number;
+  readonly previewDigest: string;
+  readonly createdAtMs: number;
+}
+
+const PROJECT_FILE_LOCK_STALE_MS = 120_000;
+const PROJECT_FILE_LOCK_TIMEOUT_MS = 30_000;
+const WRITEBACK_NONCE_TTL_MS = 15 * 60 * 1000;
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === "EPERM";
+  }
+}
+
+/**
+ * Cross-process exclusive project file lock (`<projectDir>/.project.lock`, P0-03).
+ * Uses atomic `O_CREAT | O_EXCL` (`wx`) with dead-PID / stale-timestamp recovery and short backoff.
+ */
+async function withProjectFileLock<T>(projectDir: string, fn: () => Promise<T>): Promise<T> {
+  const lockPath = path.join(projectDir, ".project.lock");
+  const nonce = crypto.randomBytes(8).toString("hex");
+  const payload = JSON.stringify({ pid: process.pid, acquiredAtMs: Date.now(), nonce });
+  const deadline = Date.now() + PROJECT_FILE_LOCK_TIMEOUT_MS;
+  let backoffMs = 15;
+  let acquired = false;
+
+  while (!acquired) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeFileSync(fd, payload, "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "EEXIST") throw err;
+
+      // Inspect existing lock for stale PID or expired timestamp before retrying
+      let staleCleared = false;
+      try {
+        const raw = fs.readFileSync(lockPath, "utf8");
+        const parsed = JSON.parse(raw) as { pid?: unknown; acquiredAtMs?: unknown; nonce?: unknown };
+        const holderPid = typeof parsed.pid === "number" ? parsed.pid : -1;
+        const acquiredAt = typeof parsed.acquiredAtMs === "number" ? parsed.acquiredAtMs : 0;
+        const ageMs = Date.now() - acquiredAt;
+        const deadHolder = holderPid > 0 && holderPid !== process.pid && !isPidAlive(holderPid);
+        const expired = ageMs > PROJECT_FILE_LOCK_STALE_MS;
+        if (deadHolder || expired) {
+          // Verify nonce hasn't changed right before unlinking stale lock
+          const recheck = fs.readFileSync(lockPath, "utf8");
+          if (recheck === raw) {
+            fs.rmSync(lockPath, { force: true });
+            staleCleared = true;
+          }
+        }
+      } catch {
+        // Lock disappeared or is mid-write; retry after short sleep
+      }
+
+      if (staleCleared) continue;
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `PROJECT_LOCK_BUSY: Timed out after ${PROJECT_FILE_LOCK_TIMEOUT_MS}ms waiting for cross-process lock "${lockPath}".`,
+        );
+      }
+      await new Promise((r) => setTimeout(r, backoffMs));
+      backoffMs = Math.min(100, Math.round(backoffMs * 1.4));
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    try {
+      if (fs.existsSync(lockPath)) {
+        const raw = fs.readFileSync(lockPath, "utf8");
+        if (raw.includes(nonce)) {
+          fs.rmSync(lockPath, { force: true });
+        }
+      }
+    } catch {
+      // Ignore ENOENT (e.g. after deleteProject removed projectDir)
+    }
+  }
+}
+
+/**
+ * Deterministic timestamp-free live-site content digest (P1-09).
+ * Hashes canonical palette, presence, paletteIndices, sidecarHash, dataVersion, dimensionId, and frame
+ * so repeated `reconcile_live` calls NEVER drift with `Date.now()` `.litematic` header timestamps!
+ */
+function computeDeterministicLiveSiteSourceDigest(
+  ir: CanonicalVoxelIR,
+  dimensionId?: DimensionId,
+): string {
+  const sidecarOnly = computeSiteIdentityDigest(ir, "", dimensionId).sidecarHash;
+  const h = crypto.createHash("sha256");
+  h.update("live_site_content_v1|");
+  h.update(
+    JSON.stringify({
+      edition: ir.edition,
+      dataVersion: ir.dataVersion,
+      dimensionId: dimensionId ?? "",
+      size: ir.size,
+      origin: ir.originalFrame.originalPosition,
+      signedSize: ir.originalFrame.originalSignedSize,
+      negativeShift: ir.originalFrame.negativeShift,
+      palette: ir.palette.map((s) => s.stateStr),
+      sidecarHash: sidecarOnly,
+    }),
+  );
+  h.update("|");
+  h.update(ir.presence);
+  h.update("|");
+  const idxBytes = Buffer.allocUnsafe(ir.paletteIndices.length * 2);
+  for (let i = 0; i < ir.paletteIndices.length; i++) {
+    idxBytes.writeUInt16LE(ir.paletteIndices[i]!, i * 2);
+  }
+  h.update(idxBytes);
+  return h.digest("hex");
+}
+
+function extractWorldAirVariants(ir: CanonicalVoxelIR): {
+  readonly caveAirIndices: readonly number[];
+  readonly voidAirIndices: readonly number[];
+} | null {
+  const caveAirIndices: number[] = [];
+  const voidAirIndices: number[] = [];
+  const vol = ir.size.x * ir.size.y * ir.size.z;
+  for (let i = 0; i < vol; i++) {
+    const spec = ir.palette[ir.paletteIndices[i]!];
+    if (!spec) continue;
+    if (spec.blockId === "minecraft:cave_air") caveAirIndices.push(i);
+    else if (spec.blockId === "minecraft:void_air") voidAirIndices.push(i);
+  }
+  if (caveAirIndices.length === 0 && voidAirIndices.length === 0) return null;
+  return { caveAirIndices, voidAirIndices };
+}
+
+function applyWorldAirVariantsForWriteBack(
+  baseIr: CanonicalVoxelIR,
+  targetIr: CanonicalVoxelIR,
+  baseOffset: Vec3,
+  variants: WorldAirVariantsFile | null,
+): { readonly baseIr: CanonicalVoxelIR; readonly targetIr: CanonicalVoxelIR } {
+  if (!variants || (variants.caveAirIndices.length === 0 && variants.voidAirIndices.length === 0)) {
+    return { baseIr, targetIr };
+  }
+  if (
+    variants.size.x !== baseIr.size.x ||
+    variants.size.y !== baseIr.size.y ||
+    variants.size.z !== baseIr.size.z
+  ) {
+    return { baseIr, targetIr };
+  }
+
+  const cloneWithAirVariants = (
+    ir: CanonicalVoxelIR,
+    onlyIfCanonicalAir: boolean,
+    offset: Vec3,
+  ): CanonicalVoxelIR => {
+    const palette = [...ir.palette];
+    const intern = (blockId: string): number => {
+      const existing = palette.findIndex(
+        (s) => s.blockId === blockId && Object.keys(s.properties).length === 0,
+      );
+      if (existing >= 0) return existing;
+      palette.push(makeBlockState(blockId));
+      return palette.length - 1;
+    };
+    const caveIdx = variants.caveAirIndices.length > 0 ? intern("minecraft:cave_air") : -1;
+    const voidIdx = variants.voidAirIndices.length > 0 ? intern("minecraft:void_air") : -1;
+    const paletteIndices = new Uint16Array(ir.paletteIndices);
+    const presence = new Uint8Array(ir.presence);
+
+    const applyList = (indices: readonly number[], palIdx: number) => {
+      if (palIdx < 0) return;
+      for (const bIdx of indices) {
+        const bPos = coordsFromIndex(bIdx, baseIr.size);
+        const tx = bPos.x + offset.x;
+        const ty = bPos.y + offset.y;
+        const tz = bPos.z + offset.z;
+        if (tx < 0 || ty < 0 || tz < 0 || tx >= ir.size.x || ty >= ir.size.y || tz >= ir.size.z) continue;
+        const tIdx = voxelIndex(tx, ty, tz, ir.size);
+        if (onlyIfCanonicalAir) {
+          const curPres = presence[tIdx]!;
+          const curSpec = palette[paletteIndices[tIdx]!];
+          if (curPres === VoxelPresence.BLOCK && curSpec && !isCanonicalAirBlockId(curSpec.blockId)) {
+            continue;
+          }
+        }
+        presence[tIdx] = VoxelPresence.AIR;
+        paletteIndices[tIdx] = palIdx;
+      }
+    };
+
+    applyList(variants.caveAirIndices, caveIdx);
+    applyList(variants.voidAirIndices, voidIdx);
+    return { ...ir, palette, presence, paletteIndices };
+  };
+
+  return {
+    baseIr: cloneWithAirVariants(baseIr, true, { x: 0, y: 0, z: 0 }),
+    targetIr: cloneWithAirVariants(targetIr, true, baseOffset),
+  };
+}
+
 export interface ProjectStoreOptions {
   readonly homeDir: string;
   readonly vanillaCacheDir?: string;
@@ -4668,6 +4939,8 @@ export class ProjectStore {
   private readonly packStackCache = new Map<string, ResolvedResourceStack>();
   private readonly atlasPngCache = new Map<string, Uint8Array>();
   private readonly binarySceneCache = new Map<string, { readonly bytes: Uint8Array; readonly atlasKey: string }>();
+  private readonly activeWorldOpsByKey = new Map<string, Set<string>>();
+  private readonly externalLockBusyByKey = new Map<string, { readonly detectedAtIso: string; readonly detail: string }>();
   private renderer: PersistentWebGLRenderer | null = null;
   private browserUnavailable: boolean;
   private activeWebUiProjectId: ProjectId | null = null;
@@ -5393,6 +5666,16 @@ export class ProjectStore {
     return this.renderer ?? undefined;
   }
 
+  private async runExclusiveProjectWrite<T>(projectId: ProjectId, fn: () => Promise<T>): Promise<T> {
+    return await this.mutex.runExclusive(projectId, async () => {
+      const projectDir = getProjectDir(this.homeDir, projectId);
+      if (!fs.existsSync(projectDir)) {
+        throw new Error(`Project not found: ${projectId}`);
+      }
+      return await withProjectFileLock(projectDir, fn);
+    });
+  }
+
   private getProjectJsonPath(projectId: ProjectId): string {
     return path.join(getProjectDir(this.homeDir, projectId), "project.json");
   }
@@ -5405,9 +5688,76 @@ export class ProjectStore {
     return JSON.parse(fs.readFileSync(jsonPath, "utf8")) as PersistedProjectState;
   }
 
-  private async writePersistedState(state: PersistedProjectState): Promise<void> {
+  private async writePersistedState(
+    state: PersistedProjectState,
+    expectedDiskRevision?: number,
+  ): Promise<void> {
     const jsonPath = this.getProjectJsonPath(state.record.projectId);
+    if (expectedDiskRevision !== undefined && fs.existsSync(jsonPath)) {
+      const diskState = JSON.parse(fs.readFileSync(jsonPath, "utf8")) as PersistedProjectState;
+      if (diskState.record.revision !== expectedDiskRevision) {
+        this.checkExpectedRevision(diskState, expectedDiskRevision);
+      }
+    }
     await atomicWriteJson(jsonPath, state);
+  }
+
+  private async ensureBaseSnapshotSaved(
+    projectDir: string,
+    relativeBasePath: string,
+    baseSha256: string,
+  ): Promise<string> {
+    const relPath = `source/snapshots/base_${baseSha256.slice(0, 16)}.litematic`;
+    const dstPath = assertPathInside(projectDir, path.join(projectDir, relPath));
+    if (!fs.existsSync(dstPath)) {
+      const srcPath = assertPathInside(projectDir, path.join(projectDir, relativeBasePath));
+      if (fs.existsSync(srcPath)) {
+        await atomicWriteBytes(dstPath, new Uint8Array(fs.readFileSync(srcPath)));
+      }
+    }
+    return relPath;
+  }
+
+  private async saveWorldAirVariants(
+    projectDir: string,
+    baseSha256: string,
+    size: Size3,
+    variants: { readonly caveAirIndices: readonly number[]; readonly voidAirIndices: readonly number[] } | null,
+  ): Promise<string | undefined> {
+    if (!variants || (variants.caveAirIndices.length === 0 && variants.voidAirIndices.length === 0)) {
+      return undefined;
+    }
+    const relPath = `source/world_air_variants_${baseSha256.slice(0, 16)}.json`;
+    const absPath = assertPathInside(projectDir, path.join(projectDir, relPath));
+    const payload: WorldAirVariantsFile = {
+      schemaVersion: 1,
+      baseSha256,
+      size,
+      caveAirIndices: [...variants.caveAirIndices],
+      voidAirIndices: [...variants.voidAirIndices],
+    };
+    await atomicWriteJson(absPath, payload);
+    return relPath;
+  }
+
+  private loadWorldAirVariants(projectDir: string, relPath?: string): WorldAirVariantsFile | null {
+    if (!relPath) return null;
+    try {
+      const absPath = assertPathInside(projectDir, path.join(projectDir, relPath));
+      if (!fs.existsSync(absPath)) return null;
+      const parsed = JSON.parse(fs.readFileSync(absPath, "utf8")) as Partial<WorldAirVariantsFile>;
+      if (
+        parsed?.schemaVersion === 1 &&
+        parsed.size &&
+        Array.isArray(parsed.caveAirIndices) &&
+        Array.isArray(parsed.voidAirIndices)
+      ) {
+        return parsed as WorldAirVariantsFile;
+      }
+    } catch {
+      // ignore corrupted optional sidecar
+    }
+    return null;
   }
 
   getActivePlan(state: PersistedProjectState): PlanProposal | undefined {
@@ -6224,6 +6574,7 @@ export class ProjectStore {
       readonly dimensionId: DimensionId;
       readonly bounds: Bounds3;
       readonly lastSyncedWorldStamp?: readonly WorldWindowRegionStamp[];
+      readonly airVariantsRelPath?: string;
     };
     readonly unverifiedBoundaryDepsCount?: number;
     readonly regionName?: string;
@@ -6653,14 +7004,40 @@ export class ProjectStore {
       forceCpuFallback: opts.forceCpuFallback,
     });
 
-    // Also persist exact `<projectDir>/source.litematic` alongside `source/base.litematic`
+    // Also persist exact `<projectDir>/source.litematic`, initial base snapshot, and sparse world air variants (cave_air/void_air, P1-09)
     const projectDir = getProjectDir(this.homeDir, created.state.record.projectId);
     const sourceLitematicPath = assertPathInside(projectDir, path.join(projectDir, "source.litematic"));
     await atomicWriteBytes(sourceLitematicPath, litematicBytes);
+    let finalState = created.state;
+    if (finalState.record.source.mode === "embedded_schematic") {
+      await this.ensureBaseSnapshotSaved(
+        projectDir,
+        finalState.record.source.relativeBasePath,
+        finalState.record.source.sha256,
+      );
+      const airVariants = extractWorldAirVariants(extracted.ir);
+      const airVariantsRelPath = await this.saveWorldAirVariants(
+        projectDir,
+        finalState.record.source.sha256,
+        extracted.ir.size,
+        airVariants,
+      );
+      if (airVariantsRelPath && finalState.worldSource) {
+        finalState = {
+          ...finalState,
+          worldSource: {
+            ...finalState.worldSource,
+            airVariantsRelPath,
+          },
+        };
+        await this.writePersistedState(finalState);
+      }
+    }
 
     return {
       previewOnly: false,
       ...created,
+      state: finalState,
       sourceLitematicPath,
       origin: extracted.origin,
       dimensionId: extracted.dimensionId,
@@ -7032,7 +7409,7 @@ export class ProjectStore {
     readonly review: ExemplarPreviewReviewRecord;
     readonly syncHeader: ProjectSyncHeader;
   }> {
-    return await this.mutex.runExclusive(opts.projectId, async () => {
+    return await this.runExclusiveProjectWrite(opts.projectId, async () => {
       if (!isPlayerAuthorityActor(opts.actor)) {
         throw new Error(
           `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${opts.actor}) cannot confirm exemplar review exceptions. Only the player (WebUI/CLI) can confirm exemplar previews.`,
@@ -7136,16 +7513,19 @@ export class ProjectStore {
     readonly liveIr: CanonicalVoxelIR;
     readonly liveSha: string;
     readonly liveSourceKind: "litematic" | "world_mca";
+    readonly liveAirVariants: { readonly caveAirIndices: readonly number[]; readonly voidAirIndices: readonly number[] } | null;
   }> {
+    const dimId = this.getProjectDimensionId(state);
     if (opts.liveSchematicPath && opts.liveSchematicPath.trim()) {
       const resolvedLive = this.resolveInputFilePath(state, opts.liveSchematicPath, "liveSchematicPath");
       const liveBytes = new Uint8Array(fs.readFileSync(resolvedLive));
-      const liveSha = crypto.createHash("sha256").update(liveBytes).digest("hex");
       const liveIr = await readLitematic(liveBytes, {
         regionName: opts.liveRegionName,
         requireSupportedDataVersion: true,
       });
-      return { liveIr, liveSha, liveSourceKind: "litematic" };
+      // P1-09: Deterministic timestamp-free content digest (never hashes volatile `.litematic` Date.now() headers!)
+      const liveSha = computeDeterministicLiveSiteSourceDigest(liveIr, dimId);
+      return { liveIr, liveSha, liveSourceKind: "litematic", liveAirVariants: null };
     }
     if (state.worldSource) {
       const { worldDir, dimensionId, bounds } = state.worldSource;
@@ -7161,13 +7541,15 @@ export class ProjectStore {
           `WORLD_LIVE_REREAD_INCOMPLETE: Live world window re-read from ${worldDir} (${dimensionId}) contains ${unsetCheck.unsetVoxelCount} UNSET / ${unsetCheck.incompleteChunkCount} incomplete chunk(s).`,
         );
       }
+      const liveAirVariants = extractWorldAirVariants(extracted.ir);
       // Canonical in-memory roundtrip matches `createProjectFromWorld` frame & sidecar encoding 1:1 (zero disk writes!)
       const liveBytes = await writeLitematic(extracted.ir);
-      const liveSha = crypto.createHash("sha256").update(liveBytes).digest("hex");
       const liveIr = await readLitematic(liveBytes, {
         requireSupportedDataVersion: true,
       });
-      return { liveIr, liveSha, liveSourceKind: "world_mca" };
+      // P1-09: Deterministic timestamp-free digest over canonical IR + sidecarHash + dataVersion + dimensionId + frame!
+      const liveSha = computeDeterministicLiveSiteSourceDigest(liveIr, dimensionId);
+      return { liveIr, liveSha, liveSourceKind: "world_mca", liveAirVariants };
     }
     throw new Error(opts.requireErrorPrefix);
   }
@@ -7271,23 +7653,27 @@ export class ProjectStore {
     readonly positions?: readonly Vec3[];
     readonly protectMode?: HandEditProtectMode;
     readonly lock?: boolean;
+    readonly syncCompletedProgress?: boolean;
     readonly reason?: string;
     readonly actor: string;
   }): Promise<{
     readonly protectMode: HandEditProtectMode;
     readonly rebased: boolean;
     readonly absorbedPositions: readonly Vec3[];
+    readonly syncedCompletedPositions: readonly Vec3[];
+    readonly syncedCompletedCount: number;
     readonly lockedPositions: readonly Vec3[];
     readonly addedRuleCount: number;
     readonly totalZoneRuleCount: number;
     readonly zoneRules: readonly ZoneIntentRule[];
     readonly rebasedLiveSiteDigest: string;
     readonly baseSiteDigest: string;
+    readonly remainingBom: DeliveryBom | null;
     readonly confirmedHandEditNote?: ConfirmedHandEditNote;
     readonly syncHeader: ProjectSyncHeader;
     readonly warnings: readonly string[];
   }> {
-    return await this.mutex.runExclusive(opts.projectId, async () => {
+    return await this.runExclusiveProjectWrite(opts.projectId, async () => {
       if (!isPlayerAuthorityActor(opts.actor)) {
         throw new Error(
           `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${opts.actor}) cannot accept or lock live hand-edits. Only the player (WebUI/CLI) can confirm live-site hand-edits.`,
@@ -7315,7 +7701,7 @@ export class ProjectStore {
       const cache = await this.ensureProjectCache(state);
       const baseSiteIdentity = this.getBaseSiteIdentity(state, cache);
 
-      const { liveIr, liveSha, liveSourceKind } = await this.loadLiveSiteIrReadOnly(state, {
+      const { liveIr, liveSha, liveSourceKind, liveAirVariants } = await this.loadLiveSiteIrReadOnly(state, {
         liveSchematicPath: opts.liveSchematicPath,
         liveRegionName: opts.liveRegionName,
         requireErrorPrefix:
@@ -7364,11 +7750,16 @@ export class ProjectStore {
       const { size } = cache.baseIr;
       const handEditKeys = new Set<string>();
       const handEditPosByKey = new Map<string, Vec3>();
+      const builtAsPlannedPosByKey = new Map<string, Vec3>();
       for (const entry of report.entries) {
-        if (entry.status !== "player_hand_edited") continue;
-        const k = posKey(entry.pos.x, entry.pos.y, entry.pos.z);
-        handEditKeys.add(k);
-        handEditPosByKey.set(k, { x: entry.pos.x, y: entry.pos.y, z: entry.pos.z });
+        if (entry.status === "player_hand_edited") {
+          const k = posKey(entry.pos.x, entry.pos.y, entry.pos.z);
+          handEditKeys.add(k);
+          handEditPosByKey.set(k, { x: entry.pos.x, y: entry.pos.y, z: entry.pos.z });
+        } else if (entry.status === "built_as_planned") {
+          const k = posKey(entry.pos.x, entry.pos.y, entry.pos.z);
+          builtAsPlannedPosByKey.set(k, { x: entry.pos.x, y: entry.pos.y, z: entry.pos.z });
+        }
       }
 
       const previouslyAcceptedKeys = new Set<string>();
@@ -7418,8 +7809,27 @@ export class ProjectStore {
         }
       }
 
+      // P1-09: Support syncing completed survival progress (`built_as_planned`) even when hand-edit `positions` is empty!
+      const shouldSyncCompleted =
+        opts.syncCompletedProgress === true ||
+        (opts.syncCompletedProgress !== false &&
+          positionsToAbsorb.length === 0 &&
+          (opts.positions === undefined || opts.positions.length === 0) &&
+          builtAsPlannedPosByKey.size > 0);
+      const syncedCompletedPositions: Vec3[] = shouldSyncCompleted
+        ? [...builtAsPlannedPosByKey.values()].sort((a, b) => a.y - b.y || a.z - b.z || a.x - b.x)
+        : [];
+
       positionsToAbsorb.sort((a, b) => a.y - b.y || a.z - b.z || a.x - b.x);
       positionsToLock.sort((a, b) => a.y - b.y || a.z - b.z || a.x - b.x);
+
+      // Deduplicated union of hand-edits + completed progress voxels to absorb into working base
+      const allToAbsorbMap = new Map<string, Vec3>();
+      for (const pos of positionsToAbsorb) allToAbsorbMap.set(posKey(pos.x, pos.y, pos.z), pos);
+      for (const pos of syncedCompletedPositions) allToAbsorbMap.set(posKey(pos.x, pos.y, pos.z), pos);
+      const allPositionsToAbsorb = [...allToAbsorbMap.values()].sort(
+        (a, b) => a.y - b.y || a.z - b.z || a.x - b.x,
+      );
 
       // Build optional RED lock rules ONLY when protectMode === "lock"
       const existingRuleIds = new Set(state.record.zoneRules.map((r) => r.id));
@@ -7442,17 +7852,20 @@ export class ProjectStore {
         }
       }
 
-      if (positionsToAbsorb.length === 0 && addedRules.length === 0) {
+      if (allPositionsToAbsorb.length === 0 && addedRules.length === 0) {
         return {
           protectMode,
           rebased: false,
           absorbedPositions: [],
+          syncedCompletedPositions: [],
+          syncedCompletedCount: 0,
           lockedPositions: protectMode === "lock" ? positionsToLock : [],
           addedRuleCount: 0,
           totalZoneRuleCount: state.record.zoneRules.length,
           zoneRules: state.record.zoneRules,
           rebasedLiveSiteDigest: state.rebasedLiveSiteDigest ?? report.liveSiteDigest,
           baseSiteDigest: baseSiteIdentity.compositeDigest,
+          remainingBom: cache.activeSnapshot?.bom ?? null,
           syncHeader: this.buildSyncHeader(state),
           warnings: [],
         };
@@ -7465,12 +7878,21 @@ export class ProjectStore {
       let nextSource = state.record.source;
       let nextBaseSiteDigest = baseSiteIdentity.compositeDigest;
       let nextIterations = state.iterations;
+      let nextAirVariantsRelPath = state.worldSource?.airVariantsRelPath;
       let addedCount = 0;
       let removedCount = 0;
       let swappedCount = 0;
       const changedFields: string[] = [];
 
-      if (positionsToAbsorb.length > 0) {
+      if (allPositionsToAbsorb.length > 0) {
+        // Archive pre-rebase base snapshot so historical iterations remain 100% independently replayable (P1-09)!
+        const preRebaseSnapshotRel = await this.ensureBaseSnapshotSaved(
+          projectDir,
+          state.record.source.relativeBasePath,
+          state.record.source.sha256,
+        );
+        const preRebaseSha = state.record.source.sha256;
+
         const palette = [...cache.baseIr.palette];
         const paletteMap = new Map<string, number>();
         palette.forEach((spec, idx) => paletteMap.set(spec.stateStr, idx));
@@ -7489,7 +7911,7 @@ export class ProjectStore {
         const paletteIndices = new Uint16Array(cache.baseIr.paletteIndices);
         const absorbKeySet = new Set<string>();
 
-        for (const pos of positionsToAbsorb) {
+        for (const pos of allPositionsToAbsorb) {
           const k = posKey(pos.x, pos.y, pos.z);
           absorbKeySet.add(k);
           const idx = voxelIndex(pos.x, pos.y, pos.z, size);
@@ -7583,6 +8005,15 @@ export class ProjectStore {
           path.join(projectDir, state.record.source.relativeBasePath),
         );
         await atomicWriteBytes(baseDstPath, rebasedBaseBytes);
+        await this.ensureBaseSnapshotSaved(projectDir, state.record.source.relativeBasePath, rebasedBaseSha);
+        if (liveSourceKind === "world_mca") {
+          nextAirVariantsRelPath = await this.saveWorldAirVariants(
+            projectDir,
+            rebasedBaseSha,
+            reloadedBaseIr.size,
+            liveAirVariants,
+          );
+        }
 
         nextSource = {
           ...state.record.source,
@@ -7591,11 +8022,23 @@ export class ProjectStore {
         };
         changedFields.push("source.base");
 
-        // Re-anchor active iteration's persisted patch cleanly to `rebasedBaseSiteIdentity` so
-        // hot queries, exports, and cold restarts replay cleanly without SiteIdentityMismatchError!
+        // Ensure all prior iterations without an explicit baseSnapshotRelPath point to preRebaseSnapshotRel
+        nextIterations = state.iterations.map((it) =>
+          it.baseSnapshotRelPath
+            ? it
+            : {
+                ...it,
+                baseSnapshotRelPath: preRebaseSnapshotRel,
+                baseSnapshotSha256: preRebaseSha,
+                baseSiteDigest: it.baseSiteDigest ?? baseSiteIdentity.compositeDigest,
+              },
+        );
+
+        // Re-anchor active iteration's persisted patch cleanly to `rebasedBaseSiteIdentity` while
+        // preserving `historicalPatchRelPath` so historical replay stays 100% immutable!
         if (state.activeIteration !== null) {
-          const activeIdx = state.iterations.findIndex((it) => it.iteration === state.activeIteration);
-          const activeRec = activeIdx >= 0 ? state.iterations[activeIdx] : undefined;
+          const activeIdx = nextIterations.findIndex((it) => it.iteration === state.activeIteration);
+          const activeRec = activeIdx >= 0 ? nextIterations[activeIdx] : undefined;
           const activePatchSrc: GroupedPatchArtifact | undefined =
             cache.activePatchArtifact ??
             (cache.activeGroups
@@ -7630,9 +8073,15 @@ export class ProjectStore {
               .createHash("sha256")
               .update(fs.readFileSync(rebasedPatchAbs))
               .digest("hex");
-            nextIterations = state.iterations.map((it, idx) =>
+            nextIterations = nextIterations.map((it, idx) =>
               idx === activeIdx
-                ? { ...it, patchRelPath: rebasedPatchRel, patchSha256: rebasedPatchSha }
+                ? {
+                    ...it,
+                    historicalPatchRelPath: it.historicalPatchRelPath ?? it.patchRelPath,
+                    historicalPatchSha256: it.historicalPatchSha256 ?? it.patchSha256,
+                    patchRelPath: rebasedPatchRel,
+                    patchSha256: rebasedPatchSha,
+                  }
                 : it,
             );
             changedFields.push("iterations");
@@ -7653,37 +8102,52 @@ export class ProjectStore {
 
       const notePositions = positionsToAbsorb.length > 0 ? positionsToAbsorb : positionsToLock;
       const summary =
-        `Accepted ${positionsToAbsorb.length} player hand-edit(s) into working base ` +
-        `(add=${addedCount}, remove=${removedCount}, swap=${swappedCount}, protectMode=${protectMode}` +
-        `${opts.reason?.trim() ? `, note="${opts.reason.trim()}"` : ""})`;
+        syncedCompletedPositions.length > 0 && positionsToAbsorb.length === 0
+          ? `Synced ${syncedCompletedPositions.length} completed survival progress block(s) into working base (refreshing remaining BOM)`
+          : `Accepted ${positionsToAbsorb.length} player hand-edit(s)` +
+            `${syncedCompletedPositions.length > 0 ? ` + ${syncedCompletedPositions.length} completed block(s)` : ""}` +
+            ` into working base (add=${addedCount}, remove=${removedCount}, swap=${swappedCount}, protectMode=${protectMode}` +
+            `${opts.reason?.trim() ? `, note="${opts.reason.trim()}"` : ""})`;
       const advisoryReminder =
         protectMode === "lock"
           ? `Player absorbed and RED-locked ${notePositions.length} confirmed hand-edit voxel(s) from live site (${report.liveSiteDigest.slice(0, 12)}). Respect these hand-edits; locked voxels cannot be overwritten.`
           : `Player absorbed ${notePositions.length} hand-edit voxel(s) from live site (${report.liveSiteDigest.slice(0, 12)}) in advisory mode (add=${addedCount}, remove=${removedCount}, swap=${swappedCount}). Respect player's hand-edited style/exemplar intent; do not revert without instruction, editable if player asks to clean up or refine.`;
 
-      const confirmedHandEditNote: ConfirmedHandEditNote = {
-        acceptedAtIso: nowIso,
-        revision: nextRev,
-        liveSiteDigest: report.liveSiteDigest,
-        protectMode,
-        positions: notePositions,
-        addedCount,
-        removedCount,
-        swappedCount,
-        summary,
-        advisoryReminder,
-      };
-      changedFields.push("confirmedHandEditNotes");
+      const confirmedHandEditNote: ConfirmedHandEditNote | undefined =
+        notePositions.length > 0
+          ? {
+              acceptedAtIso: nowIso,
+              revision: nextRev,
+              liveSiteDigest: report.liveSiteDigest,
+              protectMode,
+              positions: notePositions,
+              addedCount,
+              removedCount,
+              swappedCount,
+              summary,
+              advisoryReminder,
+            }
+          : undefined;
+      if (confirmedHandEditNote) changedFields.push("confirmedHandEditNotes");
 
+      // P1-09: Only advance `lastSyncedWorldStamp` when ALL live hand-edits were absorbed (partial rebase must NOT falsely mark fresh!)
+      const allHandEditsAbsorbed = positionsToAbsorb.length >= handEditKeys.size;
+      const allBuiltProgressAbsorbed =
+        builtAsPlannedPosByKey.size === 0 || syncedCompletedPositions.length >= builtAsPlannedPosByKey.size;
       const refreshedWorldSource =
         liveSourceKind === "world_mca" && state.worldSource
           ? {
               ...state.worldSource,
-              lastSyncedWorldStamp: captureWorldWindowStamp(
-                state.worldSource.worldDir,
-                state.worldSource.dimensionId,
-                state.worldSource.bounds,
-              ),
+              ...(nextAirVariantsRelPath !== undefined ? { airVariantsRelPath: nextAirVariantsRelPath } : {}),
+              ...(allHandEditsAbsorbed && allBuiltProgressAbsorbed
+                ? {
+                    lastSyncedWorldStamp: captureWorldWindowStamp(
+                      state.worldSource.worldDir,
+                      state.worldSource.dimensionId,
+                      state.worldSource.bounds,
+                    ),
+                  }
+                : {}),
             }
           : state.worldSource;
 
@@ -7699,12 +8163,14 @@ export class ProjectStore {
         {
           ...(refreshedWorldSource ? { worldSource: refreshedWorldSource } : {}),
           rebasedLiveSiteDigest: report.liveSiteDigest,
-          confirmedHandEditNotes: [...(state.confirmedHandEditNotes ?? []), confirmedHandEditNote].slice(-32),
+          ...(confirmedHandEditNote
+            ? { confirmedHandEditNotes: [...(state.confirmedHandEditNotes ?? []), confirmedHandEditNote].slice(-32) }
+            : {}),
           iterations: nextIterations,
           approvalBinding: this.invalidateApprovalBinding(state, "BASE_SITE_REBASED_FROM_LIVE"),
         },
       );
-      await this.writePersistedState(nextState);
+      await this.writePersistedState(nextState, state.record.revision);
 
       // Invalidate ALL in-memory caches and re-warm against the rebased base schematic!
       this.cacheByProject.delete(opts.projectId);
@@ -7713,7 +8179,7 @@ export class ProjectStore {
           this.binarySceneCache.delete(key);
         }
       }
-      await this.ensureProjectCache(nextState);
+      const updatedCache = await this.ensureProjectCache(nextState);
 
       const syncHeader = this.buildSyncHeader(nextState);
       this.events.emit(
@@ -7725,21 +8191,25 @@ export class ProjectStore {
           summary,
           protectMode,
           rebasedLiveSiteDigest: report.liveSiteDigest,
+          syncedCompletedCount: syncedCompletedPositions.length,
         },
         opts.projectId,
       );
 
       return {
         protectMode,
-        rebased: positionsToAbsorb.length > 0,
+        rebased: allPositionsToAbsorb.length > 0,
         absorbedPositions: positionsToAbsorb,
+        syncedCompletedPositions,
+        syncedCompletedCount: syncedCompletedPositions.length,
         lockedPositions: protectMode === "lock" ? positionsToLock : [],
         addedRuleCount: addedRules.length,
         totalZoneRuleCount: nextState.record.zoneRules.length,
         zoneRules: nextState.record.zoneRules,
         rebasedLiveSiteDigest: report.liveSiteDigest,
         baseSiteDigest: nextBaseSiteDigest,
-        confirmedHandEditNote,
+        remainingBom: updatedCache.activeSnapshot?.bom ?? null,
+        ...(confirmedHandEditNote ? { confirmedHandEditNote } : {}),
         syncHeader,
         warnings,
       };
@@ -8361,7 +8831,7 @@ export class ProjectStore {
     readonly warnings: readonly string[];
     readonly replayedFromOpId?: boolean;
   }> {
-    return await this.mutex.runExclusive(opts.projectId, async () => {
+    return await this.runExclusiveProjectWrite(opts.projectId, async () => {
       const ring = this.getIdempotencyRing(opts.projectId);
       if (opts.opId && ring.has(opts.opId)) {
         const cached = ring.get(opts.opId) as {
@@ -8490,7 +8960,7 @@ export class ProjectStore {
           approvalBinding: this.invalidateApprovalBinding(state, "RULES_CHANGED"),
         },
       );
-      await this.writePersistedState(nextState);
+      await this.writePersistedState(nextState, state.record.revision);
       await this.ensureProjectCache(nextState);
 
       const syncHeader = this.buildSyncHeader(nextState);
@@ -8558,7 +9028,7 @@ export class ProjectStore {
     readonly annotations: readonly ZoneAnnotation[];
     readonly syncHeader: ProjectSyncHeader;
   }> {
-    return await this.mutex.runExclusive(opts.projectId, async () => {
+    return await this.runExclusiveProjectWrite(opts.projectId, async () => {
       if (!isPlayerAuthorityActor(opts.actor)) {
         throw new Error(
           `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${opts.actor}) cannot create player annotations. Only the player (WebUI/CLI) can manage review annotations.`,
@@ -8617,7 +9087,7 @@ export class ProjectStore {
     readonly annotations: readonly ZoneAnnotation[];
     readonly syncHeader: ProjectSyncHeader;
   }> {
-    return await this.mutex.runExclusive(opts.projectId, async () => {
+    return await this.runExclusiveProjectWrite(opts.projectId, async () => {
       if (!isPlayerAuthorityActor(opts.actor)) {
         throw new Error(
           `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${opts.actor}) cannot update player annotations. Only the player (WebUI/CLI) can manage review annotations.`,
@@ -8687,7 +9157,7 @@ export class ProjectStore {
     readonly annotations: readonly ZoneAnnotation[];
     readonly syncHeader: ProjectSyncHeader;
   }> {
-    return await this.mutex.runExclusive(opts.projectId, async () => {
+    return await this.runExclusiveProjectWrite(opts.projectId, async () => {
       if (!isPlayerAuthorityActor(opts.actor)) {
         throw new Error(
           `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${opts.actor}) cannot delete player annotations. Only the player (WebUI/CLI) can manage review annotations.`,
@@ -8720,12 +9190,18 @@ export class ProjectStore {
     });
   }
 
-  /** WebUI-only delete (NEVER exposed as an MCP tool per D-20!). */
+  /** WebUI-only delete (NEVER exposed as an MCP tool per D-20!). Blocks deletion when pending D1 write-back tx exists (P0-05). */
   async deleteProject(projectId: ProjectId, actor = "webui"): Promise<{ readonly deleted: true; readonly projectId: ProjectId }> {
-    return await this.mutex.runExclusive(projectId, async () => {
+    return await this.runExclusiveProjectWrite(projectId, async () => {
       const dir = getProjectDir(this.homeDir, projectId);
       if (!fs.existsSync(dir)) {
         throw new Error(`Project not found: ${projectId}`);
+      }
+      const pendingTx = detectPendingWorldWriteBacks(dir);
+      if (pendingTx.length > 0) {
+        throw new Error(
+          `PROJECT_HAS_PENDING_WRITEBACK_TX: Refusing to delete project ${projectId} while ${pendingTx.length} unfinished or manual-intervention D1 write-back transaction(s) exist [${pendingTx.map((p) => `${p.txId}:${p.phase}`).join(", ")}]. Recover or resolve them first so local world backups and journals are not lost.`,
+        );
       }
       fs.rmSync(dir, { recursive: true, force: true });
       if (this.activeWebUiProjectId === projectId) {
@@ -9863,7 +10339,7 @@ export class ProjectStore {
     readonly warnings: readonly string[];
     readonly replayedFromOpId?: boolean;
   }> {
-    return await this.mutex.runExclusive(opts.projectId, async () => {
+    return await this.runExclusiveProjectWrite(opts.projectId, async () => {
       const ring = this.getIdempotencyRing(opts.projectId);
       if (opts.opId && ring.has(opts.opId)) {
         const cached = ring.get(opts.opId) as {
@@ -9950,7 +10426,7 @@ export class ProjectStore {
     readonly promotedLandmarksCount?: number;
     readonly syncHeader: ProjectSyncHeader;
   }> {
-    return await this.mutex.runExclusive(opts.projectId, async () => {
+    return await this.runExclusiveProjectWrite(opts.projectId, async () => {
       const actor = opts.actor ?? "webui";
       if (!isPlayerAuthorityActor(actor)) {
         throw new Error(
@@ -10087,7 +10563,7 @@ export class ProjectStore {
     readonly approvalBindingStatus: { readonly valid: boolean; readonly reason?: string };
     readonly syncHeader: StatelessSyncHeader;
   }> {
-    return await this.mutex.runExclusive(opts.projectId, async () => {
+    return await this.runExclusiveProjectWrite(opts.projectId, async () => {
       if (!isPlayerAuthorityActor(opts.actor)) {
         throw new Error(
           `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${opts.actor}) cannot sign PlayerApprovalBinding. Only the player (WebUI/CLI) can approve deliveries.`,
@@ -10135,7 +10611,7 @@ export class ProjectStore {
         {},
         { approvalBinding },
       );
-      await this.writePersistedState(nextState);
+      await this.writePersistedState(nextState, state.record.revision);
       const syncHeader = this.buildSyncHeader(nextState);
       const approvalBindingStatus = this.getApprovalBindingStatus(nextState, cache);
       this.events.emit(
@@ -10204,7 +10680,7 @@ export class ProjectStore {
     readonly syncHeader: StatelessSyncHeader;
     readonly replayedFromOpId?: boolean;
   }> {
-    return await this.mutex.runExclusive(opts.projectId, async () => {
+    return await this.runExclusiveProjectWrite(opts.projectId, async () => {
       const ring = this.getIdempotencyRing(opts.projectId);
       if (opts.opId && ring.has(opts.opId)) {
         const cached = ring.get(opts.opId) as Record<string, unknown>;
@@ -10636,8 +11112,23 @@ export class ProjectStore {
         }
         const totalMs = Math.round((performance.now() - tTotal0) * 10) / 10;
 
+        const baseSnapshotRelPath =
+          state.record.source.mode === "embedded_schematic"
+            ? await this.ensureBaseSnapshotSaved(
+                projectDir,
+                state.record.source.relativeBasePath,
+                state.record.source.sha256,
+              )
+            : undefined;
+        const baseSnapshotSha256 =
+          state.record.source.mode === "embedded_schematic" ? state.record.source.sha256 : undefined;
         const iterRec: IterationRecord = {
           ...draftIterRec,
+          ...(baseSnapshotRelPath ? { baseSnapshotRelPath } : {}),
+          ...(baseSnapshotSha256 ? { baseSnapshotSha256 } : {}),
+          baseSiteDigest: baseSiteIdentity.compositeDigest,
+          enabledGroupIdsSnapshot: [...snap.enabledGroupIds],
+          disabledGroupIdsSnapshot: [...snap.disabledGroupIds],
           summary:
             opts.summary?.trim() ||
             `Patch iter #${nextIterNum} (${patchArtifact.producer}, ${finalDiff.totalChangedVoxels} changed voxels)`,
@@ -10991,8 +11482,23 @@ export class ProjectStore {
       }
       const totalMs = Math.round((performance.now() - tTotal0) * 10) / 10;
 
+      const baseSnapshotRelPath =
+        state.record.source.mode === "embedded_schematic"
+          ? await this.ensureBaseSnapshotSaved(
+              projectDir,
+              state.record.source.relativeBasePath,
+              state.record.source.sha256,
+            )
+          : undefined;
+      const baseSnapshotSha256 =
+        state.record.source.mode === "embedded_schematic" ? state.record.source.sha256 : undefined;
       const iterRec: IterationRecord = {
         ...draftIterRec,
+        ...(baseSnapshotRelPath ? { baseSnapshotRelPath } : {}),
+        ...(baseSnapshotSha256 ? { baseSnapshotSha256 } : {}),
+        baseSiteDigest: baseSiteIdentity.compositeDigest,
+        enabledGroupIdsSnapshot: [...snap.enabledGroupIds],
+        disabledGroupIdsSnapshot: [...snap.disabledGroupIds],
         summary: opts.summary?.trim() || `Iteration ${nextIterNum} (${diff.totalChangedVoxels} changed voxels)`,
         renderRelPaths: images.map((im) => im.relPath),
         totalChangedVoxels: diff.totalChangedVoxels,
@@ -11195,7 +11701,7 @@ export class ProjectStore {
     }
 
     // action === "rollback"
-    return await this.mutex.runExclusive(opts.projectId, async () => {
+    return await this.runExclusiveProjectWrite(opts.projectId, async () => {
       const ring = this.getIdempotencyRing(opts.projectId);
       if (opts.opId && ring.has(opts.opId)) {
         return { ...(ring.get(opts.opId) as Record<string, unknown>), replayedFromOpId: true };
@@ -11526,7 +12032,7 @@ export class ProjectStore {
     }
 
     // action === "toggle"
-    return await this.mutex.runExclusive(opts.projectId, async () => {
+    return await this.runExclusiveProjectWrite(opts.projectId, async () => {
       const ring = this.getIdempotencyRing(opts.projectId);
       if (opts.opId && ring.has(opts.opId)) {
         return { ...(ring.get(opts.opId) as Record<string, unknown>), replayedFromOpId: true };
@@ -11840,7 +12346,7 @@ export class ProjectStore {
       readonly draftReasons?: readonly string[];
     }
   > {
-    return await this.mutex.runExclusive(opts.projectId, async () => {
+    return await this.runExclusiveProjectWrite(opts.projectId, async () => {
       if (typeof opts.expectedRevision !== "number" || !Number.isInteger(opts.expectedRevision) || opts.expectedRevision < 1) {
         throw new Error("EXPORT_REVISION_REQUIRED: exportDelivery requires an explicit integer `expectedRevision`.");
       }
@@ -11993,6 +12499,15 @@ export class ProjectStore {
       if (/[\\/]\.minecraft[\\/]saves(?:[\\/]|$)/i.test(litematicPath) || /[\\/]\.minecraft[\\/]saves(?:[\\/]|$)/i.test(targetRealNorm)) {
         throw new Error("EXPORT_PROTECTED_PATH: Refusing to write directly inside read-only .minecraft/saves.");
       }
+      // P1-10: Reject ANY outputPath resolving (via realpath) inside ANY project's linked `worldSource.worldDir`!
+      const linkedWorldDirs = this.collectAllLinkedWorldDirsRealNorm(state);
+      for (const worldDirNorm of linkedWorldDirs) {
+        if (isInsideDir(targetRealNorm, worldDirNorm)) {
+          throw new Error(
+            `EXPORT_PROTECTED_WORLD_DIR: Refusing to export schematic inside a linked Minecraft world directory (${worldDirNorm}). Choose an output path outside all Minecraft world saves.`,
+          );
+        }
+      }
       // Strict new-file-only policy (S1/P1): NEVER silently overwrite an existing file (protects browser-uploaded or cloned-parent originals!).
       if (fs.existsSync(litematicPath)) {
         throw new Error(
@@ -12122,7 +12637,35 @@ export class ProjectStore {
     };
   }
 
-  /** Resolves a historical iteration read-only without mutating `cache.activeSnapshot` (safe under concurrent MCP!). */
+  /** Collects normalized realpaths of every Minecraft world directory linked by any project (P1-10). */
+  private collectAllLinkedWorldDirsRealNorm(currentState?: PersistedProjectState): readonly string[] {
+    const out = new Set<string>();
+    const addDir = (dir: string | undefined) => {
+      if (!dir || !dir.trim()) return;
+      const rp = resolveRealPathBestEffort(dir);
+      out.add(process.platform === "win32" ? rp.toLowerCase() : rp);
+    };
+    if (currentState?.worldSource?.worldDir) addDir(currentState.worldSource.worldDir);
+    if (currentState?.record.source.mode === "readonly_world_ref") addDir(currentState.record.source.worldDir);
+    const root = getProjectsRoot(this.homeDir);
+    if (fs.existsSync(root)) {
+      for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+        if (!ent.isDirectory() || !isValidProjectId(ent.name)) continue;
+        const pJson = path.join(root, ent.name, "project.json");
+        if (!fs.existsSync(pJson)) continue;
+        try {
+          const st = JSON.parse(fs.readFileSync(pJson, "utf8")) as PersistedProjectState;
+          if (st.worldSource?.worldDir) addDir(st.worldSource.worldDir);
+          if (st.record?.source?.mode === "readonly_world_ref") addDir(st.record.source.worldDir);
+        } catch {
+          // skip unreadable project.json
+        }
+      }
+    }
+    return [...out];
+  }
+
+  /** Resolves a historical iteration read-only without mutating `cache.activeSnapshot` (safe under concurrent MCP & immune to later rebases or group hides, P1-09!). */
   private async resolveReadOnlyIterationPreview(
     state: PersistedProjectState,
     cache: LoadedProjectCache,
@@ -12133,14 +12676,27 @@ export class ProjectStore {
     if (!iterRec) {
       throw new Error(`Iteration #${iteration} not found`);
     }
-    const disabledList = computeEffectiveDisabledGroupIds(
-      getTemporarilyHiddenGroupSet(state),
-      getRejectedGroupSet(state),
-      getDeferredGroupSet(state),
-    );
+
+    // P1-09: Prefer the iteration's own persisted disabled/enabled group snapshot so later hides/toggles NEVER mutate yesterday's iteration!
+    let disabledList: readonly string[];
+    if (iterRec.disabledGroupIdsSnapshot !== undefined) {
+      disabledList = [...iterRec.disabledGroupIdsSnapshot].sort();
+    } else if (iterRec.enabledGroupIdsSnapshot !== undefined) {
+      const enabledSnap = new Set(iterRec.enabledGroupIdsSnapshot);
+      disabledList = iterRec.groupIds.filter((id) => !enabledSnap.has(id)).sort();
+    } else {
+      disabledList = computeEffectiveDisabledGroupIds(
+        getTemporarilyHiddenGroupSet(state),
+        getRejectedGroupSet(state),
+        getDeferredGroupSet(state),
+      );
+    }
     const rejectedSet = new Set(disabledList);
+    const histBaseKey = iterRec.baseSnapshotSha256 ?? cache.baseSha256;
     const rejectedKey = JSON.stringify({
       disabledGroupIds: disabledList,
+      baseSnapshotSha256: histBaseKey,
+      patchRef: iterRec.historicalPatchRelPath ?? iterRec.patchRelPath ?? "",
       boundaryTruncated: Boolean(iterRec.boundaryTruncated),
     });
     const existing = cache.previewIterCache.get(iteration);
@@ -12148,6 +12704,42 @@ export class ProjectStore {
       return existing;
     }
     const projectDir = getProjectDir(this.homeDir, state.record.projectId);
+
+    // P1-09: Load this iteration's own immutable base snapshot when the working base has since been rebased!
+    let histBaseIr = cache.baseIr;
+    let histLockResult = cache.lockResult;
+    let histBaseSnapshot = cache.baseSnapshot;
+    let histBaseSiteIdentity = this.getBaseSiteIdentity(state, cache);
+
+    if (
+      iterRec.baseSnapshotRelPath &&
+      iterRec.baseSnapshotSha256 &&
+      iterRec.baseSnapshotSha256 !== cache.baseSha256
+    ) {
+      const snapFullPath = assertPathInside(projectDir, path.join(projectDir, iterRec.baseSnapshotRelPath));
+      if (!fs.existsSync(snapFullPath)) {
+        throw new Error(
+          `HISTORICAL_BASE_SNAPSHOT_MISSING: Historical iteration #${iteration} base snapshot is missing at ${iterRec.baseSnapshotRelPath}.`,
+        );
+      }
+      const snapBytes = new Uint8Array(fs.readFileSync(snapFullPath));
+      const snapSha = crypto.createHash("sha256").update(snapBytes).digest("hex");
+      if (snapSha !== iterRec.baseSnapshotSha256) {
+        throw new Error(
+          `HISTORICAL_BASE_SNAPSHOT_MISMATCH: Historical iteration #${iteration} base snapshot hash mismatch.`,
+        );
+      }
+      histBaseIr = await readLitematic(snapBytes, {
+        regionName: state.selectedRegionName,
+        requireSupportedDataVersion: true,
+      });
+      const histDefects = collectBaseDefectFingerprints(histBaseIr, this.mcSnapshot);
+      const histBuilt = this.buildBaseSnapshotWithPacks(histBaseIr, state, histDefects);
+      histBaseSnapshot = histBuilt.snapshot;
+      histLockResult = histBuilt.lockResult;
+      histBaseSiteIdentity = computeSiteIdentityDigest(histBaseIr, snapSha);
+    }
+
     let mat: MaterializeResult;
     let groups: readonly IntentPatchGroup[];
 
@@ -12160,24 +12752,29 @@ export class ProjectStore {
       }
     }
 
-    if (iterRec.patchRelPath) {
+    // Prefer original pre-rebase patch when replaying against the historical base snapshot!
+    const effectivePatchRel = iterRec.historicalPatchRelPath ?? iterRec.patchRelPath;
+    const effectivePatchSha = iterRec.historicalPatchRelPath
+      ? iterRec.historicalPatchSha256
+      : iterRec.patchSha256;
+
+    if (effectivePatchRel) {
       // Materialize historical preview directly from persisted verified GroupedPatchArtifact without re-running worker!
-      const patchFullPath = assertPathInside(projectDir, path.join(projectDir, iterRec.patchRelPath));
+      const patchFullPath = assertPathInside(projectDir, path.join(projectDir, effectivePatchRel));
       if (!fs.existsSync(patchFullPath)) {
         throw new Error(`PATCH_INTEGRITY_MISMATCH: Historical iteration #${iteration} patch artifact is missing on disk.`);
       }
       const rawPatchBytes = fs.readFileSync(patchFullPath);
-      if (iterRec.patchSha256) {
+      if (effectivePatchSha) {
         const actualPatchSha = crypto.createHash("sha256").update(rawPatchBytes).digest("hex");
-        if (actualPatchSha !== iterRec.patchSha256) {
+        if (actualPatchSha !== effectivePatchSha) {
           throw new Error(`PATCH_INTEGRITY_MISMATCH: Historical iteration #${iteration} patch artifact was modified on disk.`);
         }
       }
       const patchArtifact = JSON.parse(rawPatchBytes.toString("utf8")) as GroupedPatchArtifact;
-      const baseSiteIdentity = this.getBaseSiteIdentity(state, cache);
       const trustedProducer = iterRec.producer ?? patchArtifact.producer;
-      mat = materializeGroupedPatch(cache.baseIr, patchArtifact, cache.lockResult, {
-        baseSiteIdentity,
+      mat = materializeGroupedPatch(histBaseIr, patchArtifact, histLockResult, {
+        baseSiteIdentity: histBaseSiteIdentity,
         ...(rejectedSet.size > 0 ? { disabledGroupIds: rejectedSet } : {}),
         ...(trustedProducer !== "script_apply" ? { survivalFilter: state.record.survivalFilter } : {}),
         snapshot: this.mcSnapshot,
@@ -12201,16 +12798,18 @@ export class ProjectStore {
           ? new Set(workerRes.groups.map((g) => g.groupId).filter((id) => !rejectedSet.has(id)))
           : undefined;
       mat = materialize(
-        cache.baseSnapshot,
-        cache.baseIr,
+        histBaseSnapshot,
+        histBaseIr,
         workerRes.groups,
         enabledSet,
-        cache.lockResult,
+        histLockResult,
         this.mcSnapshot,
       );
       groups = workerRes.groups;
     }
 
+    const enabledGroupIds = groups.map((g) => g.groupId).filter((id) => !rejectedSet.has(id));
+    const diffMask = computeChangedVoxelMask(histBaseIr, mat.ir, mat.baseOffset);
     const blockLight = computeBlockLight3D(mat.ir, this.mcSnapshot);
     const skyLight = computeSkyColumnLight(mat.ir, this.mcSnapshot);
     const darkSpots = computeSpawnableDarkSpots(mat.ir, blockLight, skyLight, this.mcSnapshot);
@@ -12220,6 +12819,11 @@ export class ProjectStore {
       skyLight,
       darkSpots,
       groups,
+      baseIr: histBaseIr,
+      lockResult: histLockResult,
+      baseSiteDigest: histBaseSiteIdentity.compositeDigest,
+      enabledGroupIds,
+      diffChangedCount: diffMask.changedCount,
       analysisKey: cache.analysisKey,
       rejectedKey,
     };
@@ -12229,6 +12833,33 @@ export class ProjectStore {
     }
     cache.previewIterCache.set(iteration, entry);
     return entry;
+  }
+
+  /** Strictly read-only summary of a historical iteration using its immutable base snapshot & group state (P1-09). */
+  async inspectHistoricalIterationReadOnly(
+    projectId: ProjectId,
+    iteration: number,
+  ): Promise<{
+    readonly iteration: number;
+    readonly baseSiteDigest: string;
+    readonly enabledGroupIds: readonly string[];
+    readonly diffChangedCount: number;
+    readonly size: Size3;
+    readonly baseSize: Size3;
+    readonly baseOffset: Vec3;
+  }> {
+    const state = this.readPersistedState(projectId);
+    const cache = await this.ensureProjectCache(state);
+    const prev = await this.resolveReadOnlyIterationPreview(state, cache, iteration);
+    return {
+      iteration,
+      baseSiteDigest: prev.baseSiteDigest,
+      enabledGroupIds: prev.enabledGroupIds,
+      diffChangedCount: prev.diffChangedCount,
+      size: prev.mat.ir.size,
+      baseSize: prev.baseIr.size,
+      baseOffset: prev.mat.baseOffset,
+    };
   }
 
   /** Rich single-call project detail payload for WebUI tab switch (zero request waterfall). */
@@ -12439,23 +13070,25 @@ export class ProjectStore {
       this.resolveEffectivePackPaths(state),
       state.record.versionId,
     );
-    // P0-13: Structured JSON key ALWAYS includes effective disabled/rejected groups even on historical preview + globalPacksGeneration!
+    const iterForKey =
+      requestedIter !== null ? state.iterations.find((it) => it.iteration === requestedIter) : undefined;
     const effectiveDisabledList =
       effectiveTarget === "base"
         ? []
-        : computeEffectiveDisabledGroupIds(
-            getTemporarilyHiddenGroupSet(state),
-            getRejectedGroupSet(state),
-            getDeferredGroupSet(state),
-          );
-    const iterForKey =
-      requestedIter !== null ? state.iterations.find((it) => it.iteration === requestedIter) : undefined;
+        : isHistoricalPreview && iterForKey?.disabledGroupIdsSnapshot !== undefined
+          ? [...iterForKey.disabledGroupIdsSnapshot].sort()
+          : computeEffectiveDisabledGroupIds(
+              getTemporarilyHiddenGroupSet(state),
+              getRejectedGroupSet(state),
+              getDeferredGroupSet(state),
+            );
     const sceneCacheKey = JSON.stringify({
       projectId,
       effectiveTarget,
       iter: requestedIter ?? 0,
       isHistoricalPreview,
       disabledGroupIds: effectiveDisabledList,
+      histBaseSha: isHistoricalPreview ? iterForKey?.baseSnapshotSha256 ?? cache.baseSha256 : cache.baseSha256,
       boundaryTruncated: Boolean(iterForKey?.boundaryTruncated),
       mode,
       hideFluids,
@@ -12469,6 +13102,8 @@ export class ProjectStore {
     }
 
     let ir: CanonicalVoxelIR;
+    let sceneBaseIr = cache.baseIr;
+    let sceneLockResult = cache.lockResult;
     let baseOffset: Vec3;
     let blockLight: Uint8Array | undefined;
     let skyLight: Uint8Array | undefined;
@@ -12484,6 +13119,8 @@ export class ProjectStore {
     } else if (isHistoricalPreview && requestedIter !== null) {
       const prev = await this.resolveReadOnlyIterationPreview(state, cache, requestedIter);
       ir = prev.mat.ir;
+      sceneBaseIr = prev.baseIr;
+      sceneLockResult = prev.lockResult;
       baseOffset = prev.mat.baseOffset;
       blockLight = prev.blockLight;
       skyLight = prev.skyLight;
@@ -12500,7 +13137,7 @@ export class ProjectStore {
     let diffChangedBlocks = 0;
     let diffRemovedBlocks = 0;
     if (effectiveTarget === "current") {
-      const diffRes = computeChangedVoxelMask(cache.baseIr, ir, baseOffset);
+      const diffRes = computeChangedVoxelMask(sceneBaseIr, ir, baseOffset);
       changedMask = diffRes.changedMask;
       diffChangedBlocks = diffRes.changedCount;
       diffRemovedBlocks = diffRes.removedCount;
@@ -12519,10 +13156,10 @@ export class ProjectStore {
     });
 
     // Locks overlay ALWAYS built in baseIr coordinates (uOffset = [0,0,0]) so negative expansion never misaligns!
-    const locksOverlay = buildLocksOverlayMesh(cache.baseIr, cache.lockResult.permissionMask, scene.whiteUv);
+    const locksOverlay = buildLocksOverlayMesh(sceneBaseIr, sceneLockResult.permissionMask, scene.whiteUv);
     const diffRemovedOverlay =
       effectiveTarget === "current" && diffRemovedBlocks > 0
-        ? buildRemovedDiffOverlayMesh(cache.baseIr, ir, baseOffset, scene.whiteUv)
+        ? buildRemovedDiffOverlayMesh(sceneBaseIr, ir, baseOffset, scene.whiteUv)
         : undefined;
 
     const atlasKey = crypto.createHash("sha256").update(scene.atlasPng).digest("hex").slice(0, 16);
@@ -12546,7 +13183,7 @@ export class ProjectStore {
       atlasHeight: scene.atlasHeight,
       whiteUv: scene.whiteUv,
       size: ir.size,
-      baseSize: cache.baseIr.size,
+      baseSize: sceneBaseIr.size,
       baseOffset,
       boundsMin: scene.boundsMin,
       boundsMax: scene.boundsMax,
@@ -12596,10 +13233,14 @@ export class ProjectStore {
     const snap = cache.activeSnapshot;
 
     let ir = cache.baseIr;
+    let pickLockResult = cache.lockResult;
+    let pickBaseSize = cache.baseIr.size;
     let baseOffset: Vec3 = { x: 0, y: 0, z: 0 };
     if (opts.iter !== undefined && opts.iter > 0 && opts.iter !== state.activeIteration) {
       const prev = await this.resolveReadOnlyIterationPreview(state, cache, opts.iter);
       ir = prev.mat.ir;
+      pickLockResult = prev.lockResult;
+      pickBaseSize = prev.baseIr.size;
       baseOffset = prev.mat.baseOffset;
     } else if (opts.target !== "base" && snap) {
       ir = snap.mat.ir;
@@ -12608,10 +13249,10 @@ export class ProjectStore {
 
     const pt = inspectPoints(
       ir,
-      cache.lockResult,
+      pickLockResult,
       [{ x: opts.x, y: opts.y, z: opts.z }],
       baseOffset,
-      cache.baseIr.size,
+      pickBaseSize,
     )[0]!;
 
     let sameBlockCount = 0;
@@ -13075,17 +13716,419 @@ export class ProjectStore {
   // Strictly player-only (`webui` / `cli_player`) — NEVER exposed to MCP AI hosts!
   // ---------------------------------------------------------------------------
 
+  private getPendingNoncesPath(projectDir: string): string {
+    return assertPathInside(projectDir, path.join(projectDir, "world_backups", ".pending_nonces.json"));
+  }
+
+  private readPendingWriteBackNonces(projectDir: string): PendingWriteBackNonceEntry[] {
+    const p = this.getPendingNoncesPath(projectDir);
+    if (!fs.existsSync(p)) return [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(p, "utf8")) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      const now = Date.now();
+      return (parsed as PendingWriteBackNonceEntry[]).filter(
+        (e) =>
+          e &&
+          typeof e.nonce === "string" &&
+          typeof e.projectId === "string" &&
+          typeof e.revision === "number" &&
+          typeof e.previewDigest === "string" &&
+          typeof e.createdAtMs === "number" &&
+          now - e.createdAtMs <= WRITEBACK_NONCE_TTL_MS,
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  private async writePendingWriteBackNonces(
+    projectDir: string,
+    entries: readonly PendingWriteBackNonceEntry[],
+  ): Promise<void> {
+    const p = this.getPendingNoncesPath(projectDir);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    await atomicWriteJson(p, entries.slice(-16));
+  }
+
+  private async issueWriteBackConfirmationNonce(opts: {
+    readonly projectDir: string;
+    readonly projectId: ProjectId;
+    readonly revision: number;
+    readonly previewDigest: string;
+  }): Promise<string> {
+    const nonce = `wb_${crypto.randomBytes(16).toString("hex")}`;
+    const existing = this.readPendingWriteBackNonces(opts.projectDir);
+    const next: PendingWriteBackNonceEntry[] = [
+      ...existing,
+      {
+        nonce,
+        projectId: opts.projectId,
+        revision: opts.revision,
+        previewDigest: opts.previewDigest,
+        createdAtMs: Date.now(),
+      },
+    ];
+    await this.writePendingWriteBackNonces(opts.projectDir, next);
+    return nonce;
+  }
+
+  private findMatchingWriteBackNonce(opts: {
+    readonly projectDir: string;
+    readonly projectId: ProjectId;
+    readonly revision: number;
+    readonly previewDigest: string;
+    readonly confirmationNonce?: string;
+  }): PendingWriteBackNonceEntry {
+    const entries = this.readPendingWriteBackNonces(opts.projectDir);
+    if (opts.confirmationNonce !== undefined) {
+      const clean = opts.confirmationNonce.trim();
+      if (!clean) {
+        throw new Error(
+          "WRITEBACK_CONFIRMATION_NONCE_INVALID: confirmationNonce must be a non-empty string from a fresh preview.",
+        );
+      }
+      const match = entries.find((e) => e.nonce === clean);
+      if (!match) {
+        throw new Error(
+          "WRITEBACK_CONFIRMATION_NONCE_INVALID: confirmationNonce is invalid, expired, or already consumed. Re-run preview before committing.",
+        );
+      }
+      if (
+        match.projectId !== opts.projectId ||
+        match.revision !== opts.revision ||
+        match.previewDigest !== opts.previewDigest
+      ) {
+        throw new Error(
+          "WRITEBACK_CONFIRMATION_NONCE_MISMATCH: confirmationNonce does not match this project, revision, or previewDigest. Re-run preview before committing.",
+        );
+      }
+      return match;
+    }
+    // Backwards-compatible single-use enforcement: even when confirmationNonce is omitted,
+    // require and consume a fresh unconsumed preview entry matching (projectId, revision, previewDigest)!
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i]!;
+      if (
+        e.projectId === opts.projectId &&
+        e.revision === opts.revision &&
+        e.previewDigest === opts.previewDigest
+      ) {
+        return e;
+      }
+    }
+    throw new Error(
+      "WRITEBACK_CONFIRMATION_NONCE_REQUIRED: No active single-use preview confirmation found for this revision/previewDigest (it may have expired or already been consumed). Re-run preview before committing.",
+    );
+  }
+
+  private async consumeWriteBackNonce(projectDir: string, nonce: string): Promise<void> {
+    const entries = this.readPendingWriteBackNonces(projectDir);
+    const remaining = entries.filter((e) => e.nonce !== nonce);
+    await this.writePendingWriteBackNonces(projectDir, remaining);
+  }
+
+  private normalizePhysicalWorldKey(worldDir: string): string {
+    return normalizePathForCompare(resolveRealPathWithAncestors(worldDir));
+  }
+
+  /** Fast read-only probe for Windows `FileShare.None` external Minecraft lock (zero writes, <0.2ms). */
+  private probeSessionLockReadOnly(realWorldDir: string): "free" | "busy" | "unsafe" {
+    const lockPath = path.join(realWorldDir, "session.lock");
+    let lst: fs.Stats;
+    try {
+      lst = fs.lstatSync(lockPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return "free";
+      return "unsafe";
+    }
+    if (lst.isSymbolicLink() || !lst.isFile()) return "unsafe";
+    if (typeof lst.nlink === "number" && lst.nlink !== 1) return "unsafe";
+    if (process.platform === "win32") {
+      try {
+        const fd = fs.openSync(lockPath, "r");
+        fs.closeSync(fd);
+        return "free";
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "EBUSY") return "busy";
+        return "unsafe";
+      }
+    }
+    return "free";
+  }
+
+  /** Strictly read-only scan of pending D1 write-back transactions across ALL projects sharing a physical world. */
+  private collectPendingWriteBacksForPhysicalWorld(worldKey: string): readonly {
+    readonly projectId: ProjectId;
+    readonly journal: WorldWriteBackJournal;
+  }[] {
+    const root = getProjectsRoot(this.homeDir);
+    if (!fs.existsSync(root)) return [];
+    const results: Array<{ readonly projectId: ProjectId; readonly journal: WorldWriteBackJournal }> = [];
+    for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!ent.isDirectory() || !isValidProjectId(ent.name)) continue;
+      const pid = ent.name as ProjectId;
+      const pDir = path.join(root, ent.name);
+      const pJson = path.join(pDir, "project.json");
+      if (!fs.existsSync(pJson)) continue;
+      try {
+        const st = JSON.parse(fs.readFileSync(pJson, "utf8")) as PersistedProjectState;
+        if (!st.worldSource?.worldDir) continue;
+        if (this.normalizePhysicalWorldKey(st.worldSource.worldDir) !== worldKey) continue;
+        const pending = detectPendingWorldWriteBacks(pDir);
+        for (const j of pending) {
+          results.push({ projectId: pid, journal: j });
+        }
+      } catch {
+        // skip unreadable project
+      }
+    }
+    return results;
+  }
+
+  /** Strictly read-only global startup/bootstrap scan for any pending write-back transactions across all projects (P1-12). */
+  scanAllPendingWorldWriteBacks(): readonly {
+    readonly projectId: ProjectId;
+    readonly worldDir: string;
+    readonly pendingTxIds: readonly string[];
+    readonly phases: readonly WorldWriteBackJournal["phase"][];
+  }[] {
+    const root = getProjectsRoot(this.homeDir);
+    if (!fs.existsSync(root)) return [];
+    const out: Array<{
+      readonly projectId: ProjectId;
+      readonly worldDir: string;
+      readonly pendingTxIds: readonly string[];
+      readonly phases: readonly WorldWriteBackJournal["phase"][];
+    }> = [];
+    for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!ent.isDirectory() || !isValidProjectId(ent.name)) continue;
+      const pid = ent.name as ProjectId;
+      const pDir = path.join(root, ent.name);
+      const pending = detectPendingWorldWriteBacks(pDir);
+      if (pending.length === 0) continue;
+      let worldDir = pending[0]?.worldDir ?? "";
+      try {
+        const st = JSON.parse(fs.readFileSync(path.join(pDir, "project.json"), "utf8")) as PersistedProjectState;
+        if (st.worldSource?.worldDir) worldDir = st.worldSource.worldDir;
+      } catch {
+        // keep journal fallback
+      }
+      out.push({
+        projectId: pid,
+        worldDir,
+        pendingTxIds: pending.map((p) => p.txId),
+        phases: pending.map((p) => p.phase),
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Physical-world-aggregated 3-color World Availability Indicator (P1-12 & Handoff §6):
+   * - Aggregates across ALL projects pointing to the same `realpath(worldDir)`!
+   * - Red ALWAYS overrides Yellow; Yellow overrides Green.
+   * - Returns `null` for standalone blueprint projects (no `worldSource`).
+   */
+  getWorldAvailability(projectId: ProjectId): WorldAvailabilityState | null {
+    const state = this.readPersistedState(projectId);
+    if (!state.worldSource) return null;
+
+    const { worldDir, dimensionId, bounds } = state.worldSource;
+    const checkedAtIso = new Date().toISOString();
+    const worldKey = this.normalizePhysicalWorldKey(worldDir);
+    const worldName = path.basename(path.resolve(worldDir)) || worldDir;
+
+    // 1. RED (highest priority): Active commit / recover / rollback in flight on this physical world!
+    const activeOps = this.activeWorldOpsByKey.get(worldKey);
+    if (activeOps && activeOps.size > 0) {
+      return {
+        light: "red",
+        worldDir: path.resolve(worldDir),
+        worldName,
+        dimensionId,
+        reasonCode: "WRITEBACK_IN_PROGRESS",
+        summary: "暂勿进入存档（正在执行直写/恢复）",
+        detail: `Renoblock 当前正在对存档 "${worldName}" 执行事务操作（${[...activeOps].join(", ")}），请等待校验落盘并释放锁。`,
+        nextAction: "请稍候至状态灯恢复绿色后再进入 Minecraft。",
+        checkedAtIso,
+      };
+    }
+
+    // 2. RED: Any pending (`prepared|staged|replacing|rolling_back`) or `manual_intervention_required` tx across ANY project bound to this physical world!
+    const worldPending = this.collectPendingWriteBacksForPhysicalWorld(worldKey);
+    if (worldPending.length > 0) {
+      const hasManual = worldPending.some((e) => e.journal.phase === "manual_intervention_required");
+      const pendingTxIds = worldPending.map((e) => e.journal.txId);
+      const affectedRegionFiles = [
+        ...new Set(worldPending.map((e) => e.journal.targetRegionFile).filter(Boolean)),
+      ];
+      const reasonCode: WorldAvailabilityReasonCode = hasManual
+        ? "MANUAL_INTERVENTION_REQUIRED"
+        : "PENDING_RECOVERY";
+      return {
+        light: "red",
+        worldDir: path.resolve(worldDir),
+        worldName,
+        dimensionId,
+        reasonCode,
+        summary: hasManual ? "暂勿进入存档（需人工核对恢复）" : "暂勿进入存档（存在未决事务）",
+        detail: hasManual
+          ? `存档 "${worldName}" 关联工程中存在 ${worldPending.length} 笔需人工核对的直写事务（${pendingTxIds.join(", ")}），请勿进游戏覆盖现场。`
+          : `存档 "${worldName}" 关联工程中存在 ${worldPending.length} 笔未收口的直写/回滚事务（${pendingTxIds.join(", ")}），请先执行恢复。`,
+        nextAction: "请前往右侧导出/直写面板核对备份并执行事务恢复。",
+        pendingTxIds,
+        affectedRegionFiles,
+        checkedAtIso,
+      };
+    }
+
+    // 3. YELLOW: World directory missing, level.dat missing, or unsafe symlink/junction path!
+    let realWorldDir = "";
+    try {
+      const checked = assertWorldWriteBackPathsSafe({
+        worldDir,
+        dimensionId,
+        worldBounds: bounds,
+      });
+      realWorldDir = checked.realWorldDir;
+      if (!fs.existsSync(path.join(realWorldDir, "level.dat"))) {
+        throw new Error("LEVEL_DAT_MISSING");
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        light: "yellow",
+        worldDir: path.resolve(worldDir),
+        worldName,
+        dimensionId,
+        reasonCode: "WORLD_IDENTITY_UNVERIFIED",
+        summary: "待确认（存档路径或身份未核实）",
+        detail: `无法确认存档 "${worldName}" 的有效目录与文件身份（${msg}）。`,
+        nextAction: "请确认存档未被移动/删除且无跨目录联接，然后点击重新核对。",
+        checkedAtIso,
+      };
+    }
+
+    // 4. YELLOW: External session.lock detected busy (live Windows read probe or last busy check)!
+    const probe = this.probeSessionLockReadOnly(realWorldDir);
+    if (probe === "busy") {
+      this.externalLockBusyByKey.set(worldKey, {
+        detectedAtIso: checkedAtIso,
+        detail: "session.lock is currently held exclusively by another process",
+      });
+    } else if (probe === "free" && process.platform === "win32") {
+      this.externalLockBusyByKey.delete(worldKey);
+    } else if (probe === "unsafe") {
+      return {
+        light: "yellow",
+        worldDir: realWorldDir,
+        worldName,
+        dimensionId,
+        reasonCode: "WORLD_IDENTITY_UNVERIFIED",
+        summary: "待确认（session.lock 状态异常）",
+        detail: `存档 "${worldName}" 的 session.lock 权限受限或为非普通文件，直写前需先排查。`,
+        nextAction: "请检查 session.lock 权限与只读属性后点击重新核对。",
+        checkedAtIso,
+      };
+    }
+
+    const busyRecord = this.externalLockBusyByKey.get(worldKey);
+    if (busyRecord) {
+      return {
+        light: "yellow",
+        worldDir: realWorldDir,
+        worldName,
+        dimensionId,
+        reasonCode: "WORLD_LOCKED_EXTERNALLY",
+        summary: "使用中（检测到游戏或其他工具占用）",
+        detail: `检测到存档 "${worldName}" 的 session.lock 正被 Minecraft 或其他工具占用（${busyRecord.detail}）。`,
+        nextAction: "请先保存并退回 Minecraft 标题画面，再点击重新核对。",
+        checkedAtIso,
+      };
+    }
+
+    // 5. GREEN: Confirmed Renoblock holds no lock and no pending tx across all projects on this physical world!
+    const light: WorldAvailabilityLight = "green";
+    return {
+      light,
+      worldDir: realWorldDir,
+      worldName,
+      dimensionId,
+      reasonCode: "SAFE_TO_ENTER",
+      summary: "可进存档",
+      detail: `已确认 Renoblock 未持有 "${worldName}" 的存档锁，且关联工程均无未决写入事务（不保证其他外部软件未占用）。`,
+      checkedAtIso,
+    };
+  }
+
+  private emitWorldAvailability(projectId: ProjectId): WorldAvailabilityState | null {
+    const availability = this.getWorldAvailability(projectId);
+    if (availability) {
+      // Note: concurrency.ts is outside d1-daemon-tx ownership; coordinator may add "world.availability" to DaemonSseEvent["type"].
+      (
+        this.events.emit as unknown as (
+          type: string,
+          payload: Record<string, unknown>,
+          projectId?: ProjectId,
+        ) => void
+      )("world.availability", availability as unknown as Record<string, unknown>, projectId);
+    }
+    return availability;
+  }
+
+  private beginActiveWorldOp(worldDir: string, opLabel: string): string {
+    const key = this.normalizePhysicalWorldKey(worldDir);
+    let set = this.activeWorldOpsByKey.get(key);
+    if (!set) {
+      set = new Set<string>();
+      this.activeWorldOpsByKey.set(key, set);
+    }
+    set.add(opLabel);
+    return key;
+  }
+
+  private endActiveWorldOp(worldKey: string, opLabel: string): void {
+    const set = this.activeWorldOpsByKey.get(worldKey);
+    if (!set) return;
+    set.delete(opLabel);
+    if (set.size === 0) this.activeWorldOpsByKey.delete(worldKey);
+  }
+
   private buildWorldWriteBackGateBlockers(
     state: PersistedProjectState,
     cache: LoadedProjectCache,
   ): readonly WorldWriteBackBlocker[] {
     const blockers: WorldWriteBackBlocker[] = [];
+    // Deliverable 1: Always enforce VersionCapabilityMatrix `capabilities.worldWriteBack === true`!
+    const versionCtx = getVersionContext(state.record.dataVersion);
+    if (versionCtx.capabilities.worldWriteBack !== true) {
+      blockers.push({
+        code: "WORLD_WRITEBACK_DISABLED_FOR_VERSION",
+        message: `Direct world write-back is disabled by VersionCapabilityMatrix for DataVersion ${state.record.dataVersion} (${versionCtx.versionId}).`,
+        humanLabel: `当前版本（${versionCtx.versionId} / DataVersion ${state.record.dataVersion}）未开放存档直写能力`,
+      });
+    }
     if (!state.worldSource) {
       blockers.push({
         code: "PROJECT_NOT_FROM_WORLD",
         message: "D1 write-back requires a project created from a read-only `.mca` world window (`create_from_world`).",
         humanLabel: "当前工程来自独立蓝图文件而非存档窗口，无法执行存档局部直写",
       });
+    } else {
+      // Cross-project physical-world guard: block if ANY sibling project on the same physical world has pending tx!
+      const worldKey = this.normalizePhysicalWorldKey(state.worldSource.worldDir);
+      const otherPending = this.collectPendingWriteBacksForPhysicalWorld(worldKey).filter(
+        (e) => e.projectId !== state.record.projectId,
+      );
+      if (otherPending.length > 0) {
+        blockers.push({
+          code: "PHYSICAL_WORLD_HAS_PENDING_WRITEBACK_TX",
+          message: `Another project (${[...new Set(otherPending.map((e) => e.projectId))].join(", ")}) bound to the same physical world has ${otherPending.length} pending write-back transaction(s) (${otherPending.map((e) => `${e.journal.txId}:${e.journal.phase}`).join(", ")}). Recover it first.`,
+          humanLabel: "同一物理存档的其他工程存在未决直写事务，请先恢复后再启动新直写",
+        });
+      }
     }
     if (state.activeIteration === null) {
       blockers.push({
@@ -13166,19 +14209,29 @@ export class ProjectStore {
         message: "当前工程来自独立蓝图文件而非存档窗口。",
       };
     }
-    return checkWorldWindowFreshness(
-      state.worldSource.worldDir,
-      state.worldSource.dimensionId,
-      state.worldSource.lastSyncedWorldStamp,
-    );
+    try {
+      return checkWorldWindowFreshness(
+        state.worldSource.worldDir,
+        state.worldSource.dimensionId,
+        state.worldSource.lastSyncedWorldStamp,
+      );
+    } catch (err) {
+      return {
+        checkedAtIso: new Date().toISOString(),
+        status: "unknown",
+        changedChunks: [],
+        message: `无法读取存档时间戳（${err instanceof Error ? err.message : String(err)}），请稍后重新核对。`,
+      };
+    }
   }
 
-  /** Strictly read-only D1 journal & pending-recovery inspector (never writes to disk). */
+  /** Strictly read-only D1 journal, availability & pending-recovery inspector (never writes to disk). */
   getWorldWriteBackStatus(projectId: ProjectId): {
     readonly projectId: ProjectId;
     readonly revision: number;
     readonly worldSource: PersistedProjectState["worldSource"] | null;
     readonly freshness: WorldWindowFreshnessCheck | null;
+    readonly availability: WorldAvailabilityState | null;
     readonly journals: readonly WorldWriteBackJournal[];
     readonly pendingTransactions: readonly WorldWriteBackJournal[];
     readonly hasPendingRecovery: boolean;
@@ -13187,46 +14240,84 @@ export class ProjectStore {
     const projectDir = getProjectDir(this.homeDir, projectId);
     const journals = listWorldWriteBackJournals(projectDir);
     const pendingTransactions = detectPendingWorldWriteBacks(projectDir);
-    const freshness = state.worldSource
-      ? checkWorldWindowFreshness(
-          state.worldSource.worldDir,
-          state.worldSource.dimensionId,
-          state.worldSource.lastSyncedWorldStamp,
-        )
-      : null;
+    const freshness = state.worldSource ? this.getWorldFreshness(projectId) : null;
+    const availability = this.getWorldAvailability(projectId);
     return {
       projectId,
       revision: state.record.revision,
       worldSource: state.worldSource ?? null,
       freshness,
+      availability,
       journals,
       pendingTransactions,
       hasPendingRecovery: pendingTransactions.length > 0,
     };
   }
 
-  /** Strictly read-only D1 preview + cryptographic previewDigest (player-only). */
+  /** Strictly read-only D1 preview + cryptographic previewDigest + single-use confirmationNonce (player-only). */
   async previewWorldWriteBack(opts: {
     readonly projectId: ProjectId;
     readonly expectedRevision?: number;
     readonly actor?: string;
   }): Promise<WorldWriteBackPreview> {
     if (!isPlayerAuthorityActor(opts.actor)) {
-      throw new Error("WORLD_WRITEBACK_PLAYER_ONLY: D1 world write-back preview/commit is restricted to explicit player authority (WebUI or CLI).");
+      throw new Error(
+        "WORLD_WRITEBACK_PLAYER_ONLY: D1 world write-back preview/commit is restricted to explicit player authority (WebUI or CLI).",
+      );
     }
     const state = this.readPersistedState(opts.projectId);
     if (opts.expectedRevision !== undefined) {
       this.checkExpectedRevision(state, opts.expectedRevision);
     }
-    const cache = await this.ensureProjectCache(state);
+    const versionCtx = getVersionContext(state.record.dataVersion);
     const projectDir = getProjectDir(this.homeDir, opts.projectId);
+
+    // If DataVersion is unsupported for same-version editing/write-back, return explicit capability blocker cleanly
+    if (versionCtx.capabilities.worldWriteBack !== true) {
+      const worldDir = state.worldSource?.worldDir ?? "";
+      return {
+        readOnly: true,
+        eligible: false,
+        previewDigest: crypto
+          .createHash("sha256")
+          .update(`${opts.projectId}:${state.record.revision}:world_writeback_disabled`)
+          .digest("hex"),
+        projectId: opts.projectId,
+        revision: state.record.revision,
+        worldDir,
+        ...(worldDir ? { worldName: path.basename(path.resolve(worldDir)) || worldDir } : {}),
+        dimensionId: state.worldSource?.dimensionId ?? "minecraft:overworld",
+        ...(state.worldSource?.bounds ? { bounds: state.worldSource.bounds } : {}),
+        dataVersion: state.record.dataVersion,
+        targetRegionFile: null,
+        targetRegionCoord: null,
+        touchedRegionCount: 0,
+        modifiedChunkCoords: [],
+        netChangedVoxels: 0,
+        crossChunkLightBoundaryVoxels: 0,
+        staleModLodCaches: [],
+        blockers: [
+          {
+            code: "WORLD_WRITEBACK_DISABLED_FOR_VERSION",
+            message: `Direct world write-back is disabled by VersionCapabilityMatrix for DataVersion ${state.record.dataVersion} (${versionCtx.versionId}).`,
+            humanLabel: `当前版本（${versionCtx.versionId} / DataVersion ${state.record.dataVersion}）未开放存档直写能力`,
+          },
+        ],
+        warnings: [],
+      };
+    }
+
+    const cache = await this.ensureProjectCache(state);
     const gateBlockers = this.buildWorldWriteBackGateBlockers(state, cache);
 
     if (!state.worldSource) {
       return {
         readOnly: true,
         eligible: false,
-        previewDigest: crypto.createHash("sha256").update(`${opts.projectId}:${state.record.revision}:not_from_world`).digest("hex"),
+        previewDigest: crypto
+          .createHash("sha256")
+          .update(`${opts.projectId}:${state.record.revision}:not_from_world`)
+          .digest("hex"),
         projectId: opts.projectId,
         revision: state.record.revision,
         worldDir: "",
@@ -13245,49 +14336,206 @@ export class ProjectStore {
     }
 
     const snap = cache.activeSnapshot;
-    const targetIr = snap ? snap.mat.ir : cache.baseIr;
+    const rawTargetIr = snap ? snap.mat.ir : cache.baseIr;
     const baseOffset = snap ? snap.mat.baseOffset : { x: 0, y: 0, z: 0 };
+    const airVariants = this.loadWorldAirVariants(projectDir, state.worldSource.airVariantsRelPath);
+    const { baseIr: baseIrForWorld, targetIr: targetIrForWorld } = applyWorldAirVariantsForWriteBack(
+      cache.baseIr,
+      rawTargetIr,
+      baseOffset,
+      airVariants,
+    );
 
-    return await previewSingleRegionWriteBack({
+    const preview = await previewSingleRegionWriteBack({
       projectId: opts.projectId,
       revision: state.record.revision,
       projectDir,
       worldDir: state.worldSource.worldDir,
       dimensionId: state.worldSource.dimensionId,
       worldBounds: state.worldSource.bounds,
-      baseIr: cache.baseIr,
-      targetIr,
+      baseIr: baseIrForWorld,
+      targetIr: targetIrForWorld,
       baseOffset,
       snapshot: this.mcSnapshot,
       extraBlockers: gateBlockers,
     });
+
+    if (preview.eligible) {
+      const confirmationNonce = await this.issueWriteBackConfirmationNonce({
+        projectDir,
+        projectId: opts.projectId,
+        revision: state.record.revision,
+        previewDigest: preview.previewDigest,
+      });
+      return {
+        ...preview,
+        confirmationNonce,
+      };
+    }
+
+    return preview;
   }
 
-  /** Executes D1 single-`.mca` surgical write-back under exclusive `session.lock` (player-only). */
+  /**
+   * Advances `<projectDir>/source/base.litematic` + `world_air_variants` + `lastSyncedWorldStamp`
+   * after a committed D1 write-back so Round 2 edits start cleanly from the committed world state (P1-09).
+   */
+  private async advanceLiveBaselineAfterCommit(opts: {
+    readonly projectId: ProjectId;
+    readonly txId: string;
+    readonly actor: string;
+    readonly expectedDiskRevision: number;
+  }): Promise<void> {
+    const projectDir = getProjectDir(this.homeDir, opts.projectId);
+    const freshState = this.readPersistedState(opts.projectId);
+    if (freshState.record.revision !== opts.expectedDiskRevision) {
+      this.checkExpectedRevision(freshState, opts.expectedDiskRevision);
+    }
+    if (!freshState.worldSource || freshState.record.source.mode !== "embedded_schematic") return;
+
+    const { worldDir, dimensionId, bounds } = freshState.worldSource;
+    const prevBaseSha = freshState.record.source.sha256;
+    const prevBaseSizeBytes = freshState.record.source.sizeBytes;
+    const prevAirVariantsRelPath = freshState.worldSource.airVariantsRelPath;
+    const preCommitBaseSnapshotRelPath = await this.ensureBaseSnapshotSaved(
+      projectDir,
+      freshState.record.source.relativeBasePath,
+      prevBaseSha,
+    );
+
+    const budget = checkWorldWindowBudget(worldDir, bounds, dimensionId);
+    const liveExt = await extractWorldWindowToIr(worldDir, bounds, {
+      dimensionId,
+      maxVoxels: budget.limits.maxVoxels,
+      snapshot: this.mcSnapshot,
+    });
+    const rebasedBaseBytes = await writeLitematic(liveExt.ir, { preserveOriginalSignedFrame: true });
+    const rebasedBaseSha = crypto.createHash("sha256").update(rebasedBaseBytes).digest("hex");
+    const baseDstPath = assertPathInside(
+      projectDir,
+      path.join(projectDir, freshState.record.source.relativeBasePath),
+    );
+    await atomicWriteBytes(baseDstPath, rebasedBaseBytes);
+    await this.ensureBaseSnapshotSaved(projectDir, freshState.record.source.relativeBasePath, rebasedBaseSha);
+
+    const nextAirVariantsRelPath = await this.saveWorldAirVariants(
+      projectDir,
+      rebasedBaseSha,
+      liveExt.ir.size,
+      extractWorldAirVariants(liveExt.ir),
+    );
+    const refreshedStamp = captureWorldWindowStamp(worldDir, dimensionId, bounds);
+
+    const nextIterations = freshState.iterations.map((it) => {
+      const withSnap = it.baseSnapshotRelPath
+        ? it
+        : {
+            ...it,
+            baseSnapshotRelPath: preCommitBaseSnapshotRelPath,
+            baseSnapshotSha256: prevBaseSha,
+          };
+      return it.iteration === freshState.activeIteration
+        ? { ...withSnap, committedTxId: opts.txId }
+        : withSnap;
+    });
+
+    const nextState = this.appendRevision(
+      freshState,
+      opts.actor,
+      `Committed D1 world write-back ${opts.txId} and advanced live baseline`,
+      ["source.base", "activeIteration", "worldSource"],
+      {
+        source: {
+          ...freshState.record.source,
+          sizeBytes: rebasedBaseBytes.byteLength,
+          sha256: rebasedBaseSha,
+        },
+      },
+      {
+        activeIteration: null,
+        iterations: nextIterations,
+        approvalBinding: this.invalidateApprovalBinding(freshState, "COMMITTED_TO_WORLD"),
+        worldSource: {
+          ...freshState.worldSource,
+          lastSyncedWorldStamp: refreshedStamp,
+          airVariantsRelPath: nextAirVariantsRelPath,
+          lastCommittedTxId: opts.txId,
+          lastCommittedBaseSha256: rebasedBaseSha,
+          preCommitRollbackRestore: {
+            txId: opts.txId,
+            preCommitBaseSnapshotRelPath,
+            preCommitBaseSha256: prevBaseSha,
+            preCommitBaseSizeBytes: prevBaseSizeBytes,
+            ...(prevAirVariantsRelPath ? { preCommitAirVariantsRelPath: prevAirVariantsRelPath } : {}),
+            preCommitActiveIteration: freshState.activeIteration,
+          },
+        },
+      },
+    );
+    await this.writePersistedState(nextState, freshState.record.revision);
+
+    this.cacheByProject.delete(opts.projectId);
+    for (const key of [...this.binarySceneCache.keys()]) {
+      if (key.startsWith(`${opts.projectId}|`) || key.includes(`"projectId":"${opts.projectId}"`)) {
+        this.binarySceneCache.delete(key);
+      }
+    }
+    await this.ensureProjectCache(nextState);
+    this.events.emit(
+      "project.updated",
+      {
+        projectId: opts.projectId,
+        revision: nextState.record.revision,
+        changedFields: ["source.base", "activeIteration", "worldSource"],
+        committedTxId: opts.txId,
+      },
+      opts.projectId,
+    );
+  }
+
+  /** Executes D1 single-`.mca` surgical write-back under cross-process project lock + exclusive `session.lock` (player-only). */
   async commitWorldWriteBack(opts: {
     readonly projectId: ProjectId;
     readonly expectedRevision: number;
     readonly expectedPreviewDigest: string;
+    readonly confirmationNonce?: string;
     readonly playerConfirmedExternalBackup: boolean;
     readonly actor?: string;
     /** Internal fault-injection hook strictly for crash/corruption recovery tests. */
     readonly _debugFaultInjection?: WorldWriteBackDebugFault;
-  }): Promise<WorldWriteBackReceipt> {
+    /** Internal test hooks for TOCTOU / swap / backup verification drills. */
+    readonly _debugHooks?: WorldWriteBackDebugHooks;
+  }): Promise<WorldWriteBackReceipt & { readonly postCommitWarning?: string }> {
     if (!isPlayerAuthorityActor(opts.actor)) {
-      throw new Error("WORLD_WRITEBACK_PLAYER_ONLY: D1 world write-back commit is restricted to explicit player authority (WebUI or CLI); AI/MCP hosts can never write directly to Minecraft worlds.");
+      throw new Error(
+        "WORLD_WRITEBACK_PLAYER_ONLY: D1 world write-back commit is restricted to explicit player authority (WebUI or CLI); AI/MCP hosts can never write directly to Minecraft worlds.",
+      );
     }
     if (opts.playerConfirmedExternalBackup !== true) {
-      throw new Error("EXTERNAL_BACKUP_CONFIRMATION_REQUIRED: You must explicitly confirm you keep your own full world backup (`playerConfirmedExternalBackup: true` / `--confirm-backup`) before D1 writes directly to `.mca`.");
+      throw new Error(
+        "EXTERNAL_BACKUP_CONFIRMATION_REQUIRED: You must explicitly confirm you keep your own full world backup (`playerConfirmedExternalBackup: true` / `--confirm-backup`) before D1 writes directly to `.mca`.",
+      );
     }
-    if (typeof opts.expectedRevision !== "number" || !Number.isInteger(opts.expectedRevision) || opts.expectedRevision < 1) {
+    if (
+      typeof opts.expectedRevision !== "number" ||
+      !Number.isInteger(opts.expectedRevision) ||
+      opts.expectedRevision < 1
+    ) {
       throw new Error("WRITEBACK_REVISION_REQUIRED: Explicit integer `expectedRevision` is required.");
     }
     if (typeof opts.expectedPreviewDigest !== "string" || opts.expectedPreviewDigest.trim().length < 16) {
       throw new Error("WRITEBACK_PREVIEW_DIGEST_REQUIRED: Explicit `expectedPreviewDigest` from a fresh preview is required.");
     }
 
-    return await this.mutex.runExclusive(opts.projectId, async () => {
+    return await this.runExclusiveProjectWrite(opts.projectId, async () => {
       const state = this.readPersistedState(opts.projectId);
+      // Deliverable 1: Explicit capabilities.worldWriteBack gate check before touching anything!
+      const versionCtx = getVersionContext(state.record.dataVersion);
+      if (versionCtx.capabilities.worldWriteBack !== true) {
+        throw new Error(
+          `WRITEBACK_GATE_BLOCKED: WORLD_WRITEBACK_DISABLED_FOR_VERSION: Direct world write-back is disabled for DataVersion ${state.record.dataVersion} (${versionCtx.versionId}).`,
+        );
+      }
       this.checkExpectedRevision(state, opts.expectedRevision);
       const cache = await this.ensureProjectCache(state);
       const gateBlockers = this.buildWorldWriteBackGateBlockers(state, cache);
@@ -13297,91 +14545,359 @@ export class ProjectStore {
         );
       }
 
-      const snap = cache.activeSnapshot!;
       const projectDir = getProjectDir(this.homeDir, opts.projectId);
-      const receipt = await executeSingleRegionWriteBackTransaction({
+      const pendingOwn = detectPendingWorldWriteBacks(projectDir);
+      if (pendingOwn.length > 0) {
+        throw new Error(
+          `PENDING_WRITEBACK_TX_REQUIRES_RECOVERY: ${pendingOwn.length} unfinished transaction(s) [${pendingOwn.map((p) => `${p.txId}:${p.phase}`).join(", ")}]. Run recover before committing a new write-back.`,
+        );
+      }
+      const expectedDigest = opts.expectedPreviewDigest.trim();
+
+      // P1-11: Validate single-use confirmationNonce BEFORE touching session.lock!
+      const matchedNonce = this.findMatchingWriteBackNonce({
+        projectDir,
         projectId: opts.projectId,
         revision: state.record.revision,
-        projectDir,
-        worldDir: state.worldSource!.worldDir,
-        dimensionId: state.worldSource!.dimensionId,
-        worldBounds: state.worldSource!.bounds,
-        baseIr: cache.baseIr,
-        targetIr: snap.mat.ir,
-        baseOffset: snap.mat.baseOffset,
-        expectedPreviewDigest: opts.expectedPreviewDigest.trim(),
-        snapshot: this.mcSnapshot,
-        ...(opts._debugFaultInjection ? { _debugFaultInjection: opts._debugFaultInjection } : {}),
+        previewDigest: expectedDigest,
+        confirmationNonce: opts.confirmationNonce,
       });
-      // Refresh world window chunk-timestamp stamp so our own D1 commit does NOT trigger a false stale banner!
-      if (state.worldSource) {
-        const refreshedStamp = captureWorldWindowStamp(
-          state.worldSource.worldDir,
-          state.worldSource.dimensionId,
-          state.worldSource.bounds,
-        );
-        await this.writePersistedState({
-          ...state,
-          worldSource: {
-            ...state.worldSource,
-            lastSyncedWorldStamp: refreshedStamp,
+
+      const snap = cache.activeSnapshot!;
+      const airVariants = this.loadWorldAirVariants(projectDir, state.worldSource!.airVariantsRelPath);
+      const { baseIr: baseIrForWorld, targetIr: targetIrForWorld } = applyWorldAirVariantsForWriteBack(
+        cache.baseIr,
+        snap.mat.ir,
+        snap.mat.baseOffset,
+        airVariants,
+      );
+
+      const opLabel = `commit:${opts.projectId}:${Date.now().toString(36)}`;
+      const worldKey = this.beginActiveWorldOp(state.worldSource!.worldDir, opLabel);
+      this.emitWorldAvailability(opts.projectId);
+
+      let receipt: WorldWriteBackReceipt;
+      try {
+        receipt = await executeSingleRegionWriteBackTransaction({
+          projectId: opts.projectId,
+          revision: state.record.revision,
+          projectDir,
+          worldDir: state.worldSource!.worldDir,
+          dimensionId: state.worldSource!.dimensionId,
+          worldBounds: state.worldSource!.bounds,
+          baseIr: baseIrForWorld,
+          targetIr: targetIrForWorld,
+          baseOffset: snap.mat.baseOffset,
+          expectedPreviewDigest: expectedDigest,
+          snapshot: this.mcSnapshot,
+          onVerifyProjectStateInLock: async () => {
+            // P0-03: Re-read persisted project.json AFTER acquiring cross-process project lock AND session.lock!
+            const diskState = this.readPersistedState(opts.projectId);
+            this.checkExpectedRevision(diskState, opts.expectedRevision);
+            const freshCache = await this.ensureProjectCache(diskState);
+            const freshApproval = this.getApprovalBindingStatus(diskState, freshCache);
+            if (!freshApproval.valid) {
+              throw new Error(
+                `WRITEBACK_GATE_BLOCKED: APPROVAL_BINDING_INVALID:${freshApproval.reason ?? "UNKNOWN"}`,
+              );
+            }
+            // P1-11: Consume single-use confirmationNonce atomically once exclusive locks & approval are verified!
+            await this.consumeWriteBackNonce(projectDir, matchedNonce.nonce);
           },
+          ...(opts._debugFaultInjection && opts._debugFaultInjection !== "fail_post_commit_state_save"
+            ? { _debugFaultInjection: opts._debugFaultInjection }
+            : {}),
+          ...(opts._debugHooks ? { _debugHooks: opts._debugHooks } : {}),
         });
+        this.externalLockBusyByKey.delete(worldKey);
+      } catch (err) {
+        if (err instanceof WorldLockBusyError || (err instanceof Error && err.message.includes("WORLD_IN_USE_BY_MINECRAFT"))) {
+          this.externalLockBusyByKey.set(worldKey, {
+            detectedAtIso: new Date().toISOString(),
+            detail: err instanceof Error ? err.message : String(err),
+          });
+        }
+        throw err;
+      } finally {
+        this.endActiveWorldOp(worldKey, opLabel);
+        this.emitWorldAvailability(opts.projectId);
       }
-      return receipt;
+
+      // P1-12 / P1-14: Separate `.mca` commit success from post-commit baseline/metadata refresh failure!
+      // NEVER throw "commit failed" once `.mca` is verified and journal is durably `"committed"`!
+      let postCommitWarning: string | undefined;
+      try {
+        if (opts._debugFaultInjection === "fail_post_commit_state_save") {
+          throw new Error("DEBUG_SIMULATED_POST_COMMIT_STATE_SAVE_FAILURE");
+        }
+        await this.advanceLiveBaselineAfterCommit({
+          projectId: opts.projectId,
+          txId: receipt.txId,
+          actor: opts.actor ?? "webui",
+          expectedDiskRevision: opts.expectedRevision,
+        });
+      } catch (postErr) {
+        postCommitWarning = `POST_COMMIT_METADATA_REFRESH_FAILED: ${postErr instanceof Error ? postErr.message : String(postErr)}`;
+      }
+      this.emitWorldAvailability(opts.projectId);
+      return {
+        ...receipt,
+        ...(postCommitWarning ? { postCommitWarning } : {}),
+      };
     });
   }
 
-  /** Explicit player-triggered recovery for an interrupted D1 write-back transaction. */
+  /** Explicit player-triggered recovery for an interrupted D1 write-back transaction (P0-02/04/05/06). */
   async recoverWorldWriteBack(opts: {
     readonly projectId: ProjectId;
-    readonly txId?: string;
+    readonly txId: string;
     readonly actor?: string;
+    readonly _debugHooks?: WorldWriteBackDebugHooks;
   }): Promise<WorldWriteBackRecoveryResult> {
     if (!isPlayerAuthorityActor(opts.actor)) {
-      throw new Error("WORLD_WRITEBACK_PLAYER_ONLY: D1 write-back recovery is restricted to explicit player authority.");
+      throw new Error(
+        "WORLD_WRITEBACK_PLAYER_ONLY: D1 write-back recovery is restricted to explicit player authority.",
+      );
     }
-    return await this.mutex.runExclusive(opts.projectId, async () => {
-      this.readPersistedState(opts.projectId); // verify project exists
+    if (typeof opts.txId !== "string" || !opts.txId.trim()) {
+      throw new Error(
+        "WRITEBACK_TX_ID_REQUIRED: Explicit non-empty string `txId` is required for world write-back recovery.",
+      );
+    }
+    return await this.runExclusiveProjectWrite(opts.projectId, async () => {
+      const state = this.readPersistedState(opts.projectId);
+      if (!state.worldSource) {
+        throw new Error("PROJECT_NOT_FROM_WORLD: Cannot recover world write-back on a non-world project.");
+      }
       const projectDir = getProjectDir(this.homeDir, opts.projectId);
-      return await recoverWorldWriteBackTransaction({
-        projectDir,
-        ...(opts.txId ? { txId: opts.txId } : {}),
-      });
+      const opLabel = `recover:${opts.projectId}:${opts.txId.trim()}`;
+      const worldKey = this.beginActiveWorldOp(state.worldSource.worldDir, opLabel);
+      this.emitWorldAvailability(opts.projectId);
+
+      let res: WorldWriteBackRecoveryResult;
+      try {
+        res = await recoverWorldWriteBackTransaction({
+          projectDir,
+          projectId: opts.projectId,
+          worldSource: {
+            worldDir: state.worldSource.worldDir,
+            dimensionId: state.worldSource.dimensionId,
+            bounds: state.worldSource.bounds,
+          },
+          txId: opts.txId.trim(),
+          ...(opts._debugHooks ? { _debugHooks: opts._debugHooks } : {}),
+        });
+        this.externalLockBusyByKey.delete(worldKey);
+      } catch (err) {
+        if (err instanceof WorldLockBusyError || (err instanceof Error && err.message.includes("WORLD_IN_USE_BY_MINECRAFT"))) {
+          this.externalLockBusyByKey.set(worldKey, {
+            detectedAtIso: new Date().toISOString(),
+            detail: err instanceof Error ? err.message : String(err),
+          });
+        }
+        throw err;
+      } finally {
+        this.endActiveWorldOp(worldKey, opLabel);
+        this.emitWorldAvailability(opts.projectId);
+      }
+
+      // P1-09: Sync world stamp (and advance live baseline when an interrupted commit finished cleanly)
+      if (
+        res.finalPhase === "committed" ||
+        res.finalPhase === "rolled_back" ||
+        res.finalPhase === "aborted"
+      ) {
+        try {
+          const freshState = this.readPersistedState(opts.projectId);
+          if (
+            res.finalPhase === "committed" &&
+            freshState.activeIteration !== null &&
+            freshState.record.revision === res.journal.revision
+          ) {
+            await this.advanceLiveBaselineAfterCommit({
+              projectId: opts.projectId,
+              txId: res.txId,
+              actor: opts.actor ?? "webui",
+              expectedDiskRevision: freshState.record.revision,
+            });
+          } else if (freshState.worldSource) {
+            const refreshedStamp = captureWorldWindowStamp(
+              freshState.worldSource.worldDir,
+              freshState.worldSource.dimensionId,
+              freshState.worldSource.bounds,
+            );
+            await this.writePersistedState(
+              {
+                ...freshState,
+                worldSource: {
+                  ...freshState.worldSource,
+                  lastSyncedWorldStamp: refreshedStamp,
+                },
+              },
+              freshState.record.revision,
+            );
+          }
+        } catch {
+          // Non-fatal: recovery journal is already durably persisted
+        }
+      }
+      this.emitWorldAvailability(opts.projectId);
+      return res;
     });
   }
 
-  /** Explicit player-triggered rollback of a committed D1 write-back transaction. */
+  /** Explicit player-triggered rollback of a committed D1 write-back transaction (P0-02/03/05/08). */
   async rollbackWorldWriteBack(opts: {
     readonly projectId: ProjectId;
     readonly txId: string;
     readonly actor?: string;
-  }): Promise<WorldWriteBackRollbackResult> {
+    readonly _debugFaultInjection?: WorldWriteBackDebugFault;
+    readonly _debugHooks?: WorldWriteBackDebugHooks;
+  }): Promise<WorldWriteBackRollbackResult & { readonly postRollbackWarning?: string }> {
     if (!isPlayerAuthorityActor(opts.actor)) {
-      throw new Error("WORLD_WRITEBACK_PLAYER_ONLY: D1 write-back rollback is restricted to explicit player authority.");
+      throw new Error(
+        "WORLD_WRITEBACK_PLAYER_ONLY: D1 write-back rollback is restricted to explicit player authority.",
+      );
     }
-    return await this.mutex.runExclusive(opts.projectId, async () => {
-      const state = this.readPersistedState(opts.projectId); // verify project exists
-      const projectDir = getProjectDir(this.homeDir, opts.projectId);
-      const res = await rollbackWorldWriteBackTransaction({
-        projectDir,
-        txId: opts.txId,
-      });
-      if (state.worldSource) {
-        const refreshedStamp = captureWorldWindowStamp(
-          state.worldSource.worldDir,
-          state.worldSource.dimensionId,
-          state.worldSource.bounds,
-        );
-        await this.writePersistedState({
-          ...state,
-          worldSource: {
-            ...state.worldSource,
-            lastSyncedWorldStamp: refreshedStamp,
-          },
-        });
+    if (typeof opts.txId !== "string" || !opts.txId.trim()) {
+      throw new Error("WRITEBACK_TX_ID_REQUIRED: Explicit non-empty string `txId` is required for rollback.");
+    }
+    return await this.runExclusiveProjectWrite(opts.projectId, async () => {
+      const state = this.readPersistedState(opts.projectId);
+      if (!state.worldSource) {
+        throw new Error("PROJECT_NOT_FROM_WORLD: Cannot rollback world write-back on a non-world project.");
       }
-      return res;
+      const expectedRevisionAtStart = state.record.revision;
+      const projectDir = getProjectDir(this.homeDir, opts.projectId);
+      const opLabel = `rollback:${opts.projectId}:${opts.txId.trim()}`;
+      const worldKey = this.beginActiveWorldOp(state.worldSource.worldDir, opLabel);
+      this.emitWorldAvailability(opts.projectId);
+
+      let res: WorldWriteBackRollbackResult;
+      try {
+        res = await rollbackWorldWriteBackTransaction({
+          projectDir,
+          projectId: opts.projectId,
+          worldSource: {
+            worldDir: state.worldSource.worldDir,
+            dimensionId: state.worldSource.dimensionId,
+            bounds: state.worldSource.bounds,
+          },
+          txId: opts.txId.trim(),
+          onVerifyProjectStateInLock: () => {
+            // P0-03: Re-read persisted project.json INSIDE session.lock so concurrent edits cannot be clobbered!
+            const diskState = this.readPersistedState(opts.projectId);
+            this.checkExpectedRevision(diskState, expectedRevisionAtStart);
+          },
+          ...(opts._debugFaultInjection ? { _debugFaultInjection: opts._debugFaultInjection } : {}),
+          ...(opts._debugHooks ? { _debugHooks: opts._debugHooks } : {}),
+        });
+        this.externalLockBusyByKey.delete(worldKey);
+      } catch (err) {
+        if (err instanceof WorldLockBusyError || (err instanceof Error && err.message.includes("WORLD_IN_USE_BY_MINECRAFT"))) {
+          this.externalLockBusyByKey.set(worldKey, {
+            detectedAtIso: new Date().toISOString(),
+            detail: err instanceof Error ? err.message : String(err),
+          });
+        }
+        throw err;
+      } finally {
+        this.endActiveWorldOp(worldKey, opLabel);
+        this.emitWorldAvailability(opts.projectId);
+      }
+
+      // Post-rollback baseline restore + stamp refresh + revision bump (invalidates old approval/preview per P1-11!)
+      let postRollbackWarning: string | undefined;
+      try {
+        const freshState = this.readPersistedState(opts.projectId);
+        if (freshState.worldSource) {
+          const restoreMeta = freshState.worldSource.preCommitRollbackRestore;
+          let nextSource = freshState.record.source;
+          let nextActiveIteration = freshState.activeIteration;
+          let nextAirVariantsRelPath = freshState.worldSource.airVariantsRelPath;
+          const changedFields: string[] = ["worldSource", "approvalBinding"];
+
+          if (
+            restoreMeta &&
+            restoreMeta.txId === res.txId &&
+            freshState.record.source.mode === "embedded_schematic" &&
+            freshState.record.source.sha256 === freshState.worldSource.lastCommittedBaseSha256
+          ) {
+            const snapPath = assertPathInside(
+              projectDir,
+              path.join(projectDir, restoreMeta.preCommitBaseSnapshotRelPath),
+            );
+            if (fs.existsSync(snapPath)) {
+              const snapBytes = new Uint8Array(fs.readFileSync(snapPath));
+              const snapSha = crypto.createHash("sha256").update(snapBytes).digest("hex");
+              if (snapSha === restoreMeta.preCommitBaseSha256) {
+                const baseDstPath = assertPathInside(
+                  projectDir,
+                  path.join(projectDir, freshState.record.source.relativeBasePath),
+                );
+                await atomicWriteBytes(baseDstPath, snapBytes);
+                nextSource = {
+                  ...freshState.record.source,
+                  sizeBytes: snapBytes.byteLength,
+                  sha256: snapSha,
+                };
+                nextActiveIteration = restoreMeta.preCommitActiveIteration;
+                nextAirVariantsRelPath = restoreMeta.preCommitAirVariantsRelPath;
+                changedFields.push("source.base", "activeIteration");
+              }
+            }
+          }
+
+          const refreshedStamp = captureWorldWindowStamp(
+            freshState.worldSource.worldDir,
+            freshState.worldSource.dimensionId,
+            freshState.worldSource.bounds,
+          );
+          const nextState = this.appendRevision(
+            freshState,
+            opts.actor ?? "webui",
+            `Rolled back D1 world write-back ${res.txId}`,
+            changedFields,
+            { source: nextSource },
+            {
+              activeIteration: nextActiveIteration,
+              approvalBinding: this.invalidateApprovalBinding(freshState, "WORLD_WRITEBACK_ROLLED_BACK"),
+              worldSource: {
+                worldDir: freshState.worldSource.worldDir,
+                dimensionId: freshState.worldSource.dimensionId,
+                bounds: freshState.worldSource.bounds,
+                lastSyncedWorldStamp: refreshedStamp,
+                ...(nextAirVariantsRelPath ? { airVariantsRelPath: nextAirVariantsRelPath } : {}),
+              },
+            },
+          );
+          await this.writePersistedState(nextState, freshState.record.revision);
+          this.cacheByProject.delete(opts.projectId);
+          for (const key of [...this.binarySceneCache.keys()]) {
+            if (key.startsWith(`${opts.projectId}|`) || key.includes(`"projectId":"${opts.projectId}"`)) {
+              this.binarySceneCache.delete(key);
+            }
+          }
+          await this.ensureProjectCache(nextState);
+          this.events.emit(
+            "project.updated",
+            {
+              projectId: opts.projectId,
+              revision: nextState.record.revision,
+              changedFields,
+              rolledBackTxId: res.txId,
+            },
+            opts.projectId,
+          );
+        }
+      } catch (postErr) {
+        postRollbackWarning = `POST_ROLLBACK_METADATA_REFRESH_FAILED: ${postErr instanceof Error ? postErr.message : String(postErr)}`;
+      }
+      this.emitWorldAvailability(opts.projectId);
+      return {
+        ...res,
+        ...(postRollbackWarning ? { postRollbackWarning } : {}),
+      };
     });
   }
 }

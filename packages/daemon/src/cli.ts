@@ -452,7 +452,12 @@ async function cmdWorld(
     }
 
     if (sub === "recover") {
-      const txId = typeof flags.tx === "string" && flags.tx.trim() ? flags.tx.trim() : undefined;
+      if (typeof flags.tx !== "string" || !flags.tx.trim()) {
+        throw new Error(
+          "WRITEBACK_TX_ID_REQUIRED: renoblock world recover requires explicit non-empty --tx <txId>.",
+        );
+      }
+      const txId = flags.tx.trim();
       if (liveAuth) {
         const res = await fetch(
           `http://127.0.0.1:${liveAuth.port}/api/projects/${encodeURIComponent(projectId)}/world/writeback/recover`,
@@ -462,7 +467,7 @@ async function cmdWorld(
               "Content-Type": "application/json",
               "X-Renoblock-Player-Secret": liveAuth.cliPlayerSecret,
             },
-            body: JSON.stringify(txId ? { txId } : {}),
+            body: JSON.stringify({ txId }),
           },
         );
         console.log(await res.text());
@@ -480,10 +485,12 @@ async function cmdWorld(
     }
 
     if (sub === "rollback") {
-      const txId = typeof flags.tx === "string" ? flags.tx.trim() : "";
-      if (!txId) {
-        throw new Error("renoblock world rollback requires --tx <txId>");
+      if (typeof flags.tx !== "string" || !flags.tx.trim()) {
+        throw new Error(
+          "WRITEBACK_TX_ID_REQUIRED: renoblock world rollback requires explicit non-empty --tx <txId>.",
+        );
       }
+      const txId = flags.tx.trim();
       if (liveAuth) {
         const res = await fetch(
           `http://127.0.0.1:${liveAuth.port}/api/projects/${encodeURIComponent(projectId)}/world/writeback/rollback`,
@@ -510,10 +517,18 @@ async function cmdWorld(
       return;
     }
 
-    // sub === "writeback" (default dry-run preview unless explicit --commit + --confirm-backup + --preview-digest + --expected-revision)
-    const isCommit = flags.commit === true && flags["dry-run"] !== true;
-    const expectedRevision =
-      typeof flags["expected-revision"] === "string" ? Number(flags["expected-revision"]) : undefined;
+    // sub === "writeback" (P1-11: strictly reject conflicting --dry-run=true --commit & non-integer --expected-revision!)
+    const dryRunFlag =
+      flags["dry-run"] !== undefined ? parseBoolFlag(flags["dry-run"], "dry-run") : false;
+    const commitFlag =
+      flags.commit !== undefined ? parseBoolFlag(flags.commit, "commit") : false;
+    if (dryRunFlag && commitFlag) {
+      throw new Error(
+        "CLI_CONFLICTING_FLAGS: Cannot pass both --dry-run and --commit together. Choose either dry-run preview or explicit --commit.",
+      );
+    }
+    const isCommit = commitFlag;
+    const expectedRevision = parsePositiveIntFlag(flags["expected-revision"], "expected-revision");
 
     if (!isCommit) {
       if (liveAuth) {
@@ -536,7 +551,7 @@ async function cmdWorld(
       try {
         const preview = await store.previewWorldWriteBack({
           projectId,
-          ...(expectedRevision !== undefined && Number.isInteger(expectedRevision) ? { expectedRevision } : {}),
+          ...(expectedRevision !== undefined ? { expectedRevision } : {}),
           actor: "cli_player",
         });
         console.log(JSON.stringify(preview, null, 2));
@@ -547,7 +562,17 @@ async function cmdWorld(
     }
 
     const previewDigest = typeof flags["preview-digest"] === "string" ? flags["preview-digest"].trim() : "";
-    const confirmBackup = flags["confirm-backup"] === true;
+    const confirmBackup =
+      flags["confirm-backup"] !== undefined ? parseBoolFlag(flags["confirm-backup"], "confirm-backup") : false;
+    const confirmationNonceRaw = flags["confirmation-nonce"];
+    if (
+      confirmationNonceRaw !== undefined &&
+      (typeof confirmationNonceRaw !== "string" || !confirmationNonceRaw.trim())
+    ) {
+      throw new Error("WRITEBACK_CONFIRMATION_NONCE_INVALID: --confirmation-nonce must be a non-empty string.");
+    }
+    const confirmationNonce =
+      typeof confirmationNonceRaw === "string" ? confirmationNonceRaw.trim() : undefined;
     if (!confirmBackup) {
       throw new Error(
         "EXTERNAL_BACKUP_CONFIRMATION_REQUIRED: Pass --confirm-backup to acknowledge you keep your own full world backup before committing D1 write-back.",
@@ -556,7 +581,7 @@ async function cmdWorld(
     if (!previewDigest) {
       throw new Error("WRITEBACK_PREVIEW_DIGEST_REQUIRED: Pass --preview-digest <sha256> from `renoblock world writeback --dry-run`.");
     }
-    if (expectedRevision === undefined || !Number.isInteger(expectedRevision) || expectedRevision < 1) {
+    if (expectedRevision === undefined) {
       throw new Error("WRITEBACK_REVISION_REQUIRED: Pass --expected-revision <n> matching the previewed revision.");
     }
     if (liveAuth) {
@@ -571,6 +596,7 @@ async function cmdWorld(
           body: JSON.stringify({
             expectedRevision,
             expectedPreviewDigest: previewDigest,
+            ...(confirmationNonce ? { confirmationNonce } : {}),
             playerConfirmedExternalBackup: true,
           }),
         },
@@ -585,6 +611,7 @@ async function cmdWorld(
         projectId,
         expectedRevision,
         expectedPreviewDigest: previewDigest,
+        ...(confirmationNonce ? { confirmationNonce } : {}),
         playerConfirmedExternalBackup: true,
         actor: "cli_player",
       });
@@ -1290,6 +1317,18 @@ function parseBoolFlag(raw: string | boolean | undefined, flagName: string): boo
     if (lc === "false" || lc === "0" || lc === "no") return false;
   }
   throw new Error(`Invalid boolean for --${flagName}: expected true|false`);
+}
+
+function parsePositiveIntFlag(raw: string | boolean | undefined, flagName: string): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string" || !/^\d+$/.test(raw.trim())) {
+    throw new Error(`CLI_INVALID_INTEGER: --${flagName} must be a positive integer, got "${String(raw)}"`);
+  }
+  const parsed = Number(raw.trim());
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new Error(`CLI_INVALID_INTEGER: --${flagName} must be a positive integer >= 1, got "${raw}"`);
+  }
+  return parsed;
 }
 
 /** Authenticated player-only CLI command (`renoblock player <group-decide|approve|configure|global-settings>`, P0-08 / P1-05). */

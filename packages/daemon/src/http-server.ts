@@ -416,6 +416,7 @@ export class RenoblockDaemonServer {
         globalPacks: this.store.listGlobalPacks(),
         globalSettings: this.store.getGlobalSettings(),
         aiBusyByProject: this.store.getAllAiBusyStates(),
+        pendingWorldWriteBacks: this.store.scanAllPendingWorldWriteBacks(),
         projects: this.store.listProjects(),
       });
       return;
@@ -951,12 +952,20 @@ export class RenoblockDaemonServer {
           expectedLiveSiteDigest?: string;
           protectMode?: HandEditProtectMode;
           lock?: boolean;
+          syncCompletedProgress?: unknown;
           reason?: string;
         };
         if (body.protectMode !== undefined && body.protectMode !== "advisory" && body.protectMode !== "lock") {
           sendJson(res, 400, {
             error: "BAD_REQUEST",
             message: 'protectMode must be "advisory" or "lock"',
+          });
+          return;
+        }
+        if (body.syncCompletedProgress !== undefined && typeof body.syncCompletedProgress !== "boolean") {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "syncCompletedProgress must be a boolean when provided",
           });
           return;
         }
@@ -970,6 +979,9 @@ export class RenoblockDaemonServer {
           expectedLiveSiteDigest: body.expectedLiveSiteDigest,
           positions: body.positions,
           protectMode,
+          ...(typeof body.syncCompletedProgress === "boolean"
+            ? { syncCompletedProgress: body.syncCompletedProgress }
+            : {}),
           reason: body.reason,
           actor,
         });
@@ -1101,6 +1113,11 @@ export class RenoblockDaemonServer {
         return;
       }
 
+      if (sub === "world/availability" && method === "GET") {
+        sendJson(res, 200, this.store.getWorldAvailability(projectId));
+        return;
+      }
+
       if (sub === "world/writeback/status" && method === "GET") {
         sendJson(res, 200, this.store.getWorldWriteBackStatus(projectId));
         return;
@@ -1108,10 +1125,19 @@ export class RenoblockDaemonServer {
 
       if (sub === "world/writeback/preview" && method === "POST") {
         const body = (await readJsonBody(req)) as { expectedRevision?: unknown };
-        const expectedRevision =
-          typeof body.expectedRevision === "number" && Number.isInteger(body.expectedRevision)
-            ? body.expectedRevision
-            : undefined;
+        if (
+          body.expectedRevision !== undefined &&
+          (typeof body.expectedRevision !== "number" ||
+            !Number.isInteger(body.expectedRevision) ||
+            body.expectedRevision < 1)
+        ) {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "WRITEBACK_INVALID_REVISION: expectedRevision must be a positive integer when provided.",
+          });
+          return;
+        }
+        const expectedRevision = body.expectedRevision as number | undefined;
         const preview = await this.store.previewWorldWriteBack({
           projectId,
           ...(expectedRevision !== undefined ? { expectedRevision } : {}),
@@ -1125,6 +1151,7 @@ export class RenoblockDaemonServer {
         const body = (await readJsonBody(req)) as {
           expectedRevision?: unknown;
           expectedPreviewDigest?: unknown;
+          confirmationNonce?: unknown;
           playerConfirmedExternalBackup?: unknown;
         };
         if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision) || body.expectedRevision < 1) {
@@ -1141,6 +1168,16 @@ export class RenoblockDaemonServer {
           });
           return;
         }
+        if (
+          body.confirmationNonce !== undefined &&
+          (typeof body.confirmationNonce !== "string" || !body.confirmationNonce.trim())
+        ) {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "WRITEBACK_CONFIRMATION_NONCE_INVALID: confirmationNonce must be a non-empty string when provided.",
+          });
+          return;
+        }
         if (body.playerConfirmedExternalBackup !== true) {
           sendJson(res, 400, {
             error: "BAD_REQUEST",
@@ -1152,6 +1189,9 @@ export class RenoblockDaemonServer {
           projectId,
           expectedRevision: body.expectedRevision,
           expectedPreviewDigest: body.expectedPreviewDigest.trim(),
+          ...(typeof body.confirmationNonce === "string"
+            ? { confirmationNonce: body.confirmationNonce.trim() }
+            : {}),
           playerConfirmedExternalBackup: true,
           actor,
         });
@@ -1161,9 +1201,16 @@ export class RenoblockDaemonServer {
 
       if (sub === "world/writeback/recover" && method === "POST") {
         const body = (await readJsonBody(req)) as { txId?: unknown };
+        if (typeof body.txId !== "string" || !body.txId.trim()) {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "WRITEBACK_TX_ID_REQUIRED: explicit non-empty string `txId` is required for recovery.",
+          });
+          return;
+        }
         const result = await this.store.recoverWorldWriteBack({
           projectId,
-          ...(typeof body.txId === "string" && body.txId.trim() ? { txId: body.txId.trim() } : {}),
+          txId: body.txId.trim(),
           actor,
         });
         sendJson(res, 200, result);
