@@ -270,6 +270,10 @@ export interface ExtractWorldWindowResult {
   readonly preservedBlockEntityCount: number;
   readonly preservedBlockTickCount: number;
   readonly preservedFluidTickCount: number;
+  /** Sorted distinct DataVersions observed across chunks/level.dat when mixed-era chunks are present. */
+  readonly mixedDataVersions?: readonly number[];
+  /** Number of overlapping entity chunks that were truncated/corrupt/malformed (excludes 0-byte vanilla placeholders). */
+  readonly corruptEntityChunkCount?: number;
   readonly warnings: readonly string[];
 }
 
@@ -340,7 +344,7 @@ export interface TraceOutOfBoxBoundaryDepsResult {
 // ---------------------------------------------------------------------------
 
 function dimensionYLimits(dimensionId: DimensionId): readonly [number, number] {
-  if (dimensionId === "minecraft:the_nether") return [0, 127];
+  if (dimensionId === "minecraft:the_nether") return [0, 255];
   if (dimensionId === "minecraft:the_end") return [0, 255];
   return [-64, 319];
 }
@@ -687,9 +691,19 @@ async function decodeChunkNbtFromRegionBuffer(
   }
 }
 
+function isStrictNbtInt(v: unknown): boolean {
+  if (typeof v === "number") return Number.isSafeInteger(v);
+  if (typeof v === "bigint") return true;
+  if (v instanceof NBT.Int8 || v instanceof NBT.Int16 || v instanceof NBT.Int32) {
+    return Number.isSafeInteger(v.valueOf());
+  }
+  return false;
+}
+
 /**
  * Unpacks MC Java 1.16+ non-spanning 64-bit `block_states.data` for a 16x16x16 section (4096 entries).
- * Single-entry palettes omit `data` and fill all 4096 entries with index 0.
+ * Single-entry palettes MUST omit `data` and fill all 4096 entries with index 0.
+ * Multi-entry palettes MUST have exact `data.length === requiredLongs`.
  */
 function unpackMcaSectionBlockStates(
   data: unknown,
@@ -700,6 +714,11 @@ function unpackMcaSectionBlockStates(
   }
   const out = new Uint16Array(4096);
   if (paletteLength === 1) {
+    if (data !== undefined) {
+      throw new RangeError(
+        `Corrupt MCA block_states: single-entry palette must omit data`,
+      );
+    }
     return out;
   }
   if (!(data instanceof BigInt64Array)) {
@@ -710,9 +729,9 @@ function unpackMcaSectionBlockStates(
   const bitsPerEntry = Math.max(4, Math.ceil(Math.log2(paletteLength)));
   const entriesPerLong = Math.floor(64 / bitsPerEntry);
   const requiredLongs = Math.ceil(4096 / entriesPerLong);
-  if (data.length < requiredLongs) {
+  if (data.length !== requiredLongs) {
     throw new RangeError(
-      `Truncated MCA block_states.data: got ${data.length} longs, expected >= ${requiredLongs} (paletteLength=${paletteLength}, bits=${bitsPerEntry})`,
+      `Corrupt MCA block_states.data length: got ${data.length} longs, expected exact ${requiredLongs} (paletteLength=${paletteLength}, bits=${bitsPerEntry})`,
     );
   }
 
@@ -735,21 +754,41 @@ function unpackMcaSectionBlockStates(
   return out;
 }
 
-function extractChunkSections(nbt: Record<string, unknown>): readonly Record<string, unknown>[] {
-  if (Array.isArray(nbt.sections)) {
-    return nbt.sections as readonly Record<string, unknown>[];
+function indexChunkSectionsStrict(
+  nbt: Record<string, unknown>,
+): Map<number, Record<string, unknown>> {
+  let rawSections: unknown;
+  if (nbt.sections !== undefined) {
+    rawSections = nbt.sections;
+  } else if (nbt.Sections !== undefined) {
+    rawSections = nbt.Sections;
+  } else if (nbt.Level && typeof nbt.Level === "object" && (nbt.Level as Record<string, unknown>).Sections !== undefined) {
+    rawSections = (nbt.Level as Record<string, unknown>).Sections;
+  } else {
+    return new Map();
   }
-  if (Array.isArray(nbt.Sections)) {
-    return nbt.Sections as readonly Record<string, unknown>[];
+
+  if (!Array.isArray(rawSections)) {
+    throw new RangeError("Corrupt MCA chunk: sections field is not an array");
   }
-  const level = nbt.Level;
-  if (level && typeof level === "object") {
-    const levelObj = level as Record<string, unknown>;
-    if (Array.isArray(levelObj.Sections)) {
-      return levelObj.Sections as readonly Record<string, unknown>[];
+
+  const map = new Map<number, Record<string, unknown>>();
+  for (let i = 0; i < rawSections.length; i++) {
+    const sec = rawSections[i];
+    if (!sec || typeof sec !== "object" || Array.isArray(sec)) {
+      throw new RangeError(`Corrupt MCA chunk: section[${i}] is not a compound object`);
     }
+    const secObj = sec as Record<string, unknown>;
+    if (!isStrictNbtInt(secObj.Y)) {
+      throw new RangeError(`Corrupt MCA chunk: section[${i}] has missing or non-integer Y`);
+    }
+    const sy = toNum(secObj.Y, NaN);
+    if (map.has(sy)) {
+      throw new RangeError(`Corrupt MCA chunk: duplicate section Y=${sy}`);
+    }
+    map.set(sy, secObj);
   }
-  return [];
+  return map;
 }
 
 function extractChunkStatus(nbt: Record<string, unknown>): string {
@@ -762,10 +801,20 @@ function extractChunkStatus(nbt: Record<string, unknown>): string {
   return "unknown";
 }
 
-function parsePaletteEntryToSpec(entry: Record<string, unknown>): BlockStateSpec {
-  const blockId = String(entry.Name ?? "minecraft:air");
-  const rawProps = entry.Properties;
-  if (rawProps && typeof rawProps === "object") {
+function parsePaletteEntryToSpec(entry: unknown): BlockStateSpec {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    throw new RangeError("Corrupt MCA block_states palette entry: expected compound object");
+  }
+  const obj = entry as Record<string, unknown>;
+  if (typeof obj.Name !== "string" || obj.Name.length === 0) {
+    throw new RangeError("Corrupt MCA block_states palette entry: missing non-empty string Name");
+  }
+  const blockId = obj.Name;
+  const rawProps = obj.Properties;
+  if (rawProps !== undefined) {
+    if (!rawProps || typeof rawProps !== "object" || Array.isArray(rawProps)) {
+      throw new RangeError(`Corrupt MCA block_states palette entry "${blockId}": Properties is not a compound`);
+    }
     const strProps: Record<string, string> = {};
     for (const [k, v] of Object.entries(rawProps as Record<string, unknown>)) {
       strProps[k] = String(v);
@@ -773,6 +822,78 @@ function parsePaletteEntryToSpec(entry: Record<string, unknown>): BlockStateSpec
     return makeBlockState(blockId, strProps);
   }
   return makeBlockState(blockId);
+}
+
+/**
+ * Strictly validates and decodes a section's `block_states`.
+ * - Returns `null` ONLY for valid absent sections or valid light-only boundary sections (`sec.block_states === undefined`).
+ * - Throws `RangeError` for ANY corrupt `block_states` (non-compound, missing/empty palette,
+ *   missing string `Name`, single-entry palette with `data`, or mismatched `data.length`).
+ */
+function decodeStrictSectionBlockStates(
+  sec: Record<string, unknown> | undefined,
+): { readonly palette: readonly BlockStateSpec[]; readonly indices: Uint16Array } | null {
+  if (!sec || sec.block_states === undefined) return null;
+  if (!sec.block_states || typeof sec.block_states !== "object" || Array.isArray(sec.block_states)) {
+    throw new RangeError("Corrupt MCA section: block_states is not a compound object");
+  }
+  const bs = sec.block_states as Record<string, unknown>;
+  if (!Array.isArray(bs.palette) || bs.palette.length === 0) {
+    throw new RangeError("Corrupt MCA section: block_states present with missing or empty palette");
+  }
+  const palette: BlockStateSpec[] = [];
+  for (let i = 0; i < bs.palette.length; i++) {
+    palette.push(parsePaletteEntryToSpec(bs.palette[i]));
+  }
+  const indices = unpackMcaSectionBlockStates(bs.data, palette.length);
+  return { palette, indices };
+}
+
+/**
+ * Fast O(palette) header validation for `scanWorldRegionsProgressive` (same strict rules as
+ * `decodeStrictSectionBlockStates`, without running the 4096-entry unpack loop).
+ */
+function validateSectionPaletteHeaderForScan(
+  sec: Record<string, unknown>,
+): readonly string[] | null {
+  if (sec.block_states === undefined) return null;
+  if (!sec.block_states || typeof sec.block_states !== "object" || Array.isArray(sec.block_states)) {
+    throw new RangeError("Corrupt MCA section: block_states is not a compound object");
+  }
+  const bs = sec.block_states as Record<string, unknown>;
+  if (!Array.isArray(bs.palette) || bs.palette.length === 0) {
+    throw new RangeError("Corrupt MCA section: block_states present with missing or empty palette");
+  }
+  const blockIds: string[] = [];
+  for (let i = 0; i < bs.palette.length; i++) {
+    const entry = bs.palette[i];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new RangeError("Corrupt MCA block_states palette entry: expected compound object");
+    }
+    const name = (entry as Record<string, unknown>).Name;
+    if (typeof name !== "string" || name.length === 0) {
+      throw new RangeError("Corrupt MCA block_states palette entry: missing non-empty string Name");
+    }
+    blockIds.push(name);
+  }
+  if (blockIds.length === 1) {
+    if (bs.data !== undefined) {
+      throw new RangeError("Corrupt MCA block_states: single-entry palette must omit data");
+    }
+  } else {
+    if (!(bs.data instanceof BigInt64Array)) {
+      throw new RangeError(`Missing or invalid MCA block_states.data for paletteLength=${blockIds.length}`);
+    }
+    const bitsPerEntry = Math.max(4, Math.ceil(Math.log2(blockIds.length)));
+    const entriesPerLong = Math.floor(64 / bitsPerEntry);
+    const requiredLongs = Math.ceil(4096 / entriesPerLong);
+    if (bs.data.length !== requiredLongs) {
+      throw new RangeError(
+        `Corrupt MCA block_states.data length: got ${bs.data.length} longs, expected exact ${requiredLongs}`,
+      );
+    }
+  }
+  return blockIds;
 }
 
 // ---------------------------------------------------------------------------
@@ -1596,18 +1717,43 @@ export async function scanWorldRegionsProgressive(
         });
       }
 
-      const sections = extractChunkSections(nbt);
-      for (const sec of sections) {
-        const sy = toNum(sec.Y, 0);
-        const bs = sec.block_states as Record<string, unknown> | undefined;
-        const pal = Array.isArray(bs?.palette)
-          ? (bs.palette as readonly Record<string, unknown>[])
-          : null;
-        if (!pal || pal.length === 0) continue;
+      let sectionByY: Map<number, Record<string, unknown>>;
+      const validatedSections: Array<{ readonly sy: number; readonly blockIds: readonly string[] }> = [];
+      let scanSectionError: string | null = null;
+      try {
+        sectionByY = indexChunkSectionsStrict(nbt);
+        for (const [sy, sec] of sectionByY.entries()) {
+          const blockIds = validateSectionPaletteHeaderForScan(sec);
+          if (blockIds) validatedSections.push({ sy, blockIds });
+        }
+      } catch (err) {
+        scanSectionError = err instanceof Error ? err.message : String(err);
+      }
 
+      if (scanSectionError !== null) {
+        sampleCorruptCount++;
+        const ck = `${cx},${cz}`;
+        if (!coveredCorruptChunkKeys.has(ck)) {
+          coveredCorruptChunkKeys.add(ck);
+          extraCorruptSlots++;
+          const detail = `corrupt_block_states:${scanSectionError}:chunk=${cx},${cz}`;
+          if (!extraFirstReason) {
+            extraFirstReason = "corrupt_chunk_payload";
+            extraFirstDetail = detail;
+          }
+          coverage.push({
+            bounds: makeChunkBounds(cx, cz, dimMinY, dimMaxY),
+            dataState: "corrupt_or_unsupported",
+            boundarySource: "unknown",
+            evidenceNote: detail,
+          });
+        }
+        continue;
+      }
+
+      for (const { sy, blockIds } of validatedSections) {
         const nonAirIdsInSection = new Set<string>();
-        for (const pEntry of pal) {
-          const bid = String(pEntry.Name ?? "minecraft:air");
+        for (const bid of blockIds) {
           if (!isAirBlockId(bid)) nonAirIdsInSection.add(bid);
         }
         if (nonAirIdsInSection.size === 0) continue;
@@ -1836,7 +1982,9 @@ export async function extractWorldWindowToIr(
   let incompleteChunkCount = 0;
   let missingChunkSlotCount = 0;
   let corruptChunkCount = 0;
+  let corruptEntityChunkCount = 0;
   let detectedDataVersion = levelMeta.dataVersion;
+  const observedDataVersions = new Set<number>();
 
   const blockEntities: Array<{
     readonly pos: Vec3;
@@ -1938,6 +2086,7 @@ export async function extractWorldWindowToIr(
 
       const nbt = decoded.nbt;
       const chunkDv = toNum(nbt.DataVersion, 0);
+      observedDataVersions.add(chunkDv);
       if (detectedDataVersion === undefined && chunkDv > 0) {
         detectedDataVersion = chunkDv;
       }
@@ -1946,12 +2095,7 @@ export async function extractWorldWindowToIr(
       chunkStatusCounts[status] = (chunkStatusCounts[status] ?? 0) + 1;
       const isFull = isChunkStatusFull(status);
 
-      // Decode & validate all overlapping sections BEFORE mutating presence/paletteIndices
-      const sectionByY = new Map<number, Record<string, unknown>>();
-      for (const sec of extractChunkSections(nbt)) {
-        sectionByY.set(toNum(sec.Y, 0), sec);
-      }
-
+      // Decode & strictly validate sections (incl. duplicate Y & corrupt block_states) BEFORE mutating presence/paletteIndices
       interface DecodedSectionWork {
         readonly sy: number;
         readonly indices: Uint16Array;
@@ -1962,31 +2106,29 @@ export async function extractWorldWindowToIr(
       const sectionWork: Array<DecodedSectionWork | { readonly sy: number; readonly empty: true }> = [];
       let sectionCorruptError: string | null = null;
 
-      for (let sy = sy0; sy <= sy1; sy++) {
-        const sec = sectionByY.get(sy);
-        const bs = sec?.block_states as Record<string, unknown> | undefined;
-        const pal = Array.isArray(bs?.palette)
-          ? (bs.palette as readonly Record<string, unknown>[])
-          : null;
-        if (!pal || pal.length === 0) {
-          sectionWork.push({ sy, empty: true });
-          continue;
-        }
-        try {
-          const indices = unpackMcaSectionBlockStates(bs?.data, pal.length);
-          const globalPaletteIdx = new Uint16Array(pal.length);
-          const isAirMask = new Uint8Array(pal.length);
-          for (let pi = 0; pi < pal.length; pi++) {
-            const spec = parsePaletteEntryToSpec(pal[pi]!);
+      try {
+        const sectionByY = indexChunkSectionsStrict(nbt);
+        for (let sy = sy0; sy <= sy1; sy++) {
+          const sec = sectionByY.get(sy);
+          const decodedSec = decodeStrictSectionBlockStates(sec);
+          if (decodedSec === null) {
+            // Valid absent section or valid light-only boundary section (block_states === undefined)
+            sectionWork.push({ sy, empty: true });
+            continue;
+          }
+          const { palette: secPalette, indices } = decodedSec;
+          const globalPaletteIdx = new Uint16Array(secPalette.length);
+          const isAirMask = new Uint8Array(secPalette.length);
+          for (let pi = 0; pi < secPalette.length; pi++) {
+            const spec = secPalette[pi]!;
             const air = isAirBlockId(spec.blockId);
             isAirMask[pi] = air ? 1 : 0;
             globalPaletteIdx[pi] = air && spec.blockId === "minecraft:air" ? 0 : internState(spec);
           }
           sectionWork.push({ sy, indices, globalPaletteIdx, isAirMask });
-        } catch (err) {
-          sectionCorruptError = err instanceof Error ? err.message : String(err);
-          break;
         }
+      } catch (err) {
+        sectionCorruptError = err instanceof Error ? err.message : String(err);
       }
 
       if (sectionCorruptError !== null) {
@@ -2152,7 +2294,9 @@ export async function extractWorldWindowToIr(
       // Losslessly preserve entities from entities/r.<rx>.<rz>.mca (plus inline legacy Entities if any)
       if (includeEntities) {
         const entReg = loadEntitiesRegion(rx, rz);
-        if (entReg.exists && entReg.buf) {
+        // Vanilla MC Java creates 0-byte placeholder `.mca` files in `entities/` for empty regions.
+        // Non-zero byte truncated or corrupt entity files MUST increment `corruptEntityChunkCount`!
+        if (entReg.exists && entReg.buf && entReg.buf.length > 0) {
           const entDecoded = await decodeChunkNbtFromRegionBuffer(
             entReg.buf,
             rlx,
@@ -2160,16 +2304,55 @@ export async function extractWorldWindowToIr(
             maxChunkBytes,
           );
           if (entDecoded.ok) {
-            collectEntitiesFromList(entDecoded.nbt.Entities);
+            if (entDecoded.nbt.Entities !== undefined && !Array.isArray(entDecoded.nbt.Entities)) {
+              corruptEntityChunkCount++;
+              warnings.push(
+                `Malformed Entities list in entities chunk (${cx},${cz}): expected array`,
+              );
+            } else if (Array.isArray(entDecoded.nbt.Entities)) {
+              if (
+                entDecoded.nbt.Entities.some(
+                  (item) => !item || typeof item !== "object" || Array.isArray(item),
+                )
+              ) {
+                corruptEntityChunkCount++;
+                warnings.push(
+                  `Malformed entity entry in entities chunk (${cx},${cz}): non-compound item`,
+                );
+              }
+              collectEntitiesFromList(entDecoded.nbt.Entities);
+            }
           } else if (entDecoded.state === "corrupt_or_unsupported") {
+            corruptEntityChunkCount++;
             warnings.push(
               `Corrupt or unsupported entities chunk (${cx},${cz}): ${entDecoded.detail}`,
             );
           }
         }
-        collectEntitiesFromList(nbt.Entities);
+        if (nbt.Entities !== undefined && !Array.isArray(nbt.Entities)) {
+          corruptEntityChunkCount++;
+          warnings.push(
+            `Malformed inline Entities list in terrain chunk (${cx},${cz}): expected array`,
+          );
+        } else {
+          collectEntitiesFromList(nbt.Entities);
+        }
       }
     }
+  }
+
+  const allObservedDataVersions = new Set<number>(observedDataVersions);
+  if (levelMeta.dataVersion !== undefined) {
+    allObservedDataVersions.add(levelMeta.dataVersion);
+  }
+  const mixedDataVersions =
+    allObservedDataVersions.size > 1
+      ? [...allObservedDataVersions].sort((a, b) => a - b)
+      : undefined;
+  if (mixedDataVersions) {
+    warnings.push(
+      `Mixed chunk/world DataVersions detected across extracted window: [${mixedDataVersions.join(", ")}]`,
+    );
   }
 
   const finalDataVersion = detectedDataVersion ?? SUPPORTED_RENOVATION_DATA_VERSION;
@@ -2231,6 +2414,8 @@ export async function extractWorldWindowToIr(
     preservedBlockEntityCount: blockEntities.length,
     preservedBlockTickCount: pendingBlockTicks.length,
     preservedFluidTickCount: pendingFluidTicks.length,
+    ...(mixedDataVersions !== undefined ? { mixedDataVersions } : {}),
+    corruptEntityChunkCount,
     warnings,
   };
 }
@@ -2365,9 +2550,17 @@ export async function traceOutOfBoxBoundaryDeps(
 
     if (isOutsideBoxXZ) outsideChunksLoaded++;
     const status = extractChunkStatus(decoded.nbt);
-    const rawSections = new Map<number, Record<string, unknown>>();
-    for (const sec of extractChunkSections(decoded.nbt)) {
-      rawSections.set(toNum(sec.Y, 0), sec);
+    let rawSections: Map<number, Record<string, unknown>>;
+    try {
+      rawSections = indexChunkSectionsStrict(decoded.nbt);
+    } catch {
+      const rec: LazyChunkRecord = {
+        state: "corrupt_or_unsupported",
+        rawSections: new Map(),
+        decodedSections: new Map(),
+      };
+      chunkCache.set(key, rec);
+      return rec;
     }
     const rec: LazyChunkRecord = {
       state: isChunkStatusFull(status) ? "full" : "incomplete",
@@ -2404,20 +2597,10 @@ export async function traceOutOfBoxBoundaryDeps(
     let secDec = chunk.decodedSections.get(sy);
     if (secDec === undefined) {
       const rawSec = chunk.rawSections.get(sy);
-      const bs = rawSec?.block_states as Record<string, unknown> | undefined;
-      const pal = Array.isArray(bs?.palette)
-        ? (bs.palette as readonly Record<string, unknown>[])
-        : null;
-      if (!pal || pal.length === 0) {
-        secDec = null;
-      } else {
-        try {
-          const indices = unpackMcaSectionBlockStates(bs?.data, pal.length);
-          const palette = pal.map((p) => parsePaletteEntryToSpec(p));
-          secDec = { palette, indices };
-        } catch {
-          secDec = "corrupt";
-        }
+      try {
+        secDec = decodeStrictSectionBlockStates(rawSec);
+      } catch {
+        secDec = "corrupt";
       }
       chunk.decodedSections.set(sy, secDec);
     }

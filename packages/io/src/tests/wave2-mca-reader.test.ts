@@ -1359,3 +1359,135 @@ test("Wave 4a C6 + B5 + C1: region pagination & spatially_dispersed sampling + r
     fs.rmSync(worldDir, { recursive: true, force: true });
   }
 });
+
+test("P0-07 & World-Audit D: strict corrupt sections vs light-only boundary sections, 0-byte vs truncated entities/, and mixedDataVersions", async () => {
+  const worldDir = makeTempWorldDir("p007-world-audit-d");
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    fs.mkdirSync(path.join(worldDir, "entities"), { recursive: true });
+    await writeSyntheticLevelDat(worldDir, "AuditDWorld", 4671);
+
+    // 1. Valid light-only boundary section (Y=-5, block_states === undefined) + valid full section + 0-byte vanilla entities/ placeholder
+    const chunk00 = {
+      DataVersion: new NBT.Int32(4671),
+      Status: "minecraft:full",
+      xPos: new NBT.Int32(0),
+      zPos: new NBT.Int32(0),
+      sections: [
+        { Y: new NBT.Int8(-5), SkyLight: new Int8Array(2048) }, // valid light-only boundary section!
+        makeSection(4, [{ lx: 1, ly: 0, lz: 1, Name: "minecraft:stone_bricks" }]),
+      ],
+    };
+    const chunk10Old = {
+      DataVersion: new NBT.Int32(3465),
+      Status: "minecraft:full",
+      xPos: new NBT.Int32(1),
+      zPos: new NBT.Int32(0),
+      sections: [makeSection(4, [{ lx: 0, ly: 0, lz: 0, Name: "minecraft:oak_planks" }])],
+    };
+    fs.writeFileSync(
+      path.join(worldDir, "region", "r.0.0.mca"),
+      await buildSyntheticMcaBuffer([
+        { lx: 0, lz: 0, compressionType: 2, nbt: chunk00 },
+        { lx: 1, lz: 0, compressionType: 2, nbt: chunk10Old },
+      ]),
+    );
+    // 0-byte vanilla placeholder in entities/ -> MUST NOT count as corruptEntityChunkCount!
+    fs.writeFileSync(path.join(worldDir, "entities", "r.0.0.mca"), Buffer.alloc(0));
+
+    const mixedBounds: Bounds3 = { min: { x: 0, y: 64, z: 0 }, max: { x: 18, y: 65, z: 2 } };
+    const extZeroEnt = await extractWorldWindowToIr(worldDir, mixedBounds);
+    assert.equal(extZeroEnt.corruptChunkCount, 0);
+    assert.equal(extZeroEnt.corruptEntityChunkCount, 0);
+    assert.deepEqual(extZeroEnt.mixedDataVersions, [3465, 4671]);
+    assert.ok(extZeroEnt.warnings.some((w) => w.includes("Mixed chunk/world DataVersions")));
+
+    // 2. Truncated 8202-byte entities/r.0.0.mca -> MUST increment corruptEntityChunkCount (NEVER silent entity loss!)
+    const validEntMca = await buildSyntheticMcaBuffer([
+      {
+        lx: 0,
+        lz: 0,
+        compressionType: 2,
+        nbt: {
+          DataVersion: new NBT.Int32(4671),
+          Position: new Int32Array([0, 0]),
+          Entities: [{ id: "minecraft:cow", Pos: [1.5, 65.0, 1.5] }],
+        },
+      },
+    ]);
+    fs.writeFileSync(path.join(worldDir, "entities", "r.0.0.mca"), validEntMca.subarray(0, 8202));
+    const extTruncEnt = await extractWorldWindowToIr(worldDir, {
+      min: { x: 0, y: 64, z: 0 },
+      max: { x: 3, y: 65, z: 3 },
+    });
+    assert.equal(extTruncEnt.corruptChunkCount, 0);
+    assert.equal(extTruncEnt.corruptEntityChunkCount, 1);
+    assert.ok(extTruncEnt.warnings.some((w) => w.includes("Corrupt or unsupported entities chunk")));
+
+    // 3. Corrupt sections (empty palette, duplicate Y, missing Name, 1-entry with data, 257-long data) -> corruptChunkCount === 1 & UNSET!
+    const corruptCases = [
+      {
+        label: "empty palette",
+        sections: [{ Y: new NBT.Int8(4), block_states: { palette: [], data: new BigInt64Array(256) } }],
+      },
+      {
+        label: "duplicate Y",
+        sections: [makeSection(4, []), makeSection(4, [])],
+      },
+      {
+        label: "missing Name",
+        sections: [{ Y: new NBT.Int8(4), block_states: { palette: [{}] } }],
+      },
+      {
+        label: "single-entry with data",
+        sections: [
+          { Y: new NBT.Int8(4), block_states: { palette: [{ Name: "minecraft:air" }], data: new BigInt64Array(256) } },
+        ],
+      },
+      {
+        label: "257-long data",
+        sections: [
+          {
+            Y: new NBT.Int8(4),
+            block_states: {
+              palette: [{ Name: "minecraft:air" }, { Name: "minecraft:stone" }],
+              data: new BigInt64Array(257),
+            },
+          },
+        ],
+      },
+    ];
+    fs.writeFileSync(path.join(worldDir, "entities", "r.0.0.mca"), Buffer.alloc(0));
+    for (const cc of corruptCases) {
+      fs.writeFileSync(
+        path.join(worldDir, "region", "r.0.0.mca"),
+        await buildSyntheticMcaBuffer([
+          {
+            lx: 0,
+            lz: 0,
+            compressionType: 2,
+            nbt: {
+              DataVersion: new NBT.Int32(4671),
+              Status: "minecraft:full",
+              xPos: new NBT.Int32(0),
+              zPos: new NBT.Int32(0),
+              sections: cc.sections,
+            },
+          },
+        ]),
+      );
+      const extC = await extractWorldWindowToIr(worldDir, {
+        min: { x: 0, y: 64, z: 0 },
+        max: { x: 2, y: 64, z: 2 },
+      });
+      assert.equal(extC.corruptChunkCount, 1, `Expected corruptChunkCount=1 for ${cc.label}`);
+      assert.equal(
+        extC.ir.presence[voxelIndex(0, 0, 0, extC.ir.size)],
+        VoxelPresence.UNSET,
+        `Corrupt section (${cc.label}) must stay UNSET, never AIR`,
+      );
+    }
+  } finally {
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});
