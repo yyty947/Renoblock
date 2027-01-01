@@ -220,7 +220,8 @@ export interface DaemonSseEvent {
     | "packs.updated"
     | "ai.busy"
     | "client.seen"
-    | "assets.status";
+    | "assets.status"
+    | "world.availability";
   readonly projectId?: ProjectId;
   readonly timestampIso: string;
   readonly payload: Record<string, unknown>;

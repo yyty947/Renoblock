@@ -6958,8 +6958,21 @@ export class ProjectStore {
       );
     }
 
-    // Validate same-version renovation compatibility (1.21.11 / DV 4671) before creating project
+    // Validate same-version renovation compatibility (1.21.11 / DV 4671) & World-Audit D lossless entity/era guards
     assertSupportedRenovationVersion(extracted.ir.dataVersion, "create_from_world");
+    if ((extracted.corruptEntityChunkCount ?? 0) > 0) {
+      throw new Error(
+        `WORLD_ENTITIES_CORRUPT: Refusing formal project creation because ${extracted.corruptEntityChunkCount} chunk(s) in entities/ could not be decoded cleanly (cannot guarantee lossless entity preservation).`,
+      );
+    }
+    const unsupportedChunkDvs = (extracted.mixedDataVersions ?? []).filter(
+      (dv) => dv !== extracted.ir.dataVersion,
+    );
+    if (unsupportedChunkDvs.length > 0) {
+      throw new Error(
+        `WORLD_WINDOW_MIXED_DATA_VERSIONS: Refusing formal project creation because window contains mixed-era chunk DataVersion(s) [${unsupportedChunkDvs.join(", ")}] alongside ${extracted.ir.dataVersion}. Load and save these chunks in Java 1.21.11 or shrink bounds first.`,
+      );
+    }
 
     // 4. P1-02 + Wave 3.5 P0-03: Convert confirmed AND unverified (budget_exhausted / missing_chunk)
     //    out-of-box vertical wall signal columns & redstone circuits to locked ZoneIntentRules!
@@ -7539,6 +7552,19 @@ export class ProjectStore {
       if (unsetCheck.hasUnsetOrIncomplete) {
         throw new Error(
           `WORLD_LIVE_REREAD_INCOMPLETE: Live world window re-read from ${worldDir} (${dimensionId}) contains ${unsetCheck.unsetVoxelCount} UNSET / ${unsetCheck.incompleteChunkCount} incomplete chunk(s).`,
+        );
+      }
+      if ((extracted.corruptEntityChunkCount ?? 0) > 0) {
+        throw new Error(
+          `WORLD_LIVE_ENTITIES_CORRUPT: Live world re-read from ${worldDir} (${dimensionId}) found ${extracted.corruptEntityChunkCount} corrupt/truncated entities/ chunk(s); refusing lossless sync.`,
+        );
+      }
+      const mixedLiveDvs = (extracted.mixedDataVersions ?? []).filter(
+        (dv) => dv !== state.record.dataVersion,
+      );
+      if (mixedLiveDvs.length > 0) {
+        throw new Error(
+          `WORLD_LIVE_MIXED_DATA_VERSIONS: Live world re-read contains mixed-era chunk DataVersion(s) [${mixedLiveDvs.join(", ")}] vs project ${state.record.dataVersion}.`,
         );
       }
       const liveAirVariants = extractWorldAirVariants(extracted.ir);

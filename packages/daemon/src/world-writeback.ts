@@ -34,6 +34,7 @@ import {
   type WorldWriteBackTxPhase,
 } from "@renoblock/contracts";
 import {
+  auditLiveWorldSafetyForRollback,
   auditMcaRegionBufferLayout,
   gunzipConcatSafe,
   isCanonicalAirBlockId,
@@ -1283,6 +1284,7 @@ export async function executeSingleRegionWriteBackTransaction(opts: {
       targetRegionCoord: prep.targetRegionCoord,
       expectedChanges: prep.netChanges,
       expectedUntouchedSlotHashes: prep.originalUntouchedSlotHashes,
+      expectedModifiedChunkInvariants: prep.expectedModifiedChunkInvariants,
       verifyLiveWorldExtractor: false,
       snapshot: opts.snapshot,
     });
@@ -1410,6 +1412,7 @@ export async function executeSingleRegionWriteBackTransaction(opts: {
       targetRegionCoord: prep.targetRegionCoord,
       expectedChanges: prep.netChanges,
       expectedUntouchedSlotHashes: prep.originalUntouchedSlotHashes,
+      expectedModifiedChunkInvariants: prep.expectedModifiedChunkInvariants,
       verifyLiveWorldExtractor: true,
       snapshot: opts.snapshot,
     });
@@ -1977,7 +1980,7 @@ export async function recoverWorldWriteBackTransaction(opts: {
           };
         }
 
-        // P0-08: Verify level.dat DataVersion === 4671 & logged-out player AABB before completing resumed rollback!
+        // P0-08: Verify level.dat DataVersion === 4671, player AABB, live entities, POIs & out-of-box support before resumed rollback!
         try {
           await verifyRollbackWorldSafety({
             realWorldDir: paths.realWorldDir,
@@ -1986,6 +1989,18 @@ export async function recoverWorldWriteBackTransaction(opts: {
             liveBuf,
             backupBuf,
           });
+          const fullRollbackAudit = await auditLiveWorldSafetyForRollback({
+            worldDir: paths.realWorldDir,
+            dimensionId: opts.worldSource.dimensionId,
+            targetMcaPath: paths.targetMcaPath,
+            restoredMcaBytes: backupBuf,
+            worldBounds: opts.worldSource.bounds,
+          });
+          if (!fullRollbackAudit.ok) {
+            throw new Error(
+              `ROLLBACK_SAFETY_BLOCKED: ${fullRollbackAudit.blockers.map((b) => `${b.code}:${b.message}`).join(" | ")}`,
+            );
+          }
         } catch (safetyErr) {
           const msg = safetyErr instanceof Error ? safetyErr.message : String(safetyErr);
           const updated: WorldWriteBackJournal = {
@@ -2185,7 +2200,7 @@ export async function rollbackWorldWriteBackTransaction(opts: {
       throw new Error("WRITEBACK_BACKUP_CORRUPT: Local backup .mca SHA-256 does not match originalMcaSha256.");
     }
 
-    // P0-08: Verify level.dat DataVersion === 4671 AND logged-out single-player Pos AABB before rollback!
+    // P0-08: Verify level.dat DataVersion === 4671, player AABB, live entities, POIs & out-of-box support before rollback!
     await verifyRollbackWorldSafety({
       realWorldDir: paths.realWorldDir,
       dimensionId: opts.worldSource.dimensionId,
@@ -2193,6 +2208,18 @@ export async function rollbackWorldWriteBackTransaction(opts: {
       liveBuf,
       backupBuf,
     });
+    const fullRollbackAudit = await auditLiveWorldSafetyForRollback({
+      worldDir: paths.realWorldDir,
+      dimensionId: opts.worldSource.dimensionId,
+      targetMcaPath: paths.targetMcaPath,
+      restoredMcaBytes: backupBuf,
+      worldBounds: opts.worldSource.bounds,
+    });
+    if (!fullRollbackAudit.ok) {
+      throw new Error(
+        `ROLLBACK_SAFETY_BLOCKED: ${fullRollbackAudit.blockers.map((b) => `${b.code}:${b.message}`).join(" | ")}`,
+      );
+    }
 
     const restoreTmp = `${paths.targetMcaPath}.rb_rollback_tmp_${cleanTxId}`;
     const restoreBak = paths.sameVolRollbackBackupPath;
