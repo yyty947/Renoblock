@@ -621,6 +621,7 @@ function main() {
     }
     copyDirFiltered(path.join(ROOT, "packages", "web", "dist"), path.join(stagePackagesDir, "web", "dist"), new Set());
     copyDirFiltered(path.join(ROOT, "data", "mc-1.21.11"), path.join(batchStageDir, "data", "mc-1.21.11"), new Set());
+    copyDirFiltered(path.join(ROOT, "data", "mc-26.2"), path.join(batchStageDir, "data", "mc-26.2"), new Set());
     copyDirFiltered(path.join(ROOT, "skills", "renoblock"), path.join(batchStageDir, "skills", "renoblock"), new Set());
 
     for (const docFile of REQUIRED_DOC_FILES) {

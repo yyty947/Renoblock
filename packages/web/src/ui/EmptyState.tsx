@@ -31,7 +31,7 @@ export function EmptyState({ wb }: EmptyStateProps) {
   const onImportPath = async () => {
     const p = pathInput.trim().replace(/^["']|["']$/g, "");
     if (!p) {
-      wb.pushToast("info", "请先粘贴本机 .litematic 路径");
+      wb.pushToast("info", "请先粘贴本机蓝图路径（.litematic / .schem / .nbt）");
       return;
     }
     await wb.createProjectFromPath(p);

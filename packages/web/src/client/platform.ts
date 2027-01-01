@@ -50,7 +50,7 @@ function triggerBrowserFilePicker(accept: string): Promise<PickedLocalFile | nul
 
 export const browserPlatform: PlatformAdapter = {
   isDesktopShell: false,
-  pickSchematicFile: () => triggerBrowserFilePicker(".litematic"),
+  pickSchematicFile: () => triggerBrowserFilePicker(".litematic,.schem,.nbt"),
   pickResourcePackZip: () => triggerBrowserFilePicker(".zip"),
   async pickResourcePackFolder() {
     const res = await renoblockApi.pickNativePackFolder(true);

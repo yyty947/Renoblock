@@ -27,7 +27,11 @@ import {
   computeSkyColumnLight,
   type SpawnableDarkSpotSet,
 } from "@renoblock/core";
-import { getBlockPhysics, loadMc12111Snapshot, type McVersionSnapshot } from "@renoblock/io";
+import {
+  getBlockPhysics,
+  loadVersionSnapshotOrFallbackReadOnly,
+  type McVersionSnapshot,
+} from "@renoblock/io";
 import { buildOccupancyBitmap, type OccupancyBitmap } from "./dda-pick.js";
 import { decodeTextureRgbaFrame0, type ResolvedResourceStack, type RgbaImage } from "./resource-pack.js";
 
@@ -1684,7 +1688,7 @@ export function buildSceneMeshes(
   stack: ResolvedResourceStack,
   options: BuildSceneMeshOptions,
 ): BuiltSceneMeshes {
-  const snapshot = options.snapshot ?? loadMc12111Snapshot();
+  const snapshot = options.snapshot ?? loadVersionSnapshotOrFallbackReadOnly(ir.dataVersion);
   const { size, presence, palette, paletteIndices } = ir;
   const sx = size.x, sy = size.y, sz = size.z;
   const layer = sx * sz;

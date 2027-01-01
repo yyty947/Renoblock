@@ -509,9 +509,12 @@ test("synthetic Sponge .schem v3 & v2 round-trips across 1.21.11 (4671) & 26.2 (
   assert.deepEqual(Array.from(rtPaintRaw.block_pos as Int32Array), [2, 2, 2]);
   assert.deepEqual([Number(rtPaintRaw.TileX), Number(rtPaintRaw.TileY), Number(rtPaintRaw.TileZ)], [99, 88, 77]);
 
-  // Expand outward by negX=2, negZ=1 -> Offset shifts from (100,64,-50) to (98,64,-51), WEOffset shifts to (-12,-2,-6)!
+  // Expand outward by negX=2, negZ=1 -> resized Biomes MUST trigger BIOMES_UNSUPPORTED until acknowledged,
+  // and with allowFormatLossyFields: true Offset shifts from (100,64,-50) to (98,64,-51), WEOffset shifts to (-12,-2,-6)!
   const expanded = expandVolumeBounds(ir3, { negX: 2, negZ: 1 });
-  const expSchemBytes = await writeSchem(expanded);
+  assert.ok(checkBlueprintExportCompatibility(expanded, "schem").some((w) => w.code === "BIOMES_UNSUPPORTED"));
+  await assert.rejects(() => writeSchem(expanded), /EXPORT_FORMAT_LOSSY_BLOCKED[\s\S]*BIOMES_UNSUPPORTED/);
+  const expSchemBytes = await writeSchem(expanded, { allowFormatLossyFields: true });
   const expHdr = await inspectSchemHeader(expSchemBytes);
   assert.deepEqual(expHdr.offset, { x: 98, y: 64, z: -51 });
   assert.deepEqual(expHdr.weOffset, { x: -12, y: -2, z: -6 });

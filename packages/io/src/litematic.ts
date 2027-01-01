@@ -1249,6 +1249,24 @@ export function checkBlueprintExportCompatibility(
 
   if (targetFormat === "schem") {
     const schemVersion = opts?.schemVersion ?? 3;
+    const savedBiomes = ir.originalFrame.metadata?.__renoblockBiomes as
+      | { readonly version: 2 | 3; readonly size: Size3 }
+      | undefined;
+    if (
+      savedBiomes &&
+      (savedBiomes.version !== schemVersion ||
+        savedBiomes.size.x !== ir.size.x ||
+        savedBiomes.size.y !== ir.size.y ||
+        savedBiomes.size.z !== ir.size.z)
+    ) {
+      warnings.push({
+        code: "BIOMES_UNSUPPORTED",
+        targetFormat,
+        affectedCount: 1,
+        message: `Embedded Sponge v${savedBiomes.version} Biomes (${savedBiomes.size.x}x${savedBiomes.size.y}x${savedBiomes.size.z}) cannot be preserved verbatim when exporting Sponge v${schemVersion} (${ir.size.x}x${ir.size.y}x${ir.size.z}).`,
+        humanLabel: `原有 Sponge v${savedBiomes.version} 群系数据在导出 v${schemVersion} 或尺寸变化后无法原样保留`,
+      });
+    }
     if (pendingBlockTickCount > 0) {
       warnings.push({
         code: "PENDING_BLOCK_TICKS_UNSUPPORTED",
@@ -1332,6 +1350,40 @@ export function checkBlueprintExportCompatibility(
         message: "Vanilla Structure .nbt does not support embedded biome data (Biomes would be dropped).",
         humanLabel: "原版结构 .nbt 不支持群系数据（将丢失原有群系信息）",
       });
+    }
+    if (paletteCount > 1) {
+      const savedPalettes = ir.originalFrame.metadata?.__renoblockStructurePalettes as
+        | readonly (readonly BlockStateSpec[])[]
+        | undefined;
+      const selectedIdx =
+        typeof ir.originalFrame.metadata?.__renoblockSelectedPaletteIndex === "number"
+          ? ir.originalFrame.metadata.__renoblockSelectedPaletteIndex
+          : 0;
+      let canPreserveMulti = false;
+      if (savedPalettes && savedPalettes.length > 1 && selectedIdx >= 0 && selectedIdx < savedPalettes.length) {
+        const origSelected = savedPalettes[selectedIdx]!;
+        canPreserveMulti = true;
+        for (let i = 0; i < ir.presence.length; i++) {
+          const pres = ir.presence[i]!;
+          if (pres === VoxelPresence.UNSET || pres === VoxelPresence.SKIP) continue;
+          const pIdx = ir.paletteIndices[i]!;
+          const curSpec = ir.palette[pIdx];
+          const origSpec = origSelected[pIdx];
+          if (!curSpec || !origSpec || curSpec.stateStr !== origSpec.stateStr) {
+            canPreserveMulti = false;
+            break;
+          }
+        }
+      }
+      if (!canPreserveMulti) {
+        warnings.push({
+          code: "MULTI_PALETTE_FLATTENED",
+          targetFormat,
+          affectedCount: paletteCount,
+          message: `Edited Structure .nbt can no longer preserve all ${paletteCount} original alternate palettes (will flatten to active palette).`,
+          humanLabel: `编辑后的原版结构 .nbt 无法保留原 ${paletteCount} 套备用调色板（将展平为当前单套调色板）`,
+        });
+      }
     }
   } else if (targetFormat === "litematic") {
     if (hasBiomes) {

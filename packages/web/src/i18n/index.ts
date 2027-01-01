@@ -18,14 +18,14 @@ const ZH_CN = {
   "topbar.inspectorToggle": "展开/收起右侧检查器",
   "topbar.dockToggle": "展开/收起迭代与分组底栏",
 
-  "empty.headline": "拖入 .litematic 蓝图，开始 3D 检查与无损翻新",
+  "empty.headline": "拖入 .litematic / .schem / .nbt 蓝图，开始 3D 检查与无损翻新",
   "empty.desc": "不接 AI 也能直接 3D 查红石锁、暗点与结构；接上外部 AI 助手后，即可实时联动翻新与同屏对比。",
-  "empty.pickFile": "选择 .litematic 文件",
-  "empty.pastePath": "或粘贴本机 .litematic 绝对路径",
+  "empty.pickFile": "选择蓝图文件（.litematic / .schem / .nbt）",
+  "empty.pastePath": "或粘贴本机蓝图绝对路径（.litematic / .schem / .nbt）",
   "empty.importPath": "从路径导入",
   "empty.connectAi": "连接外部 AI 助手（支持 Claude / Codex / Antigravity 等）",
   "empty.dropActive": "松开鼠标即可导入蓝图",
-  "empty.sizeHint": "当前已验证 Java 1.21.11（DataVersion 4671）单区 .litematic（单档 ≤ 16 MB，原文件保持只读）",
+  "empty.sizeHint": "当前已验证 Java 1.21.11（4671）与 Java 26.2（4903）同版无损蓝图（单档 ≤ 16 MB，原文件保持只读，不做跨版本升级）",
 
   "mode.browse": "浏览",
   "mode.box": "3D 框选",
