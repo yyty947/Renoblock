@@ -659,21 +659,37 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                 flexDirection: "column",
                 gap: 10,
                 paddingTop: 6,
+                paddingBottom: 14,
                 overflowX: "hidden",
                 maxHeight: "calc(100vh - 180px)",
               }}
             >
-              <TabList
-                size="small"
-                selectedValue={wb.newProjectModalTab}
-                onTabSelect={(_, d) => {
-                  wb.setNewProjectModalTab(d.value as "blueprint" | "world");
-                  setImportError(null);
-                }}
-              >
-                <Tab value="blueprint">蓝图文件 (.litematic / .schem / .nbt)</Tab>
-                <Tab value="world">本地存档</Tab>
-              </TabList>
+              <div className="rb-row" role="tablist" aria-label="新建工程来源" style={{ gap: 6 }}>
+                <Button
+                  size="small"
+                  role="tab"
+                  aria-selected={wb.newProjectModalTab === "blueprint"}
+                  appearance={wb.newProjectModalTab === "blueprint" ? "primary" : "secondary"}
+                  onClick={() => {
+                    wb.setNewProjectModalTab("blueprint");
+                    setImportError(null);
+                  }}
+                >
+                  蓝图文件 (.litematic / .schem / .nbt)
+                </Button>
+                <Button
+                  size="small"
+                  role="tab"
+                  aria-selected={wb.newProjectModalTab === "world"}
+                  appearance={wb.newProjectModalTab === "world" ? "primary" : "secondary"}
+                  onClick={() => {
+                    wb.setNewProjectModalTab("world");
+                    setImportError(null);
+                  }}
+                >
+                  本地存档
+                </Button>
+              </div>
 
               <Field label="显示名称（可选）">
                 <Input

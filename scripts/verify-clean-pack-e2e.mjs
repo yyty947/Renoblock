@@ -1086,11 +1086,15 @@ console.log(JSON.stringify({ ok: true, guideSourcePath: guide.sourcePath }));
     assert.equal("shutdownSecret" in bootJson, false, "/api/bootstrap must NEVER expose shutdownSecret key");
     assert.equal(bootRawText.includes(daemonJson.cliPlayerSecret), false, "/api/bootstrap leaked cliPlayerSecret value");
     assert.equal(bootRawText.includes(daemonJson.shutdownSecret), false, "/api/bootstrap leaked shutdownSecret value");
-    assert.deepEqual(bootJson.globalSettings, { allowAiBlueprintTextRead: false });
+    assert.equal(bootJson.globalSettings?.allowAiBlueprintTextRead, false);
 
     const globalSettingsRes = await fetch(`${baseUrl}/api/settings/global`, { signal: AbortSignal.timeout(5000) });
     assert.equal(globalSettingsRes.status, 200);
-    assert.deepEqual(await globalSettingsRes.json(), { allowAiBlueprintTextRead: false });
+    const gsJson = await globalSettingsRes.json();
+    assert.equal(gsJson.allowAiBlueprintTextRead, false);
+    assert.equal(gsJson.mapRenderThreads, 0);
+    assert.ok(typeof gsJson.effectiveMapRenderThreads === "number" && gsJson.effectiveMapRenderThreads >= 1);
+    assert.ok(typeof gsJson.cpuThreads === "number" && gsJson.cpuThreads >= 1);
 
     logCheck(4, "True WebUI HTML & Global Settings", `served ${assetMatch[0]}, secrets isolated, allowAiBlueprintTextRead=false`);
 
@@ -1286,7 +1290,10 @@ console.log(JSON.stringify({ ok: true, guideSourcePath: guide.sourcePath }));
       [installedCliJs, "player", "global-settings", "--home", tmpHome, "--port", String(freePort)],
       { cwd: tmpEmptyCwd, env: isolatedEnv, encoding: "utf8" },
     );
-    assert.deepEqual(JSON.parse(playerGsOut), { allowAiBlueprintTextRead: false });
+    const playerGsJson = JSON.parse(playerGsOut);
+    assert.equal(playerGsJson.allowAiBlueprintTextRead, false);
+    assert.equal(playerGsJson.mapRenderThreads, 0);
+    assert.ok(typeof playerGsJson.effectiveMapRenderThreads === "number" && playerGsJson.effectiveMapRenderThreads >= 1);
 
     // 6.6 propose_plan
     const planRes = await callMcpTool(mcpUrl, "propose_plan", {

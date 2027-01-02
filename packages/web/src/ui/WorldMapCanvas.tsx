@@ -866,7 +866,17 @@ export function WorldMapCanvas({
             </Button>
           </Tooltip>
 
-          <Divider vertical style={{ height: 18, margin: "0 2px" }} />
+          <span
+            aria-hidden="true"
+            style={{
+              width: 1,
+              height: 18,
+              background: "var(--colorNeutralStroke1)",
+              margin: "0 4px",
+              flexShrink: 0,
+              opacity: 0.7,
+            }}
+          />
 
           {availableDimensions.map((dim) => (
             <Button
@@ -910,29 +920,60 @@ export function WorldMapCanvas({
             </Button>
           </Tooltip>
 
-          <Divider vertical style={{ height: 18, margin: "0 2px" }} />
+          <span
+            aria-hidden="true"
+            style={{
+              width: 1,
+              height: 18,
+              background: "var(--colorNeutralStroke1)",
+              margin: "0 4px",
+              flexShrink: 0,
+              opacity: 0.7,
+            }}
+          />
 
-          {/* Shared Day / Night Toggle & Popover (1:1 synced with 3D wb.nightMixTarget & wb.nightTemp!) */}
+          {/* Shared Day / Night Split-Button & Popover (1:1 synced with 3D wb.nightMixTarget & wb.nightTemp!) */}
           <Popover trapFocus={false} positioning="below-start">
-            <div className="rb-row" style={{ gap: 1 }}>
+            <div
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                borderRadius: "var(--borderRadiusMedium)",
+                overflow: "hidden",
+                border:
+                  wb.nightMixTarget > 0.5
+                    ? "1px solid var(--colorBrandBackground)"
+                    : "1px solid var(--colorNeutralStroke2)",
+              }}
+            >
               <Tooltip content="即时预览：切换日间自然光与夜景灯光（与 3D 视口同步 · 快捷键 N）" relationship="description">
                 <Button
                   size="small"
                   appearance={wb.nightMixTarget > 0.5 ? "primary" : "subtle"}
                   icon={wb.nightMixTarget > 0.5 ? <WeatherMoonRegular /> : <WeatherSunnyRegular />}
+                  style={{ borderRadius: 0, border: "none" }}
                   onClick={() => wb.setNightMixTarget((v) => (v > 0.5 ? 0 : 1))}
                 >
-                  {wb.nightMixTarget > 0.5 ? `夜景 · ${nightTempLabel}` : "日间"}
+                  {wb.nightMixTarget > 0.5 ? `夜景·${nightTempLabel}` : "日间"}
                 </Button>
               </Tooltip>
               <PopoverTrigger disableButtonEnhancement>
                 <Tooltip content="调节夜景强度与光源色温" relationship="label">
                   <Button
                     size="small"
-                    appearance="subtle"
+                    appearance={wb.nightMixTarget > 0.5 ? "primary" : "subtle"}
                     icon={<ChevronDownRegular />}
                     aria-label="调节夜景强度与色温"
-                    style={{ minWidth: 22, padding: "0 2px" }}
+                    style={{
+                      minWidth: 22,
+                      padding: "0 3px",
+                      borderRadius: 0,
+                      border: "none",
+                      borderLeft:
+                        wb.nightMixTarget > 0.5
+                          ? "1px solid rgba(255,255,255,0.28)"
+                          : "1px solid var(--colorNeutralStroke2)",
+                    }}
                   />
                 </Tooltip>
               </PopoverTrigger>
@@ -1107,7 +1148,7 @@ export function WorldMapCanvas({
                   <div style={{ fontSize: 12, fontWeight: 600 }}>允许 AI 紧邻补框（≤2 区块）</div>
                   <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
                     {scopeMode === "allow_adjacent_2"
-                      ? "仅限紧邻外扩最多 2 区块（虚线标出，随时可撤）"
+                      ? "仅限紧邻外扩 ≤2 区块，虚线标出可撤回"
                       : "当前为严格围栏，AI 只能在已选区块内操作"}
                   </Caption1>
                 </div>

@@ -1181,7 +1181,29 @@ export class WorldMapEngine {
 
       for (const tile of drawList) {
         const span = tile.tileSize * tile.zoomLevel;
-        const ndc = this.worldRectToNdc(tile.tileX * span, tile.tileZ * span, span, span);
+        const x0 = tile.tileX * span;
+        const z0 = tile.tileZ * span;
+        // Erase Pass-1 header silhouette underneath finished target-zoom tiles so empty/incomplete
+        // chunks blend seamlessly into the uniform Day/Night backdrop (zero left-edge seam!).
+        if (tile.zoomLevel === targetZoom && desiredTileKeys.has(tile.key)) {
+          const halfW = this.viewCssW * 0.5;
+          const halfH = this.viewCssH * 0.5;
+          const dpr = this.currentDpr;
+          const px = this.camera.pxPerBlock;
+          const sx0 = Math.max(0, Math.floor((halfW + (x0 - this.camera.centerX) * px) * dpr));
+          const sx1 = Math.min(this.glCanvas.width, Math.ceil((halfW + (x0 + span - this.camera.centerX) * px) * dpr));
+          const syTop = Math.max(0, Math.floor((halfH + (z0 - this.camera.centerZ) * px) * dpr));
+          const syBot = Math.min(this.glCanvas.height, Math.ceil((halfH + (z0 + span - this.camera.centerZ) * px) * dpr));
+          const sw = sx1 - sx0;
+          const sh = syBot - syTop;
+          if (sw > 0 && sh > 0) {
+            gl.enable(gl.SCISSOR_TEST);
+            gl.scissor(sx0, this.glCanvas.height - syBot, sw, sh);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.disable(gl.SCISSOR_TEST);
+          }
+        }
+        const ndc = this.worldRectToNdc(x0, z0, span, span);
         gl.uniform4f(this.tileLoc.rectNdc, ndc[0], ndc[1], ndc[2], ndc[3]);
         gl.uniform1f(this.tileLoc.tileSize, tile.tileSize);
         gl.uniform1f(this.tileLoc.zoomLevel, tile.zoomLevel);
@@ -1228,9 +1250,11 @@ export class WorldMapEngine {
       const endCx = Math.ceil(vis.maxX / 16);
       const startCz = Math.floor(vis.minZ / 16);
       const endCz = Math.ceil(vis.maxZ / 16);
-      const gridAlpha = clamp((pxPerChunk - 18) / 48, 0.06, 0.18);
+      const gridAlpha = isDarkVisual
+        ? clamp((pxPerChunk - 18) / 72, 0.03, 0.075)
+        : clamp((pxPerChunk - 18) / 48, 0.06, 0.16);
       ctx.strokeStyle = isDarkVisual
-        ? `rgba(220, 232, 248, ${gridAlpha.toFixed(3)})`
+        ? `rgba(196, 214, 240, ${gridAlpha.toFixed(3)})`
         : `rgba(15, 28, 46, ${gridAlpha.toFixed(3)})`;
       ctx.lineWidth = 1;
       ctx.beginPath();

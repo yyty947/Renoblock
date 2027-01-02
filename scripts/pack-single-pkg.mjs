@@ -49,6 +49,7 @@ const REQUIRED_DAEMON_FILES = [
   "packages/daemon/dist/cli.js",
   "packages/daemon/dist/gametest.js",
   "packages/daemon/dist/script-worker.js",
+  "packages/daemon/dist/world-tile-worker.js",
 ];
 
 const REQUIRED_DOC_FILES = ["LICENSE", "README.md", "THIRD_PARTY_NOTICES.md"];
