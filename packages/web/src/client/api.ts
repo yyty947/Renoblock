@@ -260,6 +260,28 @@ export interface WorldMapOverviewResponse {
   readonly cpuThreads: number;
 }
 
+export interface WorldMapTileStreamTileRequest {
+  readonly tileX: number;
+  readonly tileZ: number;
+  readonly priority: number;
+}
+
+export interface WorldMapTileStreamRequest {
+  readonly dimensionId: DimensionId;
+  readonly mode: WorldMapRenderMode;
+  readonly cutY?: number;
+  readonly zoom: WorldMapZoomLevel;
+  readonly includeUncommitted?: boolean;
+  readonly includeTopTex?: boolean;
+  readonly generation: number;
+  readonly tiles: readonly WorldMapTileStreamTileRequest[];
+}
+
+export interface WorldMapTileStreamCallbacks {
+  readonly onTile: (tileX: number, tileZ: number, tile: WorldMapTileData) => void;
+  readonly onTileError?: (tileX: number, tileZ: number) => void;
+}
+
 export type WorldScopeActionRequest =
   | {
       readonly action: "add_chunks";
@@ -985,6 +1007,193 @@ export class RenoblockApiClient {
     }
     const buf = await res.arrayBuffer();
     return decodeWorldMapTileBinary(buf);
+  }
+
+  /**
+   * Streams multiple RBT2 2D map tiles over a single chunked HTTP response (`POST /map/tiles/stream`)
+   * so the daemon's full worker thread pool runs concurrently without hitting browser's 6-connection
+   * HTTP/1.1 limit. Falls back gracefully to `fetchWorldMapTile` on 404 or missing stream body.
+   */
+  async streamWorldMapTiles(
+    projectId: ProjectId,
+    req: WorldMapTileStreamRequest,
+    callbacks: WorldMapTileStreamCallbacks,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (req.tiles.length === 0 || signal?.aborted) return;
+
+    const payload = {
+      dimensionId: req.dimensionId,
+      mode: req.mode,
+      ...(req.cutY !== undefined ? { cutY: Math.trunc(req.cutY) } : {}),
+      zoom: req.zoom,
+      ...(req.includeUncommitted !== undefined ? { includeUncommitted: req.includeUncommitted } : {}),
+      ...(req.includeTopTex !== undefined ? { includeTopTex: req.includeTopTex } : {}),
+      generation: req.generation,
+      tiles: req.tiles.map((t) => ({
+        tileX: Math.trunc(t.tileX),
+        tileZ: Math.trunc(t.tileZ),
+        priority: t.priority,
+      })),
+    };
+
+    const res = await fetch(`/api/projects/${projectId}/map/tiles/stream`, {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(payload),
+      ...(signal ? { signal } : {}),
+    });
+
+    if (res.status === 404 || res.body === null) {
+      if (res.body) {
+        void res.body.cancel().catch(() => {});
+      }
+      await this.streamWorldMapTilesFallback(projectId, req, callbacks, signal);
+      return;
+    }
+
+    if (!res.ok) {
+      const txt = await res.text().catch(() => `HTTP ${res.status}`);
+      throw new Error(`流式加载 2D 地图瓦片失败：${txt}`);
+    }
+
+    const reader = res.body.getReader();
+    const FRAME_HEADER_BYTES = 16;
+    const MAX_FRAME_PAYLOAD_BYTES = 64 * 1024 * 1024;
+    let buf = new Uint8Array(256 * 1024);
+    let readPos = 0;
+    let writePos = 0;
+
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          void reader.cancel().catch(() => {});
+          return;
+        }
+        const { done, value } = await reader.read();
+        if (signal?.aborted) {
+          void reader.cancel().catch(() => {});
+          return;
+        }
+        if (value && value.byteLength > 0) {
+          if (writePos + value.byteLength > buf.byteLength) {
+            if (readPos > 0) {
+              buf.copyWithin(0, readPos, writePos);
+              writePos -= readPos;
+              readPos = 0;
+            }
+            if (writePos + value.byteLength > buf.byteLength) {
+              const nextCap = Math.max(buf.byteLength * 2, writePos + value.byteLength);
+              const nextBuf = new Uint8Array(nextCap);
+              nextBuf.set(buf.subarray(0, writePos), 0);
+              buf = nextBuf;
+            }
+          }
+          buf.set(value, writePos);
+          writePos += value.byteLength;
+
+          while (writePos - readPos >= FRAME_HEADER_BYTES) {
+            const dv = new DataView(buf.buffer, buf.byteOffset + readPos, FRAME_HEADER_BYTES);
+            const frameType = dv.getUint32(0, true);
+            const tileX = dv.getInt32(4, true);
+            const tileZ = dv.getInt32(8, true);
+            const payloadByteLen = dv.getUint32(12, true);
+            if (payloadByteLen > MAX_FRAME_PAYLOAD_BYTES) {
+              throw new RangeError(`RBT2 stream frame payload too large: ${payloadByteLen}B`);
+            }
+            const totalFrameBytes = FRAME_HEADER_BYTES + payloadByteLen;
+            if (writePos - readPos < totalFrameBytes) {
+              break;
+            }
+
+            const payloadStart = readPos + FRAME_HEADER_BYTES;
+            const payloadEnd = payloadStart + payloadByteLen;
+            readPos = payloadEnd;
+
+            if (frameType === 1 && payloadByteLen > 0) {
+              try {
+                const tile = decodeWorldMapTileBinary(buf.subarray(payloadStart, payloadEnd));
+                if (!signal?.aborted) {
+                  callbacks.onTile(tileX, tileZ, tile);
+                }
+              } catch {
+                if (!signal?.aborted) {
+                  callbacks.onTileError?.(tileX, tileZ);
+                }
+              }
+            } else if (frameType === 2) {
+              if (!signal?.aborted) {
+                callbacks.onTileError?.(tileX, tileZ);
+              }
+            }
+
+            if (signal?.aborted) {
+              void reader.cancel().catch(() => {});
+              return;
+            }
+          }
+
+          if (readPos === writePos) {
+            readPos = 0;
+            writePos = 0;
+          }
+        }
+        if (done) break;
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore if already released
+      }
+    }
+  }
+
+  private async streamWorldMapTilesFallback(
+    projectId: ProjectId,
+    req: WorldMapTileStreamRequest,
+    callbacks: WorldMapTileStreamCallbacks,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const queue = req.tiles;
+    let nextIdx = 0;
+    const workerCount = Math.min(6, queue.length);
+    const workers: Promise<void>[] = [];
+    for (let w = 0; w < workerCount; w++) {
+      workers.push(
+        (async () => {
+          while (!signal?.aborted) {
+            const idx = nextIdx++;
+            if (idx >= queue.length) break;
+            const item = queue[idx]!;
+            try {
+              const tile = await this.fetchWorldMapTile(
+                projectId,
+                {
+                  dimensionId: req.dimensionId,
+                  mode: req.mode,
+                  cutY: Math.trunc(req.cutY ?? 0),
+                  zoom: req.zoom,
+                  tileX: item.tileX,
+                  tileZ: item.tileZ,
+                  includeUncommitted: Boolean(req.includeUncommitted),
+                  includeTopTex: Boolean(req.includeTopTex),
+                },
+                signal,
+              );
+              if (!signal?.aborted) {
+                callbacks.onTile(item.tileX, item.tileZ, tile);
+              }
+            } catch {
+              if (!signal?.aborted) {
+                callbacks.onTileError?.(item.tileX, item.tileZ);
+              }
+            }
+          }
+        })(),
+      );
+    }
+    await Promise.all(workers);
   }
 
   async fetchWorldMapTopAtlas(

@@ -97,6 +97,24 @@ export interface AssetDownloadProgress {
   readonly message: string;
 }
 
+const WORLD_3D_RADIUS_STORAGE_KEY = "renoblock.world3dRadiusChunks.v1";
+const DEFAULT_WORLD_3D_RADIUS_CHUNKS = 4;
+
+function clampWorld3dRadiusChunks(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_WORLD_3D_RADIUS_CHUNKS;
+  return Math.max(2, Math.min(8, Math.round(value)));
+}
+
+function loadStoredWorld3dRadiusChunks(): number {
+  try {
+    const raw = localStorage.getItem(WORLD_3D_RADIUS_STORAGE_KEY);
+    if (raw === null) return DEFAULT_WORLD_3D_RADIUS_CHUNKS;
+    return clampWorld3dRadiusChunks(Number(raw));
+  } catch {
+    return DEFAULT_WORLD_3D_RADIUS_CHUNKS;
+  }
+}
+
 function readHashProjectId(): ProjectId | null {
   if (typeof window === "undefined") return null;
   const m = /project=(proj_[0-9a-f]{8})/.exec(window.location.hash);
@@ -434,6 +452,22 @@ export function useWorkbench() {
   const [worldMapOverview, setWorldMapOverview] = useState<WorldMapOverviewResponse | null>(null);
   const [worldMapOverviewLoading, setWorldMapOverviewLoading] = useState(false);
   const [worldMapTileRevisionTick, setWorldMapTileRevisionTick] = useState(0);
+  const [world3dRadiusChunks, setWorld3dRadiusChunksState] = useState<number>(() =>
+    loadStoredWorld3dRadiusChunks(),
+  );
+  const world3dRadiusChunksRef = useRef<number>(world3dRadiusChunks);
+  world3dRadiusChunksRef.current = world3dRadiusChunks;
+
+  const setWorld3dRadiusChunks = useCallback((next: number) => {
+    const clamped = clampWorld3dRadiusChunks(next);
+    world3dRadiusChunksRef.current = clamped;
+    setWorld3dRadiusChunksState(clamped);
+    try {
+      localStorage.setItem(WORLD_3D_RADIUS_STORAGE_KEY, String(clamped));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
   // Viewport controls
   const [toolMode, setToolModeRaw] = useState<ViewportToolMode>("browse");
@@ -1976,7 +2010,9 @@ export function useWorkbench() {
       const czMid = Math.floor((island.boundsBlockXZ.minZ + island.boundsBlockXZ.maxZ) / 2);
       const spanCx = island.boundsChunk.maxCx - island.boundsChunk.minCx + 1;
       const spanCz = island.boundsChunk.maxCz - island.boundsChunk.minCz + 1;
-      const radiusChunks = Math.max(2, Math.min(4, Math.ceil(Math.max(spanCx, spanCz) / 2)));
+      const radiusChunks = clampWorld3dRadiusChunks(
+        Math.max(world3dRadiusChunksRef.current, Math.ceil(Math.max(spanCx, spanCz) / 2)),
+      );
       return await loadWorldWindow({
         dimensionId: island.dimensionId,
         center: { x: cxMid, y: Math.round(defaultY), z: czMid },
@@ -2020,7 +2056,7 @@ export function useWorkbench() {
       await loadWorldWindow({
         dimensionId: dim,
         center: { x: focusX, y: focusY, z: focusZ },
-        radiusChunks: 2,
+        radiusChunks: world3dRadiusChunksRef.current,
         switchTo3D: true,
       });
     },
@@ -3257,6 +3293,8 @@ export function useWorkbench() {
     worldMapOverview,
     worldMapOverviewLoading,
     worldMapTileRevisionTick,
+    world3dRadiusChunks,
+    setWorld3dRadiusChunks,
     fetchWorldMapOverview,
     getSavedWorldMapCamera,
     saveWorldMapCamera,
