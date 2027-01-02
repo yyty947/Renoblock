@@ -129,15 +129,16 @@ interface FlyAnimState {
   readonly toPx: number;
 }
 
-const MIN_PX_PER_BLOCK = 0.02;
+const MIN_PX_PER_BLOCK = 0.015;
 const MAX_PX_PER_BLOCK = 32;
-const MAX_CACHED_TILES = 512;
+const HEADER_ONLY_MAX_PHYSICAL_PX = 0.02;
+const MAX_CACHED_TILES = 528;
 const ZOOM_BUCKET_SOFT_CAPS: Readonly<Record<WorldMapZoomLevel, number>> = {
   1: 256,
   2: 128,
   4: 64,
   8: 48,
-  16: 16,
+  16: 32,
 };
 const MAX_POOLED_TEXTURES_PER_KIND = 64;
 const MAX_CONCURRENT_STREAMS = 3;
@@ -158,13 +159,15 @@ function clamp(v: number, lo: number, hi: number): number {
 /**
  * Aligns 2D LOD tier thresholds 1:1 with `Querz/mcaselector` using physical screen pixels per block
  * (`pxPerBlock * currentDpr`) so HiDPI displays (150%/200%) stay crisp instead of stretching coarse tiles.
- * Returns `null` at `<= 0.0625` physical px/block (Header-Only mode: Pass-1 silhouettes + cached tiles, zero decode requests).
+ * Unlocks full-world `zoom = 16` (`4096x4096` blocks = `8x8` regions/tile) down to `0.02` physical px/block;
+ * returns `null` at `<= 0.02` physical px/block (Header-Only mode: Pass-1 silhouettes + cached tiles, zero decode requests).
  */
 function chooseZoomLevel(physicalPxPerBlock: number): WorldMapZoomLevel | null {
   if (physicalPxPerBlock > 0.5) return 1;
   if (physicalPxPerBlock > 0.25) return 2;
   if (physicalPxPerBlock > 0.125) return 4;
   if (physicalPxPerBlock > 0.0625) return 8;
+  if (physicalPxPerBlock > HEADER_ONLY_MAX_PHYSICAL_PX) return 16;
   return null;
 }
 
@@ -784,7 +787,13 @@ export class WorldMapEngine {
     const spanZ = Math.max(256, maxZ - minZ);
     const padW = Math.max(240, this.viewCssW * 0.72);
     const padH = Math.max(200, this.viewCssH * 0.72);
-    const fitPx = clamp(Math.min(padW / spanX, padH / spanZ), MIN_PX_PER_BLOCK, 2.5);
+    // Keep full-world fit strictly above the `zoom = 16` threshold (`> 0.02` physical px/block) so
+    // giant worlds (e.g. 181+ regions) land in crisp full-color zoom=8/16 rather than gray silhouettes.
+    const minFullColorPx = Math.max(
+      MIN_PX_PER_BLOCK,
+      (HEADER_ONLY_MAX_PHYSICAL_PX + 0.002) / Math.max(0.1, this.currentDpr),
+    );
+    const fitPx = clamp(Math.min(padW / spanX, padH / spanZ), minFullColorPx, 2.5);
     this.flyTo((minX + maxX) * 0.5, (minZ + maxZ) * 0.5, fitPx);
   }
 
@@ -817,7 +826,7 @@ export class WorldMapEngine {
     const prefix = this.currentQueryPrefix();
     const wx = cx * 16 + 8;
     const wz = cz * 16 + 8;
-    for (const zoom of [1, 2, 4, 8] as const) {
+    for (const zoom of [1, 2, 4, 8, 16] as const) {
       const span = WORLD_MAP_TILE_SIZE * zoom;
       const tx = Math.floor(wx / span);
       const tz = Math.floor(wz / span);
@@ -1269,7 +1278,7 @@ export class WorldMapEngine {
 
   private evictOldTiles(protectedKeys: ReadonlySet<string>): void {
     // Fast path: cannot exceed any per-zoom cap or global cap
-    if (this.tileCache.size <= 16) return;
+    if (this.tileCache.size <= 32) return;
 
     const counts: Record<WorldMapZoomLevel, number> = { 1: 0, 2: 0, 4: 0, 8: 0, 16: 0 };
     let anyBucketOverCap = false;
@@ -1325,7 +1334,7 @@ export class WorldMapEngine {
     const zoom = chooseZoomLevel(this.camera.pxPerBlock * this.currentDpr);
     const protectedKeys = new Set<string>();
 
-    // Header-Only mode (<= 0.0625 physical px/block): zero tile decode requests, keep Pass-1 + cached tiles
+    // Header-Only mode (<= 0.02 physical px/block): zero tile decode requests, keep Pass-1 + cached tiles
     if (zoom === null) {
       this.abortAllStreams();
       this.lastStreamZoom = null;
@@ -1646,15 +1655,18 @@ export class WorldMapEngine {
     // 1. Smooth fly-to animation (360ms easeOutCubic)
     if (this.flyAnim) {
       const tNorm = clamp((nowMs - this.flyAnim.startMs) / this.flyAnim.durationMs, 0, 1);
+      const finished = tNorm >= 1;
       const e = easeOutCubic(tNorm);
       this.camera = {
-        centerX: lerp(this.flyAnim.fromX, this.flyAnim.toX, e),
-        centerZ: lerp(this.flyAnim.fromZ, this.flyAnim.toZ, e),
-        pxPerBlock: Math.exp(lerp(Math.log(this.flyAnim.fromPx), Math.log(this.flyAnim.toPx), e)),
+        centerX: finished ? this.flyAnim.toX : lerp(this.flyAnim.fromX, this.flyAnim.toX, e),
+        centerZ: finished ? this.flyAnim.toZ : lerp(this.flyAnim.fromZ, this.flyAnim.toZ, e),
+        pxPerBlock: finished
+          ? this.flyAnim.toPx
+          : Math.exp(lerp(Math.log(this.flyAnim.fromPx), Math.log(this.flyAnim.toPx), e)),
       };
       this.webglDirty = true;
       this.callbacks.onCameraChange?.(this.camera);
-      if (tNorm >= 1) {
+      if (finished) {
         this.flyAnim = null;
         this.scheduleDebouncedStream(STREAM_DEBOUNCE_MS);
       } else {
