@@ -1,25 +1,27 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type {
-  BlueprintFormat,
-  Bounds3,
-  BuildProfile,
-  DimensionId,
-  ExportFormatLossWarning,
-  GlobalResourcePackEntry,
-  GlobalWorkbenchSettings,
-  GroupToggleState,
-  ProjectEdgePolicy,
-  ProjectId,
-  SurvivalProgressPreset,
-  Vec3,
-  VersionContext,
-  WorldAvailabilityState,
-  WorldWindowFreshnessCheck,
-  WorldWriteBackPreview,
-  WorldWriteBackReceipt,
-  WorldWriteBackTxPhase,
-  ZoneAnnotation,
-  ZoneIntentRule,
+import {
+  computeConnectedChunkIslands,
+  type BlueprintFormat,
+  type Bounds3,
+  type BuildProfile,
+  type ChunkScopeIsland,
+  type DimensionId,
+  type ExportFormatLossWarning,
+  type GlobalResourcePackEntry,
+  type GroupToggleState,
+  type ProjectEdgePolicy,
+  type ProjectId,
+  type SurvivalProgressPreset,
+  type Vec3,
+  type VersionContext,
+  type WorldAvailabilityState,
+  type WorldMapRenderMode,
+  type WorldWindowFreshnessCheck,
+  type WorldWriteBackPreview,
+  type WorldWriteBackReceipt,
+  type WorldWriteBackTxPhase,
+  type ZoneAnnotation,
+  type ZoneIntentRule,
 } from "@renoblock/contracts";
 import {
   ExportFormatLossyBlockedError,
@@ -28,24 +30,37 @@ import {
   renoblockApi,
   resolveProjectVersionContext,
   RevisionConflictError,
+  ScopeEraseUncommittedError,
   type ActiveClientInfo,
   type AiBusyInfo,
   type ApprovalBindingStatus,
   type ExportDeliveryResponse,
+  type GlobalSettingsResponse,
   type PickVoxelInfo,
   type ProjectDetailResponse,
   type ProjectListItem,
   type VanillaAssetsStatus,
   type WorldLiveReconcileResponse,
+  type WorldMapOverviewResponse,
+  type WorldScopeActionRequest,
+  type WorldScopeMutationResponse,
   type WorldWriteBackRecoverResponse,
   type WorldWriteBackRollbackResponse,
   type WorldWriteBackStatusResponse,
 } from "../client/api.js";
 import { browserPlatform } from "../client/platform.js";
 import type { BoxFace, SelectionSubMode, ViewportCameraMode, ViewportToolMode } from "../engine/voxelEngine.js";
+import type { WorldMapCameraState } from "../engine/worldMapEngine.js";
 import { formatMcBlockName } from "../i18n/mcLabels.js";
 
 export type InspectorTabId = "review" | "rules" | "export";
+export type WorldViewMode = "map2d" | "view3d";
+
+export interface WorldScopeMutationOutcome {
+  readonly ok: boolean;
+  readonly res?: WorldScopeMutationResponse;
+  readonly eraseConflict?: ScopeEraseUncommittedError;
+}
 
 export interface PendingLossyExportState {
   readonly format: BlueprintFormat;
@@ -402,7 +417,7 @@ export function useWorkbench() {
   const [vanillaAssets, setVanillaAssets] = useState<VanillaAssetsStatus | null>(null);
   const [activeClients, setActiveClients] = useState<readonly ActiveClientInfo[]>([]);
   const [globalPacks, setGlobalPacks] = useState<readonly GlobalResourcePackEntry[]>([]);
-  const [globalSettings, setGlobalSettings] = useState<GlobalWorkbenchSettings>({
+  const [globalSettings, setGlobalSettings] = useState<GlobalSettingsResponse>({
     allowAiBlueprintTextRead: false,
   });
   const [aiBusyByProject, setAiBusyByProject] = useState<Readonly<Record<string, AiBusyInfo>>>({});
@@ -412,6 +427,13 @@ export function useWorkbench() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [sceneRevisionTick, setSceneRevisionTick] = useState(0);
   const [baseSceneRevisionTick, setBaseSceneRevisionTick] = useState(0);
+
+  // D3-A1 Whole-World 2D Overview state
+  const [worldViewMode, setWorldViewMode] = useState<WorldViewMode>("map2d");
+  const [worldMapDimension, setWorldMapDimension] = useState<DimensionId>("minecraft:overworld");
+  const [worldMapOverview, setWorldMapOverview] = useState<WorldMapOverviewResponse | null>(null);
+  const [worldMapOverviewLoading, setWorldMapOverviewLoading] = useState(false);
+  const [worldMapTileRevisionTick, setWorldMapTileRevisionTick] = useState(0);
 
   // Viewport controls
   const [toolMode, setToolModeRaw] = useState<ViewportToolMode>("browse");
@@ -507,6 +529,17 @@ export function useWorkbench() {
   activeProjectIdRef.current = activeProjectId;
   const detailRef = useRef<ProjectDetailResponse | null>(detail);
   detailRef.current = detail;
+  const globalSettingsRef = useRef<GlobalSettingsResponse>(globalSettings);
+  globalSettingsRef.current = globalSettings;
+  const worldMapDimensionRef = useRef<DimensionId>(worldMapDimension);
+  worldMapDimensionRef.current = worldMapDimension;
+  const worldMapOverviewRef = useRef<WorldMapOverviewResponse | null>(worldMapOverview);
+  worldMapOverviewRef.current = worldMapOverview;
+  const worldViewModeByProjectRef = useRef<Map<ProjectId, WorldViewMode>>(new Map());
+  const worldMapDimByProjectRef = useRef<Map<ProjectId, DimensionId>>(new Map());
+  const worldMapCameraByKeyRef = useRef<Map<string, WorldMapCameraState>>(new Map());
+  const worldMapModeByKeyRef = useRef<Map<string, { readonly mode: WorldMapRenderMode; readonly cutY: number }>>(new Map());
+  const isMap2DActiveRef = useRef<boolean>(false);
   const cameraModeRef = useRef<ViewportCameraMode>(cameraMode);
   cameraModeRef.current = cameraMode;
   const flyPointerLockedRef = useRef<boolean>(flyPointerLocked);
@@ -620,6 +653,8 @@ export function useWorkbench() {
   const worldFreshnessAbortRef = useRef<AbortController | null>(null);
   const worldPreviewReqSeqRef = useRef(0);
   const worldPreviewAbortRef = useRef<AbortController | null>(null);
+  const worldOverviewReqSeqRef = useRef(0);
+  const worldOverviewAbortRef = useRef<AbortController | null>(null);
   const reconcileReqSeqRef = useRef(0);
   const sseConnectedEverRef = useRef(false);
   const sseDisconnectedRef = useRef(false);
@@ -649,6 +684,10 @@ export function useWorkbench() {
     worldPreviewAbortRef.current = null;
     worldPreviewReqSeqRef.current += 1;
 
+    worldOverviewAbortRef.current?.abort();
+    worldOverviewAbortRef.current = null;
+    worldOverviewReqSeqRef.current += 1;
+
     reconcileReqSeqRef.current += 1;
   }, []);
 
@@ -657,6 +696,7 @@ export function useWorkbench() {
     worldHasSourceRef.current = false;
     worldWriteBackStatusRef.current = null;
     worldAvailabilityRef.current = null;
+    worldMapOverviewRef.current = null;
     lastFreshnessCheckMsRef.current = 0;
     setWorldWriteBackStatus(null);
     setWorldFreshness(null);
@@ -664,6 +704,8 @@ export function useWorkbench() {
     setWorldReconcilePreview(null);
     setWorldWriteBackPreview(null);
     setLastWorldWriteBackReceipt(null);
+    setWorldMapOverview(null);
+    setWorldMapOverviewLoading(false);
     setLastExport(null);
     setPendingLossyExport(null);
     setDismissedFreshnessKey(null);
@@ -899,6 +941,55 @@ export function useWorkbench() {
     [fetchWorldAvailability],
   );
 
+  const fetchWorldMapOverview = useCallback(
+    async (pid: ProjectId, dimensionId?: DimensionId): Promise<WorldMapOverviewResponse | null> => {
+      worldOverviewAbortRef.current?.abort();
+      const controller = new AbortController();
+      worldOverviewAbortRef.current = controller;
+      const reqId = ++worldOverviewReqSeqRef.current;
+      setWorldMapOverviewLoading(true);
+      try {
+        const res = await renoblockApi.getWorldMapOverview(pid, dimensionId, controller.signal);
+        if (
+          controller.signal.aborted ||
+          reqId !== worldOverviewReqSeqRef.current ||
+          activeProjectIdRef.current !== pid
+        ) {
+          return null;
+        }
+        worldMapOverviewRef.current = res;
+        setWorldMapOverview(res);
+        worldMapDimensionRef.current = res.overview.dimensionId;
+        setWorldMapDimension(res.overview.dimensionId);
+        worldMapDimByProjectRef.current.set(pid, res.overview.dimensionId);
+        if (typeof res.effectiveMapRenderThreads === "number" || typeof res.cpuThreads === "number") {
+          setGlobalSettings((prev) => ({
+            ...prev,
+            ...(typeof res.effectiveMapRenderThreads === "number"
+              ? { effectiveMapRenderThreads: res.effectiveMapRenderThreads }
+              : {}),
+            ...(typeof res.cpuThreads === "number" ? { cpuThreads: res.cpuThreads } : {}),
+          }));
+        }
+        return res;
+      } catch (err) {
+        if (isAbortError(err)) return null;
+        if (reqId === worldOverviewReqSeqRef.current && activeProjectIdRef.current === pid) {
+          showBlockingError("加载 2D 存档总览失败", err);
+        }
+        return null;
+      } finally {
+        if (worldOverviewAbortRef.current === controller) {
+          worldOverviewAbortRef.current = null;
+        }
+        if (reqId === worldOverviewReqSeqRef.current) {
+          setWorldMapOverviewLoading(false);
+        }
+      }
+    },
+    [showBlockingError],
+  );
+
   const loadProjectDetail = useCallback(
     async (pid: ProjectId, resetClip = false, skipWorldStatus = false) => {
       detailAbortRef.current?.abort();
@@ -971,6 +1062,29 @@ export function useWorkbench() {
         if (!skipWorldStatus) {
           void fetchWorldWriteBackStatus(pid);
         }
+        const isWholeWorldProj =
+          Boolean(res.detail.isWholeWorld) || res.project.record.source.mode === "whole_world_ref";
+        if (isWholeWorldProj) {
+          const defaultDim: DimensionId =
+            worldMapDimByProjectRef.current.get(pid) ??
+            (res.project.record.source.mode === "whole_world_ref"
+              ? res.project.record.source.defaultDimensionId
+              : "minecraft:overworld");
+          worldMapDimensionRef.current = defaultDim;
+          setWorldMapDimension(defaultDim);
+          if (resetClip) {
+            const remembered = worldViewModeByProjectRef.current.get(pid);
+            const nextMode: WorldViewMode =
+              remembered === "view3d" && res.detail.hasActiveWindow ? "view3d" : "map2d";
+            worldViewModeByProjectRef.current.set(pid, nextMode);
+            setWorldViewMode(nextMode);
+          }
+          void fetchWorldMapOverview(pid, defaultDim);
+        } else {
+          setWorldViewMode("view3d");
+          worldMapOverviewRef.current = null;
+          setWorldMapOverview(null);
+        }
         if (resetClip) {
           setWorldWriteBackPreview(null);
           setWorldReconcilePreview(null);
@@ -992,7 +1106,7 @@ export function useWorkbench() {
         }
       }
     },
-    [fetchWorldWriteBackStatus, showBlockingError],
+    [fetchWorldMapOverview, fetchWorldWriteBackStatus, showBlockingError],
   );
 
   // Initial bootstrap + SSE subscription (with full daemon-reconnect recovery & CSRF refresh!)
@@ -1111,11 +1225,31 @@ export function useWorkbench() {
           }
           return;
         }
+        if (ev.type === "world.scope") {
+          const curPid = activeProjectIdRef.current;
+          if (curPid && (!ev.projectId || ev.projectId === curPid)) {
+            void fetchWorldMapOverview(curPid, worldMapDimensionRef.current);
+            void loadProjectDetail(curPid, false);
+          }
+          return;
+        }
+        if (ev.type === "world.window") {
+          const curPid = activeProjectIdRef.current;
+          if (curPid && (!ev.projectId || ev.projectId === curPid)) {
+            void loadProjectDetail(curPid, true);
+            void fetchWorldMapOverview(curPid, worldMapDimensionRef.current);
+            setBaseSceneRevisionTick((n) => n + 1);
+            setSceneRevisionTick((n) => n + 1);
+            setWorldMapTileRevisionTick((n) => n + 1);
+          }
+          return;
+        }
         if (ev.type === "packs.updated") {
           const nextPacks = ev.payload.packs as readonly GlobalResourcePackEntry[] | undefined;
           if (Array.isArray(nextPacks)) setGlobalPacks(nextPacks);
           setBaseSceneRevisionTick((n) => n + 1);
           setSceneRevisionTick((n) => n + 1);
+          setWorldMapTileRevisionTick((n) => n + 1);
           if (activeProjectIdRef.current) void loadProjectDetail(activeProjectIdRef.current, false);
           return;
         }
@@ -1139,6 +1273,7 @@ export function useWorkbench() {
           if (isCached) {
             setBaseSceneRevisionTick((n) => n + 1);
             setSceneRevisionTick((n) => n + 1);
+            setWorldMapTileRevisionTick((n) => n + 1);
             if (activeProjectIdRef.current) void loadProjectDetail(activeProjectIdRef.current, false);
           }
           return;
@@ -1265,6 +1400,7 @@ export function useWorkbench() {
     abortProjectScopedRequests,
     clearProjectTransientState,
     fetchWorldAvailability,
+    fetchWorldMapOverview,
     fetchWorldWriteBackStatus,
     loadProjectDetail,
     pushToast,
@@ -1379,6 +1515,17 @@ export function useWorkbench() {
       }
 
       const key = e.key.toLowerCase();
+      // When in 2D World Map overview, keep 2D shortcuts (Space-pan, 1/2/3) free for WorldMapCanvas,
+      // while preserving shared Day/Night (`N`) and Help (`?`)!
+      if (isMap2DActiveRef.current) {
+        if (e.key === "?" || (e.shiftKey && key === "/")) {
+          setHelpOpen((v) => !v);
+        } else if (key === "n" && activeProjectIdRef.current) {
+          setNightMixTarget((v) => (v > 0.5 ? 0 : 1));
+        }
+        return;
+      }
+
       // In Free-Fly mode (or active Pointer Lock), reserve WASD/Space/Shift for 3D flight!
       if (cameraModeRef.current === "fly" || flyPointerLockedRef.current) {
         if (key === "f") {
@@ -1589,6 +1736,295 @@ export function useWorkbench() {
       return true;
     },
     [clearProjectTransientState, loadProjectDetail, pushToast, refreshProjectsList, runMutation, showBlockingError],
+  );
+
+  const openWholeWorld = useCallback(
+    async (opts: {
+      readonly worldDir: string;
+      readonly displayName?: string;
+      readonly buildProfile?: BuildProfile;
+      readonly defaultDimensionId?: DimensionId;
+    }): Promise<boolean> => {
+      const cleanDir = opts.worldDir.trim().replace(/^["']|["']$/g, "");
+      if (!cleanDir) {
+        showBlockingError("无法打开本地存档", "World directory does not exist");
+        return false;
+      }
+      const res = await runMutation("打开存档总览", () =>
+        renoblockApi.openWholeWorld({
+          worldDir: cleanDir,
+          ...(opts.displayName ? { displayName: opts.displayName } : {}),
+          ...(opts.buildProfile ? { buildProfile: opts.buildProfile } : {}),
+          ...(opts.defaultDimensionId ? { defaultDimensionId: opts.defaultDimensionId } : {}),
+        }),
+      );
+      if (!res) return false;
+      await refreshProjectsList();
+      const pid = res.project.record.projectId;
+      activeProjectIdRef.current = pid;
+      setActiveProjectId(pid);
+      clearProjectTransientState();
+      writeHashProjectId(pid);
+      void renoblockApi.setActiveWebUiProject(pid);
+      worldViewModeByProjectRef.current.set(pid, "map2d");
+      setWorldViewMode("map2d");
+      worldMapDimByProjectRef.current.set(pid, res.overview.dimensionId);
+      worldMapDimensionRef.current = res.overview.dimensionId;
+      setWorldMapDimension(res.overview.dimensionId);
+      // Seed overview immediately from open-world response so 4KB region silhouettes paint in 0ms!
+      const dimScope = res.scope.byDimension[res.overview.dimensionId];
+      const seededIslands = dimScope
+        ? computeConnectedChunkIslands(
+            res.overview.dimensionId,
+            dimScope.playerChunks,
+            dimScope.aiAddedChunks,
+            dimScope.anchoredLabels,
+          )
+        : [];
+      const seededOverview: WorldMapOverviewResponse = {
+        overview: res.overview,
+        scope: res.scope,
+        islands: seededIslands,
+        activeWindow: null,
+        deltaSummary: null,
+        effectiveMapRenderThreads: globalSettingsRef.current.effectiveMapRenderThreads ?? 1,
+        cpuThreads: globalSettingsRef.current.cpuThreads ?? 4,
+      };
+      worldMapOverviewRef.current = seededOverview;
+      setWorldMapOverview(seededOverview);
+      await loadProjectDetail(pid, true);
+      if (res.reusedExisting) {
+        pushToast("info", "该存档已有工程，已为你直接切换过去", res.project.record.displayName);
+      } else {
+        pushToast("success", "已打开存档总览", res.project.record.displayName);
+      }
+      return true;
+    },
+    [clearProjectTransientState, loadProjectDetail, pushToast, refreshProjectsList, runMutation, showBlockingError],
+  );
+
+  const selectWorldMapDimension = useCallback(
+    async (dim: DimensionId) => {
+      const pid = activeProjectIdRef.current;
+      worldMapDimensionRef.current = dim;
+      setWorldMapDimension(dim);
+      if (!pid) return;
+      worldMapDimByProjectRef.current.set(pid, dim);
+      await fetchWorldMapOverview(pid, dim);
+    },
+    [fetchWorldMapOverview],
+  );
+
+  const getSavedWorldMapCamera = useCallback(
+    (projectId: ProjectId, dimensionId: DimensionId): WorldMapCameraState | null => {
+      return worldMapCameraByKeyRef.current.get(`${projectId}::${dimensionId}`) ?? null;
+    },
+    [],
+  );
+
+  const saveWorldMapCamera = useCallback(
+    (projectId: ProjectId, dimensionId: DimensionId, cam: WorldMapCameraState) => {
+      worldMapCameraByKeyRef.current.set(`${projectId}::${dimensionId}`, cam);
+    },
+    [],
+  );
+
+  const getSavedWorldMapMode = useCallback(
+    (projectId: ProjectId, dimensionId: DimensionId): { readonly mode: WorldMapRenderMode; readonly cutY: number } | null => {
+      return worldMapModeByKeyRef.current.get(`${projectId}::${dimensionId}`) ?? null;
+    },
+    [],
+  );
+
+  const saveWorldMapMode = useCallback(
+    (projectId: ProjectId, dimensionId: DimensionId, mode: WorldMapRenderMode, cutY: number) => {
+      worldMapModeByKeyRef.current.set(`${projectId}::${dimensionId}`, { mode, cutY });
+    },
+    [],
+  );
+
+  const mutateWorldScope = useCallback(
+    async (req: WorldScopeActionRequest): Promise<WorldScopeMutationOutcome> => {
+      const pid = activeProjectIdRef.current;
+      if (!pid) return { ok: false };
+      const expectedRevision = req.expectedRevision ?? detailRef.current?.project.record.revision;
+      setBusyMessage("更新施工围栏");
+      try {
+        const res = await renoblockApi.mutateWorldScope(pid, {
+          ...req,
+          ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        });
+        setWorldMapOverview((prev) =>
+          prev
+            ? {
+                ...prev,
+                scope: res.scope,
+                islands: res.islands,
+              }
+            : prev,
+        );
+        if (req.action === "erase_chunks" && req.uncommittedPolicy === "revert_draft") {
+          setWorldMapTileRevisionTick((n) => n + 1);
+          setSceneRevisionTick((n) => n + 1);
+        }
+        void loadProjectDetail(pid, false);
+        void fetchWorldMapOverview(pid, worldMapDimensionRef.current);
+        return { ok: true, res };
+      } catch (err) {
+        if (err instanceof ScopeEraseUncommittedError) {
+          return { ok: false, eraseConflict: err };
+        }
+        if (err instanceof RevisionConflictError) {
+          pushToast("warning", "检测到外部 AI 刚更新了工程", "已为你同步最新施工围栏，请再操作一次。");
+          await Promise.all([
+            loadProjectDetail(pid, false),
+            fetchWorldMapOverview(pid, worldMapDimensionRef.current),
+          ]);
+        } else {
+          showBlockingError("更新施工围栏失败", err);
+        }
+        return { ok: false };
+      } finally {
+        setBusyMessage(null);
+      }
+    },
+    [fetchWorldMapOverview, loadProjectDetail, pushToast, showBlockingError],
+  );
+
+  const loadWorldWindow = useCallback(
+    async (opts: {
+      readonly dimensionId: DimensionId;
+      readonly center?: Vec3;
+      readonly radiusChunks?: number;
+      readonly bounds?: Bounds3;
+      readonly switchTo3D?: boolean;
+    }): Promise<boolean> => {
+      const pid = activeProjectIdRef.current;
+      if (!pid) return false;
+      const res = await runMutation("加载 3D 视口区域", () =>
+        renoblockApi.loadWorldWindow(pid, {
+          dimensionId: opts.dimensionId,
+          ...(opts.center ? { center: opts.center } : {}),
+          ...(opts.radiusChunks !== undefined ? { radiusChunks: opts.radiusChunks } : {}),
+          ...(opts.bounds ? { bounds: opts.bounds } : {}),
+        }),
+      );
+      if (!res) return false;
+
+      setDetail((prev) => {
+        if (!prev || prev.project.record.projectId !== pid) return prev;
+        const nextDetail: ProjectDetailResponse = {
+          ...prev,
+          project: res.project,
+          detail: {
+            ...res.detail,
+            isWholeWorld: true,
+            hasActiveWindow: true,
+            activeWindow: res.activeWindow,
+          },
+          vanillaAssetsMissing: res.vanillaAssetsMissing,
+        };
+        detailRef.current = nextDetail;
+        return nextDetail;
+      });
+      setWorldMapOverview((prev) => (prev ? { ...prev, activeWindow: res.activeWindow } : prev));
+
+      const minX = Math.min(0, -res.detail.baseOffset.x);
+      const minY = Math.min(0, -res.detail.baseOffset.y);
+      const minZ = Math.min(0, -res.detail.baseOffset.z);
+      const maxX = Math.max(res.detail.baseSize.x - 1, res.detail.currentSize.x - 1 - res.detail.baseOffset.x);
+      const maxY = Math.max(res.detail.baseSize.y - 1, res.detail.currentSize.y - 1 - res.detail.baseOffset.y);
+      const maxZ = Math.max(res.detail.baseSize.z - 1, res.detail.currentSize.z - 1 - res.detail.baseOffset.z);
+      const fullLim: Bounds3 = {
+        min: { x: minX, y: minY, z: minZ },
+        max: { x: maxX, y: maxY, z: maxZ },
+      };
+      setClipBoundsLimit(fullLim);
+      setClipMin(fullLim.min);
+      setClipMax(fullLim.max);
+      setShowBaseOnly(!res.detail.hasActiveIteration);
+      setCurtainEnabled(false);
+      setDiffEnabled(false);
+      setBaseSceneRevisionTick((n) => n + 1);
+      setSceneRevisionTick((n) => n + 1);
+
+      if (res.vanillaAssetsMissing && !eulaPromptedOnceRef.current) {
+        eulaPromptedOnceRef.current = true;
+        setEulaModalOpen(true);
+      }
+
+      if (opts.switchTo3D !== false) {
+        worldViewModeByProjectRef.current.set(pid, "view3d");
+        setWorldViewMode("view3d");
+      }
+      void fetchWorldWriteBackStatus(pid);
+      return true;
+    },
+    [fetchWorldWriteBackStatus, runMutation],
+  );
+
+  const loadWorldWindowForIsland = useCallback(
+    async (island: ChunkScopeIsland): Promise<boolean> => {
+      const ov = worldMapOverviewRef.current;
+      const defaultY =
+        ov && ov.overview.dimensionId === island.dimensionId
+          ? ov.overview.initialFocus.y
+          : island.dimensionId === "minecraft:the_nether"
+            ? 64
+            : 72;
+      const cxMid = Math.floor((island.boundsBlockXZ.minX + island.boundsBlockXZ.maxX) / 2);
+      const czMid = Math.floor((island.boundsBlockXZ.minZ + island.boundsBlockXZ.maxZ) / 2);
+      const spanCx = island.boundsChunk.maxCx - island.boundsChunk.minCx + 1;
+      const spanCz = island.boundsChunk.maxCz - island.boundsChunk.minCz + 1;
+      const radiusChunks = Math.max(2, Math.min(4, Math.ceil(Math.max(spanCx, spanCz) / 2)));
+      return await loadWorldWindow({
+        dimensionId: island.dimensionId,
+        center: { x: cxMid, y: Math.round(defaultY), z: czMid },
+        radiusChunks,
+        switchTo3D: true,
+      });
+    },
+    [loadWorldWindow],
+  );
+
+  const switchWorldViewMode = useCallback(
+    async (nextMode: WorldViewMode): Promise<void> => {
+      const pid = activeProjectIdRef.current;
+      const curDetail = detailRef.current;
+      if (!pid || !curDetail) return;
+      const isWhole =
+        Boolean(curDetail.detail.isWholeWorld) || curDetail.project.record.source.mode === "whole_world_ref";
+      if (!isWhole) return;
+
+      if (nextMode === "map2d") {
+        worldViewModeByProjectRef.current.set(pid, "map2d");
+        setWorldViewMode("map2d");
+        if (!worldMapOverviewRef.current) {
+          void fetchWorldMapOverview(pid, worldMapDimensionRef.current);
+        }
+        return;
+      }
+
+      // Switching to 3D: reuse loaded window if present, else auto-load around current 2D camera focus
+      if (curDetail.detail.hasActiveWindow) {
+        worldViewModeByProjectRef.current.set(pid, "view3d");
+        setWorldViewMode("view3d");
+        return;
+      }
+      const dim = worldMapDimensionRef.current;
+      const savedCam = worldMapCameraByKeyRef.current.get(`${pid}::${dim}`);
+      const ov = worldMapOverviewRef.current;
+      const focusX = savedCam ? Math.round(savedCam.centerX) : Math.round(ov?.overview.initialFocus.x ?? 0);
+      const focusZ = savedCam ? Math.round(savedCam.centerZ) : Math.round(ov?.overview.initialFocus.z ?? 0);
+      const focusY = Math.round(ov?.overview.initialFocus.y ?? (dim === "minecraft:the_nether" ? 64 : 72));
+      await loadWorldWindow({
+        dimensionId: dim,
+        center: { x: focusX, y: focusY, z: focusZ },
+        radiusChunks: 2,
+        switchTo3D: true,
+      });
+    },
+    [fetchWorldMapOverview, loadWorldWindow],
   );
 
   const patchActiveProject = useCallback(
@@ -1880,7 +2316,7 @@ export function useWorkbench() {
     [loadProjectDetail, pushToast, refreshProjectsList, runMutation],
   );
 
-  const fetchGlobalSettings = useCallback(async (): Promise<GlobalWorkbenchSettings | null> => {
+  const fetchGlobalSettings = useCallback(async (): Promise<GlobalSettingsResponse | null> => {
     try {
       const res = await renoblockApi.fetchGlobalSettings();
       setGlobalSettings(res);
@@ -1892,16 +2328,41 @@ export function useWorkbench() {
   }, [showBlockingError]);
 
   const updateGlobalSettings = useCallback(
-    async (patch: { readonly allowAiBlueprintTextRead: boolean }): Promise<GlobalWorkbenchSettings | null> => {
-      const res = await runMutation("更新全局设置", () => renoblockApi.updateGlobalSettings(patch));
+    async (patch: {
+      readonly allowAiBlueprintTextRead?: boolean;
+      readonly mapRenderThreads?: number;
+    }): Promise<GlobalSettingsResponse | null> => {
+      const cur = globalSettingsRef.current;
+      const payload = {
+        allowAiBlueprintTextRead:
+          patch.allowAiBlueprintTextRead !== undefined
+            ? patch.allowAiBlueprintTextRead
+            : cur.allowAiBlueprintTextRead,
+        ...(patch.mapRenderThreads !== undefined
+          ? { mapRenderThreads: patch.mapRenderThreads }
+          : cur.mapRenderThreads !== undefined
+            ? { mapRenderThreads: cur.mapRenderThreads }
+            : {}),
+      };
+      const res = await runMutation("更新全局设置", () => renoblockApi.updateGlobalSettings(payload));
       if (!res) return null;
       setGlobalSettings(res);
-      pushToast(
-        "success",
-        res.allowAiBlueprintTextRead
-          ? "已开启：允许 AI 按需读取蓝图内文字"
-          : "已关闭：禁止 AI 读取蓝图内文字",
-      );
+      if (patch.mapRenderThreads !== undefined) {
+        const eff = res.effectiveMapRenderThreads ?? res.mapRenderThreads;
+        pushToast(
+          "success",
+          patch.mapRenderThreads === 0
+            ? `2D 地图后台线程已设为自动${eff ? `（当前 ${eff} 线程）` : ""}`
+            : `2D 地图后台线程已设为 ${eff ?? patch.mapRenderThreads} 线程`,
+        );
+      } else if (patch.allowAiBlueprintTextRead !== undefined) {
+        pushToast(
+          "success",
+          res.allowAiBlueprintTextRead
+            ? "已开启：允许 AI 按需读取蓝图内文字"
+            : "已关闭：禁止 AI 读取蓝图内文字",
+        );
+      }
       return res;
     },
     [pushToast, runMutation],
@@ -2751,6 +3212,14 @@ export function useWorkbench() {
     };
   }, [activeProjectId, worldAvailabilityRaw, worldWriteBackStatus, writeBackBusy]);
 
+  const isWholeWorld = Boolean(
+    detail &&
+      (detail.detail.isWholeWorld || detail.project.record.source.mode === "whole_world_ref"),
+  );
+  const hasActiveWindow = Boolean(!isWholeWorld || detail?.detail.hasActiveWindow);
+  const isMap2DActive = Boolean(isWholeWorld && worldViewMode === "map2d");
+  isMap2DActiveRef.current = isMap2DActive;
+
   return {
     bootLoading,
     daemonPort,
@@ -2778,6 +3247,25 @@ export function useWorkbench() {
     detailLoading,
     sceneRevisionTick,
     baseSceneRevisionTick,
+    isWholeWorld,
+    hasActiveWindow,
+    isMap2DActive,
+    worldViewMode,
+    switchWorldViewMode,
+    worldMapDimension,
+    selectWorldMapDimension,
+    worldMapOverview,
+    worldMapOverviewLoading,
+    worldMapTileRevisionTick,
+    fetchWorldMapOverview,
+    getSavedWorldMapCamera,
+    saveWorldMapCamera,
+    getSavedWorldMapMode,
+    saveWorldMapMode,
+    openWholeWorld,
+    mutateWorldScope,
+    loadWorldWindow,
+    loadWorldWindowForIsland,
     toolMode,
     setToolMode,
     selectionSubMode,
