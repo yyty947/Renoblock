@@ -576,13 +576,51 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
               </div>
 
               {(() => {
+                const radiusPresets = [
+                  { value: 2, label: "5×5 区块 (半径2)" },
+                  { value: 3, label: "7×7 (半径3)" },
+                  { value: 4, label: "9×9 推荐 (半径4)" },
+                  { value: 6, label: "13×13 大视距 (半径6)" },
+                  { value: 8, label: "17×17 超大 (半径8)" },
+                ] as const;
+                const curRadius = wb.world3dRadiusChunks;
+                const curSide = 2 * curRadius + 1;
+                const matched = radiusPresets.find((p) => p.value === curRadius);
+                const currentLabel = matched ? matched.label : `${curSide}×${curSide} 区块 (半径${curRadius})`;
+                return (
+                  <Field
+                    label="3D 存档视距"
+                    hint={`当前加载范围：${curSide}×${curSide} 区块（${curSide * 16}×${curSide * 16} 格），影响从 2D 地图进入 3D 的视野与加载耗时`}
+                  >
+                    <Dropdown
+                      style={{ width: "100%" }}
+                      value={currentLabel}
+                      selectedOptions={[String(curRadius)]}
+                      onOptionSelect={(_, d) => {
+                        const val = Number(d.optionValue);
+                        if (Number.isInteger(val) && val >= 2 && val <= 8) {
+                          wb.setWorld3dRadiusChunks(val);
+                        }
+                      }}
+                    >
+                      {radiusPresets.map((opt) => (
+                        <Option key={String(opt.value)} value={String(opt.value)} text={opt.label}>
+                          {opt.label}
+                        </Option>
+                      ))}
+                    </Dropdown>
+                  </Field>
+                );
+              })()}
+
+              {(() => {
                 const cpuThreads = Math.max(1, wb.globalSettings.cpuThreads ?? (typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 8 : 8));
                 const configuredThreads = wb.globalSettings.mapRenderThreads ?? 0;
                 const effectiveThreads =
                   wb.globalSettings.effectiveMapRenderThreads ??
                   (configuredThreads > 0
                     ? Math.min(configuredThreads, cpuThreads)
-                    : Math.max(1, Math.min(6, Math.floor(cpuThreads / 2))));
+                    : Math.min(16, Math.max(1, Math.floor(cpuThreads / 2))));
                 const baseChoices = [1, 2, 4, 6, 8, 12, 16].filter((n) => n <= cpuThreads);
                 if (cpuThreads > 1 && !baseChoices.includes(cpuThreads) && cpuThreads <= 32) {
                   baseChoices.push(cpuThreads);

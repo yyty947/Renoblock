@@ -59,6 +59,7 @@ import {
 } from "@renoblock/contracts";
 import {
   WorldMapEngine,
+  type WorldMapBoundsXZ,
   type WorldMapCameraState,
   type WorldMapDragSelection,
   type WorldMapToolMode,
@@ -85,6 +86,19 @@ interface PendingEraseConflict {
 }
 
 const MAX_CHUNKS_PER_DRAG = 2048;
+
+const WORLD_3D_RADIUS_PRESETS = [
+  { value: 2, label: "5×5 区块 (半径2)", shortLabel: "5×5" },
+  { value: 3, label: "7×7 (半径3)", shortLabel: "7×7" },
+  { value: 4, label: "9×9 推荐 (半径4)", shortLabel: "9×9" },
+  { value: 6, label: "13×13 大视距 (半径6)", shortLabel: "13×13" },
+  { value: 8, label: "17×17 超大 (半径8)", shortLabel: "17×17" },
+] as const;
+
+interface Preview3dCenter {
+  readonly x: number;
+  readonly z: number;
+}
 
 function formatDimensionTabLabel(dim: DimensionId): string {
   if (dim === "minecraft:overworld") return "主世界";
@@ -127,6 +141,8 @@ export function WorldMapCanvas({
 
   const coordTextRef = useRef<HTMLSpanElement | null>(null);
   const zoomTextRef = useRef<HTMLSpanElement | null>(null);
+  const loadingCountRef = useRef<number>(0);
+  const loadingTextRef = useRef<HTMLSpanElement | null>(null);
   const spaceHeldRef = useRef(false);
   const [spaceCursor, setSpaceCursor] = useState(false);
 
@@ -146,7 +162,11 @@ export function WorldMapCanvas({
   const [includeUncommitted, setIncludeUncommitted] = useState<boolean>(true);
   const [showEligibility, setShowEligibility] = useState<boolean>(false);
   const [scopeCardOpen, setScopeCardOpen] = useState<boolean>(true);
-  const [loadingTilesCount, setLoadingTilesCount] = useState<number>(0);
+  const [isLoadingTiles, setIsLoadingTiles] = useState<boolean>(false);
+  const [radiusPopoverOpen, setRadiusPopoverOpen] = useState<boolean>(false);
+  const [preview3dCenter, setPreview3dCenter] = useState<Preview3dCenter | null>(null);
+  const lastPreview3dCenterRef = useRef<Preview3dCenter | null>(null);
+  if (preview3dCenter) lastPreview3dCenterRef.current = preview3dCenter;
 
   const [dragSelection, setDragSelection] = useState<WorldMapDragSelection | null>(null);
   const [hoverChunk, setHoverChunk] = useState<ChunkCoord | null>(null);
@@ -306,7 +326,11 @@ export function WorldMapCanvas({
           }
         },
         onLoadingCountChange: (count) => {
-          setLoadingTilesCount(count);
+          loadingCountRef.current = count;
+          if (count > 0 && loadingTextRef.current && !wbRef.current.worldMapOverviewLoading) {
+            loadingTextRef.current.textContent = `正在解码地图瓦片 (${count})…`;
+          }
+          setIsLoadingTiles((prev) => (prev === (count > 0) ? prev : count > 0));
         },
       },
     );
@@ -414,6 +438,31 @@ export function WorldMapCanvas({
     });
   }, [activeWindow, dimScope, dragSelection, hoverChunk, islands, overview]);
 
+  // Clear single-click 3D preview box when switching project or dimension
+  useEffect(() => {
+    setPreview3dCenter(null);
+  }, [projectId, dimensionId]);
+
+  // Compute and live-sync single-click 3D preview frame to the 2D overlay (updates immediately when world3dRadiusChunks changes!)
+  const preview3dBounds = useMemo<WorldMapBoundsXZ | null>(() => {
+    if (!preview3dCenter) return null;
+    const r = wb.world3dRadiusChunks;
+    const side = 2 * r + 1;
+    const ccx = Math.floor(preview3dCenter.x / 16);
+    const ccz = Math.floor(preview3dCenter.z / 16);
+    return {
+      minX: (ccx - r) * 16,
+      maxX: (ccx + r + 1) * 16 - 1,
+      minZ: (ccz - r) * 16,
+      maxZ: (ccz + r + 1) * 16 - 1,
+      label: `3D 范围 ${side}×${side} 区块`,
+    };
+  }, [preview3dCenter, wb.world3dRadiusChunks]);
+
+  useEffect(() => {
+    engineRef.current?.setPreview3dBox(preview3dBounds);
+  }, [preview3dBounds, projectId]);
+
   // Non-passive cursor-anchored wheel zoom
   useEffect(() => {
     const canvas = glCanvasRef.current;
@@ -460,6 +509,7 @@ export function WorldMapCanvas({
         setToolMode("erase");
       } else if (e.key === "Escape") {
         setDragSelection(null);
+        setPreview3dCenter(null);
         setEditingIslandId(null);
         setToolMode("browse");
       }
@@ -530,9 +580,19 @@ export function WorldMapCanvas({
     [],
   );
 
-  // Pointer interaction state machine (Pan / Add-rect / Erase-rect)
+  // Pointer interaction state machine (Pan / Single-click 3D preview / Add-rect / Erase-rect)
   const pointerOpRef = useRef<
-    | { readonly kind: "pan"; readonly pointerId: number; lastX: number; lastY: number }
+    | {
+        readonly kind: "pan";
+        readonly pointerId: number;
+        readonly isBrowseClickCandidate: boolean;
+        readonly startClientX: number;
+        readonly startClientY: number;
+        readonly startTimeMs: number;
+        moved: boolean;
+        lastX: number;
+        lastY: number;
+      }
     | {
         readonly kind: "select";
         readonly pointerId: number;
@@ -559,6 +619,11 @@ export function WorldMapCanvas({
       pointerOpRef.current = {
         kind: "pan",
         pointerId: e.pointerId,
+        isBrowseClickCandidate: e.button === 0 && toolMode === "browse" && !spaceHeldRef.current,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        startTimeMs: performance.now(),
+        moved: false,
         lastX: e.clientX,
         lastY: e.clientY,
       };
@@ -580,6 +645,11 @@ export function WorldMapCanvas({
       pointerOpRef.current = {
         kind: "pan",
         pointerId: e.pointerId,
+        isBrowseClickCandidate: false,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        startTimeMs: performance.now(),
+        moved: false,
         lastX: e.clientX,
         lastY: e.clientY,
       };
@@ -647,11 +717,20 @@ export function WorldMapCanvas({
 
     if (op.pointerId !== e.pointerId) return;
     if (op.kind === "pan") {
-      const dx = e.clientX - op.lastX;
-      const dy = e.clientY - op.lastY;
+      let dx = e.clientX - op.lastX;
+      let dy = e.clientY - op.lastY;
+      if (!op.moved && Math.hypot(e.clientX - op.startClientX, e.clientY - op.startClientY) > 5) {
+        op.moved = true;
+        if (op.isBrowseClickCandidate) {
+          dx = e.clientX - op.startClientX;
+          dy = e.clientY - op.startClientY;
+        }
+      }
       op.lastX = e.clientX;
       op.lastY = e.clientY;
-      engine.panByScreenPixels(dx, dy);
+      if (op.moved || !op.isBrowseClickCandidate) {
+        engine.panByScreenPixels(dx, dy);
+      }
     } else if (op.kind === "select") {
       const nextSel: WorldMapDragSelection = {
         mode: op.mode,
@@ -687,6 +766,51 @@ export function WorldMapCanvas({
       if (commit) {
         void commitChunkSelection(finalSel);
       }
+      return;
+    }
+    // Short left-click (no drag) in Browse mode -> place/move 3D view-range preview box snapped to chunk center
+    if (
+      commit &&
+      op.kind === "pan" &&
+      op.isBrowseClickCandidate &&
+      !op.moved &&
+      performance.now() - op.startTimeMs < 400
+    ) {
+      const engine = engineRef.current;
+      const canvas = glCanvasRef.current;
+      if (!engine || !canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const wPos = engine.screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+      const bx = Math.floor(wPos.x);
+      const bz = Math.floor(wPos.z);
+      const cx = Math.floor(bx / 16);
+      const cz = Math.floor(bz / 16);
+      const elig = engine.getChunkEligibility(cx, cz);
+      if (elig === WORLD_MAP_ELIG_RED) {
+        wbRef.current.pushToast("warning", "该区块暂不可读或已损坏", "请单击绿色可编辑区域预览 3D 范围。");
+        return;
+      }
+      const r = wbRef.current.world3dRadiusChunks;
+      let anyPopulatedInBox = engine.isChunkPopulated(cx, cz);
+      if (!anyPopulatedInBox) {
+        outer: for (let dz = -r; dz <= r; dz++) {
+          for (let dx = -r; dx <= r; dx++) {
+            if (engine.isChunkPopulated(cx + dx, cz + dz)) {
+              anyPopulatedInBox = true;
+              break outer;
+            }
+          }
+        }
+      }
+      if (!anyPopulatedInBox) {
+        setPreview3dCenter((prev) => {
+          if (prev !== null) return null;
+          wbRef.current.pushToast("info", "此处周围暂无已生成区块", "请单击有地形的区域预览 3D 范围。");
+          return null;
+        });
+        return;
+      }
+      setPreview3dCenter({ x: cx * 16 + 8, z: cz * 16 + 8 });
     }
   };
 
@@ -711,15 +835,33 @@ export function WorldMapCanvas({
       return;
     }
     const defaultY = overview?.initialFocus.y ?? (dimensionId === "minecraft:the_nether" ? 64 : 72);
+    setPreview3dCenter(null);
     await wb.loadWorldWindow({
       dimensionId,
-      center: { x: bx, y: Math.round(defaultY), z: bz },
-      radiusChunks: 2,
+      center: { x: cx * 16 + 8, y: Math.round(defaultY), z: cz * 16 + 8 },
+      radiusChunks: wb.world3dRadiusChunks,
+      switchTo3D: true,
+    });
+  };
+
+  const handleEnter3DAtPreview = async () => {
+    const center = preview3dCenter;
+    if (!center) return;
+    const cy = Math.round(overview?.initialFocus.y ?? (dimensionId === "minecraft:the_nether" ? 64 : 72));
+    setPreview3dCenter(null);
+    await wb.loadWorldWindow({
+      dimensionId,
+      center: { x: center.x, y: cy, z: center.z },
+      radiusChunks: wb.world3dRadiusChunks,
       switchTo3D: true,
     });
   };
 
   const handleEnter3DAtCurrentCenter = async () => {
+    if (preview3dCenter) {
+      await handleEnter3DAtPreview();
+      return;
+    }
     const engine = engineRef.current;
     const cam = engine?.getCamera();
     const cx = Math.round(cam?.centerX ?? overview?.initialFocus.x ?? 0);
@@ -728,7 +870,7 @@ export function WorldMapCanvas({
     await wb.loadWorldWindow({
       dimensionId,
       center: { x: cx, y: cy, z: cz },
-      radiusChunks: 2,
+      radiusChunks: wb.world3dRadiusChunks,
       switchTo3D: true,
     });
   };
@@ -806,6 +948,8 @@ export function WorldMapCanvas({
 
   const nightTempLabel = wb.nightTemp < -0.25 ? "冷白" : wb.nightTemp > 0.25 ? "暖黄" : "标准";
   const displayEraseConflict = pendingEraseConflict ?? lastEraseConflictRef.current;
+  const previewSideChunks = 2 * wb.world3dRadiusChunks + 1;
+  const displayPreviewCenter = preview3dCenter ?? lastPreview3dCenterRef.current;
 
   const canvasCursor = spaceCursor
     ? "grab"
@@ -835,7 +979,7 @@ export function WorldMapCanvas({
       <div className="rb-hud-top-left" style={{ maxWidth: "min(760px, calc(100cqi - 336px))" }}>
         {/* Row 1: Mode Selector + Dimension Tabs */}
         <div className="rb-hud rb-hud-bar" role="toolbar" aria-label="2D 地图工具与维度">
-          <Tooltip content="浏览平移（快捷键 1 · 双击地形进 3D · 空格+拖拽可随时平移）" relationship="description">
+          <Tooltip content="浏览平移（快捷键 1 · 单击预览 3D 范围 · 双击地形进 3D · 空格+拖拽可随时平移）" relationship="description">
             <Button
               size="small"
               appearance={toolMode === "browse" ? "primary" : "subtle"}
@@ -1070,6 +1214,75 @@ export function WorldMapCanvas({
               区块状态
             </Button>
           </Tooltip>
+
+          <span
+            aria-hidden="true"
+            style={{
+              width: 1,
+              height: 18,
+              background: "var(--colorNeutralStroke1)",
+              margin: "0 4px",
+              flexShrink: 0,
+              opacity: 0.7,
+            }}
+          />
+
+          {/* Compact 3D View Distance Selector (synced with Modals.tsx & live-resizes 2D preview box!) */}
+          <Popover
+            open={radiusPopoverOpen}
+            onOpenChange={(_, d) => setRadiusPopoverOpen(d.open)}
+            trapFocus={false}
+            positioning="below-start"
+          >
+            <PopoverTrigger disableButtonEnhancement>
+              <Tooltip
+                content={`3D 存档视距：当前 ${previewSideChunks}×${previewSideChunks} 区块（${previewSideChunks * 16}×${previewSideChunks * 16} 格），调整时即时更新 2D 预览框大小`}
+                relationship="description"
+              >
+                <Button
+                  size="small"
+                  appearance={preview3dCenter ? "outline" : "subtle"}
+                  icon={<CubeRegular />}
+                  aria-label="选择 3D 存档视距"
+                >
+                  {`3D 视距 ${previewSideChunks}×${previewSideChunks}`}
+                </Button>
+              </Tooltip>
+            </PopoverTrigger>
+            <PopoverSurface style={{ padding: "8px 10px", width: 224, display: "flex", flexDirection: "column", gap: 4 }}>
+              <Caption1 style={{ fontWeight: 600, padding: "2px 4px", color: "var(--colorNeutralForeground2)" }}>
+                3D 存档视距（单击地图可预览范围）
+              </Caption1>
+              {WORLD_3D_RADIUS_PRESETS.map((opt) => {
+                const side = 2 * opt.value + 1;
+                const active = wb.world3dRadiusChunks === opt.value;
+                return (
+                  <Button
+                    key={opt.value}
+                    size="small"
+                    appearance={active ? "primary" : "subtle"}
+                    style={{ justifyContent: "space-between", width: "100%" }}
+                    onClick={() => {
+                      wb.setWorld3dRadiusChunks(opt.value);
+                      setRadiusPopoverOpen(false);
+                    }}
+                  >
+                    <span>{opt.label}</span>
+                    <span
+                      className="rb-mono"
+                      style={{
+                        fontSize: 11,
+                        opacity: active ? 0.9 : 0.68,
+                        marginLeft: 8,
+                      }}
+                    >
+                      {`${side * 16}格`}
+                    </span>
+                  </Button>
+                );
+              })}
+            </PopoverSurface>
+          </Popover>
         </div>
 
         {/* Row 3: Compact Y Slice Slider (animated smoothly with content preserved during exit) */}
@@ -1403,7 +1616,7 @@ export function WorldMapCanvas({
 
         <div className="rb-hud rb-hud-bar rb-map-coord-bar">
           <span ref={coordTextRef} className="rb-mono" style={{ padding: "0 6px", fontSize: 11.5 }}>
-            移动光标查看坐标 · 双击地形进 3D
+            单击框选 3D 范围 · 双击地形进 3D
           </span>
           <Divider vertical style={{ height: 16 }} />
           <span
@@ -1440,15 +1653,75 @@ export function WorldMapCanvas({
         </div>
       </div>
 
-      {/* Bottom-center subtle non-displacing loading indicator */}
-      <div className="rb-loading-pill-slot">
-        <HudPop visible={wb.worldMapOverviewLoading || loadingTilesCount > 0} unmountOnExit>
+      {/* Bottom-center non-displacing slot: 3D preview action pill + subtle tile loading indicator */}
+      <div
+        className="rb-loading-pill-slot"
+        style={{
+          zIndex: 15,
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          gap: 6,
+          maxWidth: "min(620px, calc(100cqi - 24px))",
+        }}
+      >
+        <HudPop visible={preview3dCenter !== null} unmountOnExit>
+          <div
+            className="rb-hud rb-hud-bar"
+            role="region"
+            aria-label="已选 3D 预览范围操作"
+            style={{
+              pointerEvents: "auto",
+              padding: "4px 6px 4px 10px",
+              gap: 6,
+              borderColor: "var(--colorBrandStroke1)",
+            }}
+          >
+            <span
+              aria-hidden="true"
+              style={{
+                width: 8,
+                height: 8,
+                borderRadius: 999,
+                background: "#0D9488",
+                flexShrink: 0,
+              }}
+            />
+            <Caption1 className="rb-mono" style={{ fontWeight: 600, whiteSpace: "nowrap" }}>
+              {displayPreviewCenter
+                ? `已选 3D 范围 (${previewSideChunks}×${previewSideChunks} 区块 · 中心 ${displayPreviewCenter.x}, ${displayPreviewCenter.z})`
+                : ""}
+            </Caption1>
+            <Button
+              size="small"
+              appearance="primary"
+              icon={<CubeRegular />}
+              onClick={() => void handleEnter3DAtPreview()}
+            >
+              进入 3D 预览
+            </Button>
+            <Button
+              size="small"
+              appearance="subtle"
+              icon={<DismissRegular />}
+              onClick={() => setPreview3dCenter(null)}
+            >
+              取消
+            </Button>
+          </div>
+        </HudPop>
+
+        <HudPop visible={wb.worldMapOverviewLoading || isLoadingTiles} unmountOnExit>
           <div className="rb-hud rb-loading-pill">
             <Spinner size="extra-tiny" />
             <Caption1>
-              {wb.worldMapOverviewLoading
-                ? "正在扫描存档区域…"
-                : `正在解码地图瓦片 (${loadingTilesCount})…`}
+              <span ref={loadingTextRef}>
+                {wb.worldMapOverviewLoading
+                  ? "正在扫描存档区域…"
+                  : loadingCountRef.current > 0
+                    ? `正在解码地图瓦片 (${loadingCountRef.current})…`
+                    : "地图瓦片加载完成"}
+              </span>
             </Caption1>
           </div>
         </HudPop>
