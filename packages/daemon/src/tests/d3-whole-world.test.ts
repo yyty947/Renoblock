@@ -22,7 +22,7 @@ import {
   type WorldMapTileData,
   type WorldWindowSessionRef,
 } from "@renoblock/contracts";
-import { packSectionBlockStates } from "@renoblock/io";
+import { decodeRegionPyramidFile, packSectionBlockStates } from "@renoblock/io";
 import {
   decodeWorldMapTopAtlasBinary,
   WORLD_MAP_TOP_ATLAS_MAGIC_U32,
@@ -43,8 +43,16 @@ function makeTempDir(prefix: string): string {
 }
 
 function locateTheHouseWorldDir(): string | null {
+  return locateFixtureWorldDir("The House");
+}
+
+function locateCity3WorldDir(): string | null {
+  return locateFixtureWorldDir("City 3 compressed");
+}
+
+function locateFixtureWorldDir(folderName: string): string | null {
   const candidates: string[] = [
-    path.resolve(process.cwd(), "temp", "存档或建筑", "The House"),
+    path.resolve(process.cwd(), "temp", "存档或建筑", folderName),
   ];
   try {
     const common = execSync("git rev-parse --git-common-dir", {
@@ -53,7 +61,7 @@ function locateTheHouseWorldDir(): string | null {
     }).trim();
     if (common) {
       const mainRepo = path.dirname(path.resolve(common));
-      candidates.push(path.join(mainRepo, "temp", "存档或建筑", "The House"));
+      candidates.push(path.join(mainRepo, "temp", "存档或建筑", folderName));
     }
   } catch {
     // ignore outside git repo
@@ -2028,5 +2036,519 @@ test("Wave R2-A · acceptGzip emits frameType=3 gzipped RBT2 byte-identical to r
     assert.equal(daemon.store.tilePool.getStats().activeWorkers, 0, "Zero hanging workers after stop()");
     fs.rmSync(tmpHome, { recursive: true, force: true });
     fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 8. Wave R2-B2: Single-.mca Parallel Region Pyramid + `.rbpy` Persistent Disk
+//    Cache + Incremental Single-Region Refresh + Uncommitted Delta Fallback
+// ---------------------------------------------------------------------------
+
+function decodeStreamedFrameToRbt2(frame: {
+  readonly frameType: number;
+  readonly payload: Uint8Array;
+}): { readonly raw: Uint8Array; readonly tile: WorldMapTileData } {
+  assert.ok(
+    frame.frameType === 1 || frame.frameType === 3,
+    `Expected frameType 1 or 3, got ${frame.frameType}`,
+  );
+  const raw =
+    frame.frameType === 3 ? new Uint8Array(gunzipSync(frame.payload)) : new Uint8Array(frame.payload);
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  assert.equal(dv.getUint32(0, true), WORLD_MAP_TILE_MAGIC);
+  return { raw, tile: decodeWorldMapTileBinary(raw) };
+}
+
+test("Wave R2-B2 · 2x2-region pyramid builds pyramid_*.rbpy, serves zoom=4/8/16, survives restart, incrementally refreshes 1 .mca & falls back on uncommitted delta", async () => {
+  const tmpHome = makeTempDir("rb-r2b-pyr-home-");
+  const worldDir = makeTempDir("rb-r2b-pyr-world-");
+
+  const writeSyntheticRegion = async (rx: number, rz: number, floorBlock: string) => {
+    const chunks = [];
+    for (const lz of [0, 8, 16, 24]) {
+      for (const lx of [0, 8, 16, 24]) {
+        chunks.push({
+          lx,
+          lz,
+          rawNbt: await buildChunkNbtBytes({
+            cx: rx * 32 + lx,
+            cz: rz * 32 + lz,
+            floorBlock,
+          }),
+        });
+      }
+    }
+    const mcaPath = path.join(worldDir, "region", `r.${rx}.${rz}.mca`);
+    fs.writeFileSync(mcaPath, packMcaRegion(chunks));
+    return mcaPath;
+  };
+
+  let daemon1: RenoblockDaemonServer | null = null;
+  let daemon2: RenoblockDaemonServer | null = null;
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    await writeSyntheticLevelDat(worldDir, { levelName: "R2BPyramidWorld" });
+
+    const r00Path = await writeSyntheticRegion(0, 0, "minecraft:grass_block");
+    await writeSyntheticRegion(1, 0, "minecraft:sand");
+    await writeSyntheticRegion(0, 1, "minecraft:stone_bricks");
+    await writeSyntheticRegion(1, 1, "minecraft:red_concrete");
+
+    // ---- Session 1 (Cold): build pyramid via POST /map/tiles/stream at zoom=4, 8, 16 ----
+    daemon1 = new RenoblockDaemonServer({
+      homeDir: tmpHome,
+      port: 0,
+      writeDaemonInfo: false,
+      disableBrowserRender: true,
+    });
+    await daemon1.start();
+    const baseUrl1 = daemon1.baseUrl;
+    const headers1 = { "Content-Type": "application/json", "X-Renoblock-Csrf": daemon1.csrfToken };
+
+    const open1Res = await fetch(`${baseUrl1}/api/projects/open-world`, {
+      method: "POST",
+      headers: headers1,
+      body: JSON.stringify({ worldDir }),
+    });
+    assert.equal(open1Res.status, 201);
+    const opened1 = (await open1Res.json()) as {
+      project: { record: { projectId: ProjectId; source: { worldId: string } } };
+    };
+    const projectId = opened1.project.record.projectId;
+    const worldId = opened1.project.record.source.worldId;
+
+    const streamSingleZoomTile = async (
+      baseUrl: string,
+      headers: Record<string, string>,
+      zoom: 4 | 8 | 16,
+      tileX: number,
+      tileZ: number,
+      generation: number,
+      includeUncommitted = true,
+    ) => {
+      const res = await fetch(`${baseUrl}/api/projects/${projectId}/map/tiles/stream`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          dimensionId: "minecraft:overworld",
+          mode: "surface",
+          zoom,
+          includeUncommitted,
+          includeTopTex: false,
+          acceptGzip: true,
+          generation,
+          tiles: [{ tileX, tileZ, priority: 0 }],
+        }),
+      });
+      assert.equal(res.status, 200);
+      const frames = parseTileStreamFrames(new Uint8Array(await res.arrayBuffer()));
+      assert.equal(frames.length, 1, `Expected 1 frame for zoom=${zoom} (${tileX},${tileZ})`);
+      return decodeStreamedFrameToRbt2(frames[0]!);
+    };
+
+    const z4Cold = await streamSingleZoomTile(baseUrl1, headers1, 4, 0, 0, 1);
+    const z8Cold = await streamSingleZoomTile(baseUrl1, headers1, 8, 0, 0, 2);
+    const z16Cold = await streamSingleZoomTile(baseUrl1, headers1, 16, 0, 0, 3);
+
+    assert.equal(z4Cold.tile.zoomLevel, 4);
+    assert.equal(z8Cold.tile.zoomLevel, 8);
+    assert.equal(z16Cold.tile.zoomLevel, 16);
+    assert.equal(z4Cold.tile.tileSize, 256);
+
+    // Check populated surface pixels across all 4 quadrants of zoom=4 tile (0,0)
+    assert.ok(z4Cold.tile.surfaceHeight![0]! > -32000, "r.0.0 quadrant must be populated");
+    assert.ok(z4Cold.tile.surfaceHeight![128]! > -32000, "r.1.0 quadrant must be populated");
+    assert.ok(z4Cold.tile.surfaceHeight![128 * 256]! > -32000, "r.0.1 quadrant must be populated");
+    assert.ok(z4Cold.tile.surfaceHeight![128 * 256 + 128]! > -32000, "r.1.1 quadrant must be populated");
+
+    // All 4 regions rendered ONCE at zoom=4; zoom=8 and zoom=16 reused RAM pyramid!
+    const stats1 = daemon1.store.tilePool.getPyramidStats();
+    assert.equal(stats1.totalRegionsRendered, 4, `Expected exactly 4 region renders, got ${stats1.totalRegionsRendered}`);
+    assert.equal(stats1.cachedDimensions, 1);
+
+    // Stop daemon 1 cleanly -> drains async `.rbpy` disk write and exits all workers!
+    await daemon1.stop();
+    assert.equal(daemon1.store.tilePool.getStats().activeWorkers, 0);
+    daemon1 = null;
+
+    // Verify `pyramid_*.rbpy` resides strictly under `<homeDir>/tile_cache/<worldId>/` (and ZERO `.rbt2` shards, ZERO files in worldDir!)
+    const worldCacheDir = path.join(tmpHome, "tile_cache", worldId);
+    assert.ok(fs.existsSync(worldCacheDir), "tile_cache/<worldId> must exist");
+    const cacheEntries = fs.readdirSync(worldCacheDir);
+    const rbpyFiles = cacheEntries.filter((f) => f.startsWith("pyramid_") && f.endsWith(".rbpy"));
+    assert.equal(rbpyFiles.length, 1, `Expected exactly 1 pyramid_*.rbpy file, got ${JSON.stringify(cacheEntries)}`);
+    assert.equal(fs.existsSync(path.join(worldDir, "tile_cache")), false, "NEVER write tile_cache inside worldDir");
+
+    const decodedDiskPyr = decodeRegionPyramidFile(
+      new Uint8Array(fs.readFileSync(path.join(worldCacheDir, rbpyFiles[0]!))),
+    );
+    assert.ok(decodedDiskPyr, "Persisted pyramid_*.rbpy must decode cleanly");
+    assert.equal(decodedDiskPyr.entries.size, 4);
+
+    // ---- Session 2 (Fresh daemon restart): warm `.rbpy` reload with 0 region renders ----
+    daemon2 = new RenoblockDaemonServer({
+      homeDir: tmpHome,
+      port: 0,
+      writeDaemonInfo: false,
+      disableBrowserRender: true,
+    });
+    await daemon2.start();
+    const baseUrl2 = daemon2.baseUrl;
+    const headers2 = { "Content-Type": "application/json", "X-Renoblock-Csrf": daemon2.csrfToken };
+
+    const open2Res = await fetch(`${baseUrl2}/api/projects/open-world`, {
+      method: "POST",
+      headers: headers2,
+      body: JSON.stringify({ worldDir }),
+    });
+    assert.equal(open2Res.status, 200);
+
+    const z4Warm = await streamSingleZoomTile(baseUrl2, headers2, 4, 0, 0, 1);
+    const z8Warm = await streamSingleZoomTile(baseUrl2, headers2, 8, 0, 0, 2);
+    assert.deepEqual(z4Warm.raw, z4Cold.raw, "Warm .rbpy reload zoom=4 tile MUST match cold tile byte-for-byte");
+    assert.deepEqual(z8Warm.raw, z8Cold.raw, "Warm .rbpy reload zoom=8 tile MUST match cold tile byte-for-byte");
+
+    const stats2Warm = daemon2.store.tilePool.getPyramidStats();
+    assert.equal(stats2Warm.totalRegionsRendered, 0, "Warm .rbpy reload must render 0 .mca regions");
+    assert.equal(stats2Warm.totalDiskHits, 1, "Warm reload must record disk hit");
+    assert.equal(stats2Warm.lastBuildLoadedFromDisk, true);
+
+    // ---- Incremental single-region refresh: modify ONLY r.0.0.mca -> ONLY 1 region re-renders! ----
+    await writeSyntheticRegion(0, 0, "minecraft:gold_block");
+    const stNew = fs.statSync(r00Path);
+    const bumpedSec = stNew.mtimeMs / 1000 + 5;
+    fs.utimesSync(r00Path, bumpedSec, bumpedSec);
+    daemon2.store.tilePool.invalidateRegionPyramids();
+
+    const z4Refreshed = await streamSingleZoomTile(baseUrl2, headers2, 4, 0, 0, 3);
+    const stats2Inc = daemon2.store.tilePool.getPyramidStats();
+    assert.equal(
+      stats2Inc.lastBuildRegionsRendered,
+      1,
+      `Expected incremental refresh of ONLY 1 modified .mca, got ${stats2Inc.lastBuildRegionsRendered}`,
+    );
+    assert.equal(stats2Inc.totalRegionsRendered, 1);
+    assert.equal(stats2Inc.totalIncrementalRefreshes, 1);
+
+    // Pixel (0,0) in r.0.0 changed (grass_block -> gold_block); pixel (128,128) in untouched r.1.1 stayed identical!
+    const oldR00Pixel = [...z4Warm.tile.colorRgba.subarray(0, 4)];
+    const newR00Pixel = [...z4Refreshed.tile.colorRgba.subarray(0, 4)];
+    assert.notDeepEqual(
+      newR00Pixel,
+      oldR00Pixel,
+      `Modified r.0.0 pixel color should update after incremental refresh (${JSON.stringify(oldR00Pixel)} -> ${JSON.stringify(newR00Pixel)})`,
+    );
+    const r11PixelOff = (128 * 256 + 128) * 4;
+    assert.deepEqual(
+      [...z4Refreshed.tile.colorRgba.subarray(r11PixelOff, r11PixelOff + 4)],
+      [...z4Warm.tile.colorRgba.subarray(r11PixelOff, r11PixelOff + 4)],
+      "Untouched r.1.1 region quadrant must remain bit-identical after incremental refresh",
+    );
+
+    // ---- Uncommitted delta fallback at zoom=4: intersecting tile falls back to worker overlay; non-intersecting stays on pyramid! ----
+    await daemon2.store.mergeWindowDeltaForProject(
+      projectId,
+      "minecraft:overworld",
+      { x: 0, y: 0, z: 0 },
+      [
+        {
+          x: 4,
+          y: 65,
+          z: 4,
+          prevStateStr: null,
+          nextStateStr: "minecraft:diamond_block",
+          groupId: "grp/r2b_overlay",
+        },
+      ],
+    );
+
+    const z4OverlayTile00 = await streamSingleZoomTile(baseUrl2, headers2, 4, 0, 0, 4, true);
+    assert.equal(
+      z4OverlayTile00.tile.hasOverlayDelta,
+      true,
+      "zoom=4 tile (0,0) intersecting uncommitted delta MUST fall back to renderWorldMapTile with hasOverlayDelta=true",
+    );
+
+    const z4NonIntersectingTile10 = await streamSingleZoomTile(baseUrl2, headers2, 4, 1, 0, 5, true);
+    assert.equal(
+      z4NonIntersectingTile10.tile.hasOverlayDelta,
+      false,
+      "zoom=4 tile (1,0) outside uncommitted delta bounds MUST stay on fast pyramid path",
+    );
+
+    const z4BaseOnlyTile00 = await streamSingleZoomTile(baseUrl2, headers2, 4, 0, 0, 6, false);
+    assert.equal(
+      z4BaseOnlyTile00.tile.hasOverlayDelta,
+      false,
+      "zoom=4 tile (0,0) with includeUncommitted=false stays on fast pyramid path",
+    );
+
+    // ---- Single caller AbortSignal during cold rebuild must NOT cancel ensureDimensionPyramid ----
+    daemon2.store.tilePool.clearMemoryCaches();
+    for (const f of fs.readdirSync(worldCacheDir)) {
+      if (f.startsWith("pyramid_") && f.endsWith(".rbpy")) {
+        fs.rmSync(path.join(worldCacheDir, f), { force: true });
+      }
+    }
+    const batchZ4 = daemon2.store.prepareWorldMapTileBatch(projectId, {
+      dimensionId: "minecraft:overworld",
+      mode: "surface",
+      zoom: 4,
+      includeUncommitted: false,
+      includeTopTex: false,
+    });
+    const abortAc = new AbortController();
+    const abortedCall = daemon2.store.tilePool.getTile(
+      { ...batchZ4, tileX: 0, tileZ: 0, signal: abortAc.signal },
+      abortAc.signal,
+    );
+    abortAc.abort();
+    await assert.rejects(
+      abortedCall,
+      (err: unknown) => err instanceof TileRequestCancelledError && err.code === "TILE_REQUEST_ABORTED",
+      "Aborted caller must reject immediately with TILE_REQUEST_ABORTED",
+    );
+    // Underlying ensureDimensionPyramid finishes cleanly in the background so the next caller succeeds!
+    const afterAbortTile = await daemon2.store.tilePool.getTile({
+      ...batchZ4,
+      tileX: 0,
+      tileZ: 0,
+    });
+    assert.equal(decodeWorldMapTileBinary(afterAbortTile.binary).zoomLevel, 4);
+    assert.equal(daemon2.store.tilePool.getPyramidStats().cachedDimensions, 1);
+  } finally {
+    for (const d of [daemon1, daemon2]) {
+      if (d) {
+        await d.stop();
+        assert.equal(d.store.tilePool.getStats().activeWorkers, 0);
+      }
+    }
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});
+
+test("Wave R2-B2 · Real read-only `City 3 compressed` 181-region 20-thread cold vs warm full-map zoom=8 & zoom=16 benchmark", async (t) => {
+  const cityDir = locateCity3WorldDir();
+  if (!cityDir) {
+    t.skip("temp/存档或建筑/City 3 compressed fixture not present in this checkout");
+    return;
+  }
+
+  const tmpHome = makeTempDir("rb-r2b-city3-home-");
+  const beforeFiles = fs.readdirSync(cityDir).sort();
+  let daemonCold: RenoblockDaemonServer | null = null;
+  let daemonWarm: RenoblockDaemonServer | null = null;
+
+  try {
+    // ---- 1. Cold full-map build (20-core LPT parallel fan-out) ----
+    daemonCold = new RenoblockDaemonServer({
+      homeDir: tmpHome,
+      port: 0,
+      writeDaemonInfo: false,
+      disableBrowserRender: true,
+    });
+    await daemonCold.start();
+    const coldUrl = daemonCold.baseUrl;
+    const coldHeaders = { "Content-Type": "application/json", "X-Renoblock-Csrf": daemonCold.csrfToken };
+
+    const openColdRes = await fetch(`${coldUrl}/api/projects/open-world`, {
+      method: "POST",
+      headers: coldHeaders,
+      body: JSON.stringify({ worldDir: cityDir }),
+    });
+    assert.equal(openColdRes.status, 201);
+    const openedCold = (await openColdRes.json()) as {
+      project: { record: { projectId: ProjectId; source: { worldId: string } } };
+      overview: WorldMapOverviewSummary;
+    };
+    const projectId = openedCold.project.record.projectId;
+    const worldId = openedCold.project.record.source.worldId;
+    const dim = openedCold.overview.dimensionId;
+    const totalRegions = openedCold.overview.totalRegions;
+    assert.ok(totalRegions >= 100, `Expected City 3 to have >=100 regions, got ${totalRegions}`);
+    const regionDir = path.join(cityDir, "region");
+    const nonEmptyRegions = fs
+      .readdirSync(regionDir)
+      .filter((f) => /^r\.-?\d+\.-?\d+\.mca$/.test(f) && fs.statSync(path.join(regionDir, f)).size >= 8192).length;
+    assert.ok(nonEmptyRegions > 0, "Expected non-empty >=8192B .mca regions in City 3");
+
+    // Build a 5x5 (25-tile) zoom=8 grid centered around initialFocus / world bounds
+    const focus = openedCold.overview.initialFocus;
+    const centerZ8Tx = Math.floor(focus.x / (256 * 8));
+    const centerZ8Tz = Math.floor(focus.z / (256 * 8));
+    const z8Tiles: Array<{ tileX: number; tileZ: number; priority: number }> = [];
+    for (let dz = -2; dz <= 2; dz++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        z8Tiles.push({
+          tileX: centerZ8Tx + dx,
+          tileZ: centerZ8Tz + dz,
+          priority: dx * dx + dz * dz,
+        });
+      }
+    }
+    assert.equal(z8Tiles.length, 25);
+
+    const centerZ16Tx = Math.floor(focus.x / (256 * 16));
+    const centerZ16Tz = Math.floor(focus.z / (256 * 16));
+    const z16Tiles: Array<{ tileX: number; tileZ: number; priority: number }> = [];
+    for (let dz = -1; dz <= 1; dz++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        z16Tiles.push({
+          tileX: centerZ16Tx + dx,
+          tileZ: centerZ16Tz + dz,
+          priority: dx * dx + dz * dz,
+        });
+      }
+    }
+
+    const tCold0 = performance.now();
+    const coldZ8Res = await fetch(`${coldUrl}/api/projects/${projectId}/map/tiles/stream`, {
+      method: "POST",
+      headers: coldHeaders,
+      body: JSON.stringify({
+        dimensionId: dim,
+        mode: "surface",
+        zoom: 8,
+        includeUncommitted: true,
+        includeTopTex: false,
+        acceptGzip: true,
+        generation: 1,
+        tiles: z8Tiles,
+      }),
+    });
+    assert.equal(coldZ8Res.status, 200);
+    const coldZ8Frames = parseTileStreamFrames(new Uint8Array(await coldZ8Res.arrayBuffer()));
+    const coldMs = Math.round(performance.now() - tCold0);
+    assert.equal(coldZ8Frames.length, 25, `Expected 25 zoom=8 frames, got ${coldZ8Frames.length}`);
+
+    let coldPopulatedTiles = 0;
+    for (const f of coldZ8Frames) {
+      const { tile } = decodeStreamedFrameToRbt2(f);
+      assert.equal(tile.zoomLevel, 8);
+      if (tile.surfaceHeight!.some((h) => h > -32000)) coldPopulatedTiles++;
+    }
+    assert.ok(coldPopulatedTiles >= 4, `Expected populated City 3 zoom=8 tiles, got ${coldPopulatedTiles}`);
+    assert.ok(
+      coldMs < 5000,
+      `Expected City 3 (${totalRegions} regions) cold 20-thread pyramid + 25-tile zoom=8 stream < 5000ms, got ${coldMs}ms`,
+    );
+
+    // Follow-up zoom=16 full-map stream hits hot RAM pyramid immediately!
+    const tZ16_0 = performance.now();
+    const coldZ16Res = await fetch(`${coldUrl}/api/projects/${projectId}/map/tiles/stream`, {
+      method: "POST",
+      headers: coldHeaders,
+      body: JSON.stringify({
+        dimensionId: dim,
+        mode: "surface",
+        zoom: 16,
+        includeUncommitted: true,
+        includeTopTex: false,
+        acceptGzip: true,
+        generation: 2,
+        tiles: z16Tiles,
+      }),
+    });
+    assert.equal(coldZ16Res.status, 200);
+    const coldZ16Frames = parseTileStreamFrames(new Uint8Array(await coldZ16Res.arrayBuffer()));
+    const zoom16Ms = Math.round(performance.now() - tZ16_0);
+    assert.equal(coldZ16Frames.length, 9);
+    for (const f of coldZ16Frames) {
+      const { tile } = decodeStreamedFrameToRbt2(f);
+      assert.equal(tile.zoomLevel, 16);
+    }
+
+    const coldPyrStats = daemonCold.store.tilePool.getPyramidStats();
+    const threadsCfg = daemonCold.store.tilePool.getThreadConfig();
+    assert.equal(
+      coldPyrStats.totalRegionsRendered,
+      nonEmptyRegions,
+      `Expected all ${nonEmptyRegions} non-empty (>=8192B) regions out of ${totalRegions} files to render`,
+    );
+
+    // Stop cold daemon cleanly -> drains async `.rbpy` disk write
+    await daemonCold.stop();
+    assert.equal(daemonCold.store.tilePool.getStats().activeWorkers, 0);
+    daemonCold = null;
+
+    const worldCacheDir = path.join(tmpHome, "tile_cache", worldId);
+    const rbpyFiles = fs
+      .readdirSync(worldCacheDir)
+      .filter((f) => f.startsWith("pyramid_") && f.endsWith(".rbpy"));
+    assert.equal(rbpyFiles.length, 1, "Expected 1 persisted .rbpy file for City 3");
+    const rbpyPath = path.join(worldCacheDir, rbpyFiles[0]!);
+    const rbpySizeKb = Math.round((fs.statSync(rbpyPath).size / 1024) * 10) / 10;
+    assert.ok(rbpySizeKb > 10, `Expected non-trivial City 3 .rbpy size, got ${rbpySizeKb} KB`);
+
+    // ---- 2. Warm reopen on fresh daemon + 25-tile zoom=8 stream (< 500ms!) ----
+    daemonWarm = new RenoblockDaemonServer({
+      homeDir: tmpHome,
+      port: 0,
+      writeDaemonInfo: false,
+      disableBrowserRender: true,
+    });
+    await daemonWarm.start();
+    const warmUrl = daemonWarm.baseUrl;
+    const warmHeaders = { "Content-Type": "application/json", "X-Renoblock-Csrf": daemonWarm.csrfToken };
+
+    const tWarmTotal0 = performance.now();
+    const openWarmRes = await fetch(`${warmUrl}/api/projects/open-world`, {
+      method: "POST",
+      headers: warmHeaders,
+      body: JSON.stringify({ worldDir: cityDir }),
+    });
+    assert.equal(openWarmRes.status, 200);
+
+    const tWarmStream0 = performance.now();
+    const warmZ8Res = await fetch(`${warmUrl}/api/projects/${projectId}/map/tiles/stream`, {
+      method: "POST",
+      headers: warmHeaders,
+      body: JSON.stringify({
+        dimensionId: dim,
+        mode: "surface",
+        zoom: 8,
+        includeUncommitted: true,
+        includeTopTex: false,
+        acceptGzip: true,
+        generation: 1,
+        tiles: z8Tiles,
+      }),
+    });
+    assert.equal(warmZ8Res.status, 200);
+    const warmZ8Frames = parseTileStreamFrames(new Uint8Array(await warmZ8Res.arrayBuffer()));
+    const warmStreamMs = Math.round(performance.now() - tWarmStream0);
+    const warmReopenAndStreamMs = Math.round(performance.now() - tWarmTotal0);
+
+    assert.equal(warmZ8Frames.length, 25);
+    for (const f of warmZ8Frames) {
+      const { tile } = decodeStreamedFrameToRbt2(f);
+      assert.equal(tile.zoomLevel, 8);
+    }
+
+    const warmPyrStats = daemonWarm.store.tilePool.getPyramidStats();
+    assert.equal(warmPyrStats.totalRegionsRendered, 0, "Warm City 3 reopen MUST render 0 .mca regions");
+    assert.equal(warmPyrStats.totalDiskHits, 1, "Warm City 3 reopen MUST hit .rbpy disk cache");
+    assert.ok(
+      warmReopenAndStreamMs < 500,
+      `Expected warm reopen + 25-tile zoom=8 stream < 500ms, got ${warmReopenAndStreamMs}ms (stream=${warmStreamMs}ms)`,
+    );
+
+    // Strictly read-only verification on City 3 compressed directory
+    const afterFiles = fs.readdirSync(cityDir).sort();
+    assert.deepEqual(afterFiles, beforeFiles, "City 3 compressed directory MUST stay 100% read-only");
+
+    const summaryLine =
+      `[R2-B2 City 3 benchmark] files=${totalRegions} (nonEmpty>=8KB=${nonEmptyRegions}) | threads=${threadsCfg.effectiveThreads}/${threadsCfg.cpuThreads} | cold=${coldMs}ms (pyrBuild=${coldPyrStats.lastBuildElapsedMs}ms) | zoom16_9tiles=${zoom16Ms}ms | rbpy=${rbpySizeKb}KB | warm_reopen+25x_zoom8=${warmReopenAndStreamMs}ms (stream_only=${warmStreamMs}ms, disk_load=${warmPyrStats.lastBuildElapsedMs}ms)`;
+    t.diagnostic(summaryLine);
+    console.log(summaryLine);
+  } finally {
+    for (const d of [daemonCold, daemonWarm]) {
+      if (d) {
+        await d.stop();
+        assert.equal(d.store.tilePool.getStats().activeWorkers, 0);
+      }
+    }
+    fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });

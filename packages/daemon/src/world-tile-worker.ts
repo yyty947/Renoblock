@@ -1,6 +1,10 @@
 import { parentPort, workerData } from "node:worker_threads";
 import type { DimensionId, WorldMapRenderMode, WorldMapZoomLevel } from "@renoblock/contracts";
-import { renderWorldMapTile, WorldMapTileCancelledError } from "@renoblock/io";
+import {
+  renderSingleRegionPyramidEntry,
+  renderWorldMapTile,
+  WorldMapTileCancelledError,
+} from "@renoblock/io";
 import {
   buildWorldMapPalette,
   createResourceStack,
@@ -125,6 +129,21 @@ export interface TileWorkerRenderRequest {
   readonly uncommittedEntries?: readonly (readonly [string, string | null])[];
 }
 
+export interface TileWorkerRegionPyramidRequest {
+  readonly type: "render_region_pyramid";
+  readonly reqId: number;
+  readonly worldDir: string;
+  readonly dimensionId: DimensionId;
+  readonly dataVersion?: number;
+  readonly rx: number;
+  readonly rz: number;
+  readonly mode: WorldMapRenderMode;
+  readonly cutY?: number;
+  readonly packFingerprint: string;
+  readonly vanillaCacheZipPath?: string;
+  readonly customPackPaths: readonly string[];
+}
+
 export interface TileWorkerTopAtlasRequest {
   readonly type: "build_top_atlas";
   readonly reqId: number;
@@ -135,6 +154,7 @@ export interface TileWorkerTopAtlasRequest {
 
 export type TileWorkerRequest =
   | TileWorkerRenderRequest
+  | TileWorkerRegionPyramidRequest
   | TileWorkerTopAtlasRequest
   | TileWorkerSetPaletteMessage;
 
@@ -146,6 +166,26 @@ export interface TileWorkerRenderResponse {
   readonly sampledChunkCount?: number;
   readonly populatedPixelCount?: number;
   readonly elapsedMs?: number;
+  readonly error?: string;
+}
+
+export interface TileWorkerRegionPyramidResponse {
+  readonly type: "region_pyramid_result";
+  readonly reqId: number;
+  readonly ok: boolean;
+  readonly empty?: boolean;
+  readonly rx: number;
+  readonly rz: number;
+  readonly mtimeMs?: number;
+  readonly fileSize?: number;
+  readonly minY?: number;
+  readonly maxY?: number;
+  readonly elapsedMs?: number;
+  readonly colorRgbaBuffer?: ArrayBuffer;
+  readonly surfaceHeightBuffer?: ArrayBuffer;
+  readonly seabedHeightBuffer?: ArrayBuffer;
+  readonly lightRgBuffer?: ArrayBuffer;
+  readonly eligibility16Buffer?: ArrayBuffer;
   readonly error?: string;
 }
 
@@ -165,6 +205,7 @@ export interface TileWorkerTopAtlasResponse {
 
 export type TileWorkerResponse =
   | TileWorkerRenderResponse
+  | TileWorkerRegionPyramidResponse
   | TileWorkerTopAtlasResponse
   | TileWorkerCancelledResponse;
 
@@ -432,26 +473,26 @@ function getVisualResolver(
   return getOrBuildLocalPalette(packFingerprint, vanillaCacheZipPath, customPackPaths).resolveVisual;
 }
 
-function copyToArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  const copy = new ArrayBuffer(bytes.byteLength);
-  new Uint8Array(copy).set(bytes);
+function copyToArrayBuffer(view: ArrayBufferView): ArrayBuffer {
+  const copy = new ArrayBuffer(view.byteLength);
+  new Uint8Array(copy).set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
   return copy;
 }
 
 /**
- * Zero-copy transfer when `bytes` owns its entire `ArrayBuffer` (fresh per-tile allocation);
+ * Zero-copy transfer when `view` owns its entire `ArrayBuffer` (fresh per-tile allocation);
  * falls back to copying for subarrays or `SharedArrayBuffer`.
  * NEVER pass cached worker buffers (e.g. `palette.topAtlasBinary`) to this helper.
  */
-function toOwnedArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+function toOwnedArrayBuffer(view: ArrayBufferView): ArrayBuffer {
   if (
-    bytes.byteOffset === 0 &&
-    bytes.byteLength === bytes.buffer.byteLength &&
-    bytes.buffer instanceof ArrayBuffer
+    view.byteOffset === 0 &&
+    view.byteLength === view.buffer.byteLength &&
+    view.buffer instanceof ArrayBuffer
   ) {
-    return bytes.buffer;
+    return view.buffer;
   }
-  return copyToArrayBuffer(bytes);
+  return copyToArrayBuffer(view);
 }
 
 const rawWorkerData = workerData as { readonly cancelSab?: SharedArrayBuffer } | null | undefined;
@@ -557,6 +598,97 @@ if (port) {
             type: "tile_result",
             reqId: jobId,
             ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+          port.postMessage(res);
+        }
+        return;
+      }
+
+      if (msg.type === "render_region_pyramid") {
+        const jobId = msg.reqId;
+        const shouldCancel = cancelView
+          ? () => Atomics.load(cancelView, 0) === jobId
+          : undefined;
+        try {
+          if (shouldCancel?.()) {
+            throw new WorldMapTileCancelledError();
+          }
+          const visualResolver = getVisualResolver(
+            msg.packFingerprint,
+            msg.vanillaCacheZipPath,
+            msg.customPackPaths,
+          );
+          const rendered = await renderSingleRegionPyramidEntry({
+            worldDir: msg.worldDir,
+            dimensionId: msg.dimensionId,
+            dataVersion: msg.dataVersion,
+            rx: msg.rx,
+            rz: msg.rz,
+            mode: msg.mode,
+            cutY: msg.cutY,
+            visualResolver,
+            shouldCancel,
+          });
+          if (rendered === null) {
+            const res: TileWorkerRegionPyramidResponse = {
+              type: "region_pyramid_result",
+              reqId: jobId,
+              ok: true,
+              empty: true,
+              rx: msg.rx,
+              rz: msg.rz,
+            };
+            port.postMessage(res);
+            return;
+          }
+          const { entry, elapsedMs } = rendered;
+          const { level4 } = entry;
+          const colorRgbaBuffer = toOwnedArrayBuffer(level4.colorRgba);
+          const surfaceHeightBuffer = toOwnedArrayBuffer(level4.surfaceHeight);
+          const seabedHeightBuffer = toOwnedArrayBuffer(level4.seabedHeight);
+          const lightRgBuffer = toOwnedArrayBuffer(level4.lightRg);
+          const eligibility16Buffer = toOwnedArrayBuffer(level4.eligibility16);
+          const transferList: ArrayBuffer[] = [
+            colorRgbaBuffer,
+            surfaceHeightBuffer,
+            seabedHeightBuffer,
+            lightRgBuffer,
+            eligibility16Buffer,
+          ];
+          const res: TileWorkerRegionPyramidResponse = {
+            type: "region_pyramid_result",
+            reqId: jobId,
+            ok: true,
+            rx: entry.rx,
+            rz: entry.rz,
+            mtimeMs: entry.mtimeMs,
+            fileSize: entry.fileSize,
+            minY: entry.minY,
+            maxY: entry.maxY,
+            elapsedMs,
+            colorRgbaBuffer,
+            surfaceHeightBuffer,
+            seabedHeightBuffer,
+            lightRgBuffer,
+            eligibility16Buffer,
+          };
+          port.postMessage(res, transferList);
+        } catch (err) {
+          if (err instanceof WorldMapTileCancelledError) {
+            const cancelled: TileWorkerCancelledResponse = {
+              type: "tile_cancelled",
+              reqId: jobId,
+            };
+            port.postMessage(cancelled);
+            return;
+          }
+          const res: TileWorkerRegionPyramidResponse = {
+            type: "region_pyramid_result",
+            reqId: jobId,
+            ok: false,
+            rx: msg.rx,
+            rz: msg.rz,
             error: err instanceof Error ? err.message : String(err),
           };
           port.postMessage(res);
