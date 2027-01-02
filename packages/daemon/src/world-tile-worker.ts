@@ -6,13 +6,18 @@ import {
   WorldMapTileCancelledError,
 } from "@renoblock/io";
 import {
+  buildStatic3DBlockAtlas,
   buildWorldMapPalette,
+  Chunk3DResourceCache,
+  ChunkMesh3DCancelledError,
   createResourceStack,
   loadPackLayer,
+  meshWorldChunk3D,
   resolveWorldMapBlockEmission,
   resolveWorldMapBlockKind,
   type PackAssetLayer,
   type ResolvedResourceStack,
+  type SerializedStatic3DAtlasMeta,
   type WorldMapBlockKind,
   type WorldMapBlockVisual,
   type WorldMapPalette,
@@ -111,6 +116,29 @@ export interface TileWorkerSetPaletteMessage {
   readonly snapshot: CompactWorldMapPaletteSnapshot;
 }
 
+export interface TileWorkerSetAtlas3DMessage {
+  readonly type: "set_atlas_3d";
+  readonly cacheKey: string;
+  readonly meta: SerializedStatic3DAtlasMeta;
+}
+
+export interface TileWorkerMeshChunk3DRequest {
+  readonly type: "mesh_chunk_3d";
+  readonly reqId: number;
+  readonly worldDir: string;
+  readonly dimensionId: DimensionId;
+  readonly dataVersion?: number;
+  readonly chunkX: number;
+  readonly chunkZ: number;
+  readonly mode: "textured" | "semantic_clay";
+  readonly hideFluids: boolean;
+  readonly packFingerprint: string;
+  readonly atlasCacheKey: string;
+  readonly vanillaCacheZipPath?: string;
+  readonly customPackPaths: readonly string[];
+  readonly uncommittedEntries?: readonly (readonly [string, string | null])[];
+}
+
 export interface TileWorkerRenderRequest {
   readonly type: "render_tile";
   readonly reqId: number;
@@ -156,7 +184,9 @@ export type TileWorkerRequest =
   | TileWorkerRenderRequest
   | TileWorkerRegionPyramidRequest
   | TileWorkerTopAtlasRequest
-  | TileWorkerSetPaletteMessage;
+  | TileWorkerSetPaletteMessage
+  | TileWorkerSetAtlas3DMessage
+  | TileWorkerMeshChunk3DRequest;
 
 export interface TileWorkerRenderResponse {
   readonly type: "tile_result";
@@ -203,10 +233,26 @@ export interface TileWorkerTopAtlasResponse {
   readonly error?: string;
 }
 
+export interface TileWorkerMeshChunk3DResponse {
+  readonly type: "chunk_mesh_3d_result";
+  readonly reqId: number;
+  readonly ok: boolean;
+  readonly binaryBuffer?: ArrayBuffer;
+  readonly minY?: number;
+  readonly maxY?: number;
+  readonly sizeY?: number;
+  readonly empty?: boolean;
+  readonly opaqueQuads?: number;
+  readonly transparentQuads?: number;
+  readonly elapsedMs?: number;
+  readonly error?: string;
+}
+
 export type TileWorkerResponse =
   | TileWorkerRenderResponse
   | TileWorkerRegionPyramidResponse
   | TileWorkerTopAtlasResponse
+  | TileWorkerMeshChunk3DResponse
   | TileWorkerCancelledResponse;
 
 type VisualResolverFn = (
@@ -402,8 +448,100 @@ function buildVisualResolverFromSnapshot(snapshot: CompactWorldMapPaletteSnapsho
 }
 
 const MAX_WORKER_PALETTES = 4;
+const MAX_WORKER_3D_PACKS = 4;
+const MAX_WORKER_3D_ATLASES = 8;
+const MAX_WORKER_3D_RESOURCE_CACHES_PER_PACK = 8;
+
+interface Worker3DPackCacheEntry {
+  readonly stack: ResolvedResourceStack;
+  readonly resourceCaches: Map<string, Chunk3DResourceCache>;
+}
+
 const snapshotResolverCache = new Map<string, VisualResolverFn>();
 const paletteCache = new Map<string, WorldMapPalette>();
+const pack3DCache = new Map<string, Worker3DPackCacheEntry>();
+const atlasMeta3DByKey = new Map<string, SerializedStatic3DAtlasMeta>();
+
+function buildWorkerResourceStack(
+  vanillaCacheZipPath: string | undefined,
+  customPackPaths: readonly string[],
+): ResolvedResourceStack {
+  if (vanillaCacheZipPath) {
+    return createResourceStack(vanillaCacheZipPath, customPackPaths);
+  }
+  const vanillaLayer: PackAssetLayer = { label: "procedural-fallback", files: new Map() };
+  const customLayers = customPackPaths.map((p) => loadPackLayer(p));
+  const mergedFiles = new Map<string, Uint8Array>();
+  const overriddenPaths = new Set<string>();
+  for (const pack of customLayers) {
+    for (const [k, v] of pack.files.entries()) {
+      mergedFiles.set(k, v);
+      overriddenPaths.add(k);
+    }
+  }
+  return { vanilla: vanillaLayer, customPacks: customLayers, mergedFiles, overriddenPaths };
+}
+
+function installStaticAtlas3DMeta(cacheKey: string, meta: SerializedStatic3DAtlasMeta): void {
+  if (atlasMeta3DByKey.has(cacheKey)) {
+    atlasMeta3DByKey.delete(cacheKey);
+  }
+  while (atlasMeta3DByKey.size >= MAX_WORKER_3D_ATLASES) {
+    const oldest = atlasMeta3DByKey.keys().next().value;
+    if (oldest === undefined) break;
+    atlasMeta3DByKey.delete(oldest);
+  }
+  atlasMeta3DByKey.set(cacheKey, meta);
+}
+
+function getOrBuild3DPackEntry(
+  packFingerprint: string,
+  vanillaCacheZipPath: string | undefined,
+  customPackPaths: readonly string[],
+): Worker3DPackCacheEntry {
+  const existing = pack3DCache.get(packFingerprint);
+  if (existing) {
+    pack3DCache.delete(packFingerprint);
+    pack3DCache.set(packFingerprint, existing);
+    return existing;
+  }
+
+  const stack = buildWorkerResourceStack(vanillaCacheZipPath, customPackPaths);
+  const entry: Worker3DPackCacheEntry = {
+    stack,
+    resourceCaches: new Map<string, Chunk3DResourceCache>(),
+  };
+  while (pack3DCache.size >= MAX_WORKER_3D_PACKS) {
+    const oldest = pack3DCache.keys().next().value;
+    if (oldest === undefined) break;
+    pack3DCache.delete(oldest);
+  }
+  pack3DCache.set(packFingerprint, entry);
+  return entry;
+}
+
+function getOrCreateWorker3DResourceCache(
+  packEntry: Worker3DPackCacheEntry,
+  atlasMeta: SerializedStatic3DAtlasMeta,
+  mode: "textured" | "semantic_clay",
+  dataVersion: number,
+): Chunk3DResourceCache {
+  const variantKey = `${atlasMeta.atlasKey}|${mode}|${dataVersion}`;
+  const existing = packEntry.resourceCaches.get(variantKey);
+  if (existing) {
+    packEntry.resourceCaches.delete(variantKey);
+    packEntry.resourceCaches.set(variantKey, existing);
+    return existing;
+  }
+  const created = new Chunk3DResourceCache(packEntry.stack, atlasMeta, mode, dataVersion);
+  while (packEntry.resourceCaches.size >= MAX_WORKER_3D_RESOURCE_CACHES_PER_PACK) {
+    const oldest = packEntry.resourceCaches.keys().next().value;
+    if (oldest === undefined) break;
+    packEntry.resourceCaches.delete(oldest);
+  }
+  packEntry.resourceCaches.set(variantKey, created);
+  return created;
+}
 
 function installPaletteSnapshot(packFingerprint: string, snapshot: CompactWorldMapPaletteSnapshot): void {
   const resolver = buildVisualResolverFromSnapshot(snapshot);
@@ -430,23 +568,7 @@ function getOrBuildLocalPalette(
     return existing;
   }
 
-  let stack: ResolvedResourceStack;
-  if (vanillaCacheZipPath) {
-    stack = createResourceStack(vanillaCacheZipPath, customPackPaths);
-  } else {
-    const vanillaLayer: PackAssetLayer = { label: "procedural-fallback", files: new Map() };
-    const customLayers = customPackPaths.map((p) => loadPackLayer(p));
-    const mergedFiles = new Map<string, Uint8Array>();
-    const overriddenPaths = new Set<string>();
-    for (const pack of customLayers) {
-      for (const [k, v] of pack.files.entries()) {
-        mergedFiles.set(k, v);
-        overriddenPaths.add(k);
-      }
-    }
-    stack = { vanilla: vanillaLayer, customPacks: customLayers, mergedFiles, overriddenPaths };
-  }
-
+  const stack = buildWorkerResourceStack(vanillaCacheZipPath, customPackPaths);
   const palette = buildWorldMapPalette(stack);
   while (paletteCache.size >= MAX_WORKER_PALETTES) {
     const oldest = paletteCache.keys().next().value;
@@ -509,6 +631,15 @@ if (port) {
         installPaletteSnapshot(msg.packFingerprint, msg.snapshot);
       } catch {
         // Non-fatal: render_tile will gracefully fall back to local palette build if needed
+      }
+      return;
+    }
+
+    if (msg.type === "set_atlas_3d") {
+      try {
+        installStaticAtlas3DMeta(msg.cacheKey, msg.meta);
+      } catch {
+        // Non-fatal: mesh_chunk_3d will gracefully fall back to local static atlas build if needed
       }
       return;
     }
@@ -689,6 +820,94 @@ if (port) {
             ok: false,
             rx: msg.rx,
             rz: msg.rz,
+            error: err instanceof Error ? err.message : String(err),
+          };
+          port.postMessage(res);
+        }
+        return;
+      }
+
+      if (msg.type === "mesh_chunk_3d") {
+        const jobId = msg.reqId;
+        const shouldCancel = cancelView
+          ? () => Atomics.load(cancelView, 0) === jobId
+          : undefined;
+        try {
+          if (shouldCancel?.()) {
+            throw new WorldMapTileCancelledError();
+          }
+          const packEntry = getOrBuild3DPackEntry(
+            msg.packFingerprint,
+            msg.vanillaCacheZipPath,
+            msg.customPackPaths,
+          );
+          let atlasMeta = atlasMeta3DByKey.get(msg.atlasCacheKey);
+          if (atlasMeta) {
+            // LRU touch
+            atlasMeta3DByKey.delete(msg.atlasCacheKey);
+            atlasMeta3DByKey.set(msg.atlasCacheKey, atlasMeta);
+          } else {
+            const built = buildStatic3DBlockAtlas(packEntry.stack, msg.mode);
+            atlasMeta = built.meta;
+            installStaticAtlas3DMeta(msg.atlasCacheKey, atlasMeta);
+          }
+
+          const resourceCache =
+            msg.dataVersion && msg.dataVersion > 0
+              ? getOrCreateWorker3DResourceCache(packEntry, atlasMeta, msg.mode, msg.dataVersion)
+              : undefined;
+
+          const uncommittedDeltas =
+            msg.uncommittedEntries && msg.uncommittedEntries.length > 0
+              ? new Map<string, string | null>(msg.uncommittedEntries)
+              : undefined;
+
+          const rendered = meshWorldChunk3D({
+            worldDir: msg.worldDir,
+            dimensionId: msg.dimensionId,
+            dataVersion: msg.dataVersion,
+            chunkX: msg.chunkX,
+            chunkZ: msg.chunkZ,
+            mode: msg.mode,
+            hideFluids: msg.hideFluids,
+            stack: packEntry.stack,
+            atlasMeta,
+            resourceCache,
+            uncommittedDeltas,
+            shouldCancel,
+          });
+
+          const buf = toOwnedArrayBuffer(rendered.binary);
+          const res: TileWorkerMeshChunk3DResponse = {
+            type: "chunk_mesh_3d_result",
+            reqId: jobId,
+            ok: true,
+            binaryBuffer: buf,
+            minY: rendered.minY,
+            maxY: rendered.maxY,
+            sizeY: rendered.sizeY,
+            empty: rendered.empty,
+            opaqueQuads: rendered.opaqueQuads,
+            transparentQuads: rendered.transparentQuads,
+            elapsedMs: rendered.elapsedMs,
+          };
+          port.postMessage(res, [buf]);
+        } catch (err) {
+          if (
+            err instanceof WorldMapTileCancelledError ||
+            err instanceof ChunkMesh3DCancelledError
+          ) {
+            const cancelled: TileWorkerCancelledResponse = {
+              type: "tile_cancelled",
+              reqId: jobId,
+            };
+            port.postMessage(cancelled);
+            return;
+          }
+          const res: TileWorkerMeshChunk3DResponse = {
+            type: "chunk_mesh_3d_result",
+            reqId: jobId,
+            ok: false,
             error: err instanceof Error ? err.message : String(err),
           };
           port.postMessage(res);

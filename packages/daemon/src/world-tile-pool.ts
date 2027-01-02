@@ -26,9 +26,11 @@ import {
   type RegionPyramidZoom,
 } from "@renoblock/io";
 import {
+  buildStatic3DBlockAtlas,
   buildWorldMapPalette,
   createResourceStack,
   loadPackLayer,
+  type BuiltStatic3DBlockAtlas,
   type PackAssetLayer,
   type ResolvedResourceStack,
   type WorldMapBlockKind,
@@ -37,15 +39,19 @@ import {
 import {
   WORLD_MAP_PALETTE_BIOME_LIST,
   type CompactWorldMapPaletteSnapshot,
+  type TileWorkerMeshChunk3DRequest,
   type TileWorkerRegionPyramidRequest,
   type TileWorkerRenderRequest,
   type TileWorkerRequest,
   type TileWorkerResponse,
+  type TileWorkerSetAtlas3DMessage,
   type TileWorkerSetPaletteMessage,
 } from "./world-tile-worker.js";
 
 const DEFAULT_MEMORY_CACHE_MAX_BYTES = 256 * 1024 * 1024; // 256 MiB bounded byte LRU
+const DEFAULT_CHUNK_3D_CACHE_MAX_BYTES = 128 * 1024 * 1024; // 128 MiB bounded RBM3 RAM LRU
 const MAX_SHARED_PALETTE_CACHE_ENTRIES = 8;
+const MAX_STATIC_ATLAS_3D_CACHE_ENTRIES = 8;
 const MAX_PYRAMID_CACHE_ENTRIES = 4;
 const PYRAMID_RESCAN_THROTTLE_MS = 1000;
 const MCA_FILE_RE = /^r\.(-?\d+)\.(-?\d+)\.mca$/;
@@ -60,6 +66,7 @@ interface TileRegionStatCacheEntry {
 
 const tileRegionMtimeCache = new Map<string, TileRegionStatCacheEntry>();
 const tileWireGzipCache = new WeakMap<Uint8Array, Uint8Array | null>();
+const chunk3DWireGzipCache = new WeakMap<Uint8Array, Uint8Array | null>();
 let globalRegionMtimeEpoch = 0;
 
 /** Clears the 1,000ms per-file `.mca` stat cache and busts dimension pyramid rescan throttles immediately. */
@@ -89,6 +96,30 @@ export function compressTileForWire(raw: Uint8Array): {
     return { frameType: 3, payload: gz };
   }
   tileWireGzipCache.set(raw, null);
+  return { frameType: 1, payload: raw };
+}
+
+/**
+ * Compresses an RBM3 3D chunk mesh binary for HTTP wire transport using native C gzip-1 (`zlib.gzipSync`),
+ * cached in a `WeakMap` keyed by the cached raw `Uint8Array` (auto-GCs on LRU eviction).
+ * Returns `frameType: 3` only when gzip saves >15% (`gz.byteLength < raw.byteLength * 0.85`);
+ * otherwise falls back to `frameType: 1` with the raw buffer.
+ */
+export function compressChunk3DForWire(raw: Uint8Array): {
+  readonly frameType: 1 | 3;
+  readonly payload: Uint8Array;
+} {
+  if (chunk3DWireGzipCache.has(raw)) {
+    const cached = chunk3DWireGzipCache.get(raw);
+    return cached ? { frameType: 3, payload: cached } : { frameType: 1, payload: raw };
+  }
+  const gzBuf = zlib.gzipSync(raw, { level: 1 });
+  if (gzBuf.byteLength < raw.byteLength * 0.85) {
+    const gz = new Uint8Array(gzBuf.buffer, gzBuf.byteOffset, gzBuf.byteLength);
+    chunk3DWireGzipCache.set(raw, gz);
+    return { frameType: 3, payload: gz };
+  }
+  chunk3DWireGzipCache.set(raw, null);
   return { frameType: 1, payload: raw };
 }
 
@@ -132,6 +163,7 @@ export interface WorldTilePoolOptions {
   readonly homeDir: string;
   readonly configuredThreads?: number;
   readonly maxMemoryCacheBytes?: number;
+  readonly maxChunk3DCacheBytes?: number;
 }
 
 export interface WorldTileRequest {
@@ -179,6 +211,39 @@ export interface WorldTopAtlasResult {
   readonly binary: Uint8Array;
   readonly atlasKey: string;
   readonly cacheHit: boolean;
+}
+
+export interface WorldChunk3DRequest {
+  readonly worldId: string;
+  readonly bindingEpoch: number;
+  readonly worldDir: string;
+  readonly dimensionId: DimensionId;
+  readonly dataVersion?: number;
+  readonly chunkX: number;
+  readonly chunkZ: number;
+  readonly mode: "textured" | "semantic_clay";
+  readonly hideFluids: boolean;
+  readonly packFingerprint: string;
+  readonly vanillaCacheZipPath?: string;
+  readonly customPackPaths: readonly string[];
+  readonly deltaDigest: string;
+  readonly uncommittedEntries?: readonly (readonly [string, string | null])[];
+  /** Optional priority hint (smaller = higher priority, e.g. squared distance from camera). */
+  readonly priority?: number;
+  /** Optional monotonic viewport generation for offscreen cancellation (higher = newer). */
+  readonly generation?: number;
+  /** Optional scope key grouping 3D chunk generation cancellations (e.g. `chunk3d:${projectId}:${dimensionId}`). */
+  readonly scopeKey?: string;
+  /** Optional AbortSignal to cancel this request immediately if caller disconnects. */
+  readonly signal?: AbortSignal;
+}
+
+export interface WorldChunk3DResult {
+  readonly binary: Uint8Array;
+  readonly cacheHit: boolean;
+  readonly cacheKey: string;
+  readonly atlasKey: string;
+  readonly elapsedMs?: number;
 }
 
 export interface LoadedDimensionPyramid {
@@ -233,6 +298,7 @@ interface WorkerSlot {
   readonly cancelSab: SharedArrayBuffer;
   readonly cancelView: Int32Array;
   readonly sentPaletteFingerprints: Set<string>;
+  readonly sentAtlas3DKeys: Set<string>;
   busy: boolean;
   retireAfterIdle: boolean;
   activeReqId: number | null;
@@ -254,6 +320,22 @@ interface ActiveOrQueuedTileJob {
   settled: boolean;
 }
 
+interface ActiveOrQueuedChunk3DJob {
+  readonly kind: "chunk_3d";
+  readonly reqId: number;
+  readonly cacheKey: string;
+  readonly chunkCoordKey: string;
+  readonly packFingerprint: string;
+  readonly atlasCacheKey: string;
+  readonly scopeKey: string;
+  generation: number;
+  priority: number;
+  readonly payload: TileWorkerMeshChunk3DRequest;
+  readonly waiters: Set<TileWaiter>;
+  runningSlot: WorkerSlot | null;
+  settled: boolean;
+}
+
 interface ActiveOrQueuedPyramidJob {
   readonly kind: "region_pyramid";
   readonly reqId: number;
@@ -269,7 +351,39 @@ interface ActiveOrQueuedPyramidJob {
   settled: boolean;
 }
 
-type PoolWorkerJob = ActiveOrQueuedTileJob | ActiveOrQueuedPyramidJob;
+type PoolWorkerJob =
+  | ActiveOrQueuedTileJob
+  | ActiveOrQueuedChunk3DJob
+  | ActiveOrQueuedPyramidJob;
+
+function filterUncommittedEntriesForChunkHalo(
+  entries: readonly (readonly [string, string | null])[] | undefined,
+  chunkX: number,
+  chunkZ: number,
+): (readonly [string, string | null])[] | undefined {
+  if (!entries || entries.length === 0) return undefined;
+  const minWX = chunkX * 16 - 1;
+  const maxWX = chunkX * 16 + 16;
+  const minWZ = chunkZ * 16 - 1;
+  const maxWZ = chunkZ * 16 + 16;
+  let filtered: (readonly [string, string | null])[] | undefined;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    const k = entry[0];
+    const c1 = k.indexOf(",");
+    if (c1 <= 0) continue;
+    const c2 = k.indexOf(",", c1 + 1);
+    if (c2 <= c1 + 1) continue;
+    const x = Number(k.slice(0, c1));
+    if (x < minWX || x > maxWX) continue;
+    const z = Number(k.slice(c2 + 1));
+    if (z >= minWZ && z <= maxWZ) {
+      if (!filtered) filtered = [];
+      filtered.push(entry);
+    }
+  }
+  return filtered;
+}
 
 function hasUncommittedDeltaInTileBounds(
   entries: readonly (readonly [string, string | null])[] | undefined,
@@ -458,6 +572,61 @@ export function computeTileRegionMtimeStamp(
       if (stamp !== null) {
         parts.push(stamp);
       }
+    }
+  }
+  if (parts.length === 0) return "empty";
+  const raw = parts.join(";");
+  return raw.length <= 96 ? raw : crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
+}
+
+/**
+ * Computes a fast read-only region file mtime+size stamp covering the 1..4 `.mca` regions
+ * touched by chunk `(cx, cz)` and its 4 cardinal neighbors `(cx±1, cz)` / `(cx, cz±1)`,
+ * reusing the shared 1,000ms TTL cached per-file stat helper.
+ */
+export function computeChunkNeighborRegionMtimeStamp(
+  worldDir: string,
+  dimensionId: DimensionId,
+  dataVersion: number | undefined,
+  cx: number,
+  cz: number,
+): string {
+  const resolvedDir = path.resolve(worldDir);
+  let { regionDir } = resolveDimensionSubdirs(resolvedDir, dimensionId, dataVersion);
+  if (!dataVersion && !fs.existsSync(regionDir)) {
+    const migrated = resolveDimensionSubdirs(resolvedDir, dimensionId, 4780);
+    if (fs.existsSync(migrated.regionDir)) {
+      regionDir = migrated.regionDir;
+    }
+  }
+
+  const coords: ReadonlyArray<readonly [number, number]> = [
+    [cx, cz],
+    [cx - 1, cz],
+    [cx + 1, cz],
+    [cx, cz - 1],
+    [cx, cz + 1],
+  ];
+  const uniqueRegions = new Map<string, readonly [number, number]>();
+  for (let i = 0; i < coords.length; i++) {
+    const [qcx, qcz] = coords[i]!;
+    const rx = floorDiv(qcx, 32);
+    const rz = floorDiv(qcz, 32);
+    const key = `${rx},${rz}`;
+    if (!uniqueRegions.has(key)) {
+      uniqueRegions.set(key, [rx, rz]);
+    }
+  }
+  const sortedRegions = [...uniqueRegions.values()].sort((a, b) => a[1] - b[1] || a[0] - b[0]);
+
+  const nowMs = performance.now();
+  const parts: string[] = [];
+  for (let i = 0; i < sortedRegions.length; i++) {
+    const [rx, rz] = sortedRegions[i]!;
+    const p = path.join(regionDir, `r.${rx}.${rz}.mca`);
+    const stamp = statTileRegionCached(p, rx, rz, nowMs);
+    if (stamp !== null) {
+      parts.push(stamp);
     }
   }
   if (parts.length === 0) return "empty";
@@ -721,6 +890,7 @@ function buildResourceStackForPool(
 export class WorldTileWorkerPool {
   private readonly homeDir: string;
   private readonly maxMemoryCacheBytes: number;
+  private readonly maxChunk3DCacheBytes: number;
   private configuredThreads: number;
   private targetThreads: number;
   private readonly cpuThreads: number;
@@ -731,12 +901,19 @@ export class WorldTileWorkerPool {
   private readonly workers = new Map<number, WorkerSlot>();
   private readonly activeJobsByReqId = new Map<number, PoolWorkerJob>();
   private readonly queue: ActiveOrQueuedTileJob[] = [];
+  private readonly chunk3DQueue: ActiveOrQueuedChunk3DJob[] = [];
   private readonly pyramidQueue: ActiveOrQueuedPyramidJob[] = [];
   private readonly inFlightJobsByKey = new Map<string, ActiveOrQueuedTileJob>();
+  private readonly inFlightChunk3DByKey = new Map<string, ActiveOrQueuedChunk3DJob>();
+  private preferChunk3DNext = false;
 
   // Bounded byte LRU in-memory tile cache
   private readonly memoryCache = new Map<string, Uint8Array>();
   private memoryCacheBytes = 0;
+
+  // Bounded 128 MiB byte LRU in-memory RBM3 3D chunk mesh cache
+  private readonly chunk3DCache = new Map<string, Uint8Array>();
+  private chunk3DCacheBytes = 0;
 
   // Bounded RAM region pyramid cache (LRU max 4 dimensions) + singleflight deduplication
   private readonly pyramidCache = new Map<string, LoadedDimensionPyramid>();
@@ -754,6 +931,9 @@ export class WorldTileWorkerPool {
   // Main-thread shared palette snapshot + RBTA top-atlas cache by packFingerprint
   private readonly sharedPaletteCache = new Map<string, SharedPaletteCacheEntry>();
 
+  // Main-thread persistent shared static 3D block atlas cache by `${packFingerprint}|${mode}` (LRU max 8)
+  private readonly staticAtlas3DCache = new Map<string, BuiltStatic3DBlockAtlas>();
+
   // Tracked non-blocking disk cache writes so shutdown() drains cleanly without blocking streaming
   private readonly pendingDiskWrites = new Set<Promise<void>>();
 
@@ -762,6 +942,10 @@ export class WorldTileWorkerPool {
     this.maxMemoryCacheBytes = Math.max(
       1024 * 1024,
       Math.trunc(opts.maxMemoryCacheBytes ?? DEFAULT_MEMORY_CACHE_MAX_BYTES),
+    );
+    this.maxChunk3DCacheBytes = Math.max(
+      1024 * 1024,
+      Math.trunc(opts.maxChunk3DCacheBytes ?? DEFAULT_CHUNK_3D_CACHE_MAX_BYTES),
     );
     const computed = computeEffectiveMapRenderThreads(opts.configuredThreads);
     this.cpuThreads = computed.cpuThreads;
@@ -792,16 +976,23 @@ export class WorldTileWorkerPool {
     readonly inFlightCount: number;
     readonly memoryCacheBytes: number;
     readonly memoryCacheEntries: number;
+    readonly chunk3DCacheBytes: number;
+    readonly chunk3DCacheEntries: number;
   } {
     return {
       cpuThreads: this.cpuThreads,
       configuredThreads: this.configuredThreads,
       effectiveThreads: this.targetThreads,
       activeWorkers: this.workers.size,
-      queuedTasks: this.queue.length + this.pyramidQueue.length,
-      inFlightCount: this.inFlightJobsByKey.size + this.pyramidBuildInFlight.size,
+      queuedTasks: this.queue.length + this.chunk3DQueue.length + this.pyramidQueue.length,
+      inFlightCount:
+        this.inFlightJobsByKey.size +
+        this.inFlightChunk3DByKey.size +
+        this.pyramidBuildInFlight.size,
       memoryCacheBytes: this.memoryCacheBytes,
       memoryCacheEntries: this.memoryCache.size,
+      chunk3DCacheBytes: this.chunk3DCacheBytes,
+      chunk3DCacheEntries: this.chunk3DCache.size,
     };
   }
 
@@ -893,6 +1084,49 @@ export class WorldTileWorkerPool {
   }
 
   /**
+   * Builds (once per `${packFingerprint}|${mode}`) and caches the persistent shared static 3D block atlas
+   * on the main thread (LRU max 8) so workers receive `SerializedStatic3DAtlasMeta` via `set_atlas_3d`
+   * without ever repeating PNG atlas packing.
+   */
+  ensureStatic3DAtlas(
+    packFingerprint: string,
+    mode: "textured" | "semantic_clay",
+    vanillaCacheZipPath: string | undefined,
+    customPackPaths: readonly string[],
+  ): {
+    readonly atlas: BuiltStatic3DBlockAtlas;
+    readonly cacheHit: boolean;
+    readonly cacheKey: string;
+  } {
+    const cacheKey = `${packFingerprint}|${mode}`;
+    const cached = this.staticAtlas3DCache.get(cacheKey);
+    if (cached) {
+      this.staticAtlas3DCache.delete(cacheKey);
+      this.staticAtlas3DCache.set(cacheKey, cached);
+      return { atlas: cached, cacheHit: true, cacheKey };
+    }
+
+    const stack: ResolvedResourceStack =
+      mode === "semantic_clay"
+        ? {
+            vanilla: { label: "semantic-clay-only", files: new Map() },
+            customPacks: [],
+            mergedFiles: new Map(),
+            overriddenPaths: new Set(),
+          }
+        : buildResourceStackForPool(vanillaCacheZipPath, customPackPaths);
+
+    const atlas = buildStatic3DBlockAtlas(stack, mode);
+    while (this.staticAtlas3DCache.size >= MAX_STATIC_ATLAS_3D_CACHE_ENTRIES) {
+      const oldest = this.staticAtlas3DCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.staticAtlas3DCache.delete(oldest);
+    }
+    this.staticAtlas3DCache.set(cacheKey, atlas);
+    return { atlas, cacheHit: false, cacheKey };
+  }
+
+  /**
    * Cancels BOTH queued AND currently-running worker tile jobs belonging to older viewport generations
    * (`job.scopeKey === scopeKey && job.generation < minGeneration`) using `<10ms` SAB atomic preemption.
    * When `retainTileCoordKeys` contains `job.tileCoordKey`, preserves the job and promotes its generation
@@ -945,12 +1179,82 @@ export class WorldTileWorkerPool {
     return cancelled;
   }
 
+  /**
+   * Cancels BOTH queued AND currently-running 3D chunk meshing jobs belonging to older viewport generations
+   * (`job.scopeKey === scopeKey && job.generation < minGeneration`) using `<10ms` SAB atomic preemption.
+   * When `retainChunkCoordKeys` contains `job.chunkCoordKey` (`"${cx},${cz}"`), preserves the job and promotes
+   * its generation instead of cancelling it. NEVER interferes with 2D tile or region pyramid jobs.
+   */
+  cancelOlderChunk3DGenerations(
+    scopeKey: string,
+    minGeneration: number,
+    retainChunkCoordKeys?: ReadonlySet<string>,
+  ): number {
+    let cancelled = 0;
+    let promotedQueued = false;
+
+    for (let i = this.chunk3DQueue.length - 1; i >= 0; i--) {
+      const job = this.chunk3DQueue[i]!;
+      if (job.scopeKey === scopeKey && job.generation < minGeneration) {
+        if (retainChunkCoordKeys?.has(job.chunkCoordKey)) {
+          job.generation = Math.max(job.generation, minGeneration);
+          promotedQueued = true;
+          continue;
+        }
+        this.chunk3DQueue.splice(i, 1);
+        this.cancelChunk3DJobInternal(
+          job,
+          new TileRequestCancelledError("TILE_REQUEST_CANCELLED_STALE_GENERATION"),
+        );
+        cancelled++;
+      }
+    }
+    if (promotedQueued && this.chunk3DQueue.length > 1) {
+      this.chunk3DQueue.sort((a, b) =>
+        a.generation !== b.generation ? b.generation - a.generation : a.priority - b.priority,
+      );
+    }
+
+    for (const slot of this.workers.values()) {
+      if (slot.activeReqId === null) continue;
+      const job = this.activeJobsByReqId.get(slot.activeReqId);
+      if (
+        job &&
+        job.kind === "chunk_3d" &&
+        job.scopeKey === scopeKey &&
+        job.generation < minGeneration
+      ) {
+        if (retainChunkCoordKeys?.has(job.chunkCoordKey)) {
+          job.generation = Math.max(job.generation, minGeneration);
+          continue;
+        }
+        Atomics.store(slot.cancelView, 0, job.reqId);
+        this.activeJobsByReqId.delete(job.reqId);
+        this.cancelChunk3DJobInternal(
+          job,
+          new TileRequestCancelledError("TILE_REQUEST_CANCELLED_STALE_GENERATION"),
+        );
+        cancelled++;
+      }
+    }
+
+    return cancelled;
+  }
+
   /** Fast gzip-1 wire compression cached by raw tile buffer identity (`WeakMap`, auto-GC on LRU eviction). */
   compressTileForWire(raw: Uint8Array): {
     readonly frameType: 1 | 3;
     readonly payload: Uint8Array;
   } {
     return compressTileForWire(raw);
+  }
+
+  /** Fast gzip-1 wire compression cached by raw RBM3 chunk mesh buffer identity (`WeakMap`, auto-GC on LRU eviction). */
+  compressChunk3DForWire(raw: Uint8Array): {
+    readonly frameType: 1 | 3;
+    readonly payload: Uint8Array;
+  } {
+    return compressChunk3DForWire(raw);
   }
 
   /**
@@ -970,17 +1274,21 @@ export class WorldTileWorkerPool {
     this.invalidateRegionPyramids();
   }
 
-  /** Clears in-memory LRU tile, shared palette, top-atlas, dimension pyramid, and 1s region mtime caches. */
+  /** Clears in-memory LRU tile, 3D chunk, shared palette, static 3D atlas, top-atlas, dimension pyramid, and 1s region mtime caches. */
   clearMemoryCaches(): void {
     this.memoryCache.clear();
     this.memoryCacheBytes = 0;
+    this.chunk3DCache.clear();
+    this.chunk3DCacheBytes = 0;
     this.sharedPaletteCache.clear();
+    this.staticAtlas3DCache.clear();
     this.pyramidClearGeneration++;
     this.pyramidCache.clear();
     this.pyramidBuildInFlight.clear();
     this.invalidateRegionPyramids();
     for (const slot of this.workers.values()) {
       slot.sentPaletteFingerprints.clear();
+      slot.sentAtlas3DKeys.clear();
     }
   }
 
@@ -1022,6 +1330,83 @@ export class WorldTileWorkerPool {
         Atomics.store(job.runningSlot.cancelView, 0, job.reqId);
         this.activeJobsByReqId.delete(job.reqId);
       }
+    }
+  }
+
+  private cancelChunk3DJobInternal(job: ActiveOrQueuedChunk3DJob, err: Error): void {
+    if (job.settled) return;
+    job.settled = true;
+    if (this.inFlightChunk3DByKey.get(job.cacheKey) === job) {
+      this.inFlightChunk3DByKey.delete(job.cacheKey);
+    }
+    const waiters = [...job.waiters];
+    job.waiters.clear();
+    for (const w of waiters) {
+      w.cleanup();
+      w.reject(err);
+    }
+  }
+
+  private detachChunk3DWaiter(job: ActiveOrQueuedChunk3DJob, waiter: TileWaiter, err: Error): void {
+    if (!job.waiters.delete(waiter)) return;
+    waiter.cleanup();
+    waiter.reject(err);
+
+    if (job.waiters.size === 0 && !job.settled) {
+      job.settled = true;
+      if (this.inFlightChunk3DByKey.get(job.cacheKey) === job) {
+        this.inFlightChunk3DByKey.delete(job.cacheKey);
+      }
+      const qIdx = this.chunk3DQueue.indexOf(job);
+      if (qIdx >= 0) {
+        this.chunk3DQueue.splice(qIdx, 1);
+      } else if (job.runningSlot && job.runningSlot.activeReqId === job.reqId) {
+        Atomics.store(job.runningSlot.cancelView, 0, job.reqId);
+        this.activeJobsByReqId.delete(job.reqId);
+      }
+    }
+  }
+
+  private buildChunk3DCacheKey(
+    req: WorldChunk3DRequest,
+    neighborRegionMtimeStamp: string,
+  ): string {
+    return [
+      req.worldId,
+      String(req.bindingEpoch),
+      req.dimensionId,
+      req.mode,
+      req.hideFluids ? "1" : "0",
+      `${req.chunkX},${req.chunkZ}`,
+      req.packFingerprint,
+      req.deltaDigest,
+      neighborRegionMtimeStamp,
+    ].join("|");
+  }
+
+  private chunk3DMemoryGet(cacheKey: string): Uint8Array | undefined {
+    const hit = this.chunk3DCache.get(cacheKey);
+    if (!hit) return undefined;
+    this.chunk3DCache.delete(cacheKey);
+    this.chunk3DCache.set(cacheKey, hit);
+    return hit;
+  }
+
+  private chunk3DMemorySet(cacheKey: string, bytes: Uint8Array): void {
+    if (bytes.byteLength > this.maxChunk3DCacheBytes) return;
+    const prev = this.chunk3DCache.get(cacheKey);
+    if (prev) {
+      this.chunk3DCacheBytes -= prev.byteLength;
+      this.chunk3DCache.delete(cacheKey);
+    }
+    this.chunk3DCache.set(cacheKey, bytes);
+    this.chunk3DCacheBytes += bytes.byteLength;
+    while (this.chunk3DCacheBytes > this.maxChunk3DCacheBytes && this.chunk3DCache.size > 0) {
+      const oldestKey = this.chunk3DCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldestVal = this.chunk3DCache.get(oldestKey)!;
+      this.chunk3DCache.delete(oldestKey);
+      this.chunk3DCacheBytes -= oldestVal.byteLength;
     }
   }
 
@@ -1786,6 +2171,187 @@ export class WorldTileWorkerPool {
     };
   }
 
+  /**
+   * Streams or serves from 128 MiB RAM LRU a full-height (`16 x sizeY x 16`) `RBM3` binary 3D chunk mesh,
+   * reusing the shared 20-worker pool, persistent static 3D atlas broadcast, in-flight deduplication,
+   * generation/priority scheduling, and `<10ms` SAB preemption.
+   */
+  async getChunkMesh3D(req: WorldChunk3DRequest, signalArg?: AbortSignal): Promise<WorldChunk3DResult> {
+    if (this.isShuttingDown) {
+      throw new Error("TILE_POOL_SHUTDOWN");
+    }
+
+    const signal = signalArg ?? req.signal;
+    if (signal?.aborted) {
+      throw new TileRequestCancelledError("TILE_REQUEST_ABORTED");
+    }
+
+    const neighborRegionMtimeStamp = computeChunkNeighborRegionMtimeStamp(
+      req.worldDir,
+      req.dimensionId,
+      req.dataVersion,
+      req.chunkX,
+      req.chunkZ,
+    );
+    const fullCacheKey = this.buildChunk3DCacheKey(req, neighborRegionMtimeStamp);
+    const atlasCacheKey = `${req.packFingerprint}|${req.mode}`;
+
+    // 1. Bounded 128 MiB RAM LRU hit
+    const ramHit = this.chunk3DMemoryGet(fullCacheKey);
+    if (ramHit) {
+      const existingAtlas = this.staticAtlas3DCache.get(atlasCacheKey);
+      const atlasKey =
+        existingAtlas?.meta.atlasKey ??
+        this.ensureStatic3DAtlas(
+          req.packFingerprint,
+          req.mode,
+          req.vanillaCacheZipPath,
+          req.customPackPaths,
+        ).atlas.meta.atlasKey;
+      return { binary: ramHit, cacheHit: true, cacheKey: fullCacheKey, atlasKey };
+    }
+
+    // 2. Deduplicate onto existing in-flight 3D chunk job (promoting generation/priority if newer)
+    const existingJob = this.inFlightChunk3DByKey.get(fullCacheKey);
+    if (existingJob && !existingJob.settled) {
+      const reqGen = req.generation ?? 0;
+      const reqPrio = req.priority ?? 0;
+      if (
+        reqGen > existingJob.generation ||
+        (reqGen === existingJob.generation && reqPrio < existingJob.priority)
+      ) {
+        existingJob.generation = Math.max(existingJob.generation, reqGen);
+        existingJob.priority = Math.min(existingJob.priority, reqPrio);
+        const qIdx = this.chunk3DQueue.indexOf(existingJob);
+        if (qIdx >= 0) {
+          this.chunk3DQueue.splice(qIdx, 1);
+          this.insertSortedIntoChunk3DQueue(existingJob);
+        }
+      }
+      const existingAtlas = this.staticAtlas3DCache.get(atlasCacheKey);
+      const atlasKey =
+        existingAtlas?.meta.atlasKey ??
+        this.ensureStatic3DAtlas(
+          req.packFingerprint,
+          req.mode,
+          req.vanillaCacheZipPath,
+          req.customPackPaths,
+        ).atlas.meta.atlasKey;
+      const binary = await this.attachChunk3DWaiter(existingJob, signal);
+      return { binary, cacheHit: true, cacheKey: fullCacheKey, atlasKey };
+    }
+
+    // 3. Ensure persistent static 3D atlas ONCE on main thread before dispatching across worker slots
+    const ensuredAtlas = this.ensureStatic3DAtlas(
+      req.packFingerprint,
+      req.mode,
+      req.vanillaCacheZipPath,
+      req.customPackPaths,
+    );
+    if (signal?.aborted) {
+      throw new TileRequestCancelledError("TILE_REQUEST_ABORTED");
+    }
+
+    const t0 = performance.now();
+    const reqId = this.allocReqId();
+    const haloEntries = filterUncommittedEntriesForChunkHalo(
+      req.uncommittedEntries,
+      req.chunkX,
+      req.chunkZ,
+    );
+    const payload: TileWorkerMeshChunk3DRequest = {
+      type: "mesh_chunk_3d",
+      reqId,
+      worldDir: path.resolve(req.worldDir),
+      dimensionId: req.dimensionId,
+      dataVersion: req.dataVersion,
+      chunkX: req.chunkX,
+      chunkZ: req.chunkZ,
+      mode: req.mode,
+      hideFluids: req.hideFluids,
+      packFingerprint: req.packFingerprint,
+      atlasCacheKey: ensuredAtlas.cacheKey,
+      vanillaCacheZipPath: req.vanillaCacheZipPath,
+      customPackPaths: [...req.customPackPaths],
+      ...(haloEntries && haloEntries.length > 0 ? { uncommittedEntries: haloEntries } : {}),
+    };
+
+    const job: ActiveOrQueuedChunk3DJob = {
+      kind: "chunk_3d",
+      reqId,
+      cacheKey: fullCacheKey,
+      chunkCoordKey: `${req.chunkX},${req.chunkZ}`,
+      packFingerprint: req.packFingerprint,
+      atlasCacheKey: ensuredAtlas.cacheKey,
+      scopeKey: req.scopeKey ?? `chunk3d:${req.worldId}:${req.dimensionId}`,
+      generation: req.generation ?? 0,
+      priority: req.priority ?? 0,
+      payload,
+      waiters: new Set(),
+      runningSlot: null,
+      settled: false,
+    };
+
+    this.inFlightChunk3DByKey.set(fullCacheKey, job);
+    const waitPromise = this.attachChunk3DWaiter(job, signal);
+    this.insertSortedIntoChunk3DQueue(job);
+    this.pumpQueue();
+
+    const binary = await waitPromise;
+    return {
+      binary,
+      cacheHit: false,
+      cacheKey: fullCacheKey,
+      atlasKey: ensuredAtlas.atlas.meta.atlasKey,
+      elapsedMs: Math.round((performance.now() - t0) * 100) / 100,
+    };
+  }
+
+  private attachChunk3DWaiter(job: ActiveOrQueuedChunk3DJob, signal?: AbortSignal): Promise<Uint8Array> {
+    if (signal?.aborted) {
+      return Promise.reject(new TileRequestCancelledError("TILE_REQUEST_ABORTED"));
+    }
+    return new Promise<Uint8Array>((resolve, reject) => {
+      let onAbort: (() => void) | null = null;
+      const waiter: TileWaiter = {
+        resolve,
+        reject,
+        cleanup: () => {
+          if (signal && onAbort) {
+            signal.removeEventListener("abort", onAbort);
+            onAbort = null;
+          }
+        },
+      };
+      if (signal) {
+        onAbort = () => {
+          this.detachChunk3DWaiter(
+            job,
+            waiter,
+            new TileRequestCancelledError("TILE_REQUEST_ABORTED"),
+          );
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      job.waiters.add(waiter);
+    });
+  }
+
+  private insertSortedIntoChunk3DQueue(job: ActiveOrQueuedChunk3DJob): void {
+    let insertAt = this.chunk3DQueue.length;
+    for (let i = 0; i < this.chunk3DQueue.length; i++) {
+      const cur = this.chunk3DQueue[i]!;
+      if (
+        job.generation > cur.generation ||
+        (job.generation === cur.generation && job.priority < cur.priority)
+      ) {
+        insertAt = i;
+        break;
+      }
+    }
+    this.chunk3DQueue.splice(insertAt, 0, job);
+  }
+
   private attachWaiter(job: ActiveOrQueuedTileJob, signal?: AbortSignal): Promise<Uint8Array> {
     if (signal?.aborted) {
       return Promise.reject(new TileRequestCancelledError("TILE_REQUEST_ABORTED"));
@@ -1841,6 +2407,7 @@ export class WorldTileWorkerPool {
       cancelSab,
       cancelView,
       sentPaletteFingerprints: new Set(),
+      sentAtlas3DKeys: new Set(),
       busy: false,
       retireAfterIdle: false,
       activeReqId: null,
@@ -1862,6 +2429,11 @@ export class WorldTileWorkerPool {
         if (job && !job.settled) {
           if (job.kind === "tile") {
             this.cancelJobInternal(
+              job,
+              new TileRequestCancelledError("TILE_REQUEST_CANCELLED_STALE_GENERATION"),
+            );
+          } else if (job.kind === "chunk_3d") {
+            this.cancelChunk3DJobInternal(
               job,
               new TileRequestCancelledError("TILE_REQUEST_CANCELLED_STALE_GENERATION"),
             );
@@ -1891,6 +2463,28 @@ export class WorldTileWorkerPool {
           this.cancelJobInternal(
             job,
             new Error(msg.error ?? "Tile worker failed without message"),
+          );
+        }
+      } else if (msg.type === "chunk_mesh_3d_result") {
+        if (msg.ok && msg.binaryBuffer) {
+          const bytes = new Uint8Array(msg.binaryBuffer);
+          if (job && job.kind === "chunk_3d" && !job.settled) {
+            job.settled = true;
+            if (this.inFlightChunk3DByKey.get(job.cacheKey) === job) {
+              this.inFlightChunk3DByKey.delete(job.cacheKey);
+            }
+            this.chunk3DMemorySet(job.cacheKey, bytes);
+            const waiters = [...job.waiters];
+            job.waiters.clear();
+            for (const w of waiters) {
+              w.cleanup();
+              w.resolve(bytes);
+            }
+          }
+        } else if (job && job.kind === "chunk_3d" && !job.settled) {
+          this.cancelChunk3DJobInternal(
+            job,
+            new Error(msg.error ?? "Chunk 3D worker failed without message"),
           );
         }
       } else if (msg.type === "region_pyramid_result") {
@@ -1959,6 +2553,8 @@ export class WorldTileWorkerPool {
           job.runningSlot = null;
           if (job.kind === "tile") {
             this.cancelJobInternal(job, new Error(reason));
+          } else if (job.kind === "chunk_3d") {
+            this.cancelChunk3DJobInternal(job, new Error(reason));
           } else if (!job.settled) {
             job.settled = true;
             job.reject(new Error(reason));
@@ -2002,10 +2598,54 @@ export class WorldTileWorkerPool {
     slot.sentPaletteFingerprints.add(packFingerprint);
   }
 
-  private pumpQueue(): void {
-    if (this.isShuttingDown || (this.queue.length === 0 && this.pyramidQueue.length === 0)) return;
+  private ensureWorkerHasAtlas3D(slot: WorkerSlot, atlasCacheKey: string): void {
+    if (slot.sentAtlas3DKeys.has(atlasCacheKey)) return;
+    const built = this.staticAtlas3DCache.get(atlasCacheKey);
+    if (!built) return;
+    const msg: TileWorkerSetAtlas3DMessage = {
+      type: "set_atlas_3d",
+      cacheKey: atlasCacheKey,
+      meta: built.meta,
+    };
+    slot.worker.postMessage(msg);
+    slot.sentAtlas3DKeys.add(atlasCacheKey);
+  }
 
-    while (this.queue.length > 0 || this.pyramidQueue.length > 0) {
+  private dequeueNextTileJob(): ActiveOrQueuedTileJob | undefined {
+    while (this.queue.length > 0) {
+      const candidate = this.queue.shift()!;
+      if (!candidate.settled && candidate.waiters.size > 0) {
+        return candidate;
+      }
+    }
+    return undefined;
+  }
+
+  private dequeueNextChunk3DJob(): ActiveOrQueuedChunk3DJob | undefined {
+    while (this.chunk3DQueue.length > 0) {
+      const candidate = this.chunk3DQueue.shift()!;
+      if (!candidate.settled && candidate.waiters.size > 0) {
+        return candidate;
+      }
+    }
+    return undefined;
+  }
+
+  private pumpQueue(): void {
+    if (
+      this.isShuttingDown ||
+      (this.queue.length === 0 &&
+        this.chunk3DQueue.length === 0 &&
+        this.pyramidQueue.length === 0)
+    ) {
+      return;
+    }
+
+    while (
+      this.queue.length > 0 ||
+      this.chunk3DQueue.length > 0 ||
+      this.pyramidQueue.length > 0
+    ) {
       let idleSlot: WorkerSlot | undefined;
       for (const slot of this.workers.values()) {
         if (!slot.busy && !slot.retireAfterIdle) {
@@ -2022,14 +2662,14 @@ export class WorldTileWorkerPool {
       }
 
       let job: PoolWorkerJob | undefined;
-      while (this.queue.length > 0) {
-        const candidate = this.queue.shift()!;
-        if (!candidate.settled && candidate.waiters.size > 0) {
-          job = candidate;
-          break;
-        }
+      if (this.preferChunk3DNext) {
+        job = this.dequeueNextChunk3DJob() ?? this.dequeueNextTileJob();
+      } else {
+        job = this.dequeueNextTileJob() ?? this.dequeueNextChunk3DJob();
       }
-      if (!job) {
+      if (job) {
+        this.preferChunk3DNext = !this.preferChunk3DNext;
+      } else {
         while (this.pyramidQueue.length > 0) {
           const candidate = this.pyramidQueue.shift()!;
           if (!candidate.settled) {
@@ -2049,7 +2689,11 @@ export class WorldTileWorkerPool {
 
       // Clear cancel word BEFORE dispatching job to this slot
       Atomics.store(idleSlot.cancelView, 0, 0);
-      this.ensureWorkerHasPalette(idleSlot, job.packFingerprint);
+      if (job.kind === "chunk_3d") {
+        this.ensureWorkerHasAtlas3D(idleSlot, job.atlasCacheKey);
+      } else {
+        this.ensureWorkerHasPalette(idleSlot, job.packFingerprint);
+      }
       idleSlot.worker.postMessage(job.payload as TileWorkerRequest);
     }
   }
@@ -2062,6 +2706,10 @@ export class WorldTileWorkerPool {
     while (this.queue.length > 0) {
       const job = this.queue.shift()!;
       this.cancelJobInternal(job, shutdownErr);
+    }
+    while (this.chunk3DQueue.length > 0) {
+      const cJob = this.chunk3DQueue.shift()!;
+      this.cancelChunk3DJobInternal(cJob, shutdownErr);
     }
     while (this.pyramidQueue.length > 0) {
       const pJob = this.pyramidQueue.shift()!;
@@ -2079,6 +2727,8 @@ export class WorldTileWorkerPool {
       }
       if (job.kind === "tile") {
         this.cancelJobInternal(job, shutdownErr);
+      } else if (job.kind === "chunk_3d") {
+        this.cancelChunk3DJobInternal(job, shutdownErr);
       } else if (!job.settled) {
         job.settled = true;
         job.reject(shutdownErr);
@@ -2093,11 +2743,15 @@ export class WorldTileWorkerPool {
     ]);
     this.memoryCache.clear();
     this.memoryCacheBytes = 0;
+    this.chunk3DCache.clear();
+    this.chunk3DCacheBytes = 0;
     this.sharedPaletteCache.clear();
+    this.staticAtlas3DCache.clear();
     this.pyramidCache.clear();
     this.pyramidBuildInFlight.clear();
     this.pendingPyramidWritesByPath.clear();
     this.inFlightJobsByKey.clear();
+    this.inFlightChunk3DByKey.clear();
     invalidateTileRegionMtimeCache();
   }
 }

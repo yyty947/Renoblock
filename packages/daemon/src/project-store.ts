@@ -16240,6 +16240,114 @@ export class ProjectStore {
     });
   }
 
+  prepareWorldChunk3DBatch(
+    projectId: ProjectId,
+    opts: {
+      readonly dimensionId?: DimensionId | string;
+      readonly mode?: "textured" | "semantic_clay";
+      readonly hideFluids?: boolean;
+      readonly includeUncommitted?: boolean;
+    } = {},
+  ): {
+    readonly worldId: string;
+    readonly bindingEpoch: number;
+    readonly worldDir: string;
+    readonly dimensionId: DimensionId;
+    readonly dataVersion?: number;
+    readonly mode: "textured" | "semantic_clay";
+    readonly hideFluids: boolean;
+    readonly packFingerprint: string;
+    readonly vanillaCacheZipPath?: string;
+    readonly customPackPaths: readonly string[];
+    readonly vanillaAssetsMissing: boolean;
+    readonly deltaDigest: string;
+    readonly uncommittedEntries?: readonly (readonly [string, string | null])[];
+    readonly scopeKey: string;
+  } {
+    const state = this.readPersistedState(projectId);
+    const ref = this.resolveProjectWholeWorldRef(state);
+    const dim = opts.dimensionId
+      ? normalizeDimensionId(String(opts.dimensionId))
+      : ref.defaultDimensionId;
+    const mode: "textured" | "semantic_clay" =
+      opts.mode === "semantic_clay" ? "semantic_clay" : "textured";
+    const hideFluids = Boolean(opts.hideFluids);
+    const includeUncommitted = opts.includeUncommitted !== false;
+
+    const effectivePacks = this.resolveEffectivePackPaths(state);
+    const { status, stamp, existingPacks } = this.getPackCacheStamp(effectivePacks, state.record.versionId);
+    const packFingerprint = crypto
+      .createHash("sha256")
+      .update(`${this.globalPacksGeneration}\n${stamp}`)
+      .digest("hex")
+      .slice(0, 16);
+
+    let deltaDigest = "base";
+    let uncommittedEntries: (readonly [string, string | null])[] | undefined;
+    if (includeUncommitted) {
+      const deltaStore = this.getWorldDeltaStore(projectId);
+      const deltaMap = buildUncommittedDeltaMapForDimension(deltaStore, dim);
+      if (deltaMap.size > 0) {
+        deltaDigest = computeWorldDeltaDigest(deltaStore, dim);
+        uncommittedEntries = [...deltaMap.entries()];
+      } else {
+        deltaDigest = "none";
+      }
+    }
+
+    return {
+      worldId: ref.worldId,
+      bindingEpoch: ref.bindingEpoch,
+      worldDir: ref.realWorldDir,
+      dimensionId: dim,
+      dataVersion: ref.dataVersion > 0 ? ref.dataVersion : undefined,
+      mode,
+      hideFluids,
+      packFingerprint,
+      vanillaCacheZipPath: status.cached ? status.cacheZipPath : undefined,
+      customPackPaths: existingPacks,
+      vanillaAssetsMissing: !status.cached,
+      deltaDigest,
+      uncommittedEntries,
+      scopeKey: `chunk3d:${projectId}:${dim}`,
+    };
+  }
+
+  getWorldStatic3DAtlas(
+    projectId: ProjectId,
+    mode: "textured" | "semantic_clay" = "textured",
+  ): {
+    readonly pngBytes: Uint8Array;
+    readonly atlasKey: string;
+    readonly width: number;
+    readonly height: number;
+    readonly vanillaAssetsMissing: boolean;
+  } {
+    const state = this.readPersistedState(projectId);
+    const effectivePacks = this.resolveEffectivePackPaths(state);
+    const { status, stamp, existingPacks } = this.getPackCacheStamp(effectivePacks, state.record.versionId);
+    const packFingerprint = crypto
+      .createHash("sha256")
+      .update(`${this.globalPacksGeneration}\n${stamp}`)
+      .digest("hex")
+      .slice(0, 16);
+    const normalizedMode: "textured" | "semantic_clay" =
+      mode === "semantic_clay" ? "semantic_clay" : "textured";
+    const { atlas } = this.tilePool.ensureStatic3DAtlas(
+      packFingerprint,
+      normalizedMode,
+      status.cached ? status.cacheZipPath : undefined,
+      existingPacks,
+    );
+    return {
+      pngBytes: atlas.pngBytes,
+      atlasKey: atlas.meta.atlasKey,
+      width: atlas.meta.width,
+      height: atlas.meta.height,
+      vanillaAssetsMissing: !status.cached,
+    };
+  }
+
   async mutateWorldScope(
     projectId: ProjectId,
     opts:

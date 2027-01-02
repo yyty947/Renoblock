@@ -24,11 +24,15 @@ import {
 } from "@renoblock/contracts";
 import { decodeRegionPyramidFile, packSectionBlockStates } from "@renoblock/io";
 import {
+  BINARY_CHUNK_MESH_MAGIC,
+  decodeBinaryChunkMesh,
   decodeWorldMapTopAtlasBinary,
   WORLD_MAP_TOP_ATLAS_MAGIC_U32,
+  type DecodedBinaryChunkMesh,
 } from "@renoblock/render";
 import {
   buildUncommittedDeltaMapForDimension,
+  computeChunkNeighborRegionMtimeStamp,
   computeEffectiveMapRenderThreads,
   computeTileRegionMtimeStamp,
   extractNetWorldDeltaChangesFromIr,
@@ -2549,6 +2553,628 @@ test("Wave R2-B2 · Real read-only `City 3 compressed` 181-region 20-thread cold
         assert.equal(d.store.tilePool.getStats().activeWorkers, 0);
       }
     }
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 9. Wave R2-C2: Streaming 3D Chunk Meshing (`POST /world/chunks/stream`) &
+//    Shared Persistent Static 3D Atlas (`GET /world/atlas-3d`)
+// ---------------------------------------------------------------------------
+
+function parseChunkStreamFrames(raw: Uint8Array): Array<{
+  readonly frameType: number;
+  readonly chunkX: number;
+  readonly chunkZ: number;
+  readonly payload: Uint8Array;
+}> {
+  const frames: Array<{
+    readonly frameType: number;
+    readonly chunkX: number;
+    readonly chunkZ: number;
+    readonly payload: Uint8Array;
+  }> = [];
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  let pos = 0;
+  while (pos + 16 <= raw.byteLength) {
+    const frameType = dv.getUint32(pos, true);
+    const chunkX = dv.getInt32(pos + 4, true);
+    const chunkZ = dv.getInt32(pos + 8, true);
+    const payloadLen = dv.getUint32(pos + 12, true);
+    pos += 16;
+    assert.ok(pos + payloadLen <= raw.byteLength, `Truncated 3D chunk stream frame at offset ${pos}`);
+    frames.push({
+      frameType,
+      chunkX,
+      chunkZ,
+      payload: raw.subarray(pos, pos + payloadLen),
+    });
+    pos += payloadLen;
+  }
+  assert.equal(pos, raw.byteLength, "3D chunk stream must end cleanly on exact frame boundary");
+  return frames;
+}
+
+function decodeStreamedChunkFrameToRbm3(frame: {
+  readonly frameType: number;
+  readonly payload: Uint8Array;
+}): { readonly raw: Uint8Array; readonly mesh: DecodedBinaryChunkMesh } {
+  assert.ok(
+    frame.frameType === 1 || frame.frameType === 3,
+    `Expected RBM3 frameType 1 or 3, got ${frame.frameType}`,
+  );
+  const raw =
+    frame.frameType === 3
+      ? new Uint8Array(gunzipSync(frame.payload))
+      : new Uint8Array(frame.payload);
+  const magic = String.fromCharCode(raw[0] ?? 0, raw[1] ?? 0, raw[2] ?? 0, raw[3] ?? 0);
+  assert.equal(magic, BINARY_CHUNK_MESH_MAGIC);
+  return { raw, mesh: decodeBinaryChunkMesh(raw) };
+}
+
+function assertValidPngWithDimensions(
+  bytes: Uint8Array,
+  expectedWidth: number,
+  expectedHeight: number,
+): void {
+  assert.ok(bytes.byteLength >= 33, `PNG too short (${bytes.byteLength} bytes)`);
+  const pngSig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  for (let i = 0; i < pngSig.length; i++) {
+    assert.equal(bytes[i], pngSig[i], `Invalid PNG signature byte at index ${i}`);
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const ihdrWidth = dv.getUint32(16, false);
+  const ihdrHeight = dv.getUint32(20, false);
+  assert.equal(ihdrWidth, expectedWidth, "PNG IHDR width must match X-Renoblock-Atlas-Width");
+  assert.equal(ihdrHeight, expectedHeight, "PNG IHDR height must match X-Renoblock-Atlas-Height");
+}
+
+test("Wave R2-C2 · GET /world/atlas-3d + POST /world/chunks/stream (CSRF, RBM3 raw/gzip, >100-block vertical span, retainChunks preemption & 2D/3D isolation)", async () => {
+  const tmpHome = makeTempDir("rb-r2c2-stream-home-");
+  const worldDir = makeTempDir("rb-r2c2-stream-world-");
+  const daemon = new RenoblockDaemonServer({
+    homeDir: tmpHome,
+    port: 0,
+    writeDaemonInfo: false,
+    disableBrowserRender: true,
+  });
+
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    await writeSyntheticLevelDat(worldDir, {
+      levelName: "R2C2TallTowerWorld",
+      playerPos: [8, 65, 8],
+    });
+
+    // Build a full-height synthetic tower chunk (0,0) spanning Y=-50 to Y=+120 (171 blocks > 100 blocks!)
+    // plus adjacent chunks and water to verify zero 33-block truncation + hideFluids.
+    const tallBlocks: SyntheticChunkBlock[] = [];
+    for (let z = 0; z < 16; z++) {
+      for (let x = 0; x < 16; x++) {
+        tallBlocks.push({ lx: x, wy: -50, lz: z, name: "minecraft:deepslate" });
+        tallBlocks.push({ lx: x, wy: 64, lz: z, name: "minecraft:stone_bricks" });
+      }
+    }
+    for (let wy = -49; wy <= 120; wy++) {
+      tallBlocks.push({ lx: 7, wy, lz: 7, name: wy % 2 === 0 ? "minecraft:oak_planks" : "minecraft:bricks" });
+      tallBlocks.push({ lx: 8, wy, lz: 7, name: "minecraft:glass" });
+    }
+    tallBlocks.push({ lx: 4, wy: 65, lz: 4, name: "minecraft:water" });
+    tallBlocks.push({ lx: 5, wy: 65, lz: 4, name: "minecraft:water" });
+
+    const r00Chunks = [
+      { lx: 0, lz: 0, rawNbt: await buildChunkNbtBytes({ cx: 0, cz: 0, blocks: tallBlocks }) },
+      { lx: 1, lz: 0, rawNbt: await buildChunkNbtBytes({ cx: 1, cz: 0, floorBlock: "minecraft:grass_block", floorY: 64 }) },
+      { lx: 0, lz: 1, rawNbt: await buildChunkNbtBytes({ cx: 0, cz: 1, floorBlock: "minecraft:sand", floorY: 63 }) },
+      { lx: 1, lz: 1, rawNbt: await buildChunkNbtBytes({ cx: 1, cz: 1, floorBlock: "minecraft:cobblestone", floorY: 64 }) },
+    ];
+    fs.writeFileSync(path.join(worldDir, "region", "r.0.0.mca"), packMcaRegion(r00Chunks));
+
+    await daemon.start();
+    const baseUrl = daemon.baseUrl;
+    const headers = { "Content-Type": "application/json", "X-Renoblock-Csrf": daemon.csrfToken };
+
+    const openRes = await fetch(`${baseUrl}/api/projects/open-world`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ worldDir }),
+    });
+    assert.equal(openRes.status, 201);
+    const opened = (await openRes.json()) as { project: { record: { projectId: ProjectId } } };
+    const projectId = opened.project.record.projectId;
+
+    // 1. GET /api/projects/:id/world/atlas-3d for textured, semantic_clay, clay alias & validation
+    const texAtlasRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/atlas-3d?mode=textured`);
+    assert.equal(texAtlasRes.status, 200);
+    assert.equal(texAtlasRes.headers.get("content-type"), "image/png");
+    assert.equal(texAtlasRes.headers.get("cache-control"), "private, max-age=60");
+    assert.equal(texAtlasRes.headers.get("x-content-type-options"), "nosniff");
+    const texAtlasKey = texAtlasRes.headers.get("x-renoblock-atlas-key") ?? "";
+    const texWidth = Number(texAtlasRes.headers.get("x-renoblock-atlas-width"));
+    const texHeight = Number(texAtlasRes.headers.get("x-renoblock-atlas-height"));
+    const texMissing = texAtlasRes.headers.get("x-renoblock-vanilla-missing");
+    assert.ok(texAtlasKey.length >= 8, `Expected non-empty X-Renoblock-Atlas-Key, got "${texAtlasKey}"`);
+    assert.ok(Number.isInteger(texWidth) && texWidth > 0, `Invalid atlas width: ${texWidth}`);
+    assert.ok(Number.isInteger(texHeight) && texHeight > 0, `Invalid atlas height: ${texHeight}`);
+    assert.ok(texMissing === "0" || texMissing === "1", `Expected "0" or "1", got ${texMissing}`);
+    const texPngBytes = new Uint8Array(await texAtlasRes.arrayBuffer());
+    assertValidPngWithDimensions(texPngBytes, texWidth, texHeight);
+
+    // ETag 304 conditional cache hit
+    const tex304Res = await fetch(`${baseUrl}/api/projects/${projectId}/world/atlas-3d`, {
+      headers: { "If-None-Match": `"${texAtlasKey}"` },
+    });
+    assert.equal(tex304Res.status, 304);
+    assert.equal(tex304Res.headers.get("x-renoblock-atlas-key"), texAtlasKey);
+
+    const clayAtlasRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/atlas-3d?mode=semantic_clay`);
+    assert.equal(clayAtlasRes.status, 200);
+    const clayAtlasKey = clayAtlasRes.headers.get("x-renoblock-atlas-key") ?? "";
+    const clayWidth = Number(clayAtlasRes.headers.get("x-renoblock-atlas-width"));
+    const clayHeight = Number(clayAtlasRes.headers.get("x-renoblock-atlas-height"));
+    assert.ok(clayAtlasKey.length >= 8);
+    assert.ok(Number.isInteger(clayWidth) && clayWidth > 0);
+    assert.ok(Number.isInteger(clayHeight) && clayHeight > 0);
+    const clayPngBytes = new Uint8Array(await clayAtlasRes.arrayBuffer());
+    assertValidPngWithDimensions(clayPngBytes, clayWidth, clayHeight);
+
+    // ?mode=clay alias must match semantic_clay identically
+    const clayAliasRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/atlas-3d?mode=clay`);
+    assert.equal(clayAliasRes.status, 200);
+    assert.equal(clayAliasRes.headers.get("x-renoblock-atlas-key"), clayAtlasKey);
+    assert.deepEqual(new Uint8Array(await clayAliasRes.arrayBuffer()), clayPngBytes);
+
+    // Invalid mode -> 400
+    const badAtlasModeRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/atlas-3d?mode=invalid`);
+    assert.equal(badAtlasModeRes.status, 400);
+
+    // 2. CSRF protection on POST /api/projects/:id/world/chunks/stream
+    const noCsrfRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/chunks/stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chunks: [{ cx: 0, cz: 0 }] }),
+    });
+    assert.equal(noCsrfRes.status, 403);
+    const noCsrfJson = (await noCsrfRes.json()) as { error: string };
+    assert.equal(noCsrfJson.error, "CSRF_REQUIRED");
+
+    // Validation errors -> 400
+    const badBodyRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/chunks/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ mode: "bogus", chunks: [{ cx: 0, cz: 0 }] }),
+    });
+    assert.equal(badBodyRes.status, 400);
+    const badRetainRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/chunks/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ chunks: [], retainChunks: [{ cx: 1.5, cz: 0 }] }),
+    });
+    assert.equal(badRetainRes.status, 400);
+
+    // 3. Raw frameType=1 stream + full vertical span > 100 blocks (zero 33-block truncation!)
+    const targetChunks = [
+      { cx: 0, cz: 0, priority: 0 },
+      { cx: 1, cz: 0, priority: 1 },
+      { cx: 0, cz: 1, priority: 2 },
+      { cx: 1, cz: 1, priority: 3 },
+    ];
+    const rawRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/chunks/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        dimensionId: "minecraft:overworld",
+        mode: "textured",
+        hideFluids: false,
+        includeUncommitted: true,
+        generation: 1,
+        acceptGzip: false,
+        chunks: targetChunks,
+      }),
+    });
+    assert.equal(rawRes.status, 200);
+    const rawFrames = parseChunkStreamFrames(new Uint8Array(await rawRes.arrayBuffer()));
+    assert.equal(rawFrames.length, 4);
+
+    const rawByCoord = new Map<string, Uint8Array>();
+    let tallChunkMesh: DecodedBinaryChunkMesh | null = null;
+    for (const f of rawFrames) {
+      assert.equal(f.frameType, 1, "acceptGzip:false MUST emit raw frameType=1");
+      const decoded = decodeStreamedChunkFrameToRbm3(f);
+      rawByCoord.set(`${f.chunkX},${f.chunkZ}`, decoded.raw);
+      assert.equal(decoded.mesh.header.chunkX, f.chunkX);
+      assert.equal(decoded.mesh.header.chunkZ, f.chunkZ);
+      assert.equal(decoded.mesh.header.atlasKey, texAtlasKey);
+      assert.equal(decoded.mesh.header.empty, false);
+      assert.ok(decoded.mesh.opaque.quadCount > 0, `Chunk (${f.chunkX},${f.chunkZ}) must emit opaque quads`);
+      if (f.chunkX === 0 && f.chunkZ === 0) {
+        tallChunkMesh = decoded.mesh;
+      }
+    }
+    assert.ok(tallChunkMesh, "Expected decoded tall chunk (0,0)");
+    assert.equal(tallChunkMesh.header.minY, -50, "Full-height minY must reach -50");
+    assert.equal(tallChunkMesh.header.maxY, 120, "Full-height maxY must reach +120");
+    assert.equal(tallChunkMesh.header.sizeY, 171, "Full vertical span must be 171 (>100, zero 33-block truncation)");
+    assert.ok(
+      tallChunkMesh.transparent.quadCount > 0,
+      "Expected transparent water/glass quads when hideFluids=false",
+    );
+
+    // 4. acceptGzip: true emits frameType=3 gzipped RBM3 matching raw byte-for-byte on gunzip!
+    const gzRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/chunks/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        dimensionId: "minecraft:overworld",
+        mode: "textured",
+        hideFluids: false,
+        includeUncommitted: true,
+        generation: 2,
+        acceptGzip: true,
+        chunks: targetChunks,
+      }),
+    });
+    assert.equal(gzRes.status, 200);
+    const gzFrames = parseChunkStreamFrames(new Uint8Array(await gzRes.arrayBuffer()));
+    assert.equal(gzFrames.length, 4);
+    for (const f of gzFrames) {
+      const coord = `${f.chunkX},${f.chunkZ}`;
+      const expectedRaw = rawByCoord.get(coord)!;
+      assert.equal(f.frameType, 3, `Expected frameType=3 gzipped RBM3 for chunk ${coord}`);
+      assert.ok(
+        f.payload.byteLength < expectedRaw.byteLength * 0.85,
+        `Expected gzip payload (${f.payload.byteLength}) < 85% of raw (${expectedRaw.byteLength})`,
+      );
+      const { raw: inflated, mesh } = decodeStreamedChunkFrameToRbm3(f);
+      assert.deepEqual(inflated, expectedRaw, `Gunzipped RBM3 must match raw byte-for-byte for ${coord}`);
+      assert.equal(mesh.header.chunkX, f.chunkX);
+      assert.equal(mesh.header.chunkZ, f.chunkZ);
+    }
+
+    // Mode "clay" -> uses semantic_clay atlasKey; uncommitted delta overlay extends maxY
+    await daemon.store.mergeWindowDeltaForProject(
+      projectId,
+      "minecraft:overworld",
+      { x: 0, y: 0, z: 0 },
+      [
+        {
+          x: 7,
+          y: 140,
+          z: 7,
+          prevStateStr: null,
+          nextStateStr: "minecraft:gold_block",
+          groupId: "grp/r2c2_spire",
+        },
+      ],
+    );
+    const clayOverlayRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/chunks/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        dimensionId: "minecraft:overworld",
+        mode: "clay",
+        hideFluids: true,
+        includeUncommitted: true,
+        generation: 3,
+        acceptGzip: true,
+        chunks: [{ cx: 0, cz: 0, priority: 0 }],
+      }),
+    });
+    assert.equal(clayOverlayRes.status, 200);
+    const clayOverlayFrames = parseChunkStreamFrames(new Uint8Array(await clayOverlayRes.arrayBuffer()));
+    assert.equal(clayOverlayFrames.length, 1);
+    const clayDecoded = decodeStreamedChunkFrameToRbm3(clayOverlayFrames[0]!).mesh;
+    assert.equal(clayDecoded.header.atlasKey, clayAtlasKey, 'mode="clay" must use semantic_clay atlasKey');
+    assert.equal(clayDecoded.header.hasOverlayDelta, true, "Uncommitted delta must mark hasOverlayDelta=true");
+    assert.equal(clayDecoded.header.maxY, 140, "Uncommitted delta spire at Y=140 must extend chunk maxY");
+
+    // 5. Neighbor region mtime stamp helper detects adjacent .mca changes after cache invalidation
+    invalidateTileRegionMtimeCache();
+    const nStampBefore = computeChunkNeighborRegionMtimeStamp(worldDir, "minecraft:overworld", 4671, 31, 0);
+    fs.writeFileSync(
+      path.join(worldDir, "region", "r.1.0.mca"),
+      packMcaRegion([{ lx: 0, lz: 0, rawNbt: await buildChunkNbtBytes({ cx: 32, cz: 0 }) }]),
+    );
+    invalidateTileRegionMtimeCache();
+    const nStampAfter = computeChunkNeighborRegionMtimeStamp(worldDir, "minecraft:overworld", 4671, 31, 0);
+    assert.notEqual(
+      nStampAfter,
+      nStampBefore,
+      "Chunk (31,0) neighbor mtime stamp must change when eastern neighbor region r.1.0.mca changes",
+    );
+
+    // 6. Deterministic retainChunks preemption protection vs non-retained cancellation + 2D/3D scope isolation
+    daemon.store.tilePool.clearMemoryCaches();
+    daemon.store.tilePool.setConfiguredThreads(1);
+
+    const chunkBatchCtx = daemon.store.prepareWorldChunk3DBatch(projectId, {
+      dimensionId: "minecraft:overworld",
+      mode: "textured",
+      hideFluids: false,
+      includeUncommitted: false,
+    });
+    const tileBatchCtx = daemon.store.prepareWorldMapTileBatch(projectId, {
+      dimensionId: "minecraft:overworld",
+      mode: "surface",
+      zoom: 1,
+      includeUncommitted: false,
+      includeTopTex: false,
+    });
+
+    // Enqueue 8 gen=50 3D chunk jobs + 1 concurrent 2D tile job (which MUST NOT be cancelled by 3D preemption!)
+    const tile2DPromise = daemon.store.tilePool.getTile({
+      ...tileBatchCtx,
+      tileX: 0,
+      tileZ: 0,
+      priority: 0,
+      generation: 10,
+    });
+    const gen50ChunkPromises = Array.from({ length: 8 }, (_, i) =>
+      daemon.store.tilePool.getChunkMesh3D({
+        ...chunkBatchCtx,
+        chunkX: 200 + i,
+        chunkZ: 0,
+        priority: i,
+        generation: 50,
+      }),
+    );
+    const settled50Promise = Promise.allSettled(gen50ChunkPromises);
+
+    const retain3D = new Set<string>(["200,0", "202,0", "205,0"]);
+    const cancelled3D = daemon.store.tilePool.cancelOlderChunk3DGenerations(
+      chunkBatchCtx.scopeKey,
+      51,
+      retain3D,
+    );
+    assert.equal(cancelled3D, 5, `Expected exactly 5 non-retained 3D chunk jobs cancelled, got ${cancelled3D}`);
+
+    const [tile2DRes, settled50] = await Promise.all([tile2DPromise, settled50Promise]);
+    assert.equal(
+      decodeWorldMapTileBinary(tile2DRes.binary).tileSize,
+      256,
+      "2D tile job MUST NOT be interfered with by cancelOlderChunk3DGenerations",
+    );
+    for (let i = 0; i < settled50.length; i++) {
+      const outcome = settled50[i]!;
+      const retained = i === 0 || i === 2 || i === 5;
+      if (retained) {
+        assert.equal(
+          outcome.status,
+          "fulfilled",
+          `Retained 3D chunk (200+${i},0) MUST survive cancelOlderChunk3DGenerations`,
+        );
+        const dec = decodeBinaryChunkMesh(outcome.value.binary);
+        assert.equal(dec.header.chunkX, 200 + i);
+      } else {
+        assert.equal(
+          outcome.status,
+          "rejected",
+          `Non-retained 3D chunk (200+${i},0) MUST be cancelled`,
+        );
+        assert.ok(outcome.reason instanceof TileRequestCancelledError);
+        assert.equal(outcome.reason.code, "TILE_REQUEST_CANCELLED_STALE_GENERATION");
+      }
+    }
+
+    // HTTP POST /world/chunks/stream retainChunks protects retained in-flight 3D chunks while cancelling non-retained ones!
+    const gen60Promises = Array.from({ length: 6 }, (_, i) =>
+      daemon.store.tilePool.getChunkMesh3D({
+        ...chunkBatchCtx,
+        chunkX: 250 + i,
+        chunkZ: 0,
+        priority: i,
+        generation: 60,
+      }),
+    );
+    const settled60Promise = Promise.allSettled(gen60Promises);
+    const httpRetainRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/chunks/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        dimensionId: "minecraft:overworld",
+        mode: "textured",
+        hideFluids: false,
+        includeUncommitted: false,
+        generation: 61,
+        acceptGzip: true,
+        retainChunks: [
+          { cx: 250, cz: 0 },
+          { cx: 253, cz: 0 },
+        ],
+        chunks: [{ cx: 0, cz: 0, priority: 0 }],
+      }),
+    });
+    assert.equal(httpRetainRes.status, 200);
+    const httpRetainFrames = parseChunkStreamFrames(new Uint8Array(await httpRetainRes.arrayBuffer()));
+    assert.equal(httpRetainFrames.length, 1);
+    const httpRetainMesh = decodeStreamedChunkFrameToRbm3(httpRetainFrames[0]!).mesh;
+    assert.equal(httpRetainMesh.header.chunkX, 0);
+    assert.equal(httpRetainMesh.header.sizeY, 171);
+
+    const settled60 = await settled60Promise;
+    assert.equal(settled60[0]!.status, "fulfilled", "HTTP retainChunks MUST protect running chunk (250,0)");
+    assert.equal(settled60[3]!.status, "fulfilled", "HTTP retainChunks MUST protect queued chunk (253,0)");
+    const cancelledNonRetained = [1, 2, 4, 5].filter((idx) => settled60[idx]!.status === "rejected");
+    assert.ok(
+      cancelledNonRetained.length >= 2,
+      `Expected non-retained older-gen 3D chunks to be cancelled by gen=61, got ${cancelledNonRetained.length} rejected`,
+    );
+  } finally {
+    await daemon.stop();
+    assert.equal(daemon.store.tilePool.getStats().activeWorkers, 0, "Zero hanging workers after stop()");
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});
+
+test("Wave R2-C2 · Real read-only `City 3 compressed` 20-thread 25-chunk (5x5) & 81-chunk (9x9) full-height streaming 3D benchmark", async (t) => {
+  const cityDir = locateCity3WorldDir();
+  if (!cityDir) {
+    t.skip("temp/存档或建筑/City 3 compressed fixture not present in this checkout");
+    return;
+  }
+
+  const tmpHome = makeTempDir("rb-r2c2-city3-home-");
+  const beforeFiles = fs.readdirSync(cityDir).sort();
+  const daemon = new RenoblockDaemonServer({
+    homeDir: tmpHome,
+    port: 0,
+    writeDaemonInfo: false,
+    disableBrowserRender: true,
+  });
+
+  try {
+    await daemon.start();
+    const baseUrl = daemon.baseUrl;
+    const headers = { "Content-Type": "application/json", "X-Renoblock-Csrf": daemon.csrfToken };
+
+    const openRes = await fetch(`${baseUrl}/api/projects/open-world`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ worldDir: cityDir }),
+    });
+    assert.equal(openRes.status, 201);
+    const opened = (await openRes.json()) as {
+      project: { record: { projectId: ProjectId } };
+      overview: WorldMapOverviewSummary;
+    };
+    const projectId = opened.project.record.projectId;
+    const dim = opened.overview.dimensionId;
+    const focus = opened.overview.initialFocus;
+    const centerCx = Math.floor(focus.x / 16);
+    const centerCz = Math.floor(focus.z / 16);
+
+    const buildChunkGrid = (radius: number) => {
+      const list: Array<{ cx: number; cz: number; priority: number }> = [];
+      for (let dz = -radius; dz <= radius; dz++) {
+        for (let dx = -radius; dx <= radius; dx++) {
+          list.push({
+            cx: centerCx + dx,
+            cz: centerCz + dz,
+            priority: dx * dx + dz * dz,
+          });
+        }
+      }
+      list.sort((a, b) => a.priority - b.priority || a.cz - b.cz || a.cx - b.cx);
+      return list;
+    };
+
+    const grid25 = buildChunkGrid(2); // 5x5 = 25 chunks
+    const grid81 = buildChunkGrid(4); // 9x9 = 81 chunks
+    assert.equal(grid25.length, 25);
+    assert.equal(grid81.length, 81);
+
+    const runGridBenchmark = async (
+      chunks: readonly { cx: number; cz: number; priority: number }[],
+      generation: number,
+    ) => {
+      const t0 = performance.now();
+      const res = await fetch(`${baseUrl}/api/projects/${projectId}/world/chunks/stream`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          dimensionId: dim,
+          mode: "textured",
+          hideFluids: false,
+          includeUncommitted: true,
+          generation,
+          acceptGzip: true,
+          chunks,
+        }),
+      });
+      assert.equal(res.status, 200);
+      const wireBytes = new Uint8Array(await res.arrayBuffer());
+      const wallMs = Math.round((performance.now() - t0) * 10) / 10;
+      const frames = parseChunkStreamFrames(wireBytes);
+      assert.equal(frames.length, chunks.length, `Expected ${chunks.length} frames, got ${frames.length}`);
+
+      let rawTotalBytes = 0;
+      let wirePayloadBytes = 0;
+      let nonEmptyCount = 0;
+      let minY = Number.POSITIVE_INFINITY;
+      let maxY = Number.NEGATIVE_INFINITY;
+      let maxChunkSpanY = 0;
+      let totalOpaqueQuads = 0;
+      let totalTransparentQuads = 0;
+
+      for (const f of frames) {
+        wirePayloadBytes += f.payload.byteLength;
+        const { raw, mesh } = decodeStreamedChunkFrameToRbm3(f);
+        rawTotalBytes += raw.byteLength;
+        if (!mesh.header.empty) {
+          nonEmptyCount++;
+          if (mesh.header.minY < minY) minY = mesh.header.minY;
+          if (mesh.header.maxY > maxY) maxY = mesh.header.maxY;
+          if (mesh.header.sizeY > maxChunkSpanY) maxChunkSpanY = mesh.header.sizeY;
+          totalOpaqueQuads += mesh.opaque.quadCount;
+          totalTransparentQuads += mesh.transparent.quadCount;
+        }
+      }
+
+      return {
+        wallMs,
+        wireKb: Math.round((wireBytes.byteLength / 1024) * 10) / 10,
+        wirePayloadKb: Math.round((wirePayloadBytes / 1024) * 10) / 10,
+        rawKb: Math.round((rawTotalBytes / 1024) * 10) / 10,
+        nonEmptyCount,
+        minY,
+        maxY,
+        maxChunkSpanY,
+        totalOpaqueQuads,
+        totalTransparentQuads,
+      };
+    };
+
+    // Fetch persistent static 3D atlas once upfront (just like WebUI)
+    const tAtlas0 = performance.now();
+    const atlasRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/atlas-3d?mode=textured`);
+    assert.equal(atlasRes.status, 200);
+    const atlasBytes = new Uint8Array(await atlasRes.arrayBuffer());
+    const atlasMs = Math.round((performance.now() - tAtlas0) * 10) / 10;
+    const atlasW = Number(atlasRes.headers.get("x-renoblock-atlas-width"));
+    const atlasH = Number(atlasRes.headers.get("x-renoblock-atlas-height"));
+    assertValidPngWithDimensions(atlasBytes, atlasW, atlasH);
+
+    // 1. 25-chunk (5x5) cold stream + warm RAM hit
+    const cold25 = await runGridBenchmark(grid25, 1);
+    const warm25 = await runGridBenchmark(grid25, 2);
+    assert.ok(cold25.nonEmptyCount >= 10, `Expected populated City 3 5x5 chunks, got ${cold25.nonEmptyCount}`);
+    assert.ok(
+      cold25.maxChunkSpanY > 60,
+      `Expected tall City 3 full-height span > 60 blocks, got ${cold25.maxChunkSpanY} (${cold25.minY}..${cold25.maxY})`,
+    );
+
+    // 2. Clear RAM caches, re-warm static 3D atlas once, then measure full 81-chunk (9x9) cold + warm RAM hit
+    daemon.store.tilePool.clearMemoryCaches();
+    const atlasRes2 = await fetch(`${baseUrl}/api/projects/${projectId}/world/atlas-3d?mode=textured`);
+    assert.equal(atlasRes2.status, 200);
+    await atlasRes2.arrayBuffer();
+
+    const cold81 = await runGridBenchmark(grid81, 3);
+    const warm81 = await runGridBenchmark(grid81, 4);
+    assert.ok(cold81.nonEmptyCount >= 25, `Expected populated City 3 9x9 chunks, got ${cold81.nonEmptyCount}`);
+    assert.ok(
+      cold81.maxChunkSpanY > 60,
+      `Expected tall City 3 9x9 vertical span > 60 blocks, got ${cold81.maxChunkSpanY} (${cold81.minY}..${cold81.maxY})`,
+    );
+
+    const threadsCfg = daemon.store.tilePool.getThreadConfig();
+    const poolStats = daemon.store.tilePool.getStats();
+
+    // Strictly read-only verification on City 3 compressed directory
+    const afterFiles = fs.readdirSync(cityDir).sort();
+    assert.deepEqual(afterFiles, beforeFiles, "City 3 compressed directory MUST stay 100% read-only");
+
+    const summaryLine =
+      `[R2-C2 City 3 3D benchmark] center=(${centerCx},${centerCz}) | threads=${threadsCfg.effectiveThreads}/${threadsCfg.cpuThreads} | atlas=${atlasW}x${atlasH} (${Math.round(atlasBytes.byteLength / 1024)}KB, ${atlasMs}ms) | ` +
+      `5x5(25): cold=${cold25.wallMs}ms warm=${warm25.wallMs}ms gzipWire=${cold25.wireKb}KB (raw=${cold25.rawKb}KB) Y=[${cold25.minY}..${cold25.maxY}] maxSpan=${cold25.maxChunkSpanY} quads=${cold25.totalOpaqueQuads}+${cold25.totalTransparentQuads} | ` +
+      `9x9(81): cold=${cold81.wallMs}ms warm=${warm81.wallMs}ms gzipWire=${cold81.wireKb}KB (raw=${cold81.rawKb}KB) Y=[${cold81.minY}..${cold81.maxY}] maxSpan=${cold81.maxChunkSpanY} quads=${cold81.totalOpaqueQuads}+${cold81.totalTransparentQuads} | ` +
+      `ramCache=${poolStats.chunk3DCacheEntries} chunks (${Math.round((poolStats.chunk3DCacheBytes / (1024 * 1024)) * 10) / 10} MiB)`;
+    t.diagnostic(summaryLine);
+    console.log(summaryLine);
+  } finally {
+    await daemon.stop();
+    assert.equal(daemon.store.tilePool.getStats().activeWorkers, 0, "Zero hanging workers after stop()");
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });

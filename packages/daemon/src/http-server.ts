@@ -1510,6 +1510,256 @@ export class RenoblockDaemonServer {
         return;
       }
 
+      if (sub === "world/atlas-3d" && method === "GET") {
+        const modeRaw = url.searchParams.get("mode") ?? "textured";
+        if (modeRaw !== "textured" && modeRaw !== "semantic_clay" && modeRaw !== "clay") {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: `Invalid 3D atlas mode "${modeRaw}" (expected "textured", "semantic_clay", or "clay")`,
+          });
+          return;
+        }
+        const mode: "textured" | "semantic_clay" =
+          modeRaw === "textured" ? "textured" : "semantic_clay";
+        const atlas = this.store.getWorldStatic3DAtlas(projectId, mode);
+        const etag = `"${atlas.atlasKey}"`;
+        if (req.headers["if-none-match"] === etag) {
+          res.writeHead(304, {
+            ETag: etag,
+            "Cache-Control": "private, max-age=60",
+            "X-Content-Type-Options": "nosniff",
+            "X-Renoblock-Atlas-Key": atlas.atlasKey,
+            "X-Renoblock-Atlas-Width": String(atlas.width),
+            "X-Renoblock-Atlas-Height": String(atlas.height),
+            "X-Renoblock-Vanilla-Missing": atlas.vanillaAssetsMissing ? "1" : "0",
+          });
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": "image/png",
+          "Content-Length": String(atlas.pngBytes.byteLength),
+          "Cache-Control": "private, max-age=60",
+          "X-Content-Type-Options": "nosniff",
+          ETag: etag,
+          "X-Renoblock-Atlas-Key": atlas.atlasKey,
+          "X-Renoblock-Atlas-Width": String(atlas.width),
+          "X-Renoblock-Atlas-Height": String(atlas.height),
+          "X-Renoblock-Vanilla-Missing": atlas.vanillaAssetsMissing ? "1" : "0",
+        });
+        res.end(
+          Buffer.from(atlas.pngBytes.buffer, atlas.pngBytes.byteOffset, atlas.pngBytes.byteLength),
+        );
+        return;
+      }
+
+      if (sub === "world/chunks/stream" && method === "POST") {
+        const body = (await readJsonBody(req)) as {
+          dimensionId?: unknown;
+          mode?: unknown;
+          hideFluids?: unknown;
+          includeUncommitted?: unknown;
+          generation?: unknown;
+          acceptGzip?: unknown;
+          retainChunks?: unknown;
+          chunks?: unknown;
+        };
+        if (body.dimensionId !== undefined && body.dimensionId !== null && typeof body.dimensionId !== "string") {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "dimensionId must be a string" });
+          return;
+        }
+        const dimensionId = typeof body.dimensionId === "string" ? body.dimensionId : undefined;
+        const modeRaw = body.mode === undefined ? "textured" : body.mode;
+        if (modeRaw !== "textured" && modeRaw !== "semantic_clay" && modeRaw !== "clay") {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: `Invalid 3D chunk mode "${String(modeRaw)}" (expected "textured", "semantic_clay", or "clay")`,
+          });
+          return;
+        }
+        const mode: "textured" | "semantic_clay" =
+          modeRaw === "textured" ? "textured" : "semantic_clay";
+
+        if (body.hideFluids !== undefined && typeof body.hideFluids !== "boolean") {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "hideFluids must be a boolean" });
+          return;
+        }
+        const hideFluids = body.hideFluids === true;
+
+        if (body.includeUncommitted !== undefined && typeof body.includeUncommitted !== "boolean") {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "includeUncommitted must be a boolean" });
+          return;
+        }
+        const includeUncommitted = body.includeUncommitted !== false;
+
+        if (body.acceptGzip !== undefined && typeof body.acceptGzip !== "boolean") {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "acceptGzip must be a boolean" });
+          return;
+        }
+        const acceptGzip = body.acceptGzip === true;
+
+        const generation =
+          body.generation === undefined
+            ? 0
+            : typeof body.generation === "number" && Number.isInteger(body.generation)
+              ? body.generation
+              : NaN;
+        if (!Number.isInteger(generation)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "generation must be an integer" });
+          return;
+        }
+
+        if (!Array.isArray(body.chunks)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "chunks[] array is required" });
+          return;
+        }
+
+        const MAX_STREAM_BATCH_CHUNKS = 512;
+        const requestedChunks: Array<{ readonly cx: number; readonly cz: number; readonly priority: number }> = [];
+        const rawSlice = body.chunks.slice(0, MAX_STREAM_BATCH_CHUNKS);
+        for (let i = 0; i < rawSlice.length; i++) {
+          const item = rawSlice[i] as Record<string, unknown> | null | undefined;
+          const cx = item && typeof item.cx === "number" ? item.cx : NaN;
+          const cz = item && typeof item.cz === "number" ? item.cz : NaN;
+          if (!Number.isInteger(cx) || !Number.isInteger(cz)) {
+            sendJson(res, 400, {
+              error: "BAD_REQUEST",
+              message: `chunks[${i}] requires integer cx and cz`,
+            });
+            return;
+          }
+          const priority =
+            item && typeof item.priority === "number" && Number.isFinite(item.priority)
+              ? item.priority
+              : i;
+          requestedChunks.push({ cx, cz, priority });
+        }
+
+        const retainCoordKeys = new Set<string>();
+        for (const c of requestedChunks) {
+          retainCoordKeys.add(`${c.cx},${c.cz}`);
+        }
+        if (body.retainChunks !== undefined && body.retainChunks !== null) {
+          if (!Array.isArray(body.retainChunks)) {
+            sendJson(res, 400, { error: "BAD_REQUEST", message: "retainChunks must be an array" });
+            return;
+          }
+          const retainSlice = body.retainChunks.slice(0, MAX_STREAM_BATCH_CHUNKS);
+          for (let i = 0; i < retainSlice.length; i++) {
+            const item = retainSlice[i] as Record<string, unknown> | null | undefined;
+            const cx = item && typeof item.cx === "number" ? item.cx : NaN;
+            const cz = item && typeof item.cz === "number" ? item.cz : NaN;
+            if (!Number.isInteger(cx) || !Number.isInteger(cz)) {
+              sendJson(res, 400, {
+                error: "BAD_REQUEST",
+                message: `retainChunks[${i}] requires integer cx and cz`,
+              });
+              return;
+            }
+            retainCoordKeys.add(`${cx},${cz}`);
+          }
+        }
+
+        // Precompute project metadata, packFingerprint, deltaDigest & uncommittedEntries ONCE for the whole batch
+        const batchCtx = this.store.prepareWorldChunk3DBatch(projectId, {
+          dimensionId,
+          mode,
+          hideFluids,
+          includeUncommitted,
+        });
+
+        // Preempt older 3D chunk generations (preserving union of chunks + retainChunks; never touches 2D tiles!)
+        this.store.tilePool.cancelOlderChunk3DGenerations(
+          batchCtx.scopeKey,
+          generation,
+          retainCoordKeys,
+        );
+
+        // Hook res.on("close") AFTER readJsonBody(req) — NEVER req.on("close"), which fires on POST body end!
+        const ac = new AbortController();
+        const onResClose = () => {
+          if (!res.writableEnded) ac.abort();
+        };
+        res.on("close", onResClose);
+
+        try {
+          res.writeHead(200, {
+            "Content-Type": "application/octet-stream",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-Renoblock-Vanilla-Missing": batchCtx.vanillaAssetsMissing ? "1" : "0",
+          });
+
+          if (requestedChunks.length > 0 && !ac.signal.aborted && !res.destroyed) {
+            // Ensure persistent static 3D atlas ONCE before fanning out across all workers
+            this.store.tilePool.ensureStatic3DAtlas(
+              batchCtx.packFingerprint,
+              batchCtx.mode,
+              batchCtx.vanillaCacheZipPath,
+              batchCtx.customPackPaths,
+            );
+
+            const writeFrame = (
+              frameType: 1 | 2 | 3,
+              chunkX: number,
+              chunkZ: number,
+              payload?: Uint8Array,
+            ): void => {
+              if (ac.signal.aborted || res.writableEnded || res.destroyed) return;
+              const payloadLen = payload ? payload.byteLength : 0;
+              const frame = Buffer.allocUnsafe(16 + payloadLen);
+              frame.writeUInt32LE(frameType, 0);
+              frame.writeInt32LE(chunkX, 4);
+              frame.writeInt32LE(chunkZ, 8);
+              frame.writeUInt32LE(payloadLen, 12);
+              if (payload && payloadLen > 0) {
+                frame.set(payload, 16);
+              }
+              res.write(frame);
+            };
+
+            await Promise.allSettled(
+              requestedChunks.map(async (c) => {
+                if (ac.signal.aborted || res.writableEnded || res.destroyed) return;
+                try {
+                  const chunkRes = await this.store.tilePool.getChunkMesh3D(
+                    {
+                      ...batchCtx,
+                      chunkX: c.cx,
+                      chunkZ: c.cz,
+                      priority: c.priority,
+                      generation,
+                      signal: ac.signal,
+                    },
+                    ac.signal,
+                  );
+                  if (acceptGzip) {
+                    const wire = this.store.tilePool.compressChunk3DForWire(chunkRes.binary);
+                    writeFrame(wire.frameType, c.cx, c.cz, wire.payload);
+                  } else {
+                    writeFrame(1, c.cx, c.cz, chunkRes.binary);
+                  }
+                } catch (err) {
+                  if (err instanceof TileRequestCancelledError || ac.signal.aborted) {
+                    return;
+                  }
+                  writeFrame(2, c.cx, c.cz);
+                }
+              }),
+            );
+          }
+
+          if (!res.writableEnded && !res.destroyed) {
+            await new Promise<void>((resolve) => {
+              res.end(() => resolve());
+            });
+          }
+        } finally {
+          res.off("close", onResClose);
+        }
+        return;
+      }
+
       if (sub === "world/scope" && method === "POST") {
         const body = (await readJsonBody(req)) as Record<string, unknown>;
         const action = body.action;
