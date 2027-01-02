@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { Unzlib } from "fflate";
+import zlib from "node:zlib";
 import * as NBT from "nbtify";
 import {
   encodeWorldMapTileBinary,
@@ -20,7 +20,7 @@ import {
   type WorldMapTileData,
   type WorldMapZoomLevel,
 } from "@renoblock/contracts";
-import { DecompressionLimitError, gunzipConcatSafe } from "./gzip.js";
+import { DecompressionLimitError } from "./gzip.js";
 import {
   classifyDecodedChunkEligibility,
   resolveDimensionSubdirs,
@@ -99,6 +99,16 @@ export interface RenderWorldMapTileOptions {
   /** If true, seagrass/kelp stops seabed depth scan instead of softly tinting. Default `false`. */
   readonly opaqueSeagrass?: boolean;
   readonly maxChunkDecompressedBytes?: number;
+  /** Cooperative cancellation hook checked every 8 chunks and before light synthesis. */
+  readonly shouldCancel?: () => boolean;
+}
+
+export class WorldMapTileCancelledError extends Error {
+  readonly code = "TILE_CANCELLED_PREEMPTED" as const;
+  constructor(message = "World map tile render cancelled (preempted)") {
+    super(message);
+    this.name = "WorldMapTileCancelledError";
+  }
 }
 
 export interface RenderWorldMapTileResult {
@@ -636,45 +646,41 @@ function isStrictNbtInt(v: unknown): boolean {
   return false;
 }
 
+const IS_LITTLE_ENDIAN =
+  new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
+const LO_U32_OFFSET = IS_LITTLE_ENDIAN ? 0 : 1;
+const HI_U32_OFFSET = IS_LITTLE_ENDIAN ? 1 : 0;
+const WHOLE_REGION_READ_MIN_CHUNKS = 32;
+const WHOLE_REGION_READ_MAX_BYTES = 32 * 1024 * 1024;
+const VALID_SURFACE_HEIGHT_THRESHOLD = -32000;
+
+function isZlibOutputLimitError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = (err as { code?: unknown }).code;
+  if (code === "ERR_BUFFER_TOO_LARGE") return true;
+  return err instanceof RangeError;
+}
+
 function unzlibSafe(input: Uint8Array, maxBytes: number): Uint8Array {
-  const chunks: Uint8Array[] = [];
-  let totalOut = 0;
-  let limitErr: Error | null = null;
-  let done = false;
-
-  const inflater = new Unzlib();
-  inflater.ondata = (chunk: Uint8Array, final: boolean) => {
-    totalOut += chunk.length;
-    if (totalOut > maxBytes) {
-      limitErr = new DecompressionLimitError(maxBytes);
-      return;
+  try {
+    return zlib.inflateSync(input, { maxOutputLength: maxBytes });
+  } catch (err) {
+    if (isZlibOutputLimitError(err)) {
+      throw new DecompressionLimitError(maxBytes);
     }
-    if (chunk.length > 0) chunks.push(chunk);
-    if (final) done = true;
-  };
+    throw err;
+  }
+}
 
-  const CHUNK_STEP = 16 * 1024;
-  for (let pos = 0; pos < input.length && !done && !limitErr; pos += CHUNK_STEP) {
-    const end = Math.min(pos + CHUNK_STEP, input.length);
-    const isLast = end === input.length;
-    try {
-      inflater.push(input.subarray(pos, end), isLast);
-    } catch (err) {
-      if (limitErr) throw limitErr;
-      throw err;
+function gunzipSafe(input: Uint8Array, maxBytes: number): Uint8Array {
+  try {
+    return zlib.gunzipSync(input, { maxOutputLength: maxBytes });
+  } catch (err) {
+    if (isZlibOutputLimitError(err)) {
+      throw new DecompressionLimitError(maxBytes);
     }
+    throw err;
   }
-
-  if (limitErr) throw limitErr;
-  if (!done) throw new Error("Truncated Zlib stream in MCA chunk");
-  if (chunks.length === 1) return chunks[0]!;
-  const out = new Uint8Array(totalOut);
-  let cursor = 0;
-  for (const c of chunks) {
-    out.set(c, cursor);
-    cursor += c.length;
-  }
-  return out;
 }
 
 function unpackNonSpanningLongs(
@@ -691,21 +697,166 @@ function unpackNonSpanningLongs(
     );
   }
   const out = new Uint16Array(count);
-  const mask = (1n << BigInt(bitsPerEntry)) - 1n;
-  const shift = BigInt(bitsPerEntry);
+  const u32 = new Uint32Array(data.buffer, data.byteOffset, requiredLongs * 2);
+
+  // Fast path for the dominant 4-bit block_states case (256 longs * 16 = 4096)
+  if (bitsPerEntry === 4 && count === 4096) {
+    if (paletteLength === 16) {
+      for (let li = 0, idx = 0; li < 256; li++) {
+        const base = li << 1;
+        const lo = u32[base + LO_U32_OFFSET]!;
+        const hi = u32[base + HI_U32_OFFSET]!;
+        out[idx] = lo & 0xf;
+        out[idx + 1] = (lo >>> 4) & 0xf;
+        out[idx + 2] = (lo >>> 8) & 0xf;
+        out[idx + 3] = (lo >>> 12) & 0xf;
+        out[idx + 4] = (lo >>> 16) & 0xf;
+        out[idx + 5] = (lo >>> 20) & 0xf;
+        out[idx + 6] = (lo >>> 24) & 0xf;
+        out[idx + 7] = (lo >>> 28) & 0xf;
+        out[idx + 8] = hi & 0xf;
+        out[idx + 9] = (hi >>> 4) & 0xf;
+        out[idx + 10] = (hi >>> 8) & 0xf;
+        out[idx + 11] = (hi >>> 12) & 0xf;
+        out[idx + 12] = (hi >>> 16) & 0xf;
+        out[idx + 13] = (hi >>> 20) & 0xf;
+        out[idx + 14] = (hi >>> 24) & 0xf;
+        out[idx + 15] = (hi >>> 28) & 0xf;
+        idx += 16;
+      }
+      return out;
+    }
+    for (let li = 0, idx = 0; li < 256; li++) {
+      const base = li << 1;
+      let w = u32[base + LO_U32_OFFSET]!;
+      for (let j = 0; j < 8; j++, idx++) {
+        const pIdx = w & 0xf;
+        if (pIdx >= paletteLength) {
+          throw new RangeError(`Palette index ${pIdx} >= paletteLength ${paletteLength}`);
+        }
+        out[idx] = pIdx;
+        w >>>= 4;
+      }
+      w = u32[base + HI_U32_OFFSET]!;
+      for (let j = 0; j < 8; j++, idx++) {
+        const pIdx = w & 0xf;
+        if (pIdx >= paletteLength) {
+          throw new RangeError(`Palette index ${pIdx} >= paletteLength ${paletteLength}`);
+        }
+        out[idx] = pIdx;
+        w >>>= 4;
+      }
+    }
+    return out;
+  }
+
+  // General fast 32-bit Uint32 unpacker for all non-spanning bit widths (1..30)
+  const mask = (1 << bitsPerEntry) - 1;
+  const loCount = Math.floor(32 / bitsPerEntry);
+  const straddleBit = loCount * bitsPerEntry;
+  const hasStraddle = straddleBit < 32 && loCount < entriesPerLong;
+  const loRem = 32 - straddleBit;
+  const hiConsume = bitsPerEntry - loRem;
+  const hiCount = entriesPerLong - loCount - (hasStraddle ? 1 : 0);
+
   let idx = 0;
   for (let li = 0; li < requiredLongs && idx < count; li++) {
-    let word = BigInt.asUintN(64, data[li]!);
-    for (let j = 0; j < entriesPerLong && idx < count; j++, idx++) {
-      const pIdx = Number(word & mask);
+    const base = li << 1;
+    let lo = u32[base + LO_U32_OFFSET]!;
+    let hi = u32[base + HI_U32_OFFSET]!;
+
+    for (let j = 0; j < loCount && idx < count; j++, idx++) {
+      const pIdx = lo & mask;
       if (pIdx >= paletteLength) {
         throw new RangeError(`Palette index ${pIdx} >= paletteLength ${paletteLength}`);
       }
       out[idx] = pIdx;
-      word >>= shift;
+      lo >>>= bitsPerEntry;
+    }
+
+    if (hasStraddle && idx < count) {
+      const pIdx = (lo | (hi << loRem)) & mask;
+      if (pIdx >= paletteLength) {
+        throw new RangeError(`Palette index ${pIdx} >= paletteLength ${paletteLength}`);
+      }
+      out[idx] = pIdx;
+      idx++;
+      hi >>>= hiConsume;
+    }
+
+    for (let j = 0; j < hiCount && idx < count; j++, idx++) {
+      const pIdx = hi & mask;
+      if (pIdx >= paletteLength) {
+        throw new RangeError(`Palette index ${pIdx} >= paletteLength ${paletteLength}`);
+      }
+      out[idx] = pIdx;
+      hi >>>= bitsPerEntry;
     }
   }
   return out;
+}
+
+function sampleSinglePackedU32(
+  u32: Uint32Array,
+  longCount: number,
+  bitsPerEntry: number,
+  entriesPerLong: number,
+  mask: number,
+  paletteLen: number,
+  localIdx: number,
+): number {
+  const longIdx = Math.floor(localIdx / entriesPerLong);
+  if (longIdx < 0 || longIdx >= longCount) {
+    throw new RangeError(
+      `Packed long index ${longIdx} out of range [0, ${longCount}) for localIdx=${localIdx}`,
+    );
+  }
+  const bitPos = (localIdx - longIdx * entriesPerLong) * bitsPerEntry;
+  const base = longIdx << 1;
+  let pIdx: number;
+  if (bitPos + bitsPerEntry <= 32) {
+    pIdx = (u32[base + LO_U32_OFFSET]! >>> bitPos) & mask;
+  } else if (bitPos >= 32) {
+    pIdx = (u32[base + HI_U32_OFFSET]! >>> (bitPos - 32)) & mask;
+  } else {
+    const lo = u32[base + LO_U32_OFFSET]!;
+    const hi = u32[base + HI_U32_OFFSET]!;
+    pIdx = ((lo >>> bitPos) | (hi << (32 - bitPos))) & mask;
+  }
+  if (pIdx >= paletteLen) {
+    throw new RangeError(`Palette index ${pIdx} >= paletteLength ${paletteLen}`);
+  }
+  return pIdx;
+}
+
+/**
+ * O(1) single-voxel palette index read from MC Java 1.16+ non-spanning packed 64-bit `block_states.data`
+ * using 32-bit `Uint32Array` shifts (zero BigInt, zero 4096-element unpack!).
+ */
+export function sampleSingleBlockIndexFromPackedLongs(
+  data: BigInt64Array,
+  paletteLen: number,
+  localIdx: number,
+  prebuiltU32?: Uint32Array,
+): number {
+  if (!Number.isSafeInteger(paletteLen) || paletteLen < 1) {
+    throw new RangeError(`Invalid palette length ${paletteLen}`);
+  }
+  if (paletteLen === 1) return 0;
+  const bitsPerEntry = Math.max(4, Math.ceil(Math.log2(paletteLen)));
+  const entriesPerLong = Math.floor(64 / bitsPerEntry);
+  const mask = (1 << bitsPerEntry) - 1;
+  const u32 =
+    prebuiltU32 ?? new Uint32Array(data.buffer, data.byteOffset, data.length * 2);
+  return sampleSinglePackedU32(
+    u32,
+    data.length,
+    bitsPerEntry,
+    entriesPerLong,
+    mask,
+    paletteLen,
+    localIdx,
+  );
 }
 
 interface DecodedMapSection {
@@ -721,13 +872,26 @@ interface DecodedMapSection {
   readonly skyLight: Int8Array | Uint8Array | null;
   /** True if BlockLight or SkyLight existed with invalid byte length (!== 2048). */
   readonly hasCorruptLightArray: boolean;
-  // Lazily decoded block_states & biomes on first access
+  // Lazily prepared block_states metadata & either full unpack (zoom=1) or O(1) single-voxel sampling (zoom>=2)
+  blocksPrepared: boolean;
   blocksDecoded: boolean;
-  palette: readonly BlockStateSpec[] | null;
+  rawPalette: readonly unknown[] | null;
+  /** `undefined` = not parsed yet, `null` = skippable air/barrier/light/structure_void. */
+  parsedPaletteCache: (BlockStateSpec | null | undefined)[] | null;
   blockIndices: Uint16Array | null;
+  packedBlockData: BigInt64Array | null;
+  packedBlockU32: Uint32Array | null;
+  blockBitsPerEntry: number;
+  // Lazily prepared biomes metadata & either full unpack (zoom=1) or O(1) single-cell sampling (zoom>=2)
+  biomesPrepared: boolean;
   biomesDecoded: boolean;
   biomePalette: readonly string[];
   biomeIndices: Uint8Array | null;
+  packedBiomeData: BigInt64Array | null;
+  packedBiomeU32: Uint32Array | null;
+  biomeBitsPerEntry: number;
+  biomeEntriesPerLong: number;
+  biomeBitMask: number;
 }
 
 interface DecodedMapChunk {
@@ -853,64 +1017,85 @@ function buildDecodedSection(sy: number, sec: Record<string, unknown>): DecodedM
     blockLight: blRes.arr,
     skyLight: slRes.arr,
     hasCorruptLightArray,
+    blocksPrepared: blocksDecoded,
     blocksDecoded,
-    palette: singleBlockSpec ? [singleBlockSpec] : null,
+    rawPalette: null,
+    parsedPaletteCache: singleBlockSpec ? [singleBlockSpec] : null,
     blockIndices: null,
+    packedBlockData: null,
+    packedBlockU32: null,
+    blockBitsPerEntry: 0,
+    biomesPrepared: false,
     biomesDecoded: false,
     biomePalette: ["minecraft:plains"],
     biomeIndices: null,
+    packedBiomeData: null,
+    packedBiomeU32: null,
+    biomeBitsPerEntry: 0,
+    biomeEntriesPerLong: 0,
+    biomeBitMask: 0,
   };
 }
 
-function ensureSectionBlocksDecoded(sec: DecodedMapSection): boolean {
-  if (sec.blocksDecoded) return !sec.isAllAir;
-  sec.blocksDecoded = true;
+function ensureSectionBlocksPrepared(sec: DecodedMapSection): boolean {
+  if (sec.blocksPrepared) {
+    return !sec.isAllAir && (sec.rawPalette !== null || sec.parsedPaletteCache !== null);
+  }
+  sec.blocksPrepared = true;
 
   const bsRaw = sec.raw.block_states;
   if (bsRaw && typeof bsRaw === "object" && !Array.isArray(bsRaw)) {
     const bs = bsRaw as Record<string, unknown>;
     const rawPal = bs.palette as unknown[];
-    const palette: BlockStateSpec[] = new Array(rawPal.length);
-    for (let i = 0; i < rawPal.length; i++) {
-      palette[i] = parsePaletteEntry(rawPal[i]);
-    }
-    if (palette.length === 1) {
-      sec.palette = palette;
-      sec.blockIndices = null;
-      return !isSkippableAirId(palette[0]!.blockId);
+    if (rawPal.length === 1) {
+      const spec = parsePaletteEntry(rawPal[0]);
+      sec.rawPalette = rawPal;
+      sec.parsedPaletteCache = [spec];
+      sec.blocksDecoded = true;
+      return !isSkippableAirId(spec.blockId);
     }
     if (!(bs.data instanceof BigInt64Array)) {
       throw new RangeError("Missing block_states.data");
     }
-    const bitsPerEntry = Math.max(4, Math.ceil(Math.log2(palette.length)));
-    sec.blockIndices = unpackNonSpanningLongs(bs.data, 4096, bitsPerEntry, palette.length);
-    sec.palette = palette;
+    const bitsPerEntry = Math.max(4, Math.ceil(Math.log2(rawPal.length)));
+    const entriesPerLong = Math.floor(64 / bitsPerEntry);
+    const requiredLongs = Math.ceil(4096 / entriesPerLong);
+    if (bs.data.length !== requiredLongs) {
+      throw new RangeError(
+        `Invalid packed data length: got ${bs.data.length}, expected ${requiredLongs} (bits=${bitsPerEntry}, count=4096)`,
+      );
+    }
+    sec.rawPalette = rawPal;
+    sec.parsedPaletteCache = new Array<BlockStateSpec | null | undefined>(rawPal.length);
+    sec.packedBlockData = bs.data;
+    sec.packedBlockU32 = new Uint32Array(bs.data.buffer, bs.data.byteOffset, bs.data.length * 2);
+    sec.blockBitsPerEntry = bitsPerEntry;
     return true;
   }
 
   // Legacy pre-1.18 read-only fallback (1.16/1.17 non-spanning)
   if (Array.isArray(sec.raw.Palette) && sec.raw.BlockStates instanceof BigInt64Array) {
     const rawPal = sec.raw.Palette as unknown[];
-    const palette: BlockStateSpec[] = new Array(rawPal.length);
-    for (let i = 0; i < rawPal.length; i++) {
-      palette[i] = parsePaletteEntry(rawPal[i]);
+    if (rawPal.length === 1) {
+      const spec = parsePaletteEntry(rawPal[0]);
+      sec.rawPalette = rawPal;
+      sec.parsedPaletteCache = [isSkippableAirId(spec.blockId) ? null : spec];
+      sec.blocksDecoded = true;
+      return !isSkippableAirId(spec.blockId);
     }
-    if (palette.length === 1) {
-      sec.palette = palette;
-      sec.blockIndices = null;
-      return !isSkippableAirId(palette[0]!.blockId);
-    }
-    const bitsPerEntry = Math.max(4, Math.ceil(Math.log2(palette.length)));
+    const bitsPerEntry = Math.max(4, Math.ceil(Math.log2(rawPal.length)));
     const entriesPerLong = Math.floor(64 / bitsPerEntry);
     const nonSpanningLongs = Math.ceil(4096 / entriesPerLong);
     if (sec.raw.BlockStates.length === nonSpanningLongs) {
-      sec.blockIndices = unpackNonSpanningLongs(
-        sec.raw.BlockStates,
-        4096,
-        bitsPerEntry,
-        palette.length,
+      sec.rawPalette = rawPal;
+      sec.parsedPaletteCache = new Array<BlockStateSpec | null | undefined>(rawPal.length);
+      sec.packedBlockData = sec.raw.BlockStates;
+      sec.packedBlockU32 = new Uint32Array(
+        sec.raw.BlockStates.buffer,
+        sec.raw.BlockStates.byteOffset,
+        sec.raw.BlockStates.length * 2,
       );
-      sec.palette = palette;
+      sec.blockBitsPerEntry = bitsPerEntry;
       return true;
     }
   }
@@ -918,16 +1103,62 @@ function ensureSectionBlocksDecoded(sec: DecodedMapSection): boolean {
   return false;
 }
 
-function ensureSectionBiomesDecoded(sec: DecodedMapSection): void {
-  if (sec.biomesDecoded) return;
-  sec.biomesDecoded = true;
+function ensureSectionBlocksDecoded(sec: DecodedMapSection): boolean {
+  if (sec.blocksDecoded) return !sec.isAllAir;
+  if (!ensureSectionBlocksPrepared(sec)) {
+    sec.blocksDecoded = true;
+    return false;
+  }
+  sec.blocksDecoded = true;
+  if (sec.packedBlockData && sec.rawPalette && !sec.blockIndices) {
+    sec.blockIndices = unpackNonSpanningLongs(
+      sec.packedBlockData,
+      4096,
+      sec.blockBitsPerEntry,
+      sec.rawPalette.length,
+    );
+  }
+  return true;
+}
+
+function resolveSectionPaletteEntry(
+  sec: DecodedMapSection,
+  pIdx: number,
+): BlockStateSpec | null {
+  const cache = sec.parsedPaletteCache;
+  if (!cache) return null;
+  const cached = cache[pIdx];
+  if (cached !== undefined) return cached;
+  if (!sec.rawPalette || pIdx >= sec.rawPalette.length) return null;
+  const rawEntry = sec.rawPalette[pIdx];
+  if (
+    rawEntry &&
+    typeof rawEntry === "object" &&
+    !Array.isArray(rawEntry) &&
+    typeof (rawEntry as Record<string, unknown>).Name === "string" &&
+    isSkippableAirId((rawEntry as Record<string, unknown>).Name as string)
+  ) {
+    cache[pIdx] = null;
+    return null;
+  }
+  const spec = parsePaletteEntry(rawEntry);
+  const resolved = isSkippableAirId(spec.blockId) ? null : spec;
+  cache[pIdx] = resolved;
+  return resolved;
+}
+
+function ensureSectionBiomesPrepared(sec: DecodedMapSection): void {
+  if (sec.biomesPrepared) return;
+  sec.biomesPrepared = true;
 
   const biomesRaw = sec.raw.biomes;
   if (!biomesRaw || typeof biomesRaw !== "object" || Array.isArray(biomesRaw)) {
+    sec.biomesDecoded = true;
     return;
   }
   const biomes = biomesRaw as Record<string, unknown>;
   if (!Array.isArray(biomes.palette) || biomes.palette.length === 0) {
+    sec.biomesDecoded = true;
     return;
   }
   const pal: string[] = [];
@@ -939,12 +1170,43 @@ function ensureSectionBiomesDecoded(sec: DecodedMapSection): void {
 
   if (pal.length === 1 || !(biomes.data instanceof BigInt64Array)) {
     sec.biomeIndices = null;
+    sec.biomesDecoded = true;
     return;
   }
 
   const bitsPerEntry = Math.max(1, Math.ceil(Math.log2(pal.length)));
+  const entriesPerLong = Math.floor(64 / bitsPerEntry);
+  const requiredLongs = Math.ceil(64 / entriesPerLong);
+  if (biomes.data.length !== requiredLongs) {
+    sec.biomeIndices = null;
+    sec.biomesDecoded = true;
+    return;
+  }
+  sec.packedBiomeData = biomes.data;
+  sec.packedBiomeU32 = new Uint32Array(
+    biomes.data.buffer,
+    biomes.data.byteOffset,
+    biomes.data.length * 2,
+  );
+  sec.biomeBitsPerEntry = bitsPerEntry;
+  sec.biomeEntriesPerLong = entriesPerLong;
+  sec.biomeBitMask = (1 << bitsPerEntry) - 1;
+}
+
+function ensureSectionBiomesDecoded(sec: DecodedMapSection): void {
+  if (sec.biomesDecoded) return;
+  ensureSectionBiomesPrepared(sec);
+  if (sec.biomesDecoded) return;
+  sec.biomesDecoded = true;
+  if (!sec.packedBiomeData) return;
+
   try {
-    const unpacked = unpackNonSpanningLongs(biomes.data, 64, bitsPerEntry, pal.length);
+    const unpacked = unpackNonSpanningLongs(
+      sec.packedBiomeData,
+      64,
+      sec.biomeBitsPerEntry,
+      sec.biomePalette.length,
+    );
     const idx8 = new Uint8Array(64);
     for (let i = 0; i < 64; i++) idx8[i] = unpacked[i]!;
     sec.biomeIndices = idx8;
@@ -959,14 +1221,27 @@ function getSectionBlockAt(
   lx: number,
   ly: number,
   lz: number,
+  useSingleVoxelSample = false,
 ): BlockStateSpec | null {
   if (sec.isAllAir) return null;
   if (sec.singleBlockSpec) return sec.singleBlockSpec;
-  if (!ensureSectionBlocksDecoded(sec)) return null;
-  if (!sec.palette) return null;
-  if (!sec.blockIndices) return sec.palette[0] ?? null;
   const idx = (ly << 8) | (lz << 4) | lx;
-  return sec.palette[sec.blockIndices[idx]!] ?? null;
+  if (useSingleVoxelSample && !sec.blockIndices) {
+    if (!ensureSectionBlocksPrepared(sec)) return null;
+    if (!sec.packedBlockData || !sec.rawPalette) {
+      return resolveSectionPaletteEntry(sec, 0);
+    }
+    const pIdx = sampleSingleBlockIndexFromPackedLongs(
+      sec.packedBlockData,
+      sec.rawPalette.length,
+      idx,
+      sec.packedBlockU32 ?? undefined,
+    );
+    return resolveSectionPaletteEntry(sec, pIdx);
+  }
+  if (!ensureSectionBlocksDecoded(sec)) return null;
+  if (!sec.blockIndices) return resolveSectionPaletteEntry(sec, 0);
+  return resolveSectionPaletteEntry(sec, sec.blockIndices[idx]!);
 }
 
 function getSectionBiomeAt(
@@ -974,13 +1249,34 @@ function getSectionBiomeAt(
   lx: number,
   ly: number,
   lz: number,
+  useSingleVoxelSample = false,
 ): string {
-  ensureSectionBiomesDecoded(sec);
-  if (!sec.biomeIndices) return sec.biomePalette[0] ?? "minecraft:plains";
   const bx = lx >> 2;
   const by = ly >> 2;
   const bz = lz >> 2;
   const cellIdx = (by << 4) | (bz << 2) | bx;
+  if (useSingleVoxelSample && !sec.biomeIndices) {
+    ensureSectionBiomesPrepared(sec);
+    if (!sec.packedBiomeU32 || !sec.packedBiomeData) {
+      return sec.biomePalette[0] ?? "minecraft:plains";
+    }
+    try {
+      const pIdx = sampleSinglePackedU32(
+        sec.packedBiomeU32,
+        sec.packedBiomeData.length,
+        sec.biomeBitsPerEntry,
+        sec.biomeEntriesPerLong,
+        sec.biomeBitMask,
+        sec.biomePalette.length,
+        cellIdx,
+      );
+      return sec.biomePalette[pIdx] ?? "minecraft:plains";
+    } catch {
+      return sec.biomePalette[0] ?? "minecraft:plains";
+    }
+  }
+  ensureSectionBiomesDecoded(sec);
+  if (!sec.biomeIndices) return sec.biomePalette[0] ?? "minecraft:plains";
   return sec.biomePalette[sec.biomeIndices[cellIdx]!] ?? "minecraft:plains";
 }
 
@@ -1013,6 +1309,7 @@ function sampleChunkSkyLightRaw(
   lz: number,
   dimensionHasSkyLight: boolean,
   getBlockAtten: (spec: BlockStateSpec) => number,
+  useSingleVoxelSample = false,
 ): number {
   if (!dimensionHasSkyLight) return 0;
   const sy = floorDiv(worldY, 16);
@@ -1045,7 +1342,7 @@ function sampleChunkSkyLightRaw(
     const hiLy = checkSy === topCheckSy ? floorMod(upperBoundaryY - 1, 16) : 15;
     const loLy = checkSy === sy ? ly : 0;
     for (let cy = hiLy; cy >= loLy && sky > 0; cy--) {
-      const spec = getSectionBlockAt(checkSec, lx, cy, lz);
+      const spec = getSectionBlockAt(checkSec, lx, cy, lz, useSingleVoxelSample);
       if (!spec || isSkippableAirId(spec.blockId)) continue;
       const atten = getBlockAtten(spec);
       if (atten >= 15) return 0;
@@ -1069,6 +1366,7 @@ class TileChunkLoader {
   private readonly regionDir: string;
   private readonly expectedDataVersion: number | undefined;
   private readonly maxChunkBytes: number;
+  private readonly shouldCancel: (() => boolean) | undefined;
   private readonly regionHandles = new Map<string, OpenRegionHandle | null>();
   private readonly chunkCache = new Map<string, DecodedMapChunk | null>();
 
@@ -1076,6 +1374,7 @@ class TileChunkLoader {
     regionDir: string,
     expectedDataVersion: number | undefined,
     maxChunkBytes: number,
+    shouldCancel?: () => boolean,
   ) {
     this.regionDir = regionDir;
     this.expectedDataVersion =
@@ -1083,6 +1382,7 @@ class TileChunkLoader {
         ? expectedDataVersion
         : undefined;
     this.maxChunkBytes = maxChunkBytes;
+    this.shouldCancel = shouldCancel;
   }
 
   private getRegionHandle(rx: number, rz: number): OpenRegionHandle | null {
@@ -1133,10 +1433,26 @@ class TileChunkLoader {
   }
 
   /**
-   * Batch-loads all needed chunks belonging to a single region via a single read-only file descriptor
-   * (positional reads of only the requested chunk sectors!).
+   * O(1) RAM presence probe against the cached 4KB `.mca` location header (zero chunk decompression!).
+   */
+  hasChunkOnDisk(cx: number, cz: number): boolean {
+    const rx = floorDiv(cx, 32);
+    const rz = floorDiv(cz, 32);
+    const handle = this.getRegionHandle(rx, rz);
+    if (!handle) return false;
+    const lx = floorMod(cx, 32);
+    const lz = floorMod(cz, 32);
+    return handle.locationTable.readUInt32BE((lx + lz * 32) * 4) !== 0;
+  }
+
+  /**
+   * Batch-loads all needed chunks grouped by region (single whole-region read for dense batches or
+   * single positional read-only fd for sparse reads), checking cooperative cancellation every 8 chunks!
    */
   async loadChunksForTile(coords: ReadonlyArray<readonly [number, number]>): Promise<void> {
+    if (this.shouldCancel?.()) {
+      throw new WorldMapTileCancelledError();
+    }
     const byRegion = new Map<string, { rx: number; rz: number; list: Array<readonly [number, number]> }>();
     for (const [cx, cz] of coords) {
       const ck = `${cx},${cz}`;
@@ -1152,7 +1468,12 @@ class TileChunkLoader {
       group.list.push([cx, cz]);
     }
 
+    let chunksProcessed = 0;
+
     for (const group of byRegion.values()) {
+      if (this.shouldCancel?.()) {
+        throw new WorldMapTileCancelledError();
+      }
       const handle = this.getRegionHandle(group.rx, group.rz);
       if (!handle) {
         for (const [cx, cz] of group.list) {
@@ -1161,10 +1482,51 @@ class TileChunkLoader {
         continue;
       }
 
+      // Fast path: when loading >=32 chunks from a normal-sized region file, 1 sequential read beats 2*N syscalls!
+      if (
+        group.list.length >= WHOLE_REGION_READ_MIN_CHUNKS &&
+        handle.fileSize <= WHOLE_REGION_READ_MAX_BYTES
+      ) {
+        try {
+          const regionBuf = fs.readFileSync(handle.filePath);
+          for (const [cx, cz] of group.list) {
+            if ((chunksProcessed & 7) === 0 && this.shouldCancel?.()) {
+              throw new WorldMapTileCancelledError();
+            }
+            chunksProcessed++;
+            const ck = `${cx},${cz}`;
+            if (this.chunkCache.has(ck)) continue;
+            const lx = floorMod(cx, 32);
+            const lz = floorMod(cz, 32);
+            const slotIdx = lx + lz * 32;
+            const loc = handle.locationTable.readUInt32BE(slotIdx * 4);
+            if (loc === 0) {
+              this.chunkCache.set(ck, null);
+              continue;
+            }
+            const chunk = await this.decodeSingleChunkFromBuffer(regionBuf, loc, cx, cz);
+            this.chunkCache.set(ck, chunk);
+          }
+        } catch (err) {
+          if (err instanceof WorldMapTileCancelledError) throw err;
+          for (const [cx, cz] of group.list) {
+            const ck = `${cx},${cz}`;
+            if (!this.chunkCache.has(ck)) {
+              this.chunkCache.set(ck, makeCorruptChunkPlaceholder(cx, cz));
+            }
+          }
+        }
+        continue;
+      }
+
       let fd = -1;
       try {
         fd = fs.openSync(handle.filePath, "r");
         for (const [cx, cz] of group.list) {
+          if ((chunksProcessed & 7) === 0 && this.shouldCancel?.()) {
+            throw new WorldMapTileCancelledError();
+          }
+          chunksProcessed++;
           const ck = `${cx},${cz}`;
           if (this.chunkCache.has(ck)) continue;
           const lx = floorMod(cx, 32);
@@ -1178,7 +1540,8 @@ class TileChunkLoader {
           const chunk = await this.decodeSingleChunkFromFd(fd, handle.fileSize, loc, cx, cz);
           this.chunkCache.set(ck, chunk);
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof WorldMapTileCancelledError) throw err;
         for (const [cx, cz] of group.list) {
           const ck = `${cx},${cz}`;
           if (!this.chunkCache.has(ck)) {
@@ -1208,6 +1571,32 @@ class TileChunkLoader {
 
   getLoadedChunk(cx: number, cz: number): DecodedMapChunk | null {
     return this.chunkCache.get(`${cx},${cz}`) ?? null;
+  }
+
+  private async decodeSingleChunkFromBuffer(
+    regionBuf: Buffer,
+    loc: number,
+    cx: number,
+    cz: number,
+  ): Promise<DecodedMapChunk> {
+    const sectorOffset = loc >>> 8;
+    const sectorCount = loc & 0xff;
+    const byteOffset = sectorOffset * MCA_SECTOR_BYTES;
+    if (sectorOffset < 2 || sectorCount === 0 || byteOffset + 5 > regionBuf.length) {
+      return makeCorruptChunkPlaceholder(cx, cz);
+    }
+    const length = regionBuf.readUInt32BE(byteOffset);
+    const compressionType = regionBuf[byteOffset + 4]!;
+    if (
+      (compressionType & 0x80) !== 0 ||
+      (compressionType !== 1 && compressionType !== 2 && compressionType !== 3) ||
+      length <= 1 ||
+      byteOffset + 4 + length > regionBuf.length
+    ) {
+      return makeCorruptChunkPlaceholder(cx, cz);
+    }
+    const payload = regionBuf.subarray(byteOffset + 5, byteOffset + 4 + length);
+    return this.decodeChunkPayload(payload, compressionType, cx, cz);
   }
 
   private async decodeSingleChunkFromFd(
@@ -1250,12 +1639,21 @@ class TileChunkLoader {
       readSoFar += n;
     }
 
+    return this.decodeChunkPayload(payload, compressionType, cx, cz);
+  }
+
+  private async decodeChunkPayload(
+    payload: Uint8Array,
+    compressionType: number,
+    cx: number,
+    cz: number,
+  ): Promise<DecodedMapChunk> {
     let rawNbtBytes: Uint8Array;
     try {
       if (compressionType === 2) {
         rawNbtBytes = unzlibSafe(payload, this.maxChunkBytes);
       } else if (compressionType === 1) {
-        rawNbtBytes = gunzipConcatSafe(payload, this.maxChunkBytes);
+        rawNbtBytes = gunzipSafe(payload, this.maxChunkBytes);
       } else {
         if (payload.byteLength > this.maxChunkBytes) {
           throw new DecompressionLimitError(this.maxChunkBytes);
@@ -1494,8 +1892,10 @@ async function solveSynthesizedLightSubBlock(
   dimensionHasSkyLight: boolean,
   getBlockLightProps: (spec: BlockStateSpec) => { readonly emission: number; readonly lightBlock: number },
   lightRg: Uint8Array,
+  shouldCancel?: () => boolean,
 ): Promise<void> {
   if (queries.length === 0) return;
+  if (shouldCancel?.()) throw new WorldMapTileCancelledError();
 
   let outMinX = Number.POSITIVE_INFINITY;
   let outMaxX = Number.NEGATIVE_INFINITY;
@@ -1542,6 +1942,7 @@ async function solveSynthesizedLightSubBlock(
     }
   }
   await loader.loadChunksForTile(neededChunks);
+  if (shouldCancel?.()) throw new WorldMapTileCancelledError();
 
   const sx = simMaxX - simMinX + 1;
   const sy = simMaxY - simMinY + 1;
@@ -1798,6 +2199,14 @@ export async function renderWorldMapTile(
   opts: RenderWorldMapTileOptions,
 ): Promise<RenderWorldMapTileResult> {
   const t0 = performance.now();
+  const shouldCancel = opts.shouldCancel;
+  const checkCancel = (): void => {
+    if (shouldCancel?.()) {
+      throw new WorldMapTileCancelledError();
+    }
+  };
+  checkCancel();
+
   const resolvedWorldDir = path.resolve(opts.worldDir);
   const tileSize = opts.tileSize ?? WORLD_MAP_TILE_SIZE;
   const zoomLevel = opts.zoomLevel;
@@ -1819,6 +2228,7 @@ export async function renderWorldMapTile(
     const meta = await readWorldMapLevelMetadata(resolvedWorldDir);
     dataVersion = meta.dataVersion;
   }
+  checkCancel();
 
   const dimensionId = normalizeDimensionId(opts.dimensionId ?? "minecraft:overworld");
   const mode: WorldMapRenderMode =
@@ -1841,6 +2251,9 @@ export async function renderWorldMapTile(
     opts.maxChunkDecompressedBytes ?? DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES;
   const opaqueSeagrass = opts.opaqueSeagrass === true;
   const includeTopTex = zoomLevel === 1 && opts.includeTopTex !== false;
+  const useSingleVoxelSample = zoomLevel >= 2;
+  const skipSynthesizedLightBfs = zoomLevel >= 4;
+  const useLowZoom2x2BlockSampling = zoomLevel >= 8;
 
   const tileSpan = tileSize * zoomLevel;
   const worldX0 = opts.tileX * tileSpan;
@@ -1877,18 +2290,35 @@ export async function renderWorldMapTile(
     dimMaxY,
   );
 
-  // Per-tile memoization caches for visual & light physics lookups
-  const visualCache = new Map<string, WorldMapBlockVisual>();
+  // Per-tile memoization caches for visual & light physics lookups (zero string-concat allocations!)
+  const visualCache = new Map<string, Map<string, WorldMapBlockVisual>>();
+  let lastVisStateStr = "";
+  let lastVisBiome = "";
+  let lastVisResult: WorldMapBlockVisual | null = null;
   const resolveVisualCached = (
     spec: BlockStateSpec,
     biomeId: string,
   ): WorldMapBlockVisual => {
-    const ck = `${spec.stateStr}|${biomeId}`;
-    let vis = visualCache.get(ck);
+    if (
+      lastVisResult !== null &&
+      spec.stateStr === lastVisStateStr &&
+      biomeId === lastVisBiome
+    ) {
+      return lastVisResult;
+    }
+    let byBiome = visualCache.get(spec.stateStr);
+    if (!byBiome) {
+      byBiome = new Map();
+      visualCache.set(spec.stateStr, byBiome);
+    }
+    let vis = byBiome.get(biomeId);
     if (!vis) {
       vis = visualResolver(spec.blockId, biomeId, spec.properties);
-      visualCache.set(ck, vis);
+      byBiome.set(biomeId, vis);
     }
+    lastVisStateStr = spec.stateStr;
+    lastVisBiome = biomeId;
+    lastVisResult = vis;
     return vis;
   };
 
@@ -1926,27 +2356,106 @@ export async function renderWorldMapTile(
   const getBlockAtten = (spec: BlockStateSpec): number =>
     getBlockLightProps(spec).lightBlock;
 
-  // Phase 1: Batch-load all chunks covered by the tile
-  const loader = new TileChunkLoader(regionDir, dataVersion, maxChunkBytes);
+  // Phase 1: Batch-load chunks covered by the tile
+  // For zoomLevel >= 8, sample at most 1 representative chunk per 2x2 chunk block using O(1) header presence!
+  const loader = new TileChunkLoader(regionDir, dataVersion, maxChunkBytes, shouldCancel);
   const tileChunkCoords: Array<readonly [number, number]> = [];
-  for (let cz = minCz; cz <= maxCz; cz++) {
-    for (let cx = minCx; cx <= maxCx; cx++) {
-      tileChunkCoords.push([cx, cz]);
+  const populatedChunkKeys = useLowZoom2x2BlockSampling ? new Set<string>() : null;
+  const blockRepChunk = useLowZoom2x2BlockSampling
+    ? new Map<string, readonly [number, number]>()
+    : null;
+
+  if (useLowZoom2x2BlockSampling) {
+    const deltaDirectChunkKeys = new Set<string>();
+    if (deltaSet.tileAffected) {
+      for (const colKey of deltaSet.byColumn.keys()) {
+        const comma = colKey.indexOf(",");
+        if (comma <= 0) continue;
+        const wx = Number(colKey.slice(0, comma));
+        const wz = Number(colKey.slice(comma + 1));
+        const cx = floorDiv(wx, 16);
+        const cz = floorDiv(wz, 16);
+        if (cx >= minCx && cx <= maxCx && cz >= minCz && cz <= maxCz) {
+          deltaDirectChunkKeys.add(`${cx},${cz}`);
+        }
+      }
+    }
+
+    const startBx = minCx & ~1;
+    const endBx = maxCx & ~1;
+    const startBz = minCz & ~1;
+    const endBz = maxCz & ~1;
+    const queuedCoords = new Set<string>();
+    let blocksScanned = 0;
+
+    for (let bz = startBz; bz <= endBz; bz += 2) {
+      for (let bx = startBx; bx <= endBx; bx += 2) {
+        if ((blocksScanned & 7) === 0) checkCancel();
+        blocksScanned++;
+
+        let repCx = 0;
+        let repCz = 0;
+        let hasRep = false;
+        let repIsDelta = false;
+
+        for (let dz = 0; dz < 2; dz++) {
+          const cz = bz + dz;
+          if (cz < minCz || cz > maxCz) continue;
+          for (let dx = 0; dx < 2; dx++) {
+            const cx = bx + dx;
+            if (cx < minCx || cx > maxCx) continue;
+            if (!loader.hasChunkOnDisk(cx, cz)) continue;
+            const ck = `${cx},${cz}`;
+            populatedChunkKeys!.add(ck);
+            const isDelta = deltaDirectChunkKeys.has(ck);
+            if (!hasRep || (isDelta && !repIsDelta)) {
+              repCx = cx;
+              repCz = cz;
+              hasRep = true;
+              repIsDelta = isDelta;
+            }
+          }
+        }
+
+        if (hasRep) {
+          blockRepChunk!.set(`${bx},${bz}`, [repCx, repCz]);
+          const repKey = `${repCx},${repCz}`;
+          if (!queuedCoords.has(repKey)) {
+            queuedCoords.add(repKey);
+            tileChunkCoords.push([repCx, repCz]);
+          }
+        }
+      }
+    }
+
+    // Also load any non-representative chunks directly touched by uncommitted deltas
+    for (const ck of deltaDirectChunkKeys) {
+      if (queuedCoords.has(ck)) continue;
+      const comma = ck.indexOf(",");
+      const cx = Number(ck.slice(0, comma));
+      const cz = Number(ck.slice(comma + 1));
+      if (loader.hasChunkOnDisk(cx, cz)) {
+        queuedCoords.add(ck);
+        tileChunkCoords.push([cx, cz]);
+      }
+    }
+  } else {
+    for (let cz = minCz; cz <= maxCz; cz++) {
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        tileChunkCoords.push([cx, cz]);
+      }
     }
   }
   await loader.loadChunksForTile(tileChunkCoords);
+  checkCancel();
 
   // Fill 16x16 eligibilityGrid (worst-severity priority RED > YELLOW > GREEN > EMPTY)
   // and detect which chunks genuinely require synthesized light!
   let sampledChunkCount = 0;
   const synthesizedChunkKeys = new Set<string>(deltaSet.dirtyChunkKeys);
 
-  for (let cz = minCz; cz <= maxCz; cz++) {
-    const cellZ = Math.min(
-      eligibilityGridSize - 1,
-      Math.floor(((cz - minCz) * eligibilityGridSize) / chunksPerAxisZ),
-    );
-    for (let cx = minCx; cx <= maxCx; cx++) {
+  if (useLowZoom2x2BlockSampling) {
+    for (const [cx, cz] of tileChunkCoords) {
       const chunk = loader.getLoadedChunk(cx, cz);
       if (!chunk) continue;
       sampledChunkCount++;
@@ -1954,17 +2463,47 @@ export async function renderWorldMapTile(
         eligibilityGridSize - 1,
         Math.floor(((cx - minCx) * eligibilityGridSize) / chunksPerAxisX),
       );
+      const cellZ = Math.min(
+        eligibilityGridSize - 1,
+        Math.floor(((cz - minCz) * eligibilityGridSize) / chunksPerAxisZ),
+      );
       const cellIdx = cellZ * eligibilityGridSize + cellX;
       if (chunk.eligibility > eligibilityGrid[cellIdx]!) {
         eligibilityGrid[cellIdx] = chunk.eligibility;
       }
-      // P0-8: ONLY trigger synthesized light when isLightOn === false or corrupt light array
-      // (NEVER for valid omitted BlockLight/SkyLight on isLightOn=1 chunks!)
       if (!chunk.isLightOn || chunk.hasCorruptLight) {
         synthesizedChunkKeys.add(`${cx},${cz}`);
       }
     }
+  } else {
+    for (let cz = minCz; cz <= maxCz; cz++) {
+      const cellZ = Math.min(
+        eligibilityGridSize - 1,
+        Math.floor(((cz - minCz) * eligibilityGridSize) / chunksPerAxisZ),
+      );
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        const chunk = loader.getLoadedChunk(cx, cz);
+        if (!chunk) continue;
+        sampledChunkCount++;
+        const cellX = Math.min(
+          eligibilityGridSize - 1,
+          Math.floor(((cx - minCx) * eligibilityGridSize) / chunksPerAxisX),
+        );
+        const cellIdx = cellZ * eligibilityGridSize + cellX;
+        if (chunk.eligibility > eligibilityGrid[cellIdx]!) {
+          eligibilityGrid[cellIdx] = chunk.eligibility;
+        }
+        // P0-8: ONLY trigger synthesized light when isLightOn === false or corrupt light array
+        // (NEVER for valid omitted BlockLight/SkyLight on isLightOn=1 chunks!)
+        if (!chunk.isLightOn || chunk.hasCorruptLight) {
+          synthesizedChunkKeys.add(`${cx},${cz}`);
+        }
+      }
+    }
   }
+
+  const hasAnyDelta = deltaSet.byColumn.size > 0;
+  const hasAnySynth = synthesizedChunkKeys.size > 0;
 
   // Group deferred light queries by (SYNTH_SUBBLOCK_CHUNKS x SYNTH_SUBBLOCK_CHUNKS) sub-blocks
   const deferredBySubBlock = new Map<string, DeferredPixelLightQuery[]>();
@@ -1997,7 +2536,7 @@ export async function renderWorldMapTile(
     if (!chunk) return null;
     const sec = chunk.sections.get(floorDiv(y, 16));
     if (!sec || sec.isAllAir) return null;
-    return getSectionBlockAt(sec, lx, floorMod(y, 16), lz);
+    return getSectionBlockAt(sec, lx, floorMod(y, 16), lz, useSingleVoxelSample);
   };
 
   const getBiomeAt = (
@@ -2009,301 +2548,361 @@ export async function renderWorldMapTile(
     if (!chunk) return "minecraft:plains";
     const sec = chunk.sections.get(floorDiv(y, 16));
     if (!sec) return "minecraft:plains";
-    return getSectionBiomeAt(sec, lx, floorMod(y, 16), lz);
+    return getSectionBiomeAt(sec, lx, floorMod(y, 16), lz, useSingleVoxelSample);
   };
 
-  // Pixel sample offset inside each zoomLevel x zoomLevel footprint (0 for z=1, z/2 for z>1)
-  const sampleOffset = zoomLevel > 1 ? zoomLevel >>> 1 : 0;
-  let populatedPixelCount = 0;
+  interface ScannedColumnSample {
+    readonly r: number;
+    readonly g: number;
+    readonly b: number;
+    readonly surfaceY: number;
+    readonly seabedY: number;
+    readonly topTex: number;
+    readonly blByte: number;
+    readonly slByte: number;
+    readonly deferredLight?: Omit<DeferredPixelLightQuery, "pixelIdx" | "wx" | "wz">;
+  }
 
-  // Phase 2: Top-down section-skipping scan for every pixel
-  for (let pz = 0; pz < tileSize; pz++) {
-    const wz = worldZ0 + pz * zoomLevel + sampleOffset;
-    const cz = floorDiv(wz, 16);
-    const lz = floorMod(wz, 16);
+  const scanColumnSample = (
+    chunk: DecodedMapChunk | null,
+    colDelta: ColumnDeltaIndex | undefined,
+    sampleCx: number,
+    sampleCz: number,
+    lx: number,
+    lz: number,
+  ): ScannedColumnSample | null => {
+    const chunkTopY =
+      chunk && chunk.nonAirSectionYsDesc.length > 0
+        ? chunk.nonAirSectionYsDesc[0]! * 16 + 15
+        : dimMinY - 1;
+    const highestDataY = Math.min(
+      dimMaxY,
+      Math.max(chunkTopY, colDelta ? colDelta.maxY : dimMinY - 1),
+    );
+    if (highestDataY < dimMinY) return null;
 
-    for (let px = 0; px < tileSize; px++) {
-      const wx = worldX0 + px * zoomLevel + sampleOffset;
-      const cx = floorDiv(wx, 16);
-      const lx = floorMod(wx, 16);
-
-      const chunk = loader.getLoadedChunk(cx, cz);
-      const colDelta = deltaSet.byColumn.get(`${wx},${wz}`);
-      if (!chunk && !colDelta) continue;
-
-      const chunkTopY =
-        chunk && chunk.nonAirSectionYsDesc.length > 0
-          ? chunk.nonAirSectionYsDesc[0]! * 16 + 15
-          : dimMinY - 1;
-      const highestDataY = Math.min(
-        dimMaxY,
-        Math.max(chunkTopY, colDelta ? colDelta.maxY : dimMinY - 1),
-      );
-      if (highestDataY < dimMinY) continue;
-
-      let startY: number;
-      if (mode === "slice_y") {
-        const requestedCut = opts.cutY ?? 64;
-        startY = Math.max(dimMinY, Math.min(dimMaxY, Math.trunc(requestedCut)));
-        if (startY > highestDataY) startY = highestDataY;
-      } else if (mode === "cave") {
-        if (opts.cutY !== undefined) {
-          startY = Math.max(dimMinY, Math.min(dimMaxY, Math.trunc(opts.cutY)));
-        } else if (dimensionId === "minecraft:the_nether") {
-          startY = Math.min(dimMaxY, 127);
-        } else {
-          startY = highestDataY;
-        }
+    let startY: number;
+    if (mode === "slice_y") {
+      const requestedCut = opts.cutY ?? 64;
+      startY = Math.max(dimMinY, Math.min(dimMaxY, Math.trunc(requestedCut)));
+      if (startY > highestDataY) startY = highestDataY;
+    } else if (mode === "cave") {
+      if (opts.cutY !== undefined) {
+        startY = Math.max(dimMinY, Math.min(dimMaxY, Math.trunc(opts.cutY)));
+      } else if (dimensionId === "minecraft:the_nether") {
+        startY = Math.min(dimMaxY, 127);
       } else {
         startY = highestDataY;
       }
+    } else {
+      startY = highestDataY;
+    }
 
-      // Scan downward to find the primary visible hit (surface / cave floor / slice hit)
-      let hitY = WORLD_MAP_EMPTY_HEIGHT;
-      let hitSpec: BlockStateSpec | null = null;
-      let hitVis: WorldMapBlockVisual | null = null;
+    // Scan downward to find the primary visible hit (surface / cave floor / slice hit)
+    let hitY = WORLD_MAP_EMPTY_HEIGHT;
+    let hitSpec: BlockStateSpec | null = null;
+    let hitVis: WorldMapBlockVisual | null = null;
 
-      if (mode === "cave") {
-        const isNether = dimensionId === "minecraft:the_nether";
-        // State 0 = SEEK_CEILING, 1 = IN_CEILING, 2 = IN_CAVITY
-        let caveState = 0;
-        let airRun = 0;
-        let curY = startY;
+    if (mode === "cave") {
+      const isNether = dimensionId === "minecraft:the_nether";
+      // State 0 = SEEK_CEILING, 1 = IN_CEILING, 2 = IN_CAVITY
+      let caveState = 0;
+      let airRun = 0;
+      let curY = startY;
 
-        while (curY >= dimMinY) {
-          const curSy = floorDiv(curY, 16);
-          const secLoY = Math.max(dimMinY, curSy * 16);
-          const secHasDelta =
-            colDelta !== undefined &&
-            colDelta.maxY >= secLoY &&
-            colDelta.minY <= curY;
-          const sec = chunk ? chunk.sections.get(curSy) : undefined;
+      while (curY >= dimMinY) {
+        const curSy = floorDiv(curY, 16);
+        const secLoY = Math.max(dimMinY, curSy * 16);
+        const secHasDelta =
+          colDelta !== undefined &&
+          colDelta.maxY >= secLoY &&
+          colDelta.minY <= curY;
+        const sec = chunk ? chunk.sections.get(curSy) : undefined;
 
-          // Fast O(1) skip of all-air sections!
-          if (!secHasDelta && (!sec || sec.isAllAir)) {
-            const skipped = curY - secLoY + 1;
-            if (caveState === 1) {
-              airRun += skipped;
-              if (airRun >= 2) caveState = 2;
-            } else if (caveState === 0 && isNether && secLoY < 120) {
-              caveState = 2;
-            }
-            curY = secLoY - 1;
-            continue;
+        // Fast O(1) skip of all-air sections!
+        if (!secHasDelta && (!sec || sec.isAllAir)) {
+          const skipped = curY - secLoY + 1;
+          if (caveState === 1) {
+            airRun += skipped;
+            if (airRun >= 2) caveState = 2;
+          } else if (caveState === 0 && isNether && secLoY < 120) {
+            caveState = 2;
           }
-
-          for (let y = curY; y >= secLoY; y--) {
-            if (caveState === 0 && isNether && y < 120) {
-              caveState = 2;
-            }
-            const spec = getBlockAt(chunk, colDelta, lx, y, lz);
-            if (!spec) {
-              if (caveState === 1) {
-                airRun++;
-                if (airRun >= 2) caveState = 2;
-              }
-              continue;
-            }
-            const biome = getBiomeAt(chunk, lx, y, lz);
-            const vis = resolveVisualCached(spec, biome);
-            if (vis.kind === "air") {
-              if (caveState === 1) {
-                airRun++;
-                if (airRun >= 2) caveState = 2;
-              }
-              continue;
-            }
-
-            if (caveState === 0) {
-              caveState = 1;
-              airRun = 0;
-            } else if (caveState === 1) {
-              // Still inside ceiling (resets any 1-block noise pocket!)
-              airRun = 0;
-            } else {
-              // Found interior floor beneath open cavity!
-              hitY = y;
-              hitSpec = spec;
-              hitVis = vis;
-              break;
-            }
-          }
-          if (hitSpec) break;
           curY = secLoY - 1;
+          continue;
         }
-      } else {
-        // "surface" or "slice_y" top-down scan with O(1) air-section skipping
-        let curY = startY;
-        while (curY >= dimMinY) {
-          const curSy = floorDiv(curY, 16);
-          const secLoY = Math.max(dimMinY, curSy * 16);
-          const secHasDelta =
-            colDelta !== undefined &&
-            colDelta.maxY >= secLoY &&
-            colDelta.minY <= curY;
-          const sec = chunk ? chunk.sections.get(curSy) : undefined;
 
-          if (!secHasDelta && (!sec || sec.isAllAir)) {
-            curY = secLoY - 1;
+        const secBaseY = curSy << 4;
+        for (let y = curY; y >= secLoY; y--) {
+          if (caveState === 0 && isNether && y < 120) {
+            caveState = 2;
+          }
+          const ly = y - secBaseY;
+          let spec: BlockStateSpec | null;
+          if (secHasDelta) {
+            const over = colDelta!.byY.get(y);
+            spec =
+              over !== undefined
+                ? isSkippableAirId(over.blockId)
+                  ? null
+                  : over
+                : sec && !sec.isAllAir
+                  ? getSectionBlockAt(sec, lx, ly, lz, useSingleVoxelSample)
+                  : null;
+          } else {
+            spec = sec && !sec.isAllAir ? getSectionBlockAt(sec, lx, ly, lz, useSingleVoxelSample) : null;
+          }
+          if (!spec) {
+            if (caveState === 1) {
+              airRun++;
+              if (airRun >= 2) caveState = 2;
+            }
+            continue;
+          }
+          const biome = sec ? getSectionBiomeAt(sec, lx, ly, lz, useSingleVoxelSample) : "minecraft:plains";
+          const vis = resolveVisualCached(spec, biome);
+          if (vis.kind === "air") {
+            if (caveState === 1) {
+              airRun++;
+              if (airRun >= 2) caveState = 2;
+            }
             continue;
           }
 
-          for (let y = curY; y >= secLoY; y--) {
-            const spec = getBlockAt(chunk, colDelta, lx, y, lz);
-            if (!spec) continue;
-            const biome = getBiomeAt(chunk, lx, y, lz);
-            const vis = resolveVisualCached(spec, biome);
-            if (vis.kind === "air") continue;
+          if (caveState === 0) {
+            caveState = 1;
+            airRun = 0;
+          } else if (caveState === 1) {
+            // Still inside ceiling (resets any 1-block noise pocket!)
+            airRun = 0;
+          } else {
+            // Found interior floor beneath open cavity!
             hitY = y;
             hitSpec = spec;
             hitVis = vis;
             break;
           }
+        }
+        if (hitSpec) break;
+        curY = secLoY - 1;
+      }
+    } else {
+      // "surface" or "slice_y" top-down scan with O(1) air-section skipping & tight unpacked column loop
+      let curY = startY;
+      const colXz = (lz << 4) | lx;
+      while (curY >= dimMinY) {
+        const curSy = floorDiv(curY, 16);
+        const secBaseY = curSy << 4;
+        const secLoY = Math.max(dimMinY, secBaseY);
+        const secHasDelta =
+          colDelta !== undefined &&
+          colDelta.maxY >= secLoY &&
+          colDelta.minY <= curY;
+        const sec = chunk ? chunk.sections.get(curSy) : undefined;
+
+        if (!secHasDelta && (!sec || sec.isAllAir)) {
+          curY = secLoY - 1;
+          continue;
+        }
+
+        if (!secHasDelta && sec && !sec.singleBlockSpec && !useSingleVoxelSample) {
+          // Ultra-fast unpacked column scan: zero floorDiv/floorMod/Map.get per Y level!
+          if (ensureSectionBlocksDecoded(sec)) {
+            const indices = sec.blockIndices;
+            const cache = sec.parsedPaletteCache;
+            if (indices && cache) {
+              let ly = curY - secBaseY;
+              const loLy = secLoY - secBaseY;
+              for (let bIdx = (ly << 8) | colXz; ly >= loLy; ly--, bIdx -= 256) {
+                const pIdx = indices[bIdx]!;
+                let spec = cache[pIdx];
+                if (spec === undefined) {
+                  spec = resolveSectionPaletteEntry(sec, pIdx);
+                }
+                if (spec === null) continue;
+                const biome = getSectionBiomeAt(sec, lx, ly, lz, false);
+                const vis = resolveVisualCached(spec, biome);
+                if (vis.kind === "air") continue;
+                hitY = secBaseY + ly;
+                hitSpec = spec;
+                hitVis = vis;
+                break;
+              }
+            } else {
+              const spec = resolveSectionPaletteEntry(sec, 0);
+              if (spec) {
+                const ly = curY - secBaseY;
+                const biome = getSectionBiomeAt(sec, lx, ly, lz, false);
+                const vis = resolveVisualCached(spec, biome);
+                if (vis.kind !== "air") {
+                  hitY = curY;
+                  hitSpec = spec;
+                  hitVis = vis;
+                }
+              }
+            }
+          }
           if (hitSpec) break;
           curY = secLoY - 1;
+          continue;
         }
-      }
 
-      if (!hitSpec || !hitVis || hitY === WORLD_MAP_EMPTY_HEIGHT) continue;
-
-      const pixelIdx = pz * tileSize + px;
-      const rgbaOff = pixelIdx * 4;
-      populatedPixelCount++;
-
-      let outR = hitVis.r;
-      let outG = hitVis.g;
-      let outB = hitVis.b;
-      let outSurfaceY = hitY;
-      let outSeabedY = hitY;
-      let outTopTex = hitVis.topTexIndex;
-      const surfaceEmission = hitVis.emission;
-
-      let glassFloorY: number | undefined;
-      let glassFloorEmission: number | undefined;
-      let waterSeabedY: number | undefined;
-      let waterSeabedEmission: number | undefined;
-      let waterDepth: number | undefined;
-
-      if (hitVis.kind === "water") {
-        // Scan downward up to 48 blocks to find seabed Y & seabed color (softly tinting seagrass/kelp)
-        const waterR = hitVis.r;
-        const waterG = hitVis.g;
-        const waterB = hitVis.b;
-        const minScanY = Math.max(dimMinY, hitY - MAX_WATER_DEPTH_SCAN);
-
-        let bedY = Math.max(dimMinY, hitY - 1);
-        let bedR = waterR;
-        let bedG = waterG;
-        let bedB = waterB;
-        let bedFound = false;
-        let bedEmit = 0;
-        let seagrassTintCount = 0;
-        let sgR = 52;
-        let sgG = 128;
-        let sgB = 42;
-
-        for (let y = hitY - 1; y >= minScanY; y--) {
-          const belowSpec = getBlockAt(chunk, colDelta, lx, y, lz);
-          if (!belowSpec) {
-            // Floating water over air
-            bedY = y;
-            break;
+        for (let y = curY; y >= secLoY; y--) {
+          const ly = y - secBaseY;
+          let spec: BlockStateSpec | null;
+          if (secHasDelta) {
+            const over = colDelta!.byY.get(y);
+            spec =
+              over !== undefined
+                ? isSkippableAirId(over.blockId)
+                  ? null
+                  : over
+                : sec && !sec.isAllAir
+                  ? getSectionBlockAt(sec, lx, ly, lz, useSingleVoxelSample)
+                  : null;
+          } else {
+            spec = sec && !sec.isAllAir ? getSectionBlockAt(sec, lx, ly, lz, useSingleVoxelSample) : null;
           }
-          const belowBiome = getBiomeAt(chunk, lx, y, lz);
-          const belowVis = resolveVisualCached(belowSpec, belowBiome);
-          if (belowVis.kind === "water") {
-            bedY = y - 1;
-            continue;
-          }
-          if (belowVis.kind === "seagrass") {
-            if (opaqueSeagrass) {
-              bedY = y;
-              bedR = belowVis.r;
-              bedG = belowVis.g;
-              bedB = belowVis.b;
-              bedEmit = belowVis.emission;
-              bedFound = true;
-              break;
-            }
-            seagrassTintCount++;
-            sgR = belowVis.r;
-            sgG = belowVis.g;
-            sgB = belowVis.b;
-            bedY = y - 1;
-            continue;
-          }
-          if (belowVis.kind === "air") {
-            bedY = y;
-            break;
-          }
-          // Hit solid / glass / foliage seabed!
-          bedY = y;
-          bedR = belowVis.r;
-          bedG = belowVis.g;
-          bedB = belowVis.b;
-          bedEmit = belowVis.emission;
-          bedFound = true;
+          if (!spec) continue;
+          const biome = sec ? getSectionBiomeAt(sec, lx, ly, lz, useSingleVoxelSample) : "minecraft:plains";
+          const vis = resolveVisualCached(spec, biome);
+          if (vis.kind === "air") continue;
+          hitY = y;
+          hitSpec = spec;
+          hitVis = vis;
           break;
         }
+        if (hitSpec) break;
+        curY = secLoY - 1;
+      }
+    }
 
-        if (!bedFound) {
-          bedY = Math.max(dimMinY, Math.min(hitY - 1, bedY));
+    if (!hitSpec || !hitVis || hitY === WORLD_MAP_EMPTY_HEIGHT) return null;
+
+    let outR = hitVis.r;
+    let outG = hitVis.g;
+    let outB = hitVis.b;
+    let outSurfaceY = hitY;
+    let outSeabedY = hitY;
+    let outTopTex = hitVis.topTexIndex;
+    const surfaceEmission = hitVis.emission;
+
+    let glassFloorY: number | undefined;
+    let glassFloorEmission: number | undefined;
+    let waterSeabedY: number | undefined;
+    let waterSeabedEmission: number | undefined;
+    let waterDepth: number | undefined;
+
+    if (hitVis.kind === "water") {
+      // Scan downward up to 48 blocks to find seabed Y & seabed color (softly tinting seagrass/kelp)
+      const waterR = hitVis.r;
+      const waterG = hitVis.g;
+      const waterB = hitVis.b;
+      const minScanY = Math.max(dimMinY, hitY - MAX_WATER_DEPTH_SCAN);
+
+      let bedY = Math.max(dimMinY, hitY - 1);
+      let bedR = waterR;
+      let bedG = waterG;
+      let bedB = waterB;
+      let bedFound = false;
+      let bedEmit = 0;
+      let seagrassTintCount = 0;
+      let sgR = 52;
+      let sgG = 128;
+      let sgB = 42;
+
+      for (let y = hitY - 1; y >= minScanY; y--) {
+        const belowSpec = getBlockAt(chunk, colDelta, lx, y, lz);
+        if (!belowSpec) {
+          // Floating water over air
+          bedY = y;
+          break;
         }
-
-        if (seagrassTintCount > 0) {
-          const sgWeight = Math.min(0.45, 0.28 + seagrassTintCount * 0.06);
-          bedR = Math.round(bedR * (1 - sgWeight) + sgR * sgWeight);
-          bedG = Math.round(bedG * (1 - sgWeight) + sgG * sgWeight);
-          bedB = Math.round(bedB * (1 - sgWeight) + sgB * sgWeight);
+        const belowBiome = getBiomeAt(chunk, lx, y, lz);
+        const belowVis = resolveVisualCached(belowSpec, belowBiome);
+        if (belowVis.kind === "water") {
+          bedY = y - 1;
+          continue;
         }
-
-        // Preserve seabed RGB softly tinted with biome water color so GPU Beer-Lambert depth shading
-        // has crisp seabed structure in shallow water and natural biome tinting!
-        const waterBaseTint = bedFound ? 0.25 : 0.85;
-        outR = Math.round(bedR * (1 - waterBaseTint) + waterR * waterBaseTint);
-        outG = Math.round(bedG * (1 - waterBaseTint) + waterG * waterBaseTint);
-        outB = Math.round(bedB * (1 - waterBaseTint) + waterB * waterBaseTint);
-
-        outSurfaceY = hitY;
-        outSeabedY = Math.min(hitY - 1, Math.max(dimMinY, bedY));
-        waterDepth = Math.max(1, outSurfaceY - outSeabedY);
-        if (bedFound) {
-          waterSeabedY = outSeabedY + 1;
-          waterSeabedEmission = bedEmit;
-        }
-      } else if (hitVis.kind === "glass") {
-        // Up to 2 translucent glass hops softly composited over interior floor
-        const glassLayers: Array<{ readonly vis: WorldMapBlockVisual }> = [{ vis: hitVis }];
-        const minScanY = Math.max(dimMinY, hitY - MAX_GLASS_VERTICAL_SCAN);
-
-        let floorR = hitVis.r;
-        let floorG = hitVis.g;
-        let floorB = hitVis.b;
-        let foundFloor = false;
-
-        for (let y = hitY - 1; y >= minScanY; y--) {
-          const belowSpec = getBlockAt(chunk, colDelta, lx, y, lz);
-          if (!belowSpec) continue;
-          const belowBiome = getBiomeAt(chunk, lx, y, lz);
-          const belowVis = resolveVisualCached(belowSpec, belowBiome);
-          if (belowVis.kind === "air") continue;
-
-          if (belowVis.kind === "glass") {
-            if (glassLayers.length < MAX_GLASS_HOPS) {
-              glassLayers.push({ vis: belowVis });
-              continue;
-            }
-            // Reached maxGlassHops: treat 3rd glass layer as backing floor
-            floorR = belowVis.r;
-            floorG = belowVis.g;
-            floorB = belowVis.b;
-            glassFloorY = y + 1;
-            glassFloorEmission = belowVis.emission;
-            foundFloor = true;
+        if (belowVis.kind === "seagrass") {
+          if (opaqueSeagrass) {
+            bedY = y;
+            bedR = belowVis.r;
+            bedG = belowVis.g;
+            bedB = belowVis.b;
+            bedEmit = belowVis.emission;
+            bedFound = true;
             break;
           }
+          seagrassTintCount++;
+          sgR = belowVis.r;
+          sgG = belowVis.g;
+          sgB = belowVis.b;
+          bedY = y - 1;
+          continue;
+        }
+        if (belowVis.kind === "air") {
+          bedY = y;
+          break;
+        }
+        // Hit solid / glass / foliage seabed!
+        bedY = y;
+        bedR = belowVis.r;
+        bedG = belowVis.g;
+        bedB = belowVis.b;
+        bedEmit = belowVis.emission;
+        bedFound = true;
+        break;
+      }
 
-          // Hit solid / water / foliage interior floor beneath glass!
+      if (!bedFound) {
+        bedY = Math.max(dimMinY, Math.min(hitY - 1, bedY));
+      }
+
+      if (seagrassTintCount > 0) {
+        const sgWeight = Math.min(0.45, 0.28 + seagrassTintCount * 0.06);
+        bedR = Math.round(bedR * (1 - sgWeight) + sgR * sgWeight);
+        bedG = Math.round(bedG * (1 - sgWeight) + sgG * sgWeight);
+        bedB = Math.round(bedB * (1 - sgWeight) + sgB * sgWeight);
+      }
+
+      // Preserve seabed RGB softly tinted with biome water color so GPU Beer-Lambert depth shading
+      // has crisp seabed structure in shallow water and natural biome tinting!
+      const waterBaseTint = bedFound ? 0.25 : 0.85;
+      outR = Math.round(bedR * (1 - waterBaseTint) + waterR * waterBaseTint);
+      outG = Math.round(bedG * (1 - waterBaseTint) + waterG * waterBaseTint);
+      outB = Math.round(bedB * (1 - waterBaseTint) + waterB * waterBaseTint);
+
+      outSurfaceY = hitY;
+      outSeabedY = Math.min(hitY - 1, Math.max(dimMinY, bedY));
+      waterDepth = Math.max(1, outSurfaceY - outSeabedY);
+      if (bedFound) {
+        waterSeabedY = outSeabedY + 1;
+        waterSeabedEmission = bedEmit;
+      }
+    } else if (hitVis.kind === "glass") {
+      // Up to 2 translucent glass hops softly composited over interior floor
+      const glassLayers: Array<{ readonly vis: WorldMapBlockVisual }> = [{ vis: hitVis }];
+      const minScanY = Math.max(dimMinY, hitY - MAX_GLASS_VERTICAL_SCAN);
+
+      let floorR = hitVis.r;
+      let floorG = hitVis.g;
+      let floorB = hitVis.b;
+      let foundFloor = false;
+
+      for (let y = hitY - 1; y >= minScanY; y--) {
+        const belowSpec = getBlockAt(chunk, colDelta, lx, y, lz);
+        if (!belowSpec) continue;
+        const belowBiome = getBiomeAt(chunk, lx, y, lz);
+        const belowVis = resolveVisualCached(belowSpec, belowBiome);
+        if (belowVis.kind === "air") continue;
+
+        if (belowVis.kind === "glass") {
+          if (glassLayers.length < MAX_GLASS_HOPS) {
+            glassLayers.push({ vis: belowVis });
+            continue;
+          }
+          // Reached maxGlassHops: treat 3rd glass layer as backing floor
           floorR = belowVis.r;
           floorG = belowVis.g;
           floorB = belowVis.b;
@@ -2313,44 +2912,72 @@ export async function renderWorldMapTile(
           break;
         }
 
-        if (foundFloor) {
-          let compR = floorR;
-          let compG = floorG;
-          let compB = floorB;
-          for (let li = glassLayers.length - 1; li >= 0; li--) {
-            const gVis = glassLayers[li]!.vis;
-            const alpha = Math.max(0.18, Math.min(0.75, gVis.a / 255));
-            compR = Math.round(gVis.r * alpha + compR * (1 - alpha));
-            compG = Math.round(gVis.g * alpha + compG * (1 - alpha));
-            compB = Math.round(gVis.b * alpha + compB * (1 - alpha));
-          }
-          outR = compR;
-          outG = compG;
-          outB = compB;
-          // Use pre-composited flat color so opaque glass top texture doesn't hide interior floor
-          outTopTex = 0;
+        // Hit solid / water / foliage interior floor beneath glass!
+        floorR = belowVis.r;
+        floorG = belowVis.g;
+        floorB = belowVis.b;
+        glassFloorY = y + 1;
+        glassFloorEmission = belowVis.emission;
+        foundFloor = true;
+        break;
+      }
+
+      if (foundFloor) {
+        let compR = floorR;
+        let compG = floorG;
+        let compB = floorB;
+        for (let li = glassLayers.length - 1; li >= 0; li--) {
+          const gVis = glassLayers[li]!.vis;
+          const alpha = Math.max(0.18, Math.min(0.75, gVis.a / 255));
+          compR = Math.round(gVis.r * alpha + compR * (1 - alpha));
+          compG = Math.round(gVis.g * alpha + compG * (1 - alpha));
+          compB = Math.round(gVis.b * alpha + compB * (1 - alpha));
         }
-        // Keep seabedHeight === surfaceHeight so GPU never mistakes glass-to-floor air gap for water!
-        outSurfaceY = hitY;
-        outSeabedY = hitY;
+        outR = compR;
+        outG = compG;
+        outB = compB;
+        // Use pre-composited flat color so opaque glass top texture doesn't hide interior floor
+        outTopTex = 0;
       }
+      // Keep seabedHeight === surfaceHeight so GPU never mistakes glass-to-floor air gap for water!
+      outSurfaceY = hitY;
+      outSeabedY = hitY;
+    }
 
-      colorRgba[rgbaOff] = outR;
-      colorRgba[rgbaOff + 1] = outG;
-      colorRgba[rgbaOff + 2] = outB;
-      colorRgba[rgbaOff + 3] = 255;
-      surfaceHeight[pixelIdx] = outSurfaceY;
-      seabedHeight[pixelIdx] = outSeabedY;
-      if (topTexMeta) {
-        topTexMeta[pixelIdx] = outTopTex;
+    const needsSynthLight =
+      !chunk || (hasAnySynth && synthesizedChunkKeys.has(`${sampleCx},${sampleCz}`));
+
+    if (needsSynthLight) {
+      if (skipSynthesizedLightBfs) {
+        // Low-zoom (zoomLevel >= 4): NEVER run 3D +/-15-block BFS; use fast direct surface emission & sky!
+        let bl = surfaceEmission;
+        if (glassFloorEmission !== undefined) {
+          bl = Math.min(15, Math.round(Math.max(bl, glassFloorEmission * 0.75)));
+        } else if (waterSeabedEmission !== undefined && waterDepth !== undefined) {
+          bl = Math.max(bl, Math.max(0, waterSeabedEmission - waterDepth));
+        }
+        const sl = dimensionHasSkyLight && mode === "surface" ? 15 : 0;
+        return {
+          r: outR,
+          g: outG,
+          b: outB,
+          surfaceY: outSurfaceY,
+          seabedY: outSeabedY,
+          topTex: outTopTex,
+          blByte: Math.max(0, Math.min(15, bl)) * 17,
+          slByte: sl * 17,
+        };
       }
-
-      const chunkKeyStr = `${cx},${cz}`;
-      if (synthesizedChunkKeys.has(chunkKeyStr) || !chunk) {
-        enqueueDeferredLight(cx, cz, {
-          pixelIdx,
-          wx,
-          wz,
+      return {
+        r: outR,
+        g: outG,
+        b: outB,
+        surfaceY: outSurfaceY,
+        seabedY: outSeabedY,
+        topTex: outTopTex,
+        blByte: 0,
+        slByte: 0,
+        deferredLight: {
           aboveY: outSurfaceY + 1,
           surfaceEmission,
           ...(glassFloorY !== undefined
@@ -2363,45 +2990,171 @@ export async function renderWorldMapTile(
                 waterDepth: waterDepth ?? 1,
               }
             : {}),
+        },
+      };
+    }
+
+    // Fast clean path: sample exact NBT BlockLight / SkyLight nibble arrays (and valid omitted rules!)
+    let bl = Math.max(
+      sampleChunkBlockLightRaw(chunk, lx, outSurfaceY + 1, lz),
+      surfaceEmission,
+    );
+    if (glassFloorY !== undefined) {
+      const blInside = Math.max(
+        sampleChunkBlockLightRaw(chunk, lx, glassFloorY, lz),
+        glassFloorEmission ?? 0,
+      );
+      bl = Math.min(15, Math.round(Math.max(bl, blInside * 0.75)));
+    } else if (waterSeabedY !== undefined && waterDepth !== undefined) {
+      const blBed = Math.max(
+        sampleChunkBlockLightRaw(chunk, lx, waterSeabedY, lz),
+        waterSeabedEmission ?? 0,
+      );
+      bl = Math.max(bl, Math.max(0, blBed - waterDepth));
+    }
+
+    let sl: number;
+    if (skipSynthesizedLightBfs && mode === "surface" && dimensionHasSkyLight) {
+      const aboveSy = floorDiv(outSurfaceY + 1, 16);
+      const aboveSec = chunk.sections.get(aboveSy);
+      sl =
+        aboveSec && aboveSec.skyLight
+          ? readNibble(aboveSec.skyLight, lx, floorMod(outSurfaceY + 1, 16), lz)
+          : 15;
+    } else {
+      sl = sampleChunkSkyLightRaw(
+        chunk,
+        lx,
+        outSurfaceY + 1,
+        lz,
+        dimensionHasSkyLight,
+        getBlockAtten,
+        useSingleVoxelSample,
+      );
+    }
+
+    return {
+      r: outR,
+      g: outG,
+      b: outB,
+      surfaceY: outSurfaceY,
+      seabedY: outSeabedY,
+      topTex: outTopTex,
+      blByte: Math.max(0, Math.min(15, bl)) * 17,
+      slByte: Math.max(0, Math.min(15, sl)) * 17,
+    };
+  };
+
+  // Pixel sample offset inside each zoomLevel x zoomLevel footprint (0 for z=1, z/2 for z>1)
+  const sampleOffset = zoomLevel > 1 ? zoomLevel >>> 1 : 0;
+  let populatedPixelCount = 0;
+  const repSampleCache = useLowZoom2x2BlockSampling
+    ? new Map<string, ScannedColumnSample | null>()
+    : null;
+
+  // Phase 2: Top-down section-skipping scan for every pixel
+  let cachedChunkCx = Number.NaN;
+  let cachedChunkCz = Number.NaN;
+  let cachedChunkObj: DecodedMapChunk | null = null;
+
+  for (let pz = 0; pz < tileSize; pz++) {
+    if ((pz & 7) === 0) checkCancel();
+    const wz = worldZ0 + pz * zoomLevel + sampleOffset;
+    const cz = floorDiv(wz, 16);
+    const lz = floorMod(wz, 16);
+
+    for (let px = 0; px < tileSize; px++) {
+      const wx = worldX0 + px * zoomLevel + sampleOffset;
+      const cx = floorDiv(wx, 16);
+      const lx = floorMod(wx, 16);
+
+      const colDelta = hasAnyDelta ? deltaSet.byColumn.get(`${wx},${wz}`) : undefined;
+      let sample: ScannedColumnSample | null;
+
+      if (useLowZoom2x2BlockSampling && !colDelta) {
+        if (!populatedChunkKeys!.has(`${cx},${cz}`)) continue;
+        const rep = blockRepChunk!.get(`${cx & ~1},${cz & ~1}`);
+        if (!rep) continue;
+        const repCx = rep[0];
+        const repCz = rep[1];
+        const sampleLx =
+          zoomLevel >= 16
+            ? 8
+            : cx === repCx && cz === repCz
+              ? lx
+              : cx > repCx
+                ? 12
+                : 4;
+        const sampleLz =
+          zoomLevel >= 16
+            ? 8
+            : cx === repCx && cz === repCz
+              ? lz
+              : cz > repCz
+                ? 12
+                : 4;
+        const cacheKey = `${repCx},${repCz},${sampleLx},${sampleLz}`;
+        const cached = repSampleCache!.get(cacheKey);
+        if (cached !== undefined) {
+          sample = cached;
+        } else {
+          const repChunk = loader.getLoadedChunk(repCx, repCz);
+          sample = repChunk
+            ? scanColumnSample(repChunk, undefined, repCx, repCz, sampleLx, sampleLz)
+            : null;
+          repSampleCache!.set(cacheKey, sample);
+        }
+      } else {
+        let chunk: DecodedMapChunk | null;
+        if (cx === cachedChunkCx && cz === cachedChunkCz) {
+          chunk = cachedChunkObj;
+        } else {
+          chunk = loader.getLoadedChunk(cx, cz);
+          cachedChunkCx = cx;
+          cachedChunkCz = cz;
+          cachedChunkObj = chunk;
+        }
+        if (!chunk && !colDelta) continue;
+        sample = scanColumnSample(chunk, colDelta, cx, cz, lx, lz);
+      }
+
+      if (!sample) continue;
+
+      const pixelIdx = pz * tileSize + px;
+      const rgbaOff = pixelIdx * 4;
+      populatedPixelCount++;
+
+      colorRgba[rgbaOff] = sample.r;
+      colorRgba[rgbaOff + 1] = sample.g;
+      colorRgba[rgbaOff + 2] = sample.b;
+      colorRgba[rgbaOff + 3] = 255;
+      surfaceHeight[pixelIdx] = sample.surfaceY;
+      seabedHeight[pixelIdx] = sample.seabedY;
+      if (topTexMeta) {
+        topTexMeta[pixelIdx] = sample.topTex;
+      }
+
+      if (sample.deferredLight) {
+        enqueueDeferredLight(cx, cz, {
+          pixelIdx,
+          wx,
+          wz,
+          ...sample.deferredLight,
         });
       } else {
-        // Fast clean path: sample exact NBT BlockLight / SkyLight nibble arrays (and valid omitted rules!)
-        let bl = Math.max(
-          sampleChunkBlockLightRaw(chunk, lx, outSurfaceY + 1, lz),
-          surfaceEmission,
-        );
-        if (glassFloorY !== undefined) {
-          const blInside = Math.max(
-            sampleChunkBlockLightRaw(chunk, lx, glassFloorY, lz),
-            glassFloorEmission ?? 0,
-          );
-          bl = Math.min(15, Math.round(Math.max(bl, blInside * 0.75)));
-        } else if (waterSeabedY !== undefined && waterDepth !== undefined) {
-          const blBed = Math.max(
-            sampleChunkBlockLightRaw(chunk, lx, waterSeabedY, lz),
-            waterSeabedEmission ?? 0,
-          );
-          bl = Math.max(bl, Math.max(0, blBed - waterDepth));
-        }
-        const sl = sampleChunkSkyLightRaw(
-          chunk,
-          lx,
-          outSurfaceY + 1,
-          lz,
-          dimensionHasSkyLight,
-          getBlockAtten,
-        );
-        lightRg[pixelIdx * 2] = Math.max(0, Math.min(15, bl)) * 17;
-        lightRg[pixelIdx * 2 + 1] = Math.max(0, Math.min(15, sl)) * 17;
+        lightRg[pixelIdx * 2] = sample.blByte;
+        lightRg[pixelIdx * 2 + 1] = sample.slByte;
       }
     }
   }
 
-  // Phase 3: Run synthesized local 3D light BFS ONLY for dirty/isLightOn=0/delta-halo sub-blocks!
+  // Phase 3: Run synthesized local 3D light BFS ONLY for dirty/isLightOn=0/delta-halo sub-blocks (zoom < 4)!
+  checkCancel();
   let synthesizedChunkCount = 0;
-  if (deferredBySubBlock.size > 0) {
+  if (!skipSynthesizedLightBfs && deferredBySubBlock.size > 0) {
     synthesizedChunkCount = synthesizedChunkKeys.size;
     for (const queries of deferredBySubBlock.values()) {
+      checkCancel();
       await solveSynthesizedLightSubBlock(
         queries,
         loader,
@@ -2411,6 +3164,7 @@ export async function renderWorldMapTile(
         dimensionHasSkyLight,
         getBlockLightProps,
         lightRg,
+        shouldCancel,
       );
     }
   }
@@ -2447,4 +3201,353 @@ export async function renderWorldMapTile(
     synthesizedChunkCount,
     elapsedMs,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Fast <3ms 2x2 Pyramid Downsampler (`downsampleFourRbt2TilesToParent`)
+// ---------------------------------------------------------------------------
+
+function medianOfValidHeights(
+  count: number,
+  h0: number,
+  h1: number,
+  h2: number,
+  h3: number,
+): number {
+  if (count === 1) return h0;
+  if (count === 2) return h0 >= h1 ? h0 : h1;
+  if (count === 3) {
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    if (a > b) {
+      const t = a;
+      a = b;
+      b = t;
+    }
+    if (b > c) {
+      const t = b;
+      b = c;
+      c = t;
+    }
+    if (a > b) {
+      const t = a;
+      a = b;
+      b = t;
+    }
+    return b;
+  }
+  // Exact 4-element middle-two average in 4 compare-swaps (zero heap allocation)
+  let a = h0;
+  let b = h1;
+  let c = h2;
+  let d = h3;
+  if (a > b) {
+    const t = a;
+    a = b;
+    b = t;
+  }
+  if (c > d) {
+    const t = c;
+    c = d;
+    d = t;
+  }
+  if (a > c) {
+    const t = a;
+    a = c;
+    c = t;
+  }
+  if (b > d) {
+    const t = b;
+    b = d;
+    d = t;
+  }
+  return (b + c) >> 1;
+}
+
+/**
+ * Downsamples up to four `256x256` child `RBT2` tiles (`NW, NE, SW, SE`) into a single parent
+ * `RBT2` tile in `<3ms` by cleanly 2x2 box-averaging valid (`surfaceHeight > -32000`) pixels.
+ * `topTexMeta` is always omitted since parent tiles represent `parentZoom >= 2`.
+ */
+export function downsampleFourRbt2TilesToParent(opts: {
+  readonly children: readonly [
+    WorldMapTileData | null, // (0,0) NW: (2*px, 2*pz)
+    WorldMapTileData | null, // (1,0) NE: (2*px+1, 2*pz)
+    WorldMapTileData | null, // (0,1) SW: (2*px, 2*pz+1)
+    WorldMapTileData | null, // (1,1) SE: (2*px+1, 2*pz+1)
+  ];
+  readonly parentTileX: number;
+  readonly parentTileZ: number;
+  readonly parentZoom: WorldMapZoomLevel;
+  readonly minY: number;
+  readonly maxY: number;
+}): { readonly tile: WorldMapTileData; readonly binary: Uint8Array } {
+  const { children, parentTileX, parentTileZ, parentZoom, minY, maxY } = opts;
+
+  let tileSize = WORLD_MAP_TILE_SIZE;
+  let eligibilityGridSize = 16;
+  let firstFound = false;
+  let hasOverlayDelta = false;
+  let hasSynthesizedLight = false;
+
+  for (let q = 0; q < 4; q++) {
+    const child = children[q];
+    if (!child) continue;
+    if (!firstFound) {
+      tileSize = child.tileSize;
+      eligibilityGridSize = child.eligibilityGridSize;
+      firstFound = true;
+    } else {
+      if (child.tileSize !== tileSize) {
+        throw new RangeError(
+          `downsampleFourRbt2TilesToParent child[${q}] tileSize mismatch: ${child.tileSize} !== ${tileSize}`,
+        );
+      }
+      if (child.eligibilityGridSize !== eligibilityGridSize) {
+        throw new RangeError(
+          `downsampleFourRbt2TilesToParent child[${q}] eligibilityGridSize mismatch: ${child.eligibilityGridSize} !== ${eligibilityGridSize}`,
+        );
+      }
+    }
+    if (child.hasOverlayDelta) hasOverlayDelta = true;
+    if (child.hasSynthesizedLight) hasSynthesizedLight = true;
+  }
+
+  if ((tileSize & 1) !== 0 || tileSize <= 0) {
+    throw new RangeError(`downsampleFourRbt2TilesToParent requires even tileSize, got ${tileSize}`);
+  }
+
+  const half = tileSize >>> 1;
+  const totalPixels = tileSize * tileSize;
+  const colorRgba = new Uint8Array(totalPixels * 4);
+  const surfaceHeight = new Int16Array(totalPixels);
+  const seabedHeight = new Int16Array(totalPixels);
+  const lightRg = new Uint8Array(totalPixels * 2);
+  const eligibilityGrid = new Uint8Array(eligibilityGridSize * eligibilityGridSize);
+
+  surfaceHeight.fill(WORLD_MAP_EMPTY_HEIGHT);
+  seabedHeight.fill(WORLD_MAP_EMPTY_HEIGHT);
+
+  const eligHalf = eligibilityGridSize >>> 1;
+
+  for (let q = 0; q < 4; q++) {
+    const child = children[q];
+    if (!child) continue;
+
+    const qx = q & 1;
+    const qz = q >>> 1;
+    const dstOffX = qx * half;
+    const dstOffZ = qz * half;
+
+    // 1. Downsample eligibilityGrid (worst-severity priority RED=3 > YELLOW=2 > GREEN=1 > EMPTY=0)
+    const cElig = child.eligibilityGrid;
+    if (eligibilityGridSize >= 2 && (eligibilityGridSize & 1) === 0) {
+      const dstEligOffX = qx * eligHalf;
+      const dstEligOffZ = qz * eligHalf;
+      for (let gz = 0; gz < eligHalf; gz++) {
+        const srcRow0 = gz * 2 * eligibilityGridSize;
+        const srcRow1 = srcRow0 + eligibilityGridSize;
+        const dstRow = (dstEligOffZ + gz) * eligibilityGridSize + dstEligOffX;
+        for (let gx = 0; gx < eligHalf; gx++) {
+          const sx = gx * 2;
+          let worst = cElig[srcRow0 + sx]!;
+          const e1 = cElig[srcRow0 + sx + 1]!;
+          if (e1 > worst) worst = e1;
+          const e2 = cElig[srcRow1 + sx]!;
+          if (e2 > worst) worst = e2;
+          const e3 = cElig[srcRow1 + sx + 1]!;
+          if (e3 > worst) worst = e3;
+          eligibilityGrid[dstRow + gx] = worst;
+        }
+      }
+    } else if (eligibilityGridSize === 1) {
+      const e = cElig[0]!;
+      if (e > eligibilityGrid[0]!) eligibilityGrid[0] = e;
+    }
+
+    // 2. Box-downsample 2x2 valid pixels (surfaceHeight > -32000) into 128x128 parent quadrant
+    const cColor = child.colorRgba;
+    const cSurf = child.surfaceHeight;
+    const cBed = child.seabedHeight;
+    const cLight = child.lightRg;
+
+    for (let lz = 0; lz < half; lz++) {
+      const srcRow0 = lz * 2 * tileSize;
+      const srcRow1 = srcRow0 + tileSize;
+      const dstRow = (dstOffZ + lz) * tileSize + dstOffX;
+
+      for (let lx = 0; lx < half; lx++) {
+        const sx = lx * 2;
+        const i0 = srcRow0 + sx;
+        const i1 = i0 + 1;
+        const i2 = srcRow1 + sx;
+        const i3 = i2 + 1;
+
+        let validCount = 0;
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+        let sumA = 0;
+        let maxBl = 0;
+        let sumSl = 0;
+
+        let sh0 = 0;
+        let sh1 = 0;
+        let sh2 = 0;
+        let sh3 = 0;
+        let sb0 = 0;
+        let sb1 = 0;
+        let sb2 = 0;
+        let sb3 = 0;
+
+        // Unrolled 4-pixel validity & accumulation for zero inner-loop overhead
+        const p0Valid = cSurf
+          ? cSurf[i0]! > VALID_SURFACE_HEIGHT_THRESHOLD
+          : cColor[i0 * 4 + 3]! > 0;
+        if (p0Valid) {
+          const cOff = i0 * 4;
+          sumR += cColor[cOff]!;
+          sumG += cColor[cOff + 1]!;
+          sumB += cColor[cOff + 2]!;
+          sumA += cColor[cOff + 3]!;
+          const h = cSurf ? cSurf[i0]! : 0;
+          const b = cBed ? cBed[i0]! : h;
+          sh0 = h;
+          sb0 = b;
+          if (cLight) {
+            const bl = cLight[i0 * 2]!;
+            if (bl > maxBl) maxBl = bl;
+            sumSl += cLight[i0 * 2 + 1]!;
+          }
+          validCount++;
+        }
+
+        const p1Valid = cSurf
+          ? cSurf[i1]! > VALID_SURFACE_HEIGHT_THRESHOLD
+          : cColor[i1 * 4 + 3]! > 0;
+        if (p1Valid) {
+          const cOff = i1 * 4;
+          sumR += cColor[cOff]!;
+          sumG += cColor[cOff + 1]!;
+          sumB += cColor[cOff + 2]!;
+          sumA += cColor[cOff + 3]!;
+          const h = cSurf ? cSurf[i1]! : 0;
+          const b = cBed ? cBed[i1]! : h;
+          if (validCount === 0) {
+            sh0 = h;
+            sb0 = b;
+          } else {
+            sh1 = h;
+            sb1 = b;
+          }
+          if (cLight) {
+            const bl = cLight[i1 * 2]!;
+            if (bl > maxBl) maxBl = bl;
+            sumSl += cLight[i1 * 2 + 1]!;
+          }
+          validCount++;
+        }
+
+        const p2Valid = cSurf
+          ? cSurf[i2]! > VALID_SURFACE_HEIGHT_THRESHOLD
+          : cColor[i2 * 4 + 3]! > 0;
+        if (p2Valid) {
+          const cOff = i2 * 4;
+          sumR += cColor[cOff]!;
+          sumG += cColor[cOff + 1]!;
+          sumB += cColor[cOff + 2]!;
+          sumA += cColor[cOff + 3]!;
+          const h = cSurf ? cSurf[i2]! : 0;
+          const b = cBed ? cBed[i2]! : h;
+          if (validCount === 0) {
+            sh0 = h;
+            sb0 = b;
+          } else if (validCount === 1) {
+            sh1 = h;
+            sb1 = b;
+          } else {
+            sh2 = h;
+            sb2 = b;
+          }
+          if (cLight) {
+            const bl = cLight[i2 * 2]!;
+            if (bl > maxBl) maxBl = bl;
+            sumSl += cLight[i2 * 2 + 1]!;
+          }
+          validCount++;
+        }
+
+        const p3Valid = cSurf
+          ? cSurf[i3]! > VALID_SURFACE_HEIGHT_THRESHOLD
+          : cColor[i3 * 4 + 3]! > 0;
+        if (p3Valid) {
+          const cOff = i3 * 4;
+          sumR += cColor[cOff]!;
+          sumG += cColor[cOff + 1]!;
+          sumB += cColor[cOff + 2]!;
+          sumA += cColor[cOff + 3]!;
+          const h = cSurf ? cSurf[i3]! : 0;
+          const b = cBed ? cBed[i3]! : h;
+          if (validCount === 0) {
+            sh0 = h;
+            sb0 = b;
+          } else if (validCount === 1) {
+            sh1 = h;
+            sb1 = b;
+          } else if (validCount === 2) {
+            sh2 = h;
+            sb2 = b;
+          } else {
+            sh3 = h;
+            sb3 = b;
+          }
+          if (cLight) {
+            const bl = cLight[i3 * 2]!;
+            if (bl > maxBl) maxBl = bl;
+            sumSl += cLight[i3 * 2 + 1]!;
+          }
+          validCount++;
+        }
+
+        if (validCount === 0) continue;
+
+        const dstIdx = dstRow + lx;
+        const dstRgba = dstIdx * 4;
+        const halfV = validCount >>> 1;
+        colorRgba[dstRgba] = ((sumR + halfV) / validCount) | 0;
+        colorRgba[dstRgba + 1] = ((sumG + halfV) / validCount) | 0;
+        colorRgba[dstRgba + 2] = ((sumB + halfV) / validCount) | 0;
+        colorRgba[dstRgba + 3] = ((sumA + halfV) / validCount) | 0;
+
+        const outSurf = medianOfValidHeights(validCount, sh0, sh1, sh2, sh3);
+        let outBed = medianOfValidHeights(validCount, sb0, sb1, sb2, sb3);
+        if (outBed > outSurf) outBed = outSurf;
+        surfaceHeight[dstIdx] = outSurf;
+        seabedHeight[dstIdx] = outBed;
+
+        lightRg[dstIdx * 2] = maxBl;
+        lightRg[dstIdx * 2 + 1] = ((sumSl + halfV) / validCount) | 0;
+      }
+    }
+  }
+
+  const tile: WorldMapTileData = {
+    tileSize,
+    zoomLevel: parentZoom,
+    tileX: parentTileX,
+    tileZ: parentTileZ,
+    minY,
+    maxY,
+    hasOverlayDelta,
+    hasSynthesizedLight,
+    eligibilityGridSize,
+    eligibilityGrid,
+    colorRgba,
+    surfaceHeight,
+    seabedHeight,
+    lightRg,
+  };
+  const binary = encodeWorldMapTileBinary(tile);
+  return { tile, binary };
 }

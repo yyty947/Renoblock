@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { Unzlib } from "fflate";
+import zlib from "node:zlib";
 import * as NBT from "nbtify";
 import {
   makeBlockState,
@@ -521,45 +521,36 @@ function validateBounds(bounds: Bounds3): Size3 {
   };
 }
 
+const IS_LITTLE_ENDIAN =
+  new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
+
+function isZlibOutputLimitError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = (err as { code?: unknown }).code;
+  if (code === "ERR_BUFFER_TOO_LARGE") return true;
+  return err instanceof RangeError;
+}
+
 function unzlibSafe(input: Uint8Array, maxBytes: number): Uint8Array {
-  const chunks: Uint8Array[] = [];
-  let totalOut = 0;
-  let limitErr: Error | null = null;
-  let done = false;
-
-  const inflater = new Unzlib();
-  inflater.ondata = (chunk: Uint8Array, final: boolean) => {
-    totalOut += chunk.length;
-    if (totalOut > maxBytes) {
-      limitErr = new DecompressionLimitError(maxBytes);
-      return;
+  try {
+    return zlib.inflateSync(input, { maxOutputLength: maxBytes });
+  } catch (err) {
+    if (isZlibOutputLimitError(err)) {
+      throw new DecompressionLimitError(maxBytes);
     }
-    if (chunk.length > 0) chunks.push(chunk);
-    if (final) done = true;
-  };
+    throw err;
+  }
+}
 
-  const CHUNK_STEP = 16 * 1024;
-  for (let pos = 0; pos < input.length && !done && !limitErr; pos += CHUNK_STEP) {
-    const end = Math.min(pos + CHUNK_STEP, input.length);
-    const isLast = end === input.length;
-    try {
-      inflater.push(input.subarray(pos, end), isLast);
-    } catch (err) {
-      if (limitErr) throw limitErr;
-      throw err;
+function gunzipSafe(input: Uint8Array, maxBytes: number): Uint8Array {
+  try {
+    return zlib.gunzipSync(input, { maxOutputLength: maxBytes });
+  } catch (err) {
+    if (isZlibOutputLimitError(err)) {
+      throw new DecompressionLimitError(maxBytes);
     }
+    throw err;
   }
-
-  if (limitErr) throw limitErr;
-  if (!done) throw new Error("Truncated Zlib stream in MCA chunk");
-  if (chunks.length === 1) return chunks[0]!;
-  const out = new Uint8Array(totalOut);
-  let cursor = 0;
-  for (const c of chunks) {
-    out.set(c, cursor);
-    cursor += c.length;
-  }
-  return out;
 }
 
 async function readWorldLevelDat(
@@ -570,10 +561,17 @@ async function readWorldLevelDat(
   if (!fs.existsSync(levelDatPath)) return {};
   try {
     const rawBytes = new Uint8Array(fs.readFileSync(levelDatPath));
-    const inflated =
-      rawBytes.length >= 2 && rawBytes[0] === 0x1f && rawBytes[1] === 0x8b
-        ? gunzipConcatSafe(rawBytes, DEFAULT_MAX_DECOMPRESSED_BYTES)
-        : rawBytes;
+    let inflated: Uint8Array;
+    if (rawBytes.length >= 2 && rawBytes[0] === 0x1f && rawBytes[1] === 0x8b) {
+      try {
+        inflated = gunzipSafe(rawBytes, DEFAULT_MAX_DECOMPRESSED_BYTES);
+      } catch (err) {
+        if (err instanceof DecompressionLimitError) throw err;
+        inflated = gunzipConcatSafe(rawBytes, DEFAULT_MAX_DECOMPRESSED_BYTES);
+      }
+    } else {
+      inflated = rawBytes;
+    }
     const parsed = await NBT.read(inflated, {
       endian: "big",
       compression: null,
@@ -759,7 +757,7 @@ async function decodeChunkNbtFromRegionBuffer(
     if (inspected.compressionType === 2) {
       raw = unzlibSafe(inspected.payload, maxChunkDecompressedBytes);
     } else if (inspected.compressionType === 1) {
-      raw = gunzipConcatSafe(inspected.payload, maxChunkDecompressedBytes);
+      raw = gunzipSafe(inspected.payload, maxChunkDecompressedBytes);
     } else {
       if (inspected.payload.byteLength > maxChunkDecompressedBytes) {
         throw new DecompressionLimitError(maxChunkDecompressedBytes);
@@ -844,20 +842,112 @@ function unpackMcaSectionBlockStates(
     );
   }
 
-  const mask = (1n << BigInt(bitsPerEntry)) - 1n;
-  const shift = BigInt(bitsPerEntry);
+  const u32 = new Uint32Array(data.buffer, data.byteOffset, requiredLongs * 2);
+  const loOff = IS_LITTLE_ENDIAN ? 0 : 1;
+  const hiOff = IS_LITTLE_ENDIAN ? 1 : 0;
+
+  // Fast path for the dominant 4-bit case (paletteLength <= 16: 256 longs * 16 entries = 4096 exact)
+  if (bitsPerEntry === 4) {
+    if (paletteLength === 16) {
+      for (let li = 0, idx = 0; li < 256; li++) {
+        const base = li << 1;
+        const lo = u32[base + loOff]!;
+        const hi = u32[base + hiOff]!;
+        out[idx] = lo & 0xf;
+        out[idx + 1] = (lo >>> 4) & 0xf;
+        out[idx + 2] = (lo >>> 8) & 0xf;
+        out[idx + 3] = (lo >>> 12) & 0xf;
+        out[idx + 4] = (lo >>> 16) & 0xf;
+        out[idx + 5] = (lo >>> 20) & 0xf;
+        out[idx + 6] = (lo >>> 24) & 0xf;
+        out[idx + 7] = (lo >>> 28) & 0xf;
+        out[idx + 8] = hi & 0xf;
+        out[idx + 9] = (hi >>> 4) & 0xf;
+        out[idx + 10] = (hi >>> 8) & 0xf;
+        out[idx + 11] = (hi >>> 12) & 0xf;
+        out[idx + 12] = (hi >>> 16) & 0xf;
+        out[idx + 13] = (hi >>> 20) & 0xf;
+        out[idx + 14] = (hi >>> 24) & 0xf;
+        out[idx + 15] = (hi >>> 28) & 0xf;
+        idx += 16;
+      }
+      return out;
+    }
+    for (let li = 0, idx = 0; li < 256; li++) {
+      const base = li << 1;
+      let w = u32[base + loOff]!;
+      for (let j = 0; j < 8; j++, idx++) {
+        const pIdx = w & 0xf;
+        if (pIdx >= paletteLength) {
+          throw new RangeError(
+            `Corrupt MCA block_states: palette index ${pIdx} >= paletteLength ${paletteLength} at section voxel ${idx}`,
+          );
+        }
+        out[idx] = pIdx;
+        w >>>= 4;
+      }
+      w = u32[base + hiOff]!;
+      for (let j = 0; j < 8; j++, idx++) {
+        const pIdx = w & 0xf;
+        if (pIdx >= paletteLength) {
+          throw new RangeError(
+            `Corrupt MCA block_states: palette index ${pIdx} >= paletteLength ${paletteLength} at section voxel ${idx}`,
+          );
+        }
+        out[idx] = pIdx;
+        w >>>= 4;
+      }
+    }
+    return out;
+  }
+
+  // General fast 32-bit Uint32 unpacker for all non-spanning bit widths (5..30)
+  const mask = (1 << bitsPerEntry) - 1;
+  const loCount = Math.floor(32 / bitsPerEntry);
+  const straddleBit = loCount * bitsPerEntry;
+  const hasStraddle = straddleBit < 32 && loCount < entriesPerLong;
+  const loRem = 32 - straddleBit;
+  const hiConsume = bitsPerEntry - loRem;
+  const hiCount = entriesPerLong - loCount - (hasStraddle ? 1 : 0);
+
   let idx = 0;
   for (let li = 0; li < requiredLongs && idx < 4096; li++) {
-    let word = BigInt.asUintN(64, data[li]!);
-    for (let j = 0; j < entriesPerLong && idx < 4096; j++, idx++) {
-      const pIdx = Number(word & mask);
+    const base = li << 1;
+    let lo = u32[base + loOff]!;
+    let hi = u32[base + hiOff]!;
+
+    for (let j = 0; j < loCount && idx < 4096; j++, idx++) {
+      const pIdx = lo & mask;
       if (pIdx >= paletteLength) {
         throw new RangeError(
           `Corrupt MCA block_states: palette index ${pIdx} >= paletteLength ${paletteLength} at section voxel ${idx}`,
         );
       }
       out[idx] = pIdx;
-      word >>= shift;
+      lo >>>= bitsPerEntry;
+    }
+
+    if (hasStraddle && idx < 4096) {
+      const pIdx = (lo | (hi << loRem)) & mask;
+      if (pIdx >= paletteLength) {
+        throw new RangeError(
+          `Corrupt MCA block_states: palette index ${pIdx} >= paletteLength ${paletteLength} at section voxel ${idx}`,
+        );
+      }
+      out[idx] = pIdx;
+      idx++;
+      hi >>>= hiConsume;
+    }
+
+    for (let j = 0; j < hiCount && idx < 4096; j++, idx++) {
+      const pIdx = hi & mask;
+      if (pIdx >= paletteLength) {
+        throw new RangeError(
+          `Corrupt MCA block_states: palette index ${pIdx} >= paletteLength ${paletteLength} at section voxel ${idx}`,
+        );
+      }
+      out[idx] = pIdx;
+      hi >>>= bitsPerEntry;
     }
   }
   return out;

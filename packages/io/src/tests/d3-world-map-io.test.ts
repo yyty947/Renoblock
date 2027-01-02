@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { gzipSync, zlibSync } from "fflate";
 import * as NBT from "nbtify";
 import {
@@ -13,13 +14,17 @@ import {
   WORLD_MAP_ELIG_YELLOW,
   WORLD_MAP_EMPTY_HEIGHT,
   WORLD_MAP_TILE_MAGIC,
+  type WorldMapTileData,
 } from "@renoblock/contracts";
 import {
   createDefaultWorldMapVisualResolver,
   decodeRegionSlotBitmap,
+  downsampleFourRbt2TilesToParent,
   isRegionSlotBitSet,
   renderWorldMapTile,
+  sampleSingleBlockIndexFromPackedLongs,
   scanWorldMapOverview,
+  WorldMapTileCancelledError,
 } from "../index.js";
 
 // ---------------------------------------------------------------------------
@@ -1136,4 +1141,386 @@ test("corrupt chunk payload in .mca is marked WORLD_MAP_ELIG_RED without crashin
   } finally {
     fs.rmSync(worldDir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// 8. P0 Performance Turbocharge: Uint32 Bit-Parity, Zip-Bomb Cap, Cancellation,
+//    Fast Multi-Zoom City 3 & <3ms Pyramid Downsampling
+// ---------------------------------------------------------------------------
+
+test("P0 Uint32 O(1) sampleSingleBlockIndexFromPackedLongs matches BigInt packing across 4..12 bits & rejects out-of-range indices", () => {
+  let seed = 0x51a7f319;
+  const nextRand = (max: number): number => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed % max;
+  };
+
+  for (const palLen of [2, 3, 15, 16, 17, 31, 32, 33, 64, 129, 256, 1024, 4096]) {
+    const bits = Math.max(4, Math.ceil(Math.log2(palLen)));
+    const expected = new Array<number>(4096);
+    for (let i = 0; i < 4096; i++) expected[i] = nextRand(palLen);
+    const packed = packNonSpanning(expected, bits);
+    const u32 = new Uint32Array(packed.buffer, packed.byteOffset, packed.length * 2);
+
+    for (let i = 0; i < 4096; i++) {
+      assert.equal(
+        sampleSingleBlockIndexFromPackedLongs(packed, palLen, i),
+        expected[i],
+        `Mismatch at palLen=${palLen} bits=${bits} idx=${i}`,
+      );
+      assert.equal(
+        sampleSingleBlockIndexFromPackedLongs(packed, palLen, i, u32),
+        expected[i],
+        `Fast-view mismatch at palLen=${palLen} bits=${bits} idx=${i}`,
+      );
+    }
+  }
+
+  // Single-entry palette always yields 0; invalid paletteLen or out-of-bounds index throws RangeError
+  assert.equal(sampleSingleBlockIndexFromPackedLongs(new BigInt64Array(0), 1, 0), 0);
+  const smallPacked = packNonSpanning([0, 1, 2, 3, 15], 4);
+  assert.throws(() => sampleSingleBlockIndexFromPackedLongs(smallPacked, 4, 4), RangeError);
+  assert.throws(() => sampleSingleBlockIndexFromPackedLongs(smallPacked, 16, 9999), RangeError);
+});
+
+test("P0 native node:zlib enforces maxChunkDecompressedBytes zip-bomb cap for both zlib(2) and gzip(1) chunks", async () => {
+  const worldDir = makeTempWorldDir("zip-bomb-cap");
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    await writeLevelDat(worldDir, { dataVersion: 4671 });
+
+    // Build a valid chunk whose uncompressed NBT exceeds a tiny 256-byte cap, stored once as zlib(2) and once as gzip(1)
+    const chunk0 = makeChunkNbt(0, 0, [makeFlatFloorSection(4, 0, "minecraft:stone")]);
+    const chunk1 = makeChunkNbt(1, 0, [makeFlatFloorSection(4, 0, "minecraft:stone")]);
+    const raw0 = await NBT.write(chunk0 as unknown as NBT.RootTagLike, {
+      endian: "big",
+      compression: null,
+      bedrockLevel: false,
+      rootName: "",
+    });
+    const raw1 = await NBT.write(chunk1 as unknown as NBT.RootTagLike, {
+      endian: "big",
+      compression: null,
+      bedrockLevel: false,
+      rootName: "",
+    });
+    const comp0 = zlibSync(raw0);
+    const comp1 = gzipSync(raw1);
+
+    const header = Buffer.alloc(8192);
+    const makeRec = (comp: Uint8Array, typeByte: number): Buffer => {
+      const body = Buffer.alloc(5 + comp.byteLength);
+      body.writeUInt32BE(comp.byteLength + 1, 0);
+      body[4] = typeByte;
+      Buffer.from(comp).copy(body, 5);
+      const sectors = Math.max(1, Math.ceil(body.length / 4096));
+      const padded = Buffer.alloc(sectors * 4096);
+      body.copy(padded, 0);
+      return padded;
+    };
+    const rec0 = makeRec(comp0, 2);
+    const rec1 = makeRec(comp1, 1);
+    const s0 = rec0.length / 4096;
+    const s1 = rec1.length / 4096;
+    header.writeUInt32BE(((2 << 8) | s0) >>> 0, 0);
+    header.writeUInt32BE((((2 + s0) << 8) | s1) >>> 0, 4);
+    fs.writeFileSync(path.join(worldDir, "region", "r.0.0.mca"), Buffer.concat([header, rec0, rec1]));
+
+    // Normal cap succeeds for both zlib(2) and gzip(1) chunks
+    const okRes = await renderWorldMapTile({ worldDir, tileX: 0, tileZ: 0, zoomLevel: 1 });
+    assert.equal(okRes.tile.eligibilityGrid[0], WORLD_MAP_ELIG_GREEN);
+    assert.equal(okRes.tile.eligibilityGrid[1], WORLD_MAP_ELIG_GREEN);
+
+    // Tiny cap triggers DecompressionLimitError internally -> chunks cleanly quarantined as WORLD_MAP_ELIG_RED
+    const capRes = await renderWorldMapTile({
+      worldDir,
+      tileX: 0,
+      tileZ: 0,
+      zoomLevel: 1,
+      maxChunkDecompressedBytes: 64,
+    });
+    assert.equal(capRes.tile.eligibilityGrid[0], WORLD_MAP_ELIG_RED);
+    assert.equal(capRes.tile.eligibilityGrid[1], WORLD_MAP_ELIG_RED);
+  } finally {
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});
+
+test("P0 cooperative cancellation: WorldMapTileCancelledError aborts real City 3 tile in <50ms", async (t) => {
+  const city3Dir = resolveLocalRealWorld("City 3 compressed");
+  if (!city3Dir) {
+    t.skip("temp/存档或建筑/City 3 compressed not present");
+    return;
+  }
+
+  // 1. Immediate cancellation
+  const tImm0 = performance.now();
+  await assert.rejects(
+    () =>
+      renderWorldMapTile({
+        worldDir: city3Dir,
+        dataVersion: 4671,
+        tileX: 1,
+        tileZ: -2,
+        zoomLevel: 8,
+        shouldCancel: () => true,
+      }),
+    (err: unknown) =>
+      err instanceof WorldMapTileCancelledError && err.code === "TILE_CANCELLED_PREEMPTED",
+  );
+  const immMs = performance.now() - tImm0;
+  assert.ok(immMs < 50, `Expected immediate cancellation in <50ms, took ${immMs.toFixed(1)}ms`);
+
+  // 2. Mid-flight cancellation after 5ms during heavy zoom=8 tile load (13,894 chunks)
+  const tMid0 = performance.now();
+  let checkCount = 0;
+  await assert.rejects(
+    () =>
+      renderWorldMapTile({
+        worldDir: city3Dir,
+        dataVersion: 4671,
+        tileX: 1,
+        tileZ: -2,
+        zoomLevel: 8,
+        shouldCancel: () => {
+          checkCount++;
+          return performance.now() - tMid0 >= 5;
+        },
+      }),
+    (err: unknown) =>
+      err instanceof WorldMapTileCancelledError && err.code === "TILE_CANCELLED_PREEMPTED",
+  );
+  const midMs = performance.now() - tMid0;
+  assert.ok(checkCount >= 2, `Expected multiple cancellation checkpoints, got ${checkCount}`);
+  assert.ok(midMs < 50, `Expected mid-flight cancellation in <50ms, took ${midMs.toFixed(1)}ms`);
+});
+
+test("P0 real-world City 3 multi-zoom performance & correctness: zoom=1, zoom=4, zoom=8 (<2.5s, zero BFS stall)", async (t) => {
+  const city3Dir = resolveLocalRealWorld("City 3 compressed");
+  if (!city3Dir) {
+    t.skip("temp/存档或建筑/City 3 compressed not present");
+    return;
+  }
+
+  // zoom=1: dense city tile in r.4.-5.mca
+  const z1 = await renderWorldMapTile({
+    worldDir: city3Dir,
+    dataVersion: 4671,
+    tileX: 8,
+    tileZ: -10,
+    zoomLevel: 1,
+  });
+  assert.equal(z1.sampledChunkCount, 256);
+  assert.ok(z1.populatedPixelCount > 60_000);
+  assert.equal(z1.synthesizedChunkCount, 0);
+  assert.ok(z1.tile.topTexMeta instanceof Uint16Array);
+  const z1Dec = decodeWorldMapTileBinary(z1.binary);
+  assert.equal(z1Dec.zoomLevel, 1);
+
+  // zoom=4: 4,096 chunks, fast O(1) sampling & zero BFS
+  const z4 = await renderWorldMapTile({
+    worldDir: city3Dir,
+    dataVersion: 4671,
+    tileX: 2,
+    tileZ: -3,
+    zoomLevel: 4,
+  });
+  assert.equal(z4.sampledChunkCount, 4096);
+  assert.ok(z4.populatedPixelCount > 60_000);
+  assert.equal(z4.synthesizedChunkCount, 0);
+  assert.equal(z4.tile.topTexMeta, undefined);
+  assert.ok(z4.elapsedMs < 3500, `Expected City 3 zoom=4 <3.5s, took ${z4.elapsedMs}ms`);
+
+  // zoom=8 (1,-2): 13,894 chunks incl. 1,791 isLightOn=0 chunks — previously 9.6-10.9s, now well under 2.5s!
+  const z8a = await renderWorldMapTile({
+    worldDir: city3Dir,
+    dataVersion: 4671,
+    tileX: 1,
+    tileZ: -2,
+    zoomLevel: 8,
+  });
+  assert.ok(z8a.sampledChunkCount <= 4096, `Expected 1-of-(2x2) chunk sampling <=4096, got ${z8a.sampledChunkCount}`);
+  assert.ok(z8a.populatedPixelCount > 45_000, `Expected dense populated coverage >45k px, got ${z8a.populatedPixelCount}`);
+  assert.equal(z8a.synthesizedChunkCount, 0, "zoom>=4 MUST NOT run 3D light BFS");
+  assert.equal(z8a.tile.topTexMeta, undefined);
+  assert.ok(z8a.elapsedMs < 2500, `Expected City 3 zoom=8 (1,-2) <2.5s, took ${z8a.elapsedMs}ms`);
+  const z8Dec = decodeWorldMapTileBinary(z8a.binary);
+  assert.equal(z8Dec.zoomLevel, 8);
+  assert.deepEqual(z8Dec.surfaceHeight, z8a.tile.surfaceHeight);
+
+  // zoom=8 (0,-1): 5,750 isLightOn=0 chunks — previously 11.6s, now <2.5s!
+  const z8b = await renderWorldMapTile({
+    worldDir: city3Dir,
+    dataVersion: 4671,
+    tileX: 0,
+    tileZ: -1,
+    zoomLevel: 8,
+  });
+  assert.equal(z8b.synthesizedChunkCount, 0);
+  assert.ok(z8b.populatedPixelCount > 18_000);
+  assert.ok(z8b.elapsedMs < 2500, `Expected City 3 zoom=8 (0,-1) <2.5s, took ${z8b.elapsedMs}ms`);
+});
+
+test("P0 downsampleFourRbt2TilesToParent produces valid RBT2 preserving color/height/light/eligibility & skipping null quadrants cleanly", () => {
+  const tileSize = 256;
+  const totalPx = tileSize * tileSize;
+
+  const makeBlankChild = (
+    tileX: number,
+    tileZ: number,
+    flags: { readonly delta?: boolean; readonly synth?: boolean } = {},
+  ): WorldMapTileData => {
+    const surfaceHeight = new Int16Array(totalPx).fill(WORLD_MAP_EMPTY_HEIGHT);
+    const seabedHeight = new Int16Array(totalPx).fill(WORLD_MAP_EMPTY_HEIGHT);
+    return {
+      tileSize,
+      zoomLevel: 1,
+      tileX,
+      tileZ,
+      minY: -64,
+      maxY: 319,
+      hasOverlayDelta: flags.delta === true,
+      hasSynthesizedLight: flags.synth === true,
+      eligibilityGridSize: 16,
+      eligibilityGrid: new Uint8Array(256),
+      colorRgba: new Uint8Array(totalPx * 4),
+      surfaceHeight,
+      seabedHeight,
+      lightRg: new Uint8Array(totalPx * 2),
+      topTexMeta: new Uint16Array(totalPx).fill(5),
+    };
+  };
+
+  const setPx = (
+    t: WorldMapTileData,
+    x: number,
+    z: number,
+    r: number,
+    g: number,
+    b: number,
+    surfY: number,
+    bedY: number,
+    blByte: number,
+    slByte: number,
+  ): void => {
+    const idx = z * tileSize + x;
+    t.colorRgba[idx * 4] = r;
+    t.colorRgba[idx * 4 + 1] = g;
+    t.colorRgba[idx * 4 + 2] = b;
+    t.colorRgba[idx * 4 + 3] = 255;
+    t.surfaceHeight![idx] = surfY;
+    t.seabedHeight![idx] = bedY;
+    t.lightRg![idx * 2] = blByte;
+    t.lightRg![idx * 2 + 1] = slByte;
+  };
+
+  // Child 0 (NW): mixed valid + void pixels in block (0,0), plus full 4-pixel block (2,0) with lantern
+  const nw = makeBlankChild(0, 0);
+  // 2x2 block at (0..1, 0..1): 2 valid pixels + 2 empty void pixels -> MUST average ONLY the 2 valid pixels!
+  setPx(nw, 0, 0, 100, 120, 140, 64, 64, 0, 255);
+  setPx(nw, 1, 0, 140, 160, 180, 70, 70, 170, 255);
+  // 2x2 block at (2..3, 0..1): 4 valid pixels with heights [60, 64, 68, 90] -> median=(64+68)/2=66
+  setPx(nw, 2, 0, 80, 80, 80, 60, 60, 0, 255);
+  setPx(nw, 3, 0, 80, 80, 80, 90, 90, 255, 255);
+  setPx(nw, 2, 1, 120, 120, 120, 64, 64, 0, 170);
+  setPx(nw, 3, 1, 120, 120, 120, 68, 68, 0, 170);
+  nw.eligibilityGrid[0] = WORLD_MAP_ELIG_GREEN;
+  nw.eligibilityGrid[1] = WORLD_MAP_ELIG_YELLOW;
+
+  // Child 1 (NE): water column (surf=62, bed=56) + RED worst-severity eligibility + overlayDelta flag
+  const ne = makeBlankChild(1, 0, { delta: true });
+  setPx(ne, 0, 0, 40, 90, 200, 62, 56, 0, 255);
+  setPx(ne, 1, 0, 40, 90, 200, 62, 56, 0, 255);
+  setPx(ne, 0, 1, 40, 90, 200, 62, 56, 0, 255);
+  setPx(ne, 1, 1, 40, 90, 200, 62, 56, 0, 255);
+  ne.eligibilityGrid[0] = WORLD_MAP_ELIG_GREEN;
+  ne.eligibilityGrid[17] = WORLD_MAP_ELIG_RED; // (1,1) in 2x2 eligibility block (0,0) -> RED must win!
+
+  // Child 2 (SW): synthLight flag + solid land
+  const sw = makeBlankChild(0, 1, { synth: true });
+  setPx(sw, 0, 0, 200, 180, 60, 80, 80, 255, 0);
+  sw.eligibilityGrid[0] = WORLD_MAP_ELIG_GREEN;
+
+  // Child 3 (SE): null!
+
+  const t0 = performance.now();
+  const { tile, binary } = downsampleFourRbt2TilesToParent({
+    children: [nw, ne, sw, null],
+    parentTileX: 0,
+    parentTileZ: 0,
+    parentZoom: 2,
+    minY: -64,
+    maxY: 319,
+  });
+  const elapsedMs = performance.now() - t0;
+
+  // Verify metadata & flags
+  assert.equal(tile.tileSize, 256);
+  assert.equal(tile.zoomLevel, 2);
+  assert.equal(tile.topTexMeta, undefined, "Parent tile MUST omit topTexMeta");
+  assert.equal(tile.hasOverlayDelta, true);
+  assert.equal(tile.hasSynthesizedLight, true);
+  assert.ok(elapsedMs < 20, `Expected fast pyramid downsampling, took ${elapsedMs.toFixed(2)}ms`);
+
+  // Verify NW quadrant (0,0): average of ONLY the 2 valid pixels (120, 140, 160), max height 70, max bl 170
+  const pNw0 = pixelIdxOf(256, 0, 0);
+  assert.equal(tile.colorRgba[pNw0 * 4], 120);
+  assert.equal(tile.colorRgba[pNw0 * 4 + 1], 140);
+  assert.equal(tile.colorRgba[pNw0 * 4 + 2], 160);
+  assert.equal(tile.colorRgba[pNw0 * 4 + 3], 255);
+  assert.equal(tile.surfaceHeight![pNw0], 70);
+  assert.equal(tile.seabedHeight![pNw0], 70);
+  assert.equal(tile.lightRg![pNw0 * 2], 170);
+  assert.equal(tile.lightRg![pNw0 * 2 + 1], 255);
+
+  // Verify NW quadrant (1,0): 4-pixel box average (100,100,100), median height 66, max bl 255
+  const pNw1 = pixelIdxOf(256, 1, 0);
+  assert.equal(tile.colorRgba[pNw1 * 4], 100);
+  assert.equal(tile.surfaceHeight![pNw1], 66);
+  assert.equal(tile.lightRg![pNw1 * 2], 255);
+
+  // Verify NE quadrant (128, 0): water depth preserved (surf=62, bed=56)
+  const pNe0 = pixelIdxOf(256, 128, 0);
+  assert.equal(tile.surfaceHeight![pNe0], 62);
+  assert.equal(tile.seabedHeight![pNe0], 56);
+  assert.equal(tile.colorRgba[pNe0 * 4 + 2], 200);
+
+  // Verify SW quadrant (0, 128): single valid pixel preserved
+  const pSw0 = pixelIdxOf(256, 0, 128);
+  assert.equal(tile.surfaceHeight![pSw0], 80);
+  assert.equal(tile.colorRgba[pSw0 * 4], 200);
+  assert.equal(tile.lightRg![pSw0 * 2], 255);
+  assert.equal(tile.lightRg![pSw0 * 2 + 1], 0);
+
+  // Verify SE null quadrant (128..255, 128..255): cleanly empty!
+  const pSe0 = pixelIdxOf(256, 128, 128);
+  const pSeEnd = pixelIdxOf(256, 255, 255);
+  assert.equal(tile.surfaceHeight![pSe0], WORLD_MAP_EMPTY_HEIGHT);
+  assert.equal(tile.colorRgba[pSe0 * 4 + 3], 0);
+  assert.equal(tile.surfaceHeight![pSeEnd], WORLD_MAP_EMPTY_HEIGHT);
+  assert.equal(tile.colorRgba[pSeEnd * 4 + 3], 0);
+
+  // Verify eligibilityGrid worst-severity priority across all 4 quadrants:
+  // NW cell (0,0) = max(GREEN, YELLOW, EMPTY, EMPTY) -> YELLOW
+  assert.equal(tile.eligibilityGrid[0], WORLD_MAP_ELIG_YELLOW);
+  // NE cell (8,0) = max(GREEN, EMPTY, EMPTY, RED) -> RED
+  assert.equal(tile.eligibilityGrid[8], WORLD_MAP_ELIG_RED);
+  // SW cell (0,8) = max(GREEN, EMPTY, EMPTY, EMPTY) -> GREEN
+  assert.equal(tile.eligibilityGrid[8 * 16], WORLD_MAP_ELIG_GREEN);
+  // SE cell (8,8) = null -> EMPTY
+  assert.equal(tile.eligibilityGrid[8 * 16 + 8], WORLD_MAP_ELIG_EMPTY);
+
+  // Verify valid RBT2 binary round-trip
+  const rt = decodeWorldMapTileBinary(binary);
+  assert.equal(rt.tileX, 0);
+  assert.equal(rt.tileZ, 0);
+  assert.equal(rt.zoomLevel, 2);
+  assert.equal(rt.topTexMeta, undefined);
+  assert.equal(rt.hasOverlayDelta, true);
+  assert.equal(rt.hasSynthesizedLight, true);
+  assert.deepEqual(rt.eligibilityGrid, tile.eligibilityGrid);
+  assert.deepEqual(rt.colorRgba, tile.colorRgba);
+  assert.deepEqual(rt.surfaceHeight, tile.surfaceHeight);
+  assert.deepEqual(rt.seabedHeight, tile.seabedHeight);
+  assert.deepEqual(rt.lightRg, tile.lightRg);
 });
