@@ -1,0 +1,1337 @@
+import assert from "node:assert/strict";
+import { execSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { deflateSync, gzipSync } from "node:zlib";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import * as NBT from "nbtify";
+import {
+  decodeWorldMapTileBinary,
+  WORLD_MAP_TILE_MAGIC,
+  type Bounds3,
+  type ChunkCoord,
+  type ChunkScopeIsland,
+  type ProjectId,
+  type WorldChunkWorkScopeState,
+  type WorldDeltaEntry,
+  type WorldDeltaLayerSummary,
+  type WorldMapOverviewSummary,
+  type WorldWindowSessionRef,
+} from "@renoblock/contracts";
+import { packSectionBlockStates } from "@renoblock/io";
+import {
+  decodeWorldMapTopAtlasBinary,
+  WORLD_MAP_TOP_ATLAS_MAGIC_U32,
+} from "@renoblock/render";
+import {
+  buildUncommittedDeltaMapForDimension,
+  computeEffectiveMapRenderThreads,
+  extractNetWorldDeltaChangesFromIr,
+  RenoblockDaemonServer,
+} from "../index.js";
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function locateTheHouseWorldDir(): string | null {
+  const candidates: string[] = [
+    path.resolve(process.cwd(), "temp", "存档或建筑", "The House"),
+  ];
+  try {
+    const common = execSync("git rev-parse --git-common-dir", {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (common) {
+      const mainRepo = path.dirname(path.resolve(common));
+      candidates.push(path.join(mainRepo, "temp", "存档或建筑", "The House"));
+    }
+  } catch {
+    // ignore outside git repo
+  }
+  for (const c of candidates) {
+    if (fs.existsSync(c) && fs.existsSync(path.join(c, "level.dat"))) {
+      return c;
+    }
+  }
+  return null;
+}
+
+interface SyntheticChunkBlock {
+  readonly lx: number;
+  readonly wy: number;
+  readonly lz: number;
+  readonly name: string;
+  readonly properties?: Record<string, string>;
+}
+
+async function writeSyntheticLevelDat(
+  worldDir: string,
+  opts: {
+    readonly dataVersion?: number;
+    readonly levelName?: string;
+    readonly playerPos?: readonly [number, number, number];
+    readonly playerDimension?: string;
+  } = {},
+): Promise<void> {
+  const dv = opts.dataVersion ?? 4671;
+  const dataObj: Record<string, unknown> = {
+    DataVersion: new NBT.Int32(dv),
+    LevelName: opts.levelName ?? "D3SyntheticWorld",
+    Version: { Id: new NBT.Int32(dv), Name: dv === 4671 ? "1.21.11" : `dv-${dv}` },
+    SpawnX: new NBT.Int32(8),
+    SpawnY: new NBT.Int32(65),
+    SpawnZ: new NBT.Int32(8),
+  };
+  if (opts.playerPos) {
+    dataObj.Player = {
+      Pos: [opts.playerPos[0], opts.playerPos[1], opts.playerPos[2]],
+      Dimension: opts.playerDimension ?? "minecraft:overworld",
+    };
+  }
+  const lvlRaw = await NBT.write(
+    new NBT.NBTData({ Data: dataObj }, { endian: "big", compression: null, bedrockLevel: false }),
+    { endian: "big", compression: null, bedrockLevel: false },
+  );
+  fs.writeFileSync(path.join(worldDir, "level.dat"), gzipSync(Buffer.from(lvlRaw)));
+}
+
+async function buildChunkNbtBytes(opts: {
+  readonly cx: number;
+  readonly cz: number;
+  readonly xPosOverride?: number;
+  readonly status?: string;
+  readonly dataVersion?: number;
+  readonly belowZeroRetrogen?: Record<string, unknown>;
+  readonly blocks?: readonly SyntheticChunkBlock[];
+  readonly floorBlock?: string;
+  readonly floorY?: number;
+}): Promise<Uint8Array> {
+  const bySection = new Map<number, SyntheticChunkBlock[]>();
+  const addBlock = (b: SyntheticChunkBlock) => {
+    const sy = Math.floor(b.wy / 16);
+    let arr = bySection.get(sy);
+    if (!arr) {
+      arr = [];
+      bySection.set(sy, arr);
+    }
+    arr.push(b);
+  };
+
+  if (opts.floorBlock) {
+    const fy = opts.floorY ?? 64;
+    for (let z = 0; z < 16; z++) {
+      for (let x = 0; x < 16; x++) {
+        addBlock({ lx: x, wy: fy, lz: z, name: opts.floorBlock });
+      }
+    }
+  }
+  for (const b of opts.blocks ?? []) {
+    addBlock(b);
+  }
+  if (bySection.size === 0) {
+    for (let z = 0; z < 16; z++) {
+      for (let x = 0; x < 16; x++) {
+        addBlock({ lx: x, wy: 64, lz: z, name: "minecraft:grass_block" });
+      }
+    }
+  }
+
+  const sections: Record<string, unknown>[] = [];
+  const sortedSys = [...bySection.keys()].sort((a, b) => a - b);
+  for (const sy of sortedSys) {
+    const items = bySection.get(sy)!;
+    const palette: Record<string, unknown>[] = [{ Name: "minecraft:air" }];
+    const palMap = new Map<string, number>([["minecraft:air", 0]]);
+    const intern = (name: string, props?: Record<string, string>): number => {
+      const key = props
+        ? `${name}[${Object.keys(props)
+            .sort()
+            .map((k) => `${k}=${props[k]}`)
+            .join(",")}]`
+        : name;
+      let idx = palMap.get(key);
+      if (idx === undefined) {
+        idx = palette.length;
+        palette.push(props ? { Name: name, Properties: props } : { Name: name });
+        palMap.set(key, idx);
+      }
+      return idx;
+    };
+
+    const indices = new Uint16Array(4096);
+    for (const b of items) {
+      const ly = ((b.wy % 16) + 16) % 16;
+      indices[(ly << 8) | (b.lz << 4) | b.lx] = intern(b.name, b.properties);
+    }
+
+    const block_states =
+      palette.length === 1
+        ? { palette }
+        : { palette, data: packSectionBlockStates(indices, palette.length) };
+    sections.push({
+      Y: new NBT.Int8(sy),
+      biomes: { palette: ["minecraft:plains"] },
+      block_states,
+      BlockLight: new Int8Array(2048),
+      SkyLight: new Int8Array(2048).fill(-1),
+    });
+  }
+
+  const root: Record<string, unknown> = {
+    DataVersion: new NBT.Int32(opts.dataVersion ?? 4671),
+    Status: opts.status ?? "minecraft:full",
+    xPos: new NBT.Int32(opts.xPosOverride ?? opts.cx),
+    zPos: new NBT.Int32(opts.cz),
+    yPos: new NBT.Int32(-4),
+    LastUpdate: 100n,
+    InhabitedTime: 50n,
+    isLightOn: new NBT.Int8(1),
+    Heightmaps: { WORLD_SURFACE: new BigInt64Array(37) },
+    sections,
+    block_entities: [],
+    block_ticks: [],
+    fluid_ticks: [],
+    PostProcessing: [],
+    structures: { starts: {}, References: {} },
+    ...(opts.belowZeroRetrogen ? { below_zero_retrogen: opts.belowZeroRetrogen } : {}),
+  };
+
+  const raw = await NBT.write(
+    new NBT.NBTData(root, { endian: "big", compression: null, bedrockLevel: false }),
+    { endian: "big", compression: null, bedrockLevel: false },
+  );
+  return new Uint8Array(raw);
+}
+
+function packMcaRegion(
+  chunks: readonly { readonly lx: number; readonly lz: number; readonly rawNbt: Uint8Array }[],
+): Buffer {
+  const records: Array<{ readonly slot: number; readonly buf: Buffer; readonly sectors: number }> = [];
+  let totalSectors = 2;
+  for (const ch of chunks) {
+    const comp = deflateSync(Buffer.from(ch.rawNbt));
+    const len = comp.byteLength + 1;
+    const sectors = Math.ceil((4 + len) / 4096);
+    const rec = Buffer.alloc(sectors * 4096);
+    rec.writeUInt32BE(len, 0);
+    rec[4] = 2; // Zlib
+    comp.copy(rec, 5);
+    records.push({ slot: ch.lx + ch.lz * 32, buf: rec, sectors });
+    totalSectors += sectors;
+  }
+
+  const out = Buffer.alloc(totalSectors * 4096);
+  let nextSector = 2;
+  for (let i = 0; i < records.length; i++) {
+    const r = records[i]!;
+    r.buf.copy(out, nextSector * 4096);
+    out.writeUInt32BE(((nextSector << 8) | r.sectors) >>> 0, r.slot * 4);
+    out.writeUInt32BE(1700000100 + i, 4096 + r.slot * 4);
+    nextSector += r.sectors;
+  }
+  return out;
+}
+
+async function callMcpTool(
+  mcpUrl: string,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<{ readonly isError: boolean; readonly rawText: string; readonly json: Record<string, unknown> }> {
+  const client = new Client({ name: "d3-test-client", version: "1.0.0" });
+  const transport = new StreamableHTTPClientTransport(new URL(mcpUrl));
+  await client.connect(transport);
+  try {
+    const res = await client.callTool({ name, arguments: args });
+    const first = (res.content as Array<{ type: string; text?: string }>).find((c) => c.type === "text");
+    const rawText = first?.text ?? "";
+    let json: Record<string, unknown> = {};
+    try {
+      json = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      // plain text error
+    }
+    return { isError: Boolean(res.isError), rawText, json };
+  } finally {
+    await client.close();
+  }
+}
+
+async function listMcpTools(mcpUrl: string) {
+  const client = new Client({ name: "d3-test-client", version: "1.0.0" });
+  const transport = new StreamableHTTPClientTransport(new URL(mcpUrl));
+  await client.connect(transport);
+  try {
+    return await client.listTools();
+  } finally {
+    await client.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1. 1 Physical World = 1 Project Dedup, Multi-Dim & Whole-World Detail/Overview
+// ---------------------------------------------------------------------------
+
+test("D3-A1 · 1 physical world = 1 project dedup across Overworld/Nether/End + getProjectDetail without activeWindow", async () => {
+  const tmpHome = makeTempDir("rb-d3-dedup-home-");
+  const worldDir = makeTempDir("rb-d3-dedup-world-");
+  const daemon = new RenoblockDaemonServer({
+    homeDir: tmpHome,
+    port: 0,
+    writeDaemonInfo: false,
+    disableBrowserRender: true,
+  });
+
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    fs.mkdirSync(path.join(worldDir, "DIM-1", "region"), { recursive: true });
+    fs.mkdirSync(path.join(worldDir, "DIM1", "region"), { recursive: true });
+    await writeSyntheticLevelDat(worldDir, {
+      levelName: "MultiDimWorld",
+      playerPos: [8, 65, 8],
+      playerDimension: "minecraft:overworld",
+    });
+
+    const owChunk = await buildChunkNbtBytes({ cx: 0, cz: 0, floorBlock: "minecraft:grass_block" });
+    const netherChunk = await buildChunkNbtBytes({ cx: 0, cz: 0, floorBlock: "minecraft:netherrack" });
+    const endChunk = await buildChunkNbtBytes({ cx: 0, cz: 0, floorBlock: "minecraft:end_stone" });
+    fs.writeFileSync(path.join(worldDir, "region", "r.0.0.mca"), packMcaRegion([{ lx: 0, lz: 0, rawNbt: owChunk }]));
+    fs.writeFileSync(
+      path.join(worldDir, "DIM-1", "region", "r.0.0.mca"),
+      packMcaRegion([{ lx: 0, lz: 0, rawNbt: netherChunk }]),
+    );
+    fs.writeFileSync(
+      path.join(worldDir, "DIM1", "region", "r.0.0.mca"),
+      packMcaRegion([{ lx: 0, lz: 0, rawNbt: endChunk }]),
+    );
+
+    await daemon.start();
+    const baseUrl = daemon.baseUrl;
+    const headers = { "Content-Type": "application/json", "X-Renoblock-Csrf": daemon.csrfToken };
+
+    // 1st open-world -> 201 Created
+    const open1Res = await fetch(`${baseUrl}/api/projects/open-world`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ worldDir }),
+    });
+    assert.equal(open1Res.status, 201);
+    const open1 = (await open1Res.json()) as {
+      created: boolean;
+      reusedExisting: boolean;
+      project: { record: { projectId: ProjectId; source: { mode: string; availableDimensions: string[] } } };
+      overview: WorldMapOverviewSummary;
+      scope: WorldChunkWorkScopeState;
+    };
+    assert.equal(open1.created, true);
+    assert.equal(open1.reusedExisting, false);
+    assert.equal(open1.project.record.source.mode, "whole_world_ref");
+    assert.deepEqual(open1.overview.availableDimensions, [
+      "minecraft:overworld",
+      "minecraft:the_nether",
+      "minecraft:the_end",
+    ]);
+    const projectId = open1.project.record.projectId;
+
+    // 2nd open-world (using non-canonical path spelling via /.) -> 200 Reused, EXACT same projectId!
+    const open2Res = await fetch(`${baseUrl}/api/projects/open-world`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ worldDir: path.join(worldDir, ".") }),
+    });
+    assert.equal(open2Res.status, 200);
+    const open2 = (await open2Res.json()) as {
+      created: boolean;
+      reusedExisting: boolean;
+      project: { record: { projectId: ProjectId } };
+    };
+    assert.equal(open2.created, false);
+    assert.equal(open2.reusedExisting, true);
+    assert.equal(open2.project.record.projectId, projectId);
+
+    // GET /api/projects/:id MUST work cleanly even when activeWindow === null!
+    const detailRes = await fetch(`${baseUrl}/api/projects/${projectId}`);
+    assert.equal(detailRes.status, 200);
+    const detailJson = (await detailRes.json()) as {
+      detail: {
+        isWholeWorld: boolean;
+        hasActiveWindow: boolean;
+        activeWindow: WorldWindowSessionRef | null;
+        worldScope: WorldChunkWorkScopeState;
+        worldIslands: ChunkScopeIsland[];
+        worldDeltaSummary: WorldDeltaLayerSummary | null;
+      };
+    };
+    assert.equal(detailJson.detail.isWholeWorld, true);
+    assert.equal(detailJson.detail.hasActiveWindow, false);
+    assert.equal(detailJson.detail.activeWindow, null);
+    assert.equal(detailJson.detail.worldScope.mode, "allow_adjacent_2");
+    assert.deepEqual(detailJson.detail.worldIslands, []);
+    assert.equal(detailJson.detail.worldDeltaSummary?.changedVoxelCount, 0);
+
+    // Multi-dimension map overview endpoints across Overworld / Nether / End
+    for (const dim of ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"]) {
+      const ovRes = await fetch(
+        `${baseUrl}/api/projects/${projectId}/map/overview?dimensionId=${encodeURIComponent(dim)}`,
+      );
+      assert.equal(ovRes.status, 200);
+      const ov = (await ovRes.json()) as {
+        overview: WorldMapOverviewSummary;
+        effectiveMapRenderThreads: number;
+        cpuThreads: number;
+      };
+      assert.equal(ov.overview.dimensionId, dim);
+      assert.equal(ov.overview.totalPopulatedChunks, 1);
+      assert.ok(ov.effectiveMapRenderThreads >= 1);
+      assert.ok(ov.cpuThreads >= 1);
+    }
+
+    // World availability light works on whole_world_ref without activeWindow
+    const availRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/availability`);
+    assert.equal(availRes.status, 200);
+    const avail = (await availRes.json()) as { light: string; reasonCode: string };
+    assert.equal(avail.light, "green");
+    assert.equal(avail.reasonCode, "SAFE_TO_ENTER");
+
+    // MCP projects(action="overview") works cleanly with no active window & exact 9 tools!
+    const mcpUrl = `${baseUrl}/mcp?client=agy`;
+    const listed = await listMcpTools(mcpUrl);
+    assert.equal(listed.tools.length, 9, `MCP tool count MUST remain strictly 9, got ${listed.tools.length}`);
+    const mgTool = listed.tools.find((t) => t.name === "manage_groups");
+    assert.ok(mgTool, "manage_groups tool must exist");
+    const mgProps = (mgTool.inputSchema as { properties?: Record<string, unknown> }).properties ?? {};
+    assert.equal("permanentReject" in mgProps, false, "permanentReject must NOT appear in visible MCP schema");
+    assert.equal("restoreRejected" in mgProps, false, "restoreRejected must NOT appear in visible MCP schema");
+
+    const mcpOv = await callMcpTool(mcpUrl, "projects", {
+      action: "overview",
+      projectId,
+      skipRender: true,
+    });
+    assert.equal(mcpOv.isError, false, mcpOv.rawText);
+    assert.equal(mcpOv.json.isWholeWorld, true);
+    assert.equal(mcpOv.json.hasActiveWindow, false);
+    assert.deepEqual(mcpOv.json.availableDimensions, [
+      "minecraft:overworld",
+      "minecraft:the_nether",
+      "minecraft:the_end",
+    ]);
+    assert.ok(mcpOv.json.worldScope);
+  } finally {
+    await daemon.stop();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 2. ChunkWorkScope, 409 SCOPE_ERASE_HAS_UNCOMMITTED & P0-5 Anti-Bypass Ledger
+// ---------------------------------------------------------------------------
+
+test("D3-A1 · ChunkWorkScope add/merge/erase + 409 SCOPE_ERASE_HAS_UNCOMMITTED + P0-5 anti-bypass AI 2-chunk ledger", async () => {
+  const tmpHome = makeTempDir("rb-d3-scope-home-");
+  const worldDir = makeTempDir("rb-d3-scope-world-");
+  const daemon = new RenoblockDaemonServer({
+    homeDir: tmpHome,
+    port: 0,
+    writeDaemonInfo: false,
+    disableBrowserRender: true,
+  });
+
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    await writeSyntheticLevelDat(worldDir, { levelName: "ScopeLedgerWorld" });
+
+    // Region (0,0) chunks:
+    // Green: (0,0), (1,0), (2,0), (3,0), (4,0), (5,0), (0,1), (0,2)
+    // Yellow incomplete: (0,3)
+    // Yellow retrogen: (1,3)
+    // Red slot mismatch: (1,1) claims xPos=99
+    // Region (-1,0) chunk (-1,0) -> lx=31, lz=0 (Green!)
+    const r00Chunks = await Promise.all([
+      { lx: 0, lz: 0, p: buildChunkNbtBytes({ cx: 0, cz: 0 }) },
+      { lx: 1, lz: 0, p: buildChunkNbtBytes({ cx: 1, cz: 0 }) },
+      { lx: 2, lz: 0, p: buildChunkNbtBytes({ cx: 2, cz: 0 }) },
+      { lx: 3, lz: 0, p: buildChunkNbtBytes({ cx: 3, cz: 0 }) },
+      { lx: 4, lz: 0, p: buildChunkNbtBytes({ cx: 4, cz: 0 }) },
+      { lx: 5, lz: 0, p: buildChunkNbtBytes({ cx: 5, cz: 0 }) },
+      { lx: 0, lz: 1, p: buildChunkNbtBytes({ cx: 0, cz: 1 }) },
+      { lx: 0, lz: 2, p: buildChunkNbtBytes({ cx: 0, cz: 2 }) },
+      { lx: 0, lz: 3, p: buildChunkNbtBytes({ cx: 0, cz: 3, status: "minecraft:features" }) },
+      {
+        lx: 1,
+        lz: 3,
+        p: buildChunkNbtBytes({ cx: 1, cz: 3, belowZeroRetrogen: { target_status: "minecraft:full" } }),
+      },
+      { lx: 1, lz: 1, p: buildChunkNbtBytes({ cx: 1, cz: 1, xPosOverride: 99 }) },
+    ].map(async (c) => ({ lx: c.lx, lz: c.lz, rawNbt: await c.p })));
+    fs.writeFileSync(path.join(worldDir, "region", "r.0.0.mca"), packMcaRegion(r00Chunks));
+
+    const rNeg10 = packMcaRegion([
+      { lx: 31, lz: 0, rawNbt: await buildChunkNbtBytes({ cx: -1, cz: 0 }) },
+    ]);
+    fs.writeFileSync(path.join(worldDir, "region", "r.-1.0.mca"), rNeg10);
+
+    await daemon.start();
+    const baseUrl = daemon.baseUrl;
+    const headers = { "Content-Type": "application/json", "X-Renoblock-Csrf": daemon.csrfToken };
+
+    const openRes = await fetch(`${baseUrl}/api/projects/open-world`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ worldDir }),
+    });
+    assert.equal(openRes.status, 201);
+    const { project } = (await openRes.json()) as { project: { record: { projectId: ProjectId } } };
+    const projectId = project.record.projectId;
+    const dim = "minecraft:overworld";
+
+    // Add 2 disconnected chunks -> 2 islands; label (0,0); merge them -> label survives!
+    const add1 = await fetch(`${baseUrl}/api/projects/${projectId}/world/scope`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ action: "add_chunks", dimensionId: dim, chunks: [{ cx: 0, cz: 0 }, { cx: 2, cz: 0 }] }),
+    });
+    assert.equal(add1.status, 200);
+    const add1Json = (await add1.json()) as { islands: ChunkScopeIsland[] };
+    assert.equal(add1Json.islands.length, 2);
+
+    const lblRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/scope`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        action: "label_anchor",
+        dimensionId: dim,
+        anchor: { cx: 0, cz: 0 },
+        label: "主城中心",
+      }),
+    });
+    assert.equal(lblRes.status, 200);
+
+    const mergeRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/scope`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        action: "add_chunks",
+        dimensionId: dim,
+        chunks: [{ cx: 1, cz: 0 }, { cx: 3, cz: 0 }],
+      }),
+    });
+    assert.equal(mergeRes.status, 200);
+    const mergeJson = (await mergeRes.json()) as { islands: ChunkScopeIsland[] };
+    assert.equal(mergeJson.islands.length, 1);
+    assert.equal(mergeJson.islands[0]!.chunkCount, 4);
+    assert.equal(mergeJson.islands[0]!.label, "主城中心");
+
+    // Inject uncommitted WorldDelta entries into chunks (2,0) & (3,0)
+    const sampleChanges: WorldDeltaEntry[] = [
+      { x: 34, y: 65, z: 4, prevStateStr: null, nextStateStr: "minecraft:stone_bricks", groupId: "grp/plaza" },
+      { x: 50, y: 65, z: 4, prevStateStr: null, nextStateStr: "minecraft:oak_planks", groupId: "grp/gate" },
+    ];
+    await daemon.store.mergeWindowDeltaForProject(projectId, dim, { x: 0, y: 0, z: 0 }, sampleChanges);
+
+    // Erase (2,0) WITHOUT uncommittedPolicy -> HTTP 409 SCOPE_ERASE_HAS_UNCOMMITTED!
+    const erase409 = await fetch(`${baseUrl}/api/projects/${projectId}/world/scope`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ action: "erase_chunks", dimensionId: dim, chunks: [{ cx: 2, cz: 0 }] }),
+    });
+    assert.equal(erase409.status, 409);
+    const err409 = (await erase409.json()) as {
+      error: string;
+      affectedChunks: ChunkCoord[];
+      affectedVoxelCount: number;
+      affectedGroupIds: string[];
+    };
+    assert.equal(err409.error, "SCOPE_ERASE_HAS_UNCOMMITTED");
+    assert.equal(err409.affectedVoxelCount, 1);
+    assert.deepEqual(err409.affectedChunks, [{ cx: 2, cz: 0 }]);
+    assert.deepEqual(err409.affectedGroupIds, ["grp/plaza"]);
+
+    // Erase (2,0) WITH keep_draft -> 200, chunk excluded AND delta entry preserved!
+    const eraseKeep = await fetch(`${baseUrl}/api/projects/${projectId}/world/scope`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        action: "erase_chunks",
+        dimensionId: dim,
+        chunks: [{ cx: 2, cz: 0 }],
+        uncommittedPolicy: "keep_draft",
+      }),
+    });
+    assert.equal(eraseKeep.status, 200);
+    assert.equal(
+      buildUncommittedDeltaMapForDimension(daemon.store.getWorldDeltaStore(projectId), dim).has("34,65,4"),
+      true,
+      "keep_draft must keep uncommitted delta entry",
+    );
+
+    // Erase (3,0) WITH revert_draft -> 200, chunk excluded AND delta entry reverted!
+    const eraseRevert = await fetch(`${baseUrl}/api/projects/${projectId}/world/scope`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        action: "erase_chunks",
+        dimensionId: dim,
+        chunks: [{ cx: 3, cz: 0 }],
+        uncommittedPolicy: "revert_draft",
+      }),
+    });
+    assert.equal(eraseRevert.status, 200);
+    assert.equal(
+      buildUncommittedDeltaMapForDimension(daemon.store.getWorldDeltaStore(projectId), dim).has("50,65,4"),
+      false,
+      "revert_draft must remove uncommitted delta entries in erased chunk",
+    );
+
+    // Erase (1,0) so we have a clean single-chunk S0=[(0,0)] test setup (first re-add (1,0) is cleared below,
+    // actually let's test fresh S0 = [(0,0)] on a clean dimension setup by re-adding (0,0) only and erasing (1,0)?
+    // Wait: if we erase (1,0), (1,0) enters excludedChunks! So let's open a second synthetic world OR use (0,0) -> adjacent green (0,1), (-1,0), (1,0)!
+    // Notice right now playerChunks is [(0,0), (1,0)] and excludedChunks is [(2,0), (3,0)].
+    // Let's test P0-5 directly with S0 = [(0,0), (1,0)]!
+    // Adjacent green to S0: (-1,0), (0,1), (2,0)[excluded!], (1,1)[red!].
+    // Wait: let's add (0,2) is NOT adjacent to S0 (distance 2 from (0,0))!
+    // Let's also verify (0,3) yellow incomplete, (1,3) yellow retrogen, (1,1) red, (2,0) excluded!
+    const mcpUrl = `${baseUrl}/mcp?client=agy`;
+
+    // Yellow incomplete (0,3) -> REJECTED (never proposed!)
+    const reqYellow = await callMcpTool(mcpUrl, "projects", {
+      action: "request_scope",
+      projectId,
+      dimensionId: dim,
+      chunks: [{ cx: 0, cz: 3 }],
+      reason: "Try yellow incomplete",
+    });
+    assert.equal(reqYellow.isError, false, reqYellow.rawText);
+    assert.equal(reqYellow.json.outcome, "rejected");
+    assert.equal(reqYellow.json.reasonCode, "CHUNK_NOT_ELIGIBLE");
+
+    // Yellow retrogen (1,3) -> REJECTED
+    const reqRetrogen = await callMcpTool(mcpUrl, "projects", {
+      action: "request_scope",
+      projectId,
+      dimensionId: dim,
+      chunks: [{ cx: 1, cz: 3 }],
+      reason: "Try yellow retrogen",
+    });
+    assert.equal(reqRetrogen.json.outcome, "rejected");
+    assert.equal(reqRetrogen.json.reasonCode, "CHUNK_NOT_ELIGIBLE");
+
+    // Red corrupt/mismatch (1,1) -> REJECTED
+    const reqRed = await callMcpTool(mcpUrl, "projects", {
+      action: "request_scope",
+      projectId,
+      dimensionId: dim,
+      chunks: [{ cx: 1, cz: 1 }],
+      reason: "Try red mismatch",
+    });
+    assert.equal(reqRed.json.outcome, "rejected");
+    assert.equal(reqRed.json.reasonCode, "CHUNK_NOT_ELIGIBLE");
+
+    // Player-excluded (2,0) -> REJECTED (even though it's green & adjacent to S0!)
+    const reqExcluded = await callMcpTool(mcpUrl, "projects", {
+      action: "request_scope",
+      projectId,
+      dimensionId: dim,
+      chunks: [{ cx: 2, cz: 0 }],
+      reason: "Try player-erased chunk",
+    });
+    assert.equal(reqExcluded.json.outcome, "rejected");
+    assert.equal(reqExcluded.json.reasonCode, "CHUNK_PLAYER_EXCLUDED");
+
+    // Non-adjacent green (0,2) -> proposal_created (NOT_DIRECTLY_ADJACENT_TO_S0)
+    const reqNonAdj = await callMcpTool(mcpUrl, "projects", {
+      action: "request_scope",
+      projectId,
+      dimensionId: dim,
+      chunks: [{ cx: 0, cz: 2 }],
+      reason: "Non-adjacent green",
+    });
+    assert.equal(reqNonAdj.json.outcome, "proposal_created");
+    assert.ok((reqNonAdj.json.proposalReasons as string[]).includes("NOT_DIRECTLY_ADJACENT_TO_S0"));
+
+    // 1st adjacent green (0,1) -> auto_applied!
+    const reqAuto1 = await callMcpTool(mcpUrl, "projects", {
+      action: "request_scope",
+      projectId,
+      dimensionId: dim,
+      chunks: [{ cx: 0, cz: 1 }],
+      reason: "Roof overhang",
+    });
+    assert.equal(reqAuto1.json.outcome, "auto_applied");
+    assert.deepEqual(reqAuto1.json.addedChunks, [{ cx: 0, cz: 1 }]);
+
+    // Chain-hop check: (0,2) is now adjacent to AI's (0,1), NOT directly adjacent to S0=[(0,0),(1,0)] -> MUST create proposal!
+    const reqChainHop = await callMcpTool(mcpUrl, "projects", {
+      action: "request_scope",
+      projectId,
+      dimensionId: dim,
+      chunks: [{ cx: 0, cz: 2 }],
+      reason: "Attempt chain hop off AI chunk",
+    });
+    assert.equal(reqChainHop.json.outcome, "proposal_created");
+    assert.ok((reqChainHop.json.proposalReasons as string[]).includes("NOT_DIRECTLY_ADJACENT_TO_S0"));
+
+    // 2nd adjacent green (-1,0) -> auto_applied!
+    const reqAuto2 = await callMcpTool(mcpUrl, "projects", {
+      action: "request_scope",
+      projectId,
+      dimensionId: dim,
+      chunks: [{ cx: -1, cz: 0 }],
+      reason: "West garden trim",
+    });
+    assert.equal(reqAuto2.json.outcome, "auto_applied");
+
+    // Revoke AI chunk (-1,0) -> aiAddedChunks loses (-1,0), BUT consumedAutoChunks NEVER refunds!
+    const revokeRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/scope`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ action: "revoke_ai_chunk", dimensionId: dim, chunks: [{ cx: -1, cz: 0 }] }),
+    });
+    assert.equal(revokeRes.status, 200);
+    const afterRevoke = (await revokeRes.json()) as { scope: WorldChunkWorkScopeState };
+    const dimScopeAfterRevoke = afterRevoke.scope.byDimension[dim]!;
+    assert.deepEqual(dimScopeAfterRevoke.aiAddedChunks, ["0,1"]);
+    assert.deepEqual(dimScopeAfterRevoke.aiLedger.consumedAutoChunks, ["-1,0", "0,1"]);
+
+    // Now add a 3rd adjacent green chunk (0,-1)? Let's first write (0,-1) to r.0.-1.mca so it's green!
+    fs.writeFileSync(
+      path.join(worldDir, "region", "r.0.-1.mca"),
+      packMcaRegion([{ lx: 0, lz: 31, rawNbt: await buildChunkNbtBytes({ cx: 0, cz: -1 }) }]),
+    );
+    // Requesting 3rd adjacent green (0,-1) AFTER revoke -> MUST trigger proposal_created (|U ∪ C| = 3 > 2, quota NEVER refunded!)
+    const reqThird = await callMcpTool(mcpUrl, "projects", {
+      action: "request_scope",
+      projectId,
+      dimensionId: dim,
+      chunks: [{ cx: 0, cz: -1 }],
+      reason: "3rd chunk after revoke",
+    });
+    assert.equal(reqThird.json.outcome, "proposal_created");
+    assert.ok(
+      (reqThird.json.proposalReasons as string[]).some((r) => r.startsWith("EXCEEDS_AUTO_QUOTA:")),
+      `Expected EXCEEDS_AUTO_QUOTA, got ${JSON.stringify(reqThird.json.proposalReasons)}`,
+    );
+    const propId = (reqThird.json.proposal as { proposalId: string }).proposalId;
+
+    // Player approves proposal -> promotes (0,-1) to playerChunks and opens NEW epochId!
+    const oldEpoch = dimScopeAfterRevoke.aiLedger.epochId;
+    const approveRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/scope`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        action: "decide_proposal",
+        dimensionId: dim,
+        proposalId: propId,
+        decision: "approved",
+      }),
+    });
+    assert.equal(approveRes.status, 200);
+    const afterApprove = (await approveRes.json()) as { scope: WorldChunkWorkScopeState };
+    assert.ok(afterApprove.scope.byDimension[dim]!.playerChunks.includes("0,-1"));
+    assert.notEqual(afterApprove.scope.byDimension[dim]!.aiLedger.epochId, oldEpoch);
+
+    // Switch mode to strict -> even adjacent green (-1,0) MUST trigger proposal_created!
+    const strictRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/scope`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ action: "set_mode", mode: "strict" }),
+    });
+    assert.equal(strictRes.status, 200);
+    const reqStrict = await callMcpTool(mcpUrl, "projects", {
+      action: "request_scope",
+      projectId,
+      dimensionId: dim,
+      chunks: [{ cx: -1, cz: 0 }],
+      reason: "Strict mode check",
+    });
+    assert.equal(reqStrict.json.outcome, "proposal_created");
+    assert.ok((reqStrict.json.proposalReasons as string[]).includes("MODE_STRICT"));
+  } finally {
+    await daemon.stop();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3. WorldTileWorkerPool over HTTP (RBT2 Tile + RBTA Top Atlas + Threads + Clean Shutdown)
+// ---------------------------------------------------------------------------
+
+test("D3-A1 · WorldTileWorkerPool serves RBT2 tile & RBTA top-atlas over HTTP + mapRenderThreads resize + clean shutdown", async () => {
+  const tmpHome = makeTempDir("rb-d3-tile-home-");
+  const worldDir = makeTempDir("rb-d3-tile-world-");
+  const daemon = new RenoblockDaemonServer({
+    homeDir: tmpHome,
+    port: 0,
+    writeDaemonInfo: false,
+    disableBrowserRender: true,
+  });
+
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    await writeSyntheticLevelDat(worldDir, { levelName: "TilePoolWorld" });
+    const c00 = await buildChunkNbtBytes({ cx: 0, cz: 0, floorBlock: "minecraft:stone_bricks" });
+    fs.writeFileSync(path.join(worldDir, "region", "r.0.0.mca"), packMcaRegion([{ lx: 0, lz: 0, rawNbt: c00 }]));
+
+    await daemon.start();
+    const baseUrl = daemon.baseUrl;
+    const headers = { "Content-Type": "application/json", "X-Renoblock-Csrf": daemon.csrfToken };
+
+    const openRes = await fetch(`${baseUrl}/api/projects/open-world`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ worldDir }),
+    });
+    const opened = (await openRes.json()) as {
+      project: { record: { projectId: ProjectId; source: { worldId: string } } };
+    };
+    const projectId = opened.project.record.projectId;
+    const worldId = opened.project.record.source.worldId;
+
+    // 1. Update mapRenderThreads via PUT /api/settings/global
+    const putThreads = await fetch(`${baseUrl}/api/settings/global`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ mapRenderThreads: 2 }),
+    });
+    assert.equal(putThreads.status, 200);
+    const t2 = (await putThreads.json()) as {
+      mapRenderThreads: number;
+      effectiveMapRenderThreads: number;
+      cpuThreads: number;
+    };
+    assert.equal(t2.mapRenderThreads, 2);
+    assert.equal(t2.effectiveMapRenderThreads, Math.min(2, t2.cpuThreads));
+
+    // 2. First tile request -> Cache miss (0), valid RBT2 binary!
+    const tileUrl = `${baseUrl}/api/projects/${projectId}/map/tile?dimensionId=minecraft:overworld&mode=surface&zoom=1&tileX=0&tileZ=0&includeUncommitted=1&includeTopTex=1`;
+    const r1 = await fetch(tileUrl);
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get("x-renoblock-cache-hit"), "0");
+    const b1 = new Uint8Array(await r1.arrayBuffer());
+    const dv1 = new DataView(b1.buffer, b1.byteOffset, b1.byteLength);
+    assert.equal(dv1.getUint32(0, true), WORLD_MAP_TILE_MAGIC);
+    const decoded1 = decodeWorldMapTileBinary(b1);
+    assert.equal(decoded1.tileSize, 256);
+    assert.equal(decoded1.zoomLevel, 1);
+
+    // 3. Second identical tile request -> Cache hit (1), byte-identical!
+    const r2 = await fetch(tileUrl);
+    assert.equal(r2.status, 200);
+    assert.equal(r2.headers.get("x-renoblock-cache-hit"), "1");
+    const b2 = new Uint8Array(await r2.arrayBuffer());
+    assert.deepEqual(b2, b1);
+
+    // Verify disk cache resides strictly inside <homeDir>/tile_cache/<worldId>/ and NEVER inside worldDir!
+    const diskCacheRoot = path.join(tmpHome, "tile_cache", worldId);
+    assert.ok(fs.existsSync(diskCacheRoot), "On-disk tile cache must exist inside homeDir/tile_cache/<worldId>");
+    assert.equal(fs.existsSync(path.join(worldDir, "tile_cache")), false, "NEVER write tile_cache into worldDir!");
+
+    // 4. GET /api/projects/:id/map/top-atlas -> valid RBTA binary + X-Renoblock-Atlas-Key!
+    const atlasRes = await fetch(`${baseUrl}/api/projects/${projectId}/map/top-atlas`);
+    assert.equal(atlasRes.status, 200);
+    const atlasKey = atlasRes.headers.get("x-renoblock-atlas-key");
+    assert.ok(atlasKey && /^[0-9a-f]{16}$/.test(atlasKey), `Expected 16-hex atlas key, got ${String(atlasKey)}`);
+    const atlasBytes = new Uint8Array(await atlasRes.arrayBuffer());
+    const adv = new DataView(atlasBytes.buffer, atlasBytes.byteOffset, atlasBytes.byteLength);
+    assert.equal(adv.getUint32(0, true), WORLD_MAP_TOP_ATLAS_MAGIC_U32);
+    const decodedAtlas = decodeWorldMapTopAtlasBinary(atlasBytes);
+    assert.ok(decodedAtlas.layerCount >= 1);
+
+    // 5. Reset mapRenderThreads to 0 (auto) -> verify formula
+    const resetRes = await fetch(`${baseUrl}/api/settings/global`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ mapRenderThreads: 0 }),
+    });
+    assert.equal(resetRes.status, 200);
+    const resetJson = (await resetRes.json()) as {
+      mapRenderThreads: number;
+      effectiveMapRenderThreads: number;
+      cpuThreads: number;
+    };
+    const expectedAuto = computeEffectiveMapRenderThreads(0);
+    assert.equal(resetJson.mapRenderThreads, 0);
+    assert.equal(resetJson.effectiveMapRenderThreads, expectedAuto.effectiveThreads);
+  } finally {
+    await daemon.stop();
+    assert.equal(daemon.store.tilePool.getStats().activeWorkers, 0, "All tile worker threads must exit cleanly on stop()");
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 4. Real Read-Only `temp/存档或建筑/The House`: open-world + load-window + /scene (RBS3)
+// ---------------------------------------------------------------------------
+
+test("D3-A1 · Real read-only `The House`: open-world + 2D tile + load-window -> valid RBS3 3D scene", async (t) => {
+  const houseDir = locateTheHouseWorldDir();
+  if (!houseDir) {
+    t.skip("temp/存档或建筑/The House fixture not present in this checkout");
+    return;
+  }
+
+  const tmpHome = makeTempDir("rb-d3-house-home-");
+  const daemon = new RenoblockDaemonServer({
+    homeDir: tmpHome,
+    port: 0,
+    writeDaemonInfo: false,
+    disableBrowserRender: true,
+  });
+
+  const beforeFiles = fs.readdirSync(houseDir).sort();
+  try {
+    await daemon.start();
+    const baseUrl = daemon.baseUrl;
+    const headers = { "Content-Type": "application/json", "X-Renoblock-Csrf": daemon.csrfToken };
+
+    const openRes = await fetch(`${baseUrl}/api/projects/open-world`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ worldDir: houseDir }),
+    });
+    assert.equal(openRes.status, 201);
+    const opened = (await openRes.json()) as {
+      project: { record: { projectId: ProjectId } };
+      overview: WorldMapOverviewSummary;
+    };
+    const projectId = opened.project.record.projectId;
+    assert.ok(opened.overview.totalRegions > 0, "The House must have populated regions");
+    assert.ok(opened.overview.totalPopulatedChunks > 0);
+
+    // Request a 2D tile covering initialFocus
+    const focus = opened.overview.initialFocus;
+    const tileX = Math.floor(focus.x / 256);
+    const tileZ = Math.floor(focus.z / 256);
+    const tileRes = await fetch(
+      `${baseUrl}/api/projects/${projectId}/map/tile?dimensionId=${encodeURIComponent(opened.overview.dimensionId)}&mode=surface&zoom=1&tileX=${tileX}&tileZ=${tileZ}&includeUncommitted=1&includeTopTex=1`,
+    );
+    assert.equal(tileRes.status, 200);
+    const tileDecoded = decodeWorldMapTileBinary(new Uint8Array(await tileRes.arrayBuffer()));
+    assert.equal(tileDecoded.tileSize, 256);
+
+    // Load live read-only 3D window around initialFocus (radiusChunks=2 -> 5x5 chunks, auto-trimmed Y!)
+    const loadRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/load-window`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        dimensionId: opened.overview.dimensionId,
+        center: { x: focus.x, y: focus.y, z: focus.z },
+        radiusChunks: 2,
+      }),
+    });
+    assert.equal(loadRes.status, 200, `load-window failed: ${loadRes.status}`);
+    const loaded = (await loadRes.json()) as {
+      activeWindow: WorldWindowSessionRef;
+      detail: { hasActiveWindow: boolean; baseSize: { x: number; y: number; z: number } };
+    };
+    assert.ok(loaded.activeWindow.windowId.startsWith("win_"));
+    assert.equal(loaded.detail.hasActiveWindow, true);
+    assert.equal(loaded.detail.baseSize.x, 80); // 5 chunks * 16
+    assert.equal(loaded.detail.baseSize.z, 80);
+    assert.ok(loaded.detail.baseSize.y > 0 && loaded.detail.baseSize.y < 384, `Expected auto-trimmed Y < 384, got ${loaded.detail.baseSize.y}`);
+
+    // GET /api/projects/:id/scene immediately serves valid RBS3 3D scene bytes!
+    const sceneRes = await fetch(`${baseUrl}/api/projects/${projectId}/scene?target=current&mode=textured`);
+    assert.equal(sceneRes.status, 200);
+    const atlasKey = sceneRes.headers.get("x-renoblock-atlas-key");
+    assert.ok(atlasKey && /^[0-9a-f]{16}$/.test(atlasKey));
+    const sceneBytes = new Uint8Array(await sceneRes.arrayBuffer());
+    assert.ok(sceneBytes.byteLength >= 64);
+    const magicStr = new TextDecoder().decode(sceneBytes.subarray(0, 4));
+    assert.equal(magicStr, "RBS3", `Expected RBS3 scene magic, got "${magicStr}"`);
+
+    // Atlas PNG also served cleanly for the loaded window
+    const atlasRes = await fetch(`${baseUrl}/api/projects/${projectId}/atlas?key=${atlasKey}`);
+    assert.equal(atlasRes.status, 200);
+    const pngBytes = new Uint8Array(await atlasRes.arrayBuffer());
+    assert.equal(pngBytes[0], 0x89);
+    assert.equal(pngBytes[1], 0x50); // 'P'
+    assert.equal(pngBytes[2], 0x4e); // 'N'
+    assert.equal(pngBytes[3], 0x47); // 'G'
+
+    // Strictly read-only check on The House directory
+    const afterFiles = fs.readdirSync(houseDir).sort();
+    assert.deepEqual(afterFiles, beforeFiles, "The House save directory must stay 100% read-only");
+  } finally {
+    await daemon.stop();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 5. T2 Cross-Window Small-City Parity Test
+//    Shared podium + skybridge + underground room + rail across window boundary:
+//    Single-window edit vs 2 overlapping offset windows merging into WorldDelta
+//    MUST produce bit-identical net world-coordinate blockstates!
+// ---------------------------------------------------------------------------
+
+test("D3-A1 · T2 Cross-Window Small-City Parity: single-window vs 2 overlapping offset windows yield bit-identical world-coord blockstates", async () => {
+  const tmpHome = makeTempDir("rb-d3-t2-home-");
+  const worldDir = makeTempDir("rb-d3-t2-world-");
+  const daemon = new RenoblockDaemonServer({
+    homeDir: tmpHome,
+    port: 0,
+    writeDaemonInfo: false,
+    disableBrowserRender: true,
+  });
+
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    await writeSyntheticLevelDat(worldDir, { levelName: "SmallCityT2" });
+
+    // Construct synthetic small city spanning chunks (0,0)..(2,1) (world X: 0..47, Z: 0..31, Y: 58..78)
+    // Boundary between Window 1 (X 2..24) and Window 2 (X 16..38) overlaps across X 16..24!
+    const chunkBlocks = new Map<string, SyntheticChunkBlock[]>();
+    const setWorldBlock = (wx: number, wy: number, wz: number, name: string, properties?: Record<string, string>) => {
+      const cx = Math.floor(wx / 16);
+      const cz = Math.floor(wz / 16);
+      const k = `${cx},${cz}`;
+      let arr = chunkBlocks.get(k);
+      if (!arr) {
+        arr = [];
+        chunkBlocks.set(k, arr);
+      }
+      arr.push({
+        lx: ((wx % 16) + 16) % 16,
+        wy,
+        lz: ((wz % 16) + 16) % 16,
+        name,
+        properties,
+      });
+    };
+
+    // Sub-floor earth foundation at Y=59..63
+    for (let wx = 0; wx < 48; wx++) {
+      for (let wz = 0; wz < 32; wz++) {
+        setWorldBlock(wx, 59, wz, "minecraft:stone");
+        for (let wy = 60; wy <= 63; wy++) {
+          setWorldBlock(wx, wy, wz, "minecraft:dirt");
+        }
+      }
+    }
+
+    // 1. Underground room crossing boundary: X [12..28], Y [60..63], Z [10..18]
+    for (let wx = 12; wx <= 28; wx++) {
+      for (let wz = 10; wz <= 18; wz++) {
+        for (let wy = 60; wy <= 63; wy++) {
+          const isWall = wx === 12 || wx === 28 || wz === 10 || wz === 18;
+          if (wy === 60) {
+            setWorldBlock(wx, wy, wz, "minecraft:cobblestone");
+          } else if (isWall) {
+            setWorldBlock(wx, wy, wz, "minecraft:cobblestone");
+          } else {
+            setWorldBlock(wx, wy, wz, "minecraft:air");
+          }
+        }
+      }
+    }
+
+    // 2. Shared podium crossing boundary: X [4..36], Y=64, Z [4..24]
+    for (let wx = 4; wx <= 36; wx++) {
+      for (let wz = 4; wz <= 24; wz++) {
+        setWorldBlock(wx, 64, wz, "minecraft:stone");
+      }
+    }
+
+    // 3. Building A (West: X [6..14], Y [65..73], Z [8..16]) & Building B (East: X [26..34], Y [65..73], Z [8..16])
+    const buildingXRanges: readonly (readonly [number, number])[] = [[6, 14], [26, 34]];
+    for (const [x0, x1] of buildingXRanges) {
+      for (let wx = x0; wx <= x1; wx++) {
+        for (let wz = 8; wz <= 16; wz++) {
+          for (let wy = 65; wy <= 73; wy++) {
+            const isShell = wx === x0 || wx === x1 || wz === 8 || wz === 16 || wy === 73;
+            if (isShell) {
+              setWorldBlock(wx, wy, wz, "minecraft:oak_planks");
+            }
+          }
+        }
+      }
+    }
+
+    // 4. Skybridge connecting A & B across boundary: X [15..25], Y [70..72], Z [11..13]
+    for (let wx = 15; wx <= 25; wx++) {
+      for (let wz = 11; wz <= 13; wz++) {
+        setWorldBlock(wx, 70, wz, "minecraft:oak_planks"); // bridge deck
+        if (wz === 11 || wz === 13) {
+          setWorldBlock(wx, 71, wz, "minecraft:oak_planks"); // bridge parapet
+        }
+      }
+    }
+
+    // 5. Rail corridor crossing boundary: X [4..36], Y=65, Z=20 (MUST remain preserved!)
+    for (let wx = 4; wx <= 36; wx++) {
+      setWorldBlock(wx, 65, 20, "minecraft:rail", { shape: "east_west", waterlogged: "false" });
+    }
+
+    const regionChunks = [];
+    for (let cz = 0; cz <= 1; cz++) {
+      for (let cx = 0; cx <= 2; cx++) {
+        const blocks = chunkBlocks.get(`${cx},${cz}`) ?? [];
+        regionChunks.push({
+          lx: cx,
+          lz: cz,
+          rawNbt: await buildChunkNbtBytes({ cx, cz, blocks }),
+        });
+      }
+    }
+    fs.writeFileSync(path.join(worldDir, "region", "r.0.0.mca"), packMcaRegion(regionChunks));
+
+    await daemon.start();
+    const store = daemon.store;
+
+    // World-coordinate renovation script generator: executes IDENTICAL architectural edits clamped
+    // to whichever window's origin/bounds it runs inside!
+    const buildWorldAnchoredCityScript = (origin: { x: number; y: number; z: number }, size: { x: number; y: number; z: number }) => `
+export function renovate(ctx) {
+  const ox = ${origin.x}, oy = ${origin.y}, oz = ${origin.z};
+  const sx = ${size.x}, sy = ${size.y}, sz = ${size.z};
+  const setWorld = (wx, wy, wz, blockId, props, expectedId) => {
+    const lx = wx - ox, ly = wy - oy, lz = wz - oz;
+    if (lx < 0 || ly < 0 || lz < 0 || lx >= sx || ly >= sy || lz >= sz) return;
+    const cur = ctx.baseAt(lx, ly, lz);
+    if (expectedId && cur?.blockId !== expectedId) return;
+    ctx.set(lx, ly, lz, blockId, props);
+  };
+
+  ctx.inGroup("grp/podium_plaza", () => {
+    for (let wx = 4; wx <= 36; wx++) {
+      for (let wz = 4; wz <= 24; wz++) {
+        // Keep rail support directly under Z=20 intact, upgrade rest of podium to polished_andesite / stone_bricks border
+        if (wz === 20) continue;
+        const border = wx === 4 || wx === 36 || wz === 4 || wz === 24;
+        setWorld(wx, 64, wz, border ? "minecraft:stone_bricks" : "minecraft:polished_andesite", undefined, "minecraft:stone");
+      }
+    }
+  }, "Reskin shared podium plaza");
+
+  ctx.inGroup("grp/towers_and_skybridge", () => {
+    // Reskin Building A & B facades + skybridge deck/parapet with spruce_planks / stripped_spruce_log accents
+    for (let wx = 6; wx <= 34; wx++) {
+      for (let wz = 8; wz <= 16; wz++) {
+        for (let wy = 65; wy <= 73; wy++) {
+          const isBridgeDeck = wx >= 15 && wx <= 25 && wz >= 11 && wz <= 13 && wy === 70;
+          const isBridgeParapet = wx >= 15 && wx <= 25 && (wz === 11 || wz === 13) && wy === 71;
+          if (isBridgeDeck) {
+            setWorld(wx, wy, wz, "minecraft:deepslate_tile_slab", { type: "top", waterlogged: "false" }, "minecraft:oak_planks");
+          } else if (isBridgeParapet) {
+            setWorld(wx, wy, wz, "minecraft:spruce_planks", undefined, "minecraft:oak_planks");
+          } else if ((wx >= 6 && wx <= 14) || (wx >= 26 && wx <= 34)) {
+            const isCorner = (wx === 6 || wx === 14 || wx === 26 || wx === 34) && (wz === 8 || wz === 16);
+            setWorld(
+              wx,
+              wy,
+              wz,
+              isCorner ? "minecraft:stripped_spruce_log" : "minecraft:spruce_planks",
+              isCorner ? { axis: "y" } : undefined,
+              "minecraft:oak_planks",
+            );
+          }
+        }
+      }
+    }
+  }, "Reskin towers and elevated skybridge");
+
+  ctx.inGroup("grp/underground_vault", () => {
+    for (let wx = 12; wx <= 28; wx++) {
+      for (let wz = 10; wz <= 18; wz++) {
+        for (let wy = 60; wy <= 63; wy++) {
+          const isWall = wx === 12 || wx === 28 || wz === 10 || wz === 18;
+          if (wy === 60) {
+            setWorld(wx, wy, wz, "minecraft:polished_deepslate", undefined, "minecraft:cobblestone");
+          } else if (isWall) {
+            setWorld(wx, wy, wz, "minecraft:deepslate_bricks", undefined, "minecraft:cobblestone");
+          }
+        }
+      }
+    }
+  }, "Reskin underground vault room");
+}
+`;
+
+    // ---- RUN 1: Single full-city window ----
+    const fullBounds: Bounds3 = { min: { x: 2, y: 58, z: 2 }, max: { x: 38, y: 76, z: 26 } };
+    const singleProj = await store.createProjectFromWorld({
+      worldDir,
+      dimensionId: "minecraft:overworld",
+      bounds: fullBounds,
+      displayName: "T2SingleWindow",
+      buildProfile: "creative_landmark",
+      skipRender: true,
+      actor: "cli_player",
+    });
+    assert.equal(singleProj.previewOnly, false);
+    const singleSize = {
+      x: fullBounds.max.x - fullBounds.min.x + 1,
+      y: fullBounds.max.y - fullBounds.min.y + 1,
+      z: fullBounds.max.z - fullBounds.min.z + 1,
+    };
+    const singleApply = await store.applyScript({
+      projectId: singleProj.state.record.projectId,
+      expectedRevision: singleProj.state.record.revision,
+      actor: "cli_player",
+      scriptSource: buildWorldAnchoredCityScript(fullBounds.min, singleSize),
+      skipRender: true,
+    });
+    assert.equal(singleApply.ok, true, `Single window apply failed: ${JSON.stringify(singleApply.errorsCompact ?? singleApply.workerError)}`);
+
+    // Collect single-window net world-coordinate blockstate map
+    const singleDetail = await store.inspectHistoricalIterationReadOnly(
+      singleProj.state.record.projectId,
+      singleApply.iteration!.iteration,
+    );
+    assert.ok(singleDetail.diffChangedCount > 100, `Expected >100 changed voxels, got ${singleDetail.diffChangedCount}`);
+
+    // Extract single-window exact world-coord net delta via store's base vs materialized IR
+    // (Use a dedicated whole_world_ref project for Run 1 single-window vs Run 2 two-window!)
+    // Actually let's also run Single-Window through a whole_world_ref in a second temp home OR directly compare WorldDelta!
+    const tmpHomeSingle = makeTempDir("rb-d3-t2-single-home-");
+    const daemonSingle = new RenoblockDaemonServer({
+      homeDir: tmpHomeSingle,
+      port: 0,
+      writeDaemonInfo: false,
+      disableBrowserRender: true,
+    });
+    try {
+      const openedSingle = await daemonSingle.store.openWorldProject({
+        worldDir,
+        displayName: "T2SingleWholeWorld",
+        buildProfile: "creative_landmark",
+        actor: "cli_player",
+      });
+      const singlePid = openedSingle.project.record.projectId;
+      const loadedSingle = await daemonSingle.store.loadWorldWindow(singlePid, {
+        dimensionId: "minecraft:overworld",
+        bounds: fullBounds,
+        actor: "cli_player",
+      });
+      const singleWinSize = {
+        x: loadedSingle.activeWindow.writableBounds.max.x - loadedSingle.activeWindow.writableBounds.min.x + 1,
+        y: loadedSingle.activeWindow.writableBounds.max.y - loadedSingle.activeWindow.writableBounds.min.y + 1,
+        z: loadedSingle.activeWindow.writableBounds.max.z - loadedSingle.activeWindow.writableBounds.min.z + 1,
+      };
+      const singleWinApply = await daemonSingle.store.applyScript({
+        projectId: singlePid,
+        expectedRevision: loadedSingle.project.record.revision,
+        actor: "cli_player",
+        scriptSource: buildWorldAnchoredCityScript(loadedSingle.activeWindow.writableBounds.min, singleWinSize),
+        skipRender: true,
+      });
+      assert.equal(singleWinApply.ok, true, `Single whole-world apply failed: ${JSON.stringify(singleWinApply.errorsCompact ?? singleWinApply.workerError)}`);
+      const singleNetMap = buildUncommittedDeltaMapForDimension(
+        daemonSingle.store.getWorldDeltaStore(singlePid),
+        "minecraft:overworld",
+      );
+      assert.ok(singleNetMap.size > 100);
+
+      // ---- RUN 2: Two overlapping offset windows on whole_world_ref merging into WorldDelta ----
+      const openedTwo = await store.openWorldProject({
+        worldDir,
+        displayName: "T2TwoWindowWholeWorld",
+        buildProfile: "creative_landmark",
+        actor: "cli_player",
+      });
+      const twoPid = openedTwo.project.record.projectId;
+
+      // Window 1 (West + overlap X 16..24): X [2..24]
+      const win1Bounds: Bounds3 = { min: { x: 2, y: 58, z: 2 }, max: { x: 24, y: 76, z: 26 } };
+      const load1 = await store.loadWorldWindow(twoPid, {
+        dimensionId: "minecraft:overworld",
+        bounds: win1Bounds,
+        actor: "cli_player",
+      });
+      const win1Size = {
+        x: load1.activeWindow.writableBounds.max.x - load1.activeWindow.writableBounds.min.x + 1,
+        y: load1.activeWindow.writableBounds.max.y - load1.activeWindow.writableBounds.min.y + 1,
+        z: load1.activeWindow.writableBounds.max.z - load1.activeWindow.writableBounds.min.z + 1,
+      };
+      const apply1 = await store.applyScript({
+        projectId: twoPid,
+        expectedRevision: load1.project.record.revision,
+        actor: "cli_player",
+        scriptSource: buildWorldAnchoredCityScript(load1.activeWindow.writableBounds.min, win1Size),
+        skipRender: true,
+      });
+      assert.equal(apply1.ok, true, `Window 1 apply failed: ${JSON.stringify(apply1.errorsCompact ?? apply1.workerError)}`);
+
+      // Window 2 (East + overlap X 16..24): X [16..38]
+      const win2Bounds: Bounds3 = { min: { x: 16, y: 58, z: 2 }, max: { x: 38, y: 76, z: 26 } };
+      const load2 = await store.loadWorldWindow(twoPid, {
+        dimensionId: "minecraft:overworld",
+        bounds: win2Bounds,
+        actor: "cli_player",
+      });
+      const win2Size = {
+        x: load2.activeWindow.writableBounds.max.x - load2.activeWindow.writableBounds.min.x + 1,
+        y: load2.activeWindow.writableBounds.max.y - load2.activeWindow.writableBounds.min.y + 1,
+        z: load2.activeWindow.writableBounds.max.z - load2.activeWindow.writableBounds.min.z + 1,
+      };
+      const apply2 = await store.applyScript({
+        projectId: twoPid,
+        expectedRevision: load2.project.record.revision,
+        actor: "cli_player",
+        scriptSource: buildWorldAnchoredCityScript(load2.activeWindow.writableBounds.min, win2Size),
+        skipRender: true,
+      });
+      assert.equal(apply2.ok, true, `Window 2 apply failed: ${JSON.stringify(apply2.errorsCompact ?? apply2.workerError)}`);
+
+      // Compare bit-identical world-coordinate blockstates between Single-Window & Overlapping Two-Window WorldDelta!
+      const twoNetMap = buildUncommittedDeltaMapForDimension(
+        store.getWorldDeltaStore(twoPid),
+        "minecraft:overworld",
+      );
+
+      assert.equal(
+        twoNetMap.size,
+        singleNetMap.size,
+        `T2 parity voxel count mismatch: twoWindow=${twoNetMap.size} vs singleWindow=${singleNetMap.size}`,
+      );
+      for (const [coordKey, expectedState] of singleNetMap.entries()) {
+        assert.equal(
+          twoNetMap.get(coordKey),
+          expectedState,
+          `T2 parity mismatch at world coord ${coordKey}: got "${String(twoNetMap.get(coordKey))}", expected "${String(expectedState)}"`,
+        );
+      }
+
+      // Spot-check key boundary-crossing architectural features:
+      // - Skybridge center at X=20, Y=70, Z=12 -> deepslate_tile_slab
+      assert.equal(twoNetMap.get("20,70,12"), "minecraft:deepslate_tile_slab[type=top,waterlogged=false]");
+      // - Underground vault wall at X=20, Y=61, Z=10 -> deepslate_bricks
+      assert.equal(twoNetMap.get("20,61,10"), "minecraft:deepslate_bricks");
+      // - Shared podium at X=20, Y=64, Z=15 -> polished_andesite
+      assert.equal(twoNetMap.get("20,64,15"), "minecraft:polished_andesite");
+      // - Rail corridor at X=20, Y=65, Z=20 -> untouched (absent from delta map!)
+      assert.equal(twoNetMap.has("20,65,20"), false, "Rail corridor must remain completely untouched");
+
+      // Verify 2D map tile with includeUncommitted=1 reflects the merged multi-window delta!
+      const tileOverlay = await store.getWorldMapTile(twoPid, {
+        dimensionId: "minecraft:overworld",
+        mode: "surface",
+        zoom: 1,
+        tileX: 0,
+        tileZ: 0,
+        includeUncommitted: true,
+        includeTopTex: true,
+      });
+      const decodedOverlay = decodeWorldMapTileBinary(tileOverlay.binary);
+      assert.equal(decodedOverlay.hasOverlayDelta, true, "2D tile with includeUncommitted=1 must mark hasOverlayDelta=true");
+
+      // Also exercise extractNetWorldDeltaChangesFromIr sanity (imported check)
+      assert.equal(typeof extractNetWorldDeltaChangesFromIr, "function");
+    } finally {
+      await daemonSingle.stop();
+      fs.rmSync(tmpHomeSingle, { recursive: true, force: true });
+    }
+  } finally {
+    await daemon.stop();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});

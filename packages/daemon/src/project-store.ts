@@ -6,6 +6,7 @@ import {
   isApprovalBindingValid,
   isValidProjectId,
   makeBlockState,
+  normalizeDimensionId,
   PermissionCode,
   posKey,
   resolveZoneIntentRule,
@@ -18,6 +19,9 @@ import {
   type BuildProfile,
   type CanonicalVoxelIR,
   type CheckFinding,
+  type ChunkCoord,
+  type ChunkScopeIsland,
+  type ChunkScopeMode,
   type CompactPatchOp,
   type CoverageRegionSpec,
   type DefectFingerprint,
@@ -59,8 +63,15 @@ import {
   type WorldAvailabilityLight,
   type WorldAvailabilityReasonCode,
   type WorldAvailabilityState,
+  type WorldChunkWorkScopeState,
+  type WorldDeltaEntry,
+  type WorldDeltaLayerSummary,
+  type WorldMapOverviewSummary,
+  type WorldMapRenderMode,
+  type WorldMapZoomLevel,
   type WorldWindowFreshnessCheck,
   type WorldWindowRegionStamp,
+  type WorldWindowSessionRef,
   type WorldWriteBackBlocker,
   type WorldWriteBackJournal,
   type WorldWriteBackPreview,
@@ -77,6 +88,7 @@ import {
   detectBlueprintFormat,
   extractWorldWindowToIr,
   getVersionContext,
+  getWorldDimensionYRange,
   isCanonicalAirBlockId,
   isValidBlockState,
   loadVersionSnapshot,
@@ -84,6 +96,7 @@ import {
   readBlueprint,
   readLitematic,
   resolveDimensionSubdirs,
+  scanWorldMapOverview,
   scanWorldRegionsProgressive,
   traceOutOfBoxBoundaryDeps,
   writeBlueprint,
@@ -224,8 +237,79 @@ import {
 } from "./paths.js";
 import { runScriptInWorker, writeWorkerCache } from "./script-runner.js";
 import { stripRawSidecarForWorker } from "./script-worker.js";
+import {
+  applyAiScopeExpansionRequest,
+  applyPlayerAddChunks,
+  applyPlayerEraseChunks,
+  createInitialWorldScope,
+  decideScopeProposal,
+  extractProtectedWorldBoundsFromRules,
+  getIslandsForDimension,
+  inspectWorldChunkEligibility,
+  readWorldScope,
+  revokeAiAddedChunks,
+  setScopeAnchoredLabel,
+  setScopeMode,
+  writeWorldScope,
+  type AiScopeExpansionOutcome,
+} from "./world-scope.js";
+import {
+  applyWorldDeltaOverlayToIr,
+  buildUncommittedDeltaMapForDimension,
+  computeWorldDeltaDigest,
+  extractNetWorldDeltaChangesFromIr,
+  findUncommittedInChunks,
+  loadWorldDeltaStore,
+  mergeWindowPatchIntoWorldDelta,
+  revertWorldDeltaChunks,
+  saveWorldDeltaDimension,
+  summarizeWorldDelta,
+  type WorldDeltaStore,
+} from "./world-delta.js";
+import {
+  computeEffectiveMapRenderThreads,
+  WorldTileWorkerPool,
+} from "./world-tile-pool.js";
 
 export { stripRawSidecarForWorker };
+
+export class ScopeEraseHasUncommittedError extends Error {
+  readonly code = "SCOPE_ERASE_HAS_UNCOMMITTED" as const;
+  readonly affectedChunks: readonly ChunkCoord[];
+  readonly affectedVoxelCount: number;
+  readonly affectedGroupIds: readonly string[];
+
+  constructor(opts: {
+    readonly affectedChunks: readonly ChunkCoord[];
+    readonly affectedVoxelCount: number;
+    readonly affectedGroupIds: readonly string[];
+  }) {
+    super(
+      `SCOPE_ERASE_HAS_UNCOMMITTED: ${opts.affectedChunks.length} chunk(s) contain ${opts.affectedVoxelCount} uncommitted voxel change(s) across group(s) [${opts.affectedGroupIds.join(", ")}]. Specify uncommittedPolicy="keep_draft" or "revert_draft".`,
+    );
+    this.name = "ScopeEraseHasUncommittedError";
+    this.affectedChunks = opts.affectedChunks;
+    this.affectedVoxelCount = opts.affectedVoxelCount;
+    this.affectedGroupIds = opts.affectedGroupIds;
+  }
+
+  toPayload(): Record<string, unknown> {
+    return {
+      error: this.code,
+      affectedChunks: this.affectedChunks,
+      affectedVoxelCount: this.affectedVoxelCount,
+      affectedGroupIds: this.affectedGroupIds,
+      message: this.message,
+    };
+  }
+}
+
+export interface GlobalWorkbenchSettingsView extends GlobalWorkbenchSettings {
+  readonly allowAiBlueprintTextRead: boolean;
+  readonly mapRenderThreads: number;
+  readonly effectiveMapRenderThreads: number;
+  readonly cpuThreads: number;
+}
 
 export class ExportFormatLossyBlockedError extends Error {
   readonly code = "EXPORT_FORMAT_LOSSY_BLOCKED" as const;
@@ -436,6 +520,11 @@ export interface PersistedProjectState {
   readonly groupDecisions?: readonly GroupDecisionRecord[];
   /** Cryptographic player approval binding for strict delivery verification (P0-08). */
   readonly approvalBinding?: PlayerApprovalBinding;
+  /** D-34 whole-world active 3D window session reference (`null` when only 2D map is open). */
+  readonly activeWindow?: WorldWindowSessionRef | null;
+  /** Relative path to cached active window base schematic (`windows/<windowId>/base.litematic`). */
+  readonly activeWindowBaseRelPath?: string;
+  readonly activeWindowBaseSha256?: string;
   readonly iterations: readonly IterationRecord[];
   readonly plans: readonly PlanProposal[];
   readonly activePlanId?: string;
@@ -4967,9 +5056,12 @@ export class ProjectStore {
   readonly homeDir: string;
   readonly vanillaCacheDir: string;
   readonly events: EventHub;
+  readonly tilePool: WorldTileWorkerPool;
   private readonly mutex = new KeyedMutex();
   private readonly idempotencyByProject = new Map<ProjectId, IdempotencyRing<unknown>>();
   private readonly cacheByProject = new Map<ProjectId, LoadedProjectCache>();
+  private readonly worldScopeByProject = new Map<ProjectId, WorldChunkWorkScopeState>();
+  private readonly worldDeltaByProject = new Map<ProjectId, WorldDeltaStore>();
   private readonly packStackCache = new Map<string, ResolvedResourceStack>();
   private readonly atlasPngCache = new Map<string, Uint8Array>();
   private readonly binarySceneCache = new Map<string, { readonly bytes: Uint8Array; readonly atlasKey: string }>();
@@ -4980,7 +5072,7 @@ export class ProjectStore {
   private activeWebUiProjectId: ProjectId | null = null;
   private globalPacks: GlobalResourcePackEntry[] = [];
   private globalPacksGeneration = 0;
-  private globalSettings: GlobalWorkbenchSettings = { allowAiBlueprintTextRead: false };
+  private globalSettings: GlobalWorkbenchSettings = { allowAiBlueprintTextRead: false, mapRenderThreads: 0 };
   private readonly aiBusyByProject = new Map<
     ProjectId,
     {
@@ -5009,6 +5101,10 @@ export class ProjectStore {
     fs.mkdirSync(getProjectsRoot(this.homeDir), { recursive: true });
     this.globalPacks = this.readGlobalPacksFromDisk();
     this.globalSettings = this.readGlobalSettingsFromDisk();
+    this.tilePool = new WorldTileWorkerPool({
+      homeDir: this.homeDir,
+      configuredThreads: this.globalSettings.mapRenderThreads ?? 0,
+    });
   }
 
   private getSnapshotForVersion(dataVersion: number, readOnly = false): McVersionSnapshot {
@@ -5023,40 +5119,67 @@ export class ProjectStore {
 
   private readGlobalSettingsFromDisk(): GlobalWorkbenchSettings {
     const cfgPath = this.getGlobalSettingsPath();
-    if (!fs.existsSync(cfgPath)) return { allowAiBlueprintTextRead: false };
+    if (!fs.existsSync(cfgPath)) return { allowAiBlueprintTextRead: false, mapRenderThreads: 0 };
     try {
       const raw = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as Partial<GlobalWorkbenchSettings>;
+      const rawThreads =
+        typeof raw?.mapRenderThreads === "number" && Number.isFinite(raw.mapRenderThreads)
+          ? Math.max(0, Math.trunc(raw.mapRenderThreads))
+          : 0;
       return {
         allowAiBlueprintTextRead: raw?.allowAiBlueprintTextRead === true,
+        mapRenderThreads: rawThreads,
       };
     } catch {
-      return { allowAiBlueprintTextRead: false };
+      return { allowAiBlueprintTextRead: false, mapRenderThreads: 0 };
     }
   }
 
-  getGlobalSettings(): GlobalWorkbenchSettings {
-    return { allowAiBlueprintTextRead: this.globalSettings.allowAiBlueprintTextRead };
+  getGlobalSettings(): GlobalWorkbenchSettingsView {
+    const threads = computeEffectiveMapRenderThreads(this.globalSettings.mapRenderThreads ?? 0);
+    return {
+      allowAiBlueprintTextRead: this.globalSettings.allowAiBlueprintTextRead,
+      mapRenderThreads: threads.configuredThreads,
+      effectiveMapRenderThreads: threads.effectiveThreads,
+      cpuThreads: threads.cpuThreads,
+    };
   }
 
   async updateGlobalSettings(
     patch: Partial<GlobalWorkbenchSettings>,
     actor: string,
-  ): Promise<GlobalWorkbenchSettings> {
+  ): Promise<GlobalWorkbenchSettingsView> {
     if (!isPlayerAuthorityActor(actor)) {
       throw new Error(
-        `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${actor}) cannot modify global workbench settings. Only the player (WebUI/CLI) can toggle allowAiBlueprintTextRead.`,
+        `FORBIDDEN_PLAYER_ONLY_SETTING: AI host (${actor}) cannot modify global workbench settings. Only the player (WebUI/CLI) can update global settings.`,
       );
     }
     return await this.mutex.runExclusive("__global_settings__", async () => {
+      const threadsInfo = computeEffectiveMapRenderThreads(
+        patch.mapRenderThreads !== undefined
+          ? patch.mapRenderThreads
+          : (this.globalSettings.mapRenderThreads ?? 0),
+      );
+      const nextMapRenderThreads =
+        patch.mapRenderThreads !== undefined
+          ? Math.max(0, Math.min(threadsInfo.cpuThreads, Math.trunc(patch.mapRenderThreads)))
+          : (this.globalSettings.mapRenderThreads ?? 0);
       const next: GlobalWorkbenchSettings = {
         allowAiBlueprintTextRead:
           typeof patch.allowAiBlueprintTextRead === "boolean"
             ? patch.allowAiBlueprintTextRead
             : this.globalSettings.allowAiBlueprintTextRead,
+        mapRenderThreads: nextMapRenderThreads,
       };
       this.globalSettings = next;
+      const resized = this.tilePool.setConfiguredThreads(nextMapRenderThreads);
       await atomicWriteJson(this.getGlobalSettingsPath(), next);
-      return { ...next };
+      return {
+        allowAiBlueprintTextRead: next.allowAiBlueprintTextRead,
+        mapRenderThreads: resized.configuredThreads,
+        effectiveMapRenderThreads: resized.effectiveThreads,
+        cpuThreads: resized.cpuThreads,
+      };
     });
   }
 
@@ -5066,6 +5189,7 @@ export class ProjectStore {
     this.packStackCache.clear();
     this.binarySceneCache.clear();
     this.atlasPngCache.clear();
+    this.tilePool.clearMemoryCaches();
     this.events.emit("packs.updated", {
       action: "refreshed",
       globalPacksGeneration: this.globalPacksGeneration,
@@ -5464,6 +5588,7 @@ export class ProjectStore {
       this.packStackCache.clear();
       this.binarySceneCache.clear();
       this.atlasPngCache.clear();
+      this.tilePool.clearMemoryCaches();
       this.events.emit("packs.updated", { action: "added", packId: entry.id, packs: this.listGlobalPacks() });
       return { pack: entry, packs: this.listGlobalPacks() };
     });
@@ -5503,6 +5628,7 @@ export class ProjectStore {
       this.packStackCache.clear();
       this.binarySceneCache.clear();
       this.atlasPngCache.clear();
+      this.tilePool.clearMemoryCaches();
       this.events.emit("packs.updated", { action: "added", packId: entry.id, packs: this.listGlobalPacks() });
       return { pack: entry, packs: this.listGlobalPacks() };
     });
@@ -5519,6 +5645,7 @@ export class ProjectStore {
       this.packStackCache.clear();
       this.binarySceneCache.clear();
       this.atlasPngCache.clear();
+      this.tilePool.clearMemoryCaches();
       this.events.emit("packs.updated", { action: "toggled", packId, enabled, packs: this.listGlobalPacks() });
       return { pack: updated, packs: this.listGlobalPacks() };
     });
@@ -5543,6 +5670,7 @@ export class ProjectStore {
       this.packStackCache.clear();
       this.binarySceneCache.clear();
       this.atlasPngCache.clear();
+      this.tilePool.clearMemoryCaches();
       this.events.emit("packs.updated", { action: "removed", packId, packs: this.listGlobalPacks() });
       return { removed: removed!, packs: this.listGlobalPacks() };
     });
@@ -5562,6 +5690,7 @@ export class ProjectStore {
       clearTimeout(entry.timer);
     }
     this.aiBusyByProject.clear();
+    await this.tilePool.shutdown().catch(() => {});
     if (this.renderer) {
       const r = this.renderer;
       this.renderer = null;
@@ -5621,6 +5750,7 @@ export class ProjectStore {
     this.packStackCache.clear();
     this.binarySceneCache.clear();
     this.atlasPngCache.clear();
+    this.tilePool.clearMemoryCaches();
     this.events.emit("assets.status", {
       cached: true,
       versionId,
@@ -5857,7 +5987,11 @@ export class ProjectStore {
   }
 
   private getProjectDimensionId(state: PersistedProjectState): DimensionId | undefined {
+    if (state.activeWindow?.dimensionId) return state.activeWindow.dimensionId;
     if (state.worldSource?.dimensionId) return state.worldSource.dimensionId;
+    if (state.record.source.mode === "whole_world_ref") {
+      return state.record.source.defaultDimensionId;
+    }
     if (state.record.source.mode === "readonly_world_ref") {
       const dim = state.record.source.dimension;
       if (dim === "overworld") return "minecraft:overworld";
@@ -5930,7 +6064,10 @@ export class ProjectStore {
   }
 
   private getBaseSiteIdentity(state: PersistedProjectState, cache: LoadedProjectCache): SiteIdentityDigest {
-    const sourceSha = state.record.source.mode === "embedded_schematic" ? state.record.source.sha256 : "";
+    const sourceSha =
+      state.record.source.mode === "embedded_schematic"
+        ? state.record.source.sha256
+        : (state.activeWindowBaseSha256 ?? cache.baseSha256 ?? "");
     return computeSiteIdentityDigest(cache.baseIr, sourceSha, this.getProjectDimensionId(state));
   }
 
@@ -6036,7 +6173,11 @@ export class ProjectStore {
 
   private buildAnalysisKey(state: PersistedProjectState, packStamp: string): string {
     return JSON.stringify({
-      baseSha256: state.record.source.mode === "embedded_schematic" ? state.record.source.sha256 : "",
+      baseSha256:
+        state.record.source.mode === "embedded_schematic"
+          ? state.record.source.sha256
+          : (state.activeWindowBaseSha256 ?? ""),
+      windowId: state.activeWindow?.windowId ?? null,
       rulesDigest: computeRulesDigest(state.record),
       packStamp,
       globalPacksGeneration: this.globalPacksGeneration,
@@ -6046,31 +6187,49 @@ export class ProjectStore {
   private async ensureProjectCache(state: PersistedProjectState): Promise<LoadedProjectCache> {
     const { record } = state;
     const projectDir = getProjectDir(this.homeDir, record.projectId);
-    if (record.source.mode !== "embedded_schematic") {
+    let baseRelPath: string;
+    let recordedBaseSha: string;
+    const isWholeWorld = record.source.mode === "whole_world_ref";
+
+    if (record.source.mode === "embedded_schematic") {
+      baseRelPath = record.source.relativeBasePath;
+      recordedBaseSha = record.source.sha256;
+    } else if (isWholeWorld) {
+      if (!state.activeWindow || !state.activeWindowBaseRelPath) {
+        throw new Error(
+          `WORLD_NO_ACTIVE_WINDOW: Whole-world project ${record.projectId} has no active 3D window loaded yet. Call POST /api/projects/${record.projectId}/world/load-window first.`,
+        );
+      }
+      baseRelPath = state.activeWindowBaseRelPath;
+      recordedBaseSha = state.activeWindowBaseSha256 ?? "";
+    } else {
       throw new Error(`Unsupported storage mode "${record.source.mode}" in v0.1a`);
     }
-    const basePath = assertPathInside(projectDir, path.join(projectDir, record.source.relativeBasePath));
+
+    const basePath = assertPathInside(projectDir, path.join(projectDir, baseRelPath));
     const effectivePacks = this.resolveEffectivePackPaths(state);
     const { stamp: packStamp } = this.getPackCacheStamp(effectivePacks, record.versionId);
     const analysisKey = this.buildAnalysisKey(state, packStamp);
 
     const existing = this.cacheByProject.get(record.projectId);
     let cache: LoadedProjectCache;
-    if (!existing || existing.baseSha256 !== record.source.sha256) {
+    if (!existing || existing.baseSha256 !== recordedBaseSha) {
       const baseBytes = new Uint8Array(fs.readFileSync(basePath));
       const actualBaseSha = crypto.createHash("sha256").update(baseBytes).digest("hex");
-      if (record.source.sha256 && actualBaseSha !== record.source.sha256) {
+      if (recordedBaseSha && actualBaseSha !== recordedBaseSha) {
         throw new Error(
-          `BASE_INTEGRITY_MISMATCH: Project base schematic on disk (${actualBaseSha.slice(0, 12)}) does not match recorded SHA-256 (${record.source.sha256.slice(0, 12)}).`,
+          `BASE_INTEGRITY_MISMATCH: Project base schematic on disk (${actualBaseSha.slice(0, 12)}) does not match recorded SHA-256 (${recordedBaseSha.slice(0, 12)}).`,
         );
       }
       const baseIr = await readBlueprint(baseBytes, {
-        fileName: record.source.relativeBasePath,
+        fileName: baseRelPath,
         regionName: state.selectedRegionName,
-        requireSupportedDataVersion: true,
+        requireSupportedDataVersion: !isWholeWorld,
       });
-      assertVersionCapability(record.dataVersion, "sameVersionEdit", `project ${record.projectId}`);
-      const mcSnapshot = this.getSnapshotForVersion(baseIr.dataVersion);
+      if (!isWholeWorld) {
+        assertVersionCapability(record.dataVersion, "sameVersionEdit", `project ${record.projectId}`);
+      }
+      const mcSnapshot = this.getSnapshotForVersion(baseIr.dataVersion, isWholeWorld);
       const baseDefectFingerprints = collectBaseDefectFingerprints(baseIr, mcSnapshot);
       const built = this.buildBaseSnapshotWithPacks(baseIr, state, baseDefectFingerprints);
       const workerCachePath = path.join(projectDir, "analysis", ".worker_cache.v8");
@@ -6080,7 +6239,7 @@ export class ProjectStore {
         lockResult: built.lockResult,
       });
       cache = {
-        baseSha256: record.source.sha256 || actualBaseSha,
+        baseSha256: recordedBaseSha || actualBaseSha,
         baseIr,
         baseSnapshot: built.snapshot,
         rawBaseLockResult: built.rawBaseLockResult,
@@ -6538,7 +6697,9 @@ export class ProjectStore {
     readonly activeIteration: number | null;
     readonly iterationCount: number;
     readonly updatedAtIso: string;
+    readonly storageMode: ProjectRecord["source"]["mode"];
     readonly originalFileName?: string;
+    readonly worldDir?: string;
     readonly lastWriter?: { readonly client: string; readonly updatedAtIso: string };
     readonly isActiveInWebUi: boolean;
     readonly activePacksCount: number;
@@ -6563,9 +6724,15 @@ export class ProjectStore {
           activeIteration: state.activeIteration,
           iterationCount: state.iterations.length,
           updatedAtIso: state.record.updatedAtIso,
+          storageMode: state.record.source.mode,
           ...(state.record.source.mode === "embedded_schematic"
             ? { originalFileName: state.record.source.originalFileName }
             : {}),
+          ...(state.record.source.mode === "whole_world_ref"
+            ? { worldDir: state.record.source.worldDir }
+            : state.worldSource?.worldDir
+              ? { worldDir: state.worldSource.worldDir }
+              : {}),
           ...(state.record.lastWriter ? { lastWriter: state.record.lastWriter } : {}),
           isActiveInWebUi: state.record.projectId === this.activeWebUiProjectId,
           activePacksCount: this.resolveEffectivePackPaths(state).length,
@@ -8789,18 +8956,45 @@ export class ProjectStore {
       readonly groupIds: readonly string[];
       readonly disabledGroupIds: readonly string[];
     };
+    readonly isWholeWorld?: boolean;
+    readonly hasActiveWindow?: boolean;
+    readonly activeWindow?: WorldWindowSessionRef | null;
+    readonly worldScope?: WorldChunkWorkScopeState;
+    readonly islands?: readonly ChunkScopeIsland[];
+    readonly availableDimensions?: readonly DimensionId[];
+    readonly worldDeltaSummary?: WorldDeltaLayerSummary | null;
   }> {
     const state = this.readPersistedState(opts.projectId);
+    const isWholeWorld = state.record.source.mode === "whole_world_ref";
+    const hasActiveWindow = isWholeWorld ? Boolean(state.activeWindow && state.activeWindowBaseRelPath) : true;
+    const wholeWorldDim: DimensionId | undefined = isWholeWorld
+      ? (state.activeWindow?.dimensionId ?? state.record.source.defaultDimensionId)
+      : undefined;
+    const worldScope = isWholeWorld ? this.getWorldScope(opts.projectId) : undefined;
+    const worldIslands =
+      isWholeWorld && worldScope && wholeWorldDim
+        ? getIslandsForDimension(worldScope, wholeWorldDim)
+        : undefined;
+    const worldDeltaSummary =
+      isWholeWorld && wholeWorldDim
+        ? summarizeWorldDelta(this.getWorldDeltaStore(opts.projectId), wholeWorldDim)
+        : undefined;
+    const availableDimensions =
+      state.record.source.mode === "whole_world_ref"
+        ? state.record.source.availableDimensions
+        : undefined;
+
     const hasSectionFilter = Array.isArray(opts.sections) && opts.sections.length > 0;
     const wantedSections = hasSectionFilter ? new Set<OverviewSection>(opts.sections!) : null;
     const needsSkeleton = !wantedSections || wantedSections.has("skeleton");
     const needsCache =
-      !wantedSections ||
-      wantedSections.has("skeleton") ||
-      wantedSections.has("sync") ||
-      wantedSections.has("groups") ||
-      wantedSections.has("handoff") ||
-      opts.skipRender === false;
+      hasActiveWindow &&
+      (!wantedSections ||
+        wantedSections.has("skeleton") ||
+        wantedSections.has("sync") ||
+        wantedSections.has("groups") ||
+        wantedSections.has("handoff") ||
+        opts.skipRender === false);
     const cache = needsCache ? await this.ensureProjectCache(state) : undefined;
     const analysisPaths = this.getAnalysisPaths(opts.projectId);
     const syncHeader = this.buildSyncHeader(state);
@@ -8953,6 +9147,17 @@ export class ProjectStore {
               disabledGroupIds: state.disabledGroupIds,
               ...(cache?.activeReplayError ? { replayError: cache.activeReplayError } : {}),
             },
+          }
+        : {}),
+      ...(isWholeWorld
+        ? {
+            isWholeWorld: true,
+            hasActiveWindow,
+            activeWindow: state.activeWindow ?? null,
+            worldScope,
+            islands: worldIslands ?? [],
+            availableDimensions: availableDimensions ?? [],
+            worldDeltaSummary: worldDeltaSummary ?? null,
           }
         : {}),
     };
@@ -9356,6 +9561,8 @@ export class ProjectStore {
         this.activeWebUiProjectId = null;
       }
       this.cacheByProject.delete(projectId);
+      this.worldScopeByProject.delete(projectId);
+      this.worldDeltaByProject.delete(projectId);
       this.idempotencyByProject.delete(projectId);
       for (const key of [...this.binarySceneCache.keys()]) {
         if (key.startsWith(`${projectId}|`) || key.includes(`"projectId":"${projectId}"`)) {
@@ -11340,6 +11547,7 @@ export class ProjectStore {
           },
         );
         await this.writePersistedState(nextState);
+        await this.syncActiveWindowSnapshotToWorldDelta(nextState, cache, snap, projectDir);
         const syncHeader = this.buildSyncHeader(nextState);
         this.events.emit(
           "iteration.applied",
@@ -11721,6 +11929,9 @@ export class ProjectStore {
         },
       );
       await this.writePersistedState(nextState);
+      if (cleanPass) {
+        await this.syncActiveWindowSnapshotToWorldDelta(nextState, cache, snap, projectDir);
+      }
 
       const syncHeader = this.buildSyncHeader(nextState);
       this.events.emit(
@@ -12831,7 +13042,7 @@ export class ProjectStore {
     };
   }
 
-  /** Collects normalized realpaths of every Minecraft world directory linked by any project (P1-10). */
+  /** Collects normalized realpaths of every Minecraft world directory linked by any project (P1-10 + D-34). */
   private collectAllLinkedWorldDirsRealNorm(currentState?: PersistedProjectState): readonly string[] {
     const out = new Set<string>();
     const addDir = (dir: string | undefined) => {
@@ -12839,8 +13050,16 @@ export class ProjectStore {
       const rp = resolveRealPathBestEffort(dir);
       out.add(process.platform === "win32" ? rp.toLowerCase() : rp);
     };
-    if (currentState?.worldSource?.worldDir) addDir(currentState.worldSource.worldDir);
-    if (currentState?.record.source.mode === "readonly_world_ref") addDir(currentState.record.source.worldDir);
+    const collectFromState = (st?: PersistedProjectState) => {
+      if (!st) return;
+      if (st.worldSource?.worldDir) addDir(st.worldSource.worldDir);
+      if (st.record?.source?.mode === "readonly_world_ref") addDir(st.record.source.worldDir);
+      if (st.record?.source?.mode === "whole_world_ref") {
+        addDir(st.record.source.worldDir);
+        addDir(st.record.source.realWorldDir);
+      }
+    };
+    collectFromState(currentState);
     const root = getProjectsRoot(this.homeDir);
     if (fs.existsSync(root)) {
       for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
@@ -12849,8 +13068,7 @@ export class ProjectStore {
         if (!fs.existsSync(pJson)) continue;
         try {
           const st = JSON.parse(fs.readFileSync(pJson, "utf8")) as PersistedProjectState;
-          if (st.worldSource?.worldDir) addDir(st.worldSource.worldDir);
-          if (st.record?.source?.mode === "readonly_world_ref") addDir(st.record.source.worldDir);
+          collectFromState(st);
         } catch {
           // skip unreadable project.json
         }
@@ -13069,11 +13287,85 @@ export class ProjectStore {
   /** Rich single-call project detail payload for WebUI tab switch (zero request waterfall). */
   async getProjectDetail(projectId: ProjectId): Promise<Record<string, unknown>> {
     const state = this.readPersistedState(projectId);
-    const cache = await this.ensureProjectCache(state);
-    const snap = cache.activeSnapshot;
+    const isWholeWorld = state.record.source.mode === "whole_world_ref";
+    const hasActiveWindow = isWholeWorld
+      ? Boolean(state.activeWindow && state.activeWindowBaseRelPath)
+      : true;
+    const wholeWorldDim: DimensionId | undefined = isWholeWorld
+      ? (state.activeWindow?.dimensionId ?? state.record.source.defaultDimensionId)
+      : undefined;
+    const worldScope = isWholeWorld ? this.getWorldScope(projectId) : undefined;
+    const worldIslands =
+      isWholeWorld && worldScope && wholeWorldDim
+        ? getIslandsForDimension(worldScope, wholeWorldDim)
+        : undefined;
+    const worldDeltaSummary =
+      isWholeWorld && wholeWorldDim
+        ? summarizeWorldDelta(this.getWorldDeltaStore(projectId), wholeWorldDim)
+        : null;
+
     const activePlan = this.getActivePlan(state);
     const syncHeader = this.buildSyncHeader(state, activePlan);
     const vanillaAssetsMissing = !this.getVanillaAssetsStatus(state.record.versionId).cached;
+
+    if (isWholeWorld && !hasActiveWindow) {
+      return {
+        project: state,
+        versionContext: getVersionContext(state.record.dataVersion),
+        activePlan,
+        annotations: state.record.annotations ?? [],
+        settingsOrigin: this.getEffectiveSettingsOrigin(state.record),
+        workspaceScriptInSync: this.getWorkspaceScriptSyncStatus(state).workspaceScriptInSync,
+        approvalBinding: state.approvalBinding ?? null,
+        approvalBindingStatus: { valid: false, reason: "NO_ACTIVE_WINDOW" },
+        syncHeader,
+        vanillaAssetsMissing,
+        globalPacks: this.listGlobalPacks(),
+        globalSettings: this.getGlobalSettings(),
+        aiBusy: this.getAiBusyState(projectId),
+        aiSyncStatus: this.getAiSyncStatus(state),
+        detail: {
+          isWholeWorld: true,
+          hasActiveWindow: false,
+          activeWindow: null,
+          worldScope,
+          worldIslands: worldIslands ?? [],
+          worldDeltaSummary,
+          baseSize: { x: 0, y: 0, z: 0 },
+          currentSize: { x: 0, y: 0, z: 0 },
+          baseOffset: { x: 0, y: 0, z: 0 },
+          hasActiveIteration: false,
+          stories: [],
+          clusters: [],
+          naturalRatio: 0,
+          activeBuiltBounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 0, y: 0, z: 0 } },
+          recycleStock: [],
+          lockStats: { red: 0, yellow: 0, orange: 0, custom: 0, readonly: 0, green: 0 },
+          activeGroups: [],
+          activeAudit: null,
+          activeBom: null,
+          activeBomFull: null,
+          activeDiff: null,
+          darkSpotsSummary: {
+            total: 0,
+            enclosed: 0,
+            nightOnly: 0,
+            builtArea: { total: 0, enclosed: 0, nightOnly: 0 },
+            inheritedUnderground: 0,
+            coords: [],
+            samples: [],
+          },
+          baseDarkSpotsSummary: {
+            total: 0,
+            enclosed: 0,
+            nightOnly: 0,
+          },
+        },
+      };
+    }
+
+    const cache = await this.ensureProjectCache(state);
+    const snap = cache.activeSnapshot;
     const approvalBindingStatus = this.getApprovalBindingStatus(state, cache);
 
     const tempHiddenSet = getTemporarilyHiddenGroupSet(state);
@@ -13179,6 +13471,16 @@ export class ProjectStore {
       aiBusy: this.getAiBusyState(projectId),
       aiSyncStatus: this.getAiSyncStatus(state),
       detail: {
+        ...(isWholeWorld
+          ? {
+              isWholeWorld: true,
+              hasActiveWindow: true,
+              activeWindow: state.activeWindow ?? null,
+              worldScope,
+              worldIslands: worldIslands ?? [],
+              worldDeltaSummary,
+            }
+          : {}),
         baseSize: cache.baseIr.size,
         currentSize: snap?.mat.ir.size ?? cache.baseIr.size,
         baseOffset,
@@ -14079,8 +14381,15 @@ export class ProjectStore {
       if (!fs.existsSync(pJson)) continue;
       try {
         const st = JSON.parse(fs.readFileSync(pJson, "utf8")) as PersistedProjectState;
-        if (!st.worldSource?.worldDir) continue;
-        if (this.normalizePhysicalWorldKey(st.worldSource.worldDir) !== worldKey) continue;
+        const linkedDir =
+          st.worldSource?.worldDir ??
+          (st.record?.source?.mode === "whole_world_ref"
+            ? st.record.source.worldDir
+            : st.record?.source?.mode === "readonly_world_ref"
+              ? st.record.source.worldDir
+              : undefined);
+        if (!linkedDir) continue;
+        if (this.normalizePhysicalWorldKey(linkedDir) !== worldKey) continue;
         const pending = detectPendingWorldWriteBacks(pDir);
         for (const j of pending) {
           results.push({ projectId: pid, journal: j });
@@ -14117,6 +14426,7 @@ export class ProjectStore {
       try {
         const st = JSON.parse(fs.readFileSync(path.join(pDir, "project.json"), "utf8")) as PersistedProjectState;
         if (st.worldSource?.worldDir) worldDir = st.worldSource.worldDir;
+        else if (st.record?.source?.mode === "whole_world_ref") worldDir = st.record.source.worldDir;
       } catch {
         // keep journal fallback
       }
@@ -14134,13 +14444,16 @@ export class ProjectStore {
    * Physical-world-aggregated 3-color World Availability Indicator (P1-12 & Handoff §6):
    * - Aggregates across ALL projects pointing to the same `realpath(worldDir)`!
    * - Red ALWAYS overrides Yellow; Yellow overrides Green.
-   * - Returns `null` for standalone blueprint projects (no `worldSource`).
+   * - Returns `null` for standalone blueprint projects (no `worldSource` and not `whole_world_ref`).
    */
   getWorldAvailability(projectId: ProjectId): WorldAvailabilityState | null {
     const state = this.readPersistedState(projectId);
-    if (!state.worldSource) return null;
+    const wholeSource = state.record.source.mode === "whole_world_ref" ? state.record.source : null;
+    if (!state.worldSource && !wholeSource) return null;
 
-    const { worldDir, dimensionId, bounds } = state.worldSource;
+    const worldDir = state.worldSource?.worldDir ?? wholeSource!.worldDir;
+    const dimensionId = state.worldSource?.dimensionId ?? wholeSource!.defaultDimensionId;
+    const bounds = state.worldSource?.bounds;
     const checkedAtIso = new Date().toISOString();
     const worldKey = this.normalizePhysicalWorldKey(worldDir);
     const worldName = path.basename(path.resolve(worldDir)) || worldDir;
@@ -14192,12 +14505,20 @@ export class ProjectStore {
     // 3. YELLOW: World directory missing, level.dat missing, or unsafe symlink/junction path!
     let realWorldDir = "";
     try {
-      const checked = assertWorldWriteBackPathsSafe({
-        worldDir,
-        dimensionId,
-        worldBounds: bounds,
-      });
-      realWorldDir = checked.realWorldDir;
+      if (bounds) {
+        const checked = assertWorldWriteBackPathsSafe({
+          worldDir,
+          dimensionId,
+          worldBounds: bounds,
+        });
+        realWorldDir = checked.realWorldDir;
+      } else {
+        const resolved = path.resolve(worldDir);
+        if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+          throw new Error("WORLD_DIR_MISSING");
+        }
+        realWorldDir = fs.realpathSync(resolved);
+      }
       if (!fs.existsSync(path.join(realWorldDir, "level.dat"))) {
         throw new Error("LEVEL_DAT_MISSING");
       }
@@ -15102,6 +15423,896 @@ export class ProjectStore {
       return {
         ...res,
         ...(postRollbackWarning ? { postRollbackWarning } : {}),
+      };
+    });
+  }
+
+  // ==================== Milestone D3-A1 Whole-World, 2D Map, Chunk Scope & WorldDelta ====================
+
+  private emitRawSse(type: string, payload: Record<string, unknown>, projectId?: ProjectId): void {
+    (
+      this.events.emit as unknown as (
+        evType: string,
+        evPayload: Record<string, unknown>,
+        evProjectId?: ProjectId,
+      ) => void
+    )(type, payload, projectId);
+  }
+
+  getWorldScope(projectId: ProjectId): WorldChunkWorkScopeState {
+    const existing = this.worldScopeByProject.get(projectId);
+    if (existing) return existing;
+    const state = this.readPersistedState(projectId);
+    const defaultDim =
+      state.record.source.mode === "whole_world_ref"
+        ? state.record.source.defaultDimensionId
+        : (state.worldSource?.dimensionId ?? "minecraft:overworld");
+    const loaded = readWorldScope(getProjectDir(this.homeDir, projectId), defaultDim);
+    this.worldScopeByProject.set(projectId, loaded);
+    return loaded;
+  }
+
+  getWorldDeltaStore(projectId: ProjectId): WorldDeltaStore {
+    const existing = this.worldDeltaByProject.get(projectId);
+    if (existing) return existing;
+    const loaded = loadWorldDeltaStore(getProjectDir(this.homeDir, projectId));
+    this.worldDeltaByProject.set(projectId, loaded);
+    return loaded;
+  }
+
+  private async syncActiveWindowSnapshotToWorldDelta(
+    state: PersistedProjectState,
+    cache: LoadedProjectCache,
+    snap: ActiveDerivedSnapshot,
+    projectDir: string,
+  ): Promise<void> {
+    if (state.record.source.mode !== "whole_world_ref" || !state.activeWindow) return;
+    const groupIdByPosKey = new Map<string, string>();
+    const disabledSet = new Set(snap.disabledGroupIds);
+    for (const g of cache.activeGroups ?? []) {
+      if (disabledSet.has(g.groupId)) continue;
+      for (const op of g.ops) {
+        groupIdByPosKey.set(posKey(op.pos.x, op.pos.y, op.pos.z), g.groupId);
+      }
+    }
+    const netChanges = extractNetWorldDeltaChangesFromIr(cache.baseIr, snap.mat.ir, snap.mat.baseOffset, {
+      groupIdByPosKey,
+      defaultGroupId: snap.enabledGroupIds[0] ?? "renovation",
+    });
+    if (netChanges.length === 0) return;
+    const deltaStore = this.getWorldDeltaStore(state.record.projectId);
+    mergeWindowPatchIntoWorldDelta(
+      deltaStore,
+      state.activeWindow.dimensionId,
+      state.activeWindow.writableBounds.min,
+      netChanges,
+      { baseRevision: state.record.revision },
+    );
+    await saveWorldDeltaDimension(projectDir, deltaStore, state.activeWindow.dimensionId);
+  }
+
+  /** Programmatic/test helper to merge verified window delta entries directly into a project's persisted `WorldDeltaStore`. */
+  async mergeWindowDeltaForProject(
+    projectId: ProjectId,
+    dimensionId: DimensionId | string,
+    windowOrigin: Vec3,
+    netChanges: readonly WorldDeltaEntry[],
+  ): Promise<{
+    readonly mergedCount: number;
+    readonly removedNoOpCount: number;
+    readonly totalEntries: number;
+    readonly summary: WorldDeltaLayerSummary;
+  }> {
+    return await this.runExclusiveProjectWrite(projectId, async () => {
+      const state = this.readPersistedState(projectId);
+      const normDim = normalizeDimensionId(String(dimensionId));
+      const deltaStore = this.getWorldDeltaStore(projectId);
+      const res = mergeWindowPatchIntoWorldDelta(deltaStore, normDim, windowOrigin, netChanges, {
+        baseRevision: state.record.revision,
+      });
+      await saveWorldDeltaDimension(getProjectDir(this.homeDir, projectId), deltaStore, normDim);
+      return res;
+    });
+  }
+
+  private findExistingWholeWorldProject(realWorldDir: string): PersistedProjectState | null {
+    const targetNorm = normalizePathForCompare(realWorldDir);
+    const root = getProjectsRoot(this.homeDir);
+    if (!fs.existsSync(root)) return null;
+    for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!ent.isDirectory() || !isValidProjectId(ent.name)) continue;
+      const pJson = path.join(root, ent.name, "project.json");
+      if (!fs.existsSync(pJson)) continue;
+      try {
+        const st = JSON.parse(fs.readFileSync(pJson, "utf8")) as PersistedProjectState;
+        if (st.record?.source?.mode !== "whole_world_ref") continue;
+        const storedReal = resolveRealPathBestEffort(st.record.source.realWorldDir || st.record.source.worldDir);
+        if (normalizePathForCompare(storedReal) === targetNorm) {
+          return st;
+        }
+      } catch {
+        // skip unreadable project
+      }
+    }
+    return null;
+  }
+
+  /**
+   * D-34 0-coordinate whole-world opener (`POST /api/projects/open-world`).
+   * Enforces strict 1-physical-world = 1-project deduplication via `realpathSync` under a cross-process workspace lock.
+   */
+  async openWorldProject(opts: {
+    readonly worldDir: string;
+    readonly displayName?: string;
+    readonly buildProfile?: BuildProfile;
+    readonly defaultDimensionId?: DimensionId | string;
+    readonly actor?: string;
+  }): Promise<{
+    readonly created: boolean;
+    readonly reusedExisting: boolean;
+    readonly project: PersistedProjectState;
+    readonly overview: WorldMapOverviewSummary;
+    readonly scope: WorldChunkWorkScopeState;
+    readonly vanillaAssetsMissing: boolean;
+  }> {
+    const resolvedInput = path.resolve(opts.worldDir.trim());
+    if (!fs.existsSync(resolvedInput) || !fs.statSync(resolvedInput).isDirectory()) {
+      throw new Error(`WORLD_DIR_MISSING: World directory does not exist: ${resolvedInput}`);
+    }
+    const realWorldDir = fs.realpathSync(resolvedInput);
+    const projectsRoot = getProjectsRoot(this.homeDir);
+    fs.mkdirSync(projectsRoot, { recursive: true });
+
+    return await this.mutex.runExclusive("__open_world__", async () => {
+      return await withProjectFileLock(projectsRoot, async () => {
+        const existing = this.findExistingWholeWorldProject(realWorldDir);
+        if (existing && existing.record.source.mode === "whole_world_ref") {
+          const targetDim = opts.defaultDimensionId
+            ? normalizeDimensionId(String(opts.defaultDimensionId))
+            : existing.record.source.defaultDimensionId;
+          const overview = await scanWorldMapOverview(realWorldDir, {
+            worldId: existing.record.source.worldId,
+            dimensionId: targetDim,
+          });
+          const scope = this.getWorldScope(existing.record.projectId);
+          const vanillaAssetsMissing = !this.getVanillaAssetsStatus(existing.record.versionId).cached;
+          return {
+            created: false,
+            reusedExisting: true,
+            project: existing,
+            overview,
+            scope,
+            vanillaAssetsMissing,
+          };
+        }
+
+        const overview = await scanWorldMapOverview(realWorldDir, {
+          ...(opts.defaultDimensionId ? { dimensionId: opts.defaultDimensionId } : {}),
+        });
+
+        const projectId = allocateProjectId(this.homeDir);
+        const projectDir = getProjectDir(this.homeDir, projectId);
+        fs.mkdirSync(projectDir, { recursive: true });
+
+        const nowIso = new Date().toISOString();
+        const actor = opts.actor ?? "webui";
+        const displayName =
+          opts.displayName?.trim() ||
+          overview.levelName?.trim() ||
+          path.basename(realWorldDir) ||
+          projectId;
+        const buildProfile: BuildProfile = opts.buildProfile ?? "survival_base";
+        const dataVersion = overview.dataVersion > 0 ? overview.dataVersion : 4671;
+        const versionId =
+          overview.versionId && overview.versionId !== "unknown"
+            ? overview.versionId
+            : getVersionContext(dataVersion).versionId;
+
+        const record: ProjectRecord = {
+          projectId,
+          displayName,
+          createdAtIso: nowIso,
+          updatedAtIso: nowIso,
+          buildProfile,
+          edition: "java",
+          versionId,
+          dataVersion,
+          source: {
+            mode: "whole_world_ref",
+            worldId: overview.worldId,
+            worldDir: resolvedInput,
+            realWorldDir,
+            bindingEpoch: 1,
+            ...(overview.levelName ? { levelName: overview.levelName } : {}),
+            defaultDimensionId: overview.dimensionId,
+            availableDimensions:
+              overview.availableDimensions.length > 0
+                ? overview.availableDimensions
+                : [overview.dimensionId],
+          },
+          customPackPaths: [],
+          revision: 1,
+          lastWriter: { client: actor, updatedAtIso: nowIso },
+          zoneRules: [],
+          annotations: [],
+          survivalFilter: {
+            ...DEFAULT_SURVIVAL_FILTER,
+            enabled: buildProfile === "survival_base",
+          },
+          edgePolicy: "preserve_seamless",
+          settingsOrigin: {
+            buildProfile: opts.buildProfile ? "player_confirmed" : "system_default",
+            survivalFilter: "system_default",
+            edgePolicy: "system_default",
+          },
+        };
+
+        const state: PersistedProjectState = {
+          record,
+          activeWindow: null,
+          activeIteration: null,
+          disabledGroupIds: [],
+          temporarilyHiddenGroupIds: [],
+          deferredGroupIds: [],
+          rejectedGroupIds: [],
+          rejectedDiffSignatures: [],
+          groupDecisions: [],
+          iterations: [],
+          plans: [],
+          revisionLog: [
+            {
+              revision: 1,
+              timestampIso: nowIso,
+              actor,
+              summary: `Opened whole-world project "${displayName}" (${overview.totalRegions} regions, ${overview.totalPopulatedChunks} chunks)`,
+              changedFields: ["project.created", "source.whole_world_ref"],
+            },
+          ],
+        };
+
+        const initialScope = createInitialWorldScope(overview.dimensionId);
+        await this.writePersistedState(state);
+        await writeWorldScope(projectDir, initialScope);
+        this.worldScopeByProject.set(projectId, initialScope);
+
+        this.events.emit(
+          "project.created",
+          {
+            projectId,
+            displayName,
+            revision: 1,
+            storageMode: "whole_world_ref",
+            worldId: overview.worldId,
+          },
+          projectId,
+        );
+
+        const vanillaAssetsMissing = !this.getVanillaAssetsStatus(versionId).cached;
+        return {
+          created: true,
+          reusedExisting: false,
+          project: state,
+          overview,
+          scope: initialScope,
+          vanillaAssetsMissing,
+        };
+      });
+    });
+  }
+
+  private resolveProjectWholeWorldRef(state: PersistedProjectState): {
+    readonly worldId: string;
+    readonly worldDir: string;
+    readonly realWorldDir: string;
+    readonly bindingEpoch: number;
+    readonly defaultDimensionId: DimensionId;
+    readonly dataVersion: number;
+  } {
+    if (state.record.source.mode === "whole_world_ref") {
+      return {
+        worldId: state.record.source.worldId,
+        worldDir: state.record.source.worldDir,
+        realWorldDir: resolveRealPathBestEffort(state.record.source.realWorldDir || state.record.source.worldDir),
+        bindingEpoch: state.record.source.bindingEpoch,
+        defaultDimensionId: state.record.source.defaultDimensionId,
+        dataVersion: state.record.dataVersion,
+      };
+    }
+    if (state.worldSource) {
+      const real = resolveRealPathBestEffort(state.worldSource.worldDir);
+      return {
+        worldId: `world_${crypto.createHash("sha256").update(normalizePathForCompare(real)).digest("hex").slice(0, 16)}`,
+        worldDir: state.worldSource.worldDir,
+        realWorldDir: real,
+        bindingEpoch: 1,
+        defaultDimensionId: state.worldSource.dimensionId,
+        dataVersion: state.record.dataVersion,
+      };
+    }
+    throw new Error(`Project ${state.record.projectId} is not linked to a Minecraft world directory.`);
+  }
+
+  async getWorldMapOverview(
+    projectId: ProjectId,
+    dimensionId?: DimensionId | string,
+  ): Promise<{
+    readonly overview: WorldMapOverviewSummary;
+    readonly scope: WorldChunkWorkScopeState;
+    readonly islands: readonly ChunkScopeIsland[];
+    readonly activeWindow: WorldWindowSessionRef | null;
+    readonly deltaSummary: WorldDeltaLayerSummary | null;
+    readonly effectiveMapRenderThreads: number;
+    readonly cpuThreads: number;
+  }> {
+    const state = this.readPersistedState(projectId);
+    const ref = this.resolveProjectWholeWorldRef(state);
+    const dim = dimensionId ? normalizeDimensionId(String(dimensionId)) : ref.defaultDimensionId;
+    const overview = await scanWorldMapOverview(ref.realWorldDir, {
+      worldId: ref.worldId,
+      dimensionId: dim,
+    });
+    const scope = this.getWorldScope(projectId);
+    const islands = getIslandsForDimension(scope, overview.dimensionId);
+    const deltaStore = this.getWorldDeltaStore(projectId);
+    const deltaSummary = summarizeWorldDelta(deltaStore, overview.dimensionId);
+    const threads = this.tilePool.getThreadConfig();
+    return {
+      overview,
+      scope,
+      islands,
+      activeWindow: state.activeWindow ?? null,
+      deltaSummary,
+      effectiveMapRenderThreads: threads.effectiveThreads,
+      cpuThreads: threads.cpuThreads,
+    };
+  }
+
+  async getWorldMapTile(
+    projectId: ProjectId,
+    opts: {
+      readonly dimensionId?: DimensionId | string;
+      readonly mode?: WorldMapRenderMode;
+      readonly cutY?: number;
+      readonly zoom: WorldMapZoomLevel;
+      readonly tileX: number;
+      readonly tileZ: number;
+      readonly includeUncommitted?: boolean;
+      readonly includeTopTex?: boolean;
+      readonly priority?: number;
+      readonly generation?: number;
+    },
+  ): Promise<{
+    readonly binary: Uint8Array;
+    readonly cacheHit: boolean;
+    readonly cacheKey: string;
+  }> {
+    const state = this.readPersistedState(projectId);
+    const ref = this.resolveProjectWholeWorldRef(state);
+    const dim = opts.dimensionId
+      ? normalizeDimensionId(String(opts.dimensionId))
+      : ref.defaultDimensionId;
+    const mode: WorldMapRenderMode =
+      opts.mode === "cave" || opts.mode === "slice_y" ? opts.mode : "surface";
+    const includeUncommitted = opts.includeUncommitted !== false;
+    const includeTopTex = opts.includeTopTex !== false;
+
+    const effectivePacks = this.resolveEffectivePackPaths(state);
+    const { status, stamp, existingPacks } = this.getPackCacheStamp(effectivePacks, state.record.versionId);
+    const packFingerprint = crypto
+      .createHash("sha256")
+      .update(`${this.globalPacksGeneration}\n${stamp}`)
+      .digest("hex")
+      .slice(0, 16);
+
+    let deltaDigest = "base";
+    let uncommittedEntries: (readonly [string, string | null])[] | undefined;
+    if (includeUncommitted) {
+      const deltaStore = this.getWorldDeltaStore(projectId);
+      const deltaMap = buildUncommittedDeltaMapForDimension(deltaStore, dim);
+      if (deltaMap.size > 0) {
+        deltaDigest = computeWorldDeltaDigest(deltaStore, dim);
+        uncommittedEntries = [...deltaMap.entries()];
+      } else {
+        deltaDigest = "none";
+      }
+    }
+
+    return await this.tilePool.getTile({
+      worldId: ref.worldId,
+      bindingEpoch: ref.bindingEpoch,
+      worldDir: ref.realWorldDir,
+      dimensionId: dim,
+      dataVersion: ref.dataVersion > 0 ? ref.dataVersion : undefined,
+      mode,
+      cutY: opts.cutY,
+      zoomLevel: opts.zoom,
+      tileX: Math.trunc(opts.tileX),
+      tileZ: Math.trunc(opts.tileZ),
+      includeTopTex,
+      packFingerprint,
+      vanillaCacheZipPath: status.cached ? status.cacheZipPath : undefined,
+      customPackPaths: existingPacks,
+      deltaDigest,
+      uncommittedEntries,
+      priority: opts.priority,
+      generation: opts.generation,
+      scopeKey: `${projectId}:${dim}`,
+    });
+  }
+
+  async getWorldMapTopAtlas(projectId: ProjectId): Promise<{
+    readonly binary: Uint8Array;
+    readonly atlasKey: string;
+    readonly cacheHit: boolean;
+  }> {
+    const state = this.readPersistedState(projectId);
+    const effectivePacks = this.resolveEffectivePackPaths(state);
+    const { status, stamp, existingPacks } = this.getPackCacheStamp(effectivePacks, state.record.versionId);
+    const packFingerprint = crypto
+      .createHash("sha256")
+      .update(`${this.globalPacksGeneration}\n${stamp}`)
+      .digest("hex")
+      .slice(0, 16);
+
+    return await this.tilePool.getTopAtlas({
+      packFingerprint,
+      vanillaCacheZipPath: status.cached ? status.cacheZipPath : undefined,
+      customPackPaths: existingPacks,
+    });
+  }
+
+  async mutateWorldScope(
+    projectId: ProjectId,
+    opts:
+      | {
+          readonly action: "add_chunks";
+          readonly dimensionId: DimensionId | string;
+          readonly chunks: readonly ChunkCoord[];
+          readonly expectedRevision?: number;
+          readonly actor?: string;
+        }
+      | {
+          readonly action: "erase_chunks";
+          readonly dimensionId: DimensionId | string;
+          readonly chunks: readonly ChunkCoord[];
+          readonly uncommittedPolicy?: "keep_draft" | "revert_draft";
+          readonly expectedRevision?: number;
+          readonly actor?: string;
+        }
+      | {
+          readonly action: "set_mode";
+          readonly mode: ChunkScopeMode;
+          readonly dimensionId?: DimensionId | string;
+          readonly expectedRevision?: number;
+          readonly actor?: string;
+        }
+      | {
+          readonly action: "label_anchor";
+          readonly dimensionId: DimensionId | string;
+          readonly anchor: ChunkCoord;
+          readonly label: string;
+          readonly expectedRevision?: number;
+          readonly actor?: string;
+        }
+      | {
+          readonly action: "decide_proposal";
+          readonly dimensionId: DimensionId | string;
+          readonly proposalId: string;
+          readonly decision: "approved" | "rejected";
+          readonly expectedRevision?: number;
+          readonly actor?: string;
+        }
+      | {
+          readonly action: "revoke_ai_chunk";
+          readonly dimensionId: DimensionId | string;
+          readonly chunks: readonly ChunkCoord[];
+          readonly expectedRevision?: number;
+          readonly actor?: string;
+        },
+  ): Promise<{
+    readonly scope: WorldChunkWorkScopeState;
+    readonly islands: readonly ChunkScopeIsland[];
+    readonly project: PersistedProjectState;
+  }> {
+    return await this.runExclusiveProjectWrite(projectId, async () => {
+      const state = this.readPersistedState(projectId);
+      const ref = this.resolveProjectWholeWorldRef(state);
+      if (opts.expectedRevision !== undefined) {
+        this.checkExpectedRevision(state, opts.expectedRevision);
+      }
+
+      const projectDir = getProjectDir(this.homeDir, projectId);
+      const curScope = this.getWorldScope(projectId);
+      const dim = normalizeDimensionId(
+        String(("dimensionId" in opts && opts.dimensionId) ? opts.dimensionId : ref.defaultDimensionId),
+      );
+      const actor = opts.actor ?? "webui";
+
+      let nextScope: WorldChunkWorkScopeState = curScope;
+      let summary = `Updated world scope (${opts.action})`;
+
+      if (opts.action === "add_chunks") {
+        nextScope = applyPlayerAddChunks(curScope, dim, opts.chunks);
+        summary = `Added ${opts.chunks.length} chunk(s) to work scope in ${dim}`;
+      } else if (opts.action === "erase_chunks") {
+        const deltaStore = this.getWorldDeltaStore(projectId);
+        const affected = findUncommittedInChunks(deltaStore, dim, opts.chunks);
+        if (affected.affectedVoxelCount > 0) {
+          if (opts.uncommittedPolicy !== "keep_draft" && opts.uncommittedPolicy !== "revert_draft") {
+            throw new ScopeEraseHasUncommittedError({
+              affectedChunks: affected.affectedChunks,
+              affectedVoxelCount: affected.affectedVoxelCount,
+              affectedGroupIds: affected.affectedGroupIds,
+            });
+          }
+          if (opts.uncommittedPolicy === "revert_draft") {
+            revertWorldDeltaChunks(deltaStore, dim, opts.chunks);
+            await saveWorldDeltaDimension(projectDir, deltaStore, dim);
+          }
+        }
+        nextScope = applyPlayerEraseChunks(curScope, dim, opts.chunks);
+        summary = `Erased ${opts.chunks.length} chunk(s) from work scope in ${dim}${opts.uncommittedPolicy ? ` (${opts.uncommittedPolicy})` : ""}`;
+      } else if (opts.action === "set_mode") {
+        nextScope = setScopeMode(curScope, opts.mode);
+        summary = `Set chunk work scope mode to ${opts.mode}`;
+      } else if (opts.action === "label_anchor") {
+        nextScope = setScopeAnchoredLabel(curScope, dim, opts.anchor, opts.label);
+        summary = `Updated chunk anchor label at (${opts.anchor.cx},${opts.anchor.cz})`;
+      } else if (opts.action === "decide_proposal") {
+        nextScope = decideScopeProposal(curScope, dim, opts.proposalId, opts.decision);
+        summary = `${opts.decision === "approved" ? "Approved" : "Rejected"} AI scope proposal ${opts.proposalId}`;
+      } else if (opts.action === "revoke_ai_chunk") {
+        nextScope = revokeAiAddedChunks(curScope, dim, opts.chunks);
+        summary = `Revoked ${opts.chunks.length} AI auto-added chunk(s) in ${dim}`;
+      }
+
+      await writeWorldScope(projectDir, nextScope);
+      this.worldScopeByProject.set(projectId, nextScope);
+
+      const nextState = this.appendRevision(state, actor, summary, ["world.scope"]);
+      await this.writePersistedState(nextState);
+
+      const islands = getIslandsForDimension(nextScope, dim);
+      this.emitRawSse(
+        "world.scope",
+        {
+          projectId,
+          dimensionId: dim,
+          action: opts.action,
+          scope: nextScope,
+          islands,
+          revision: nextState.record.revision,
+        },
+        projectId,
+      );
+
+      return { scope: nextScope, islands, project: nextState };
+    });
+  }
+
+  /**
+   * MCP AI host scope expansion request (`projects(action="request_scope")`).
+   * Strictly enforces P0-5 anti-bypass rules (green-only, non-excluded, 4-adjacent to S0, cumulative ledger <= 2).
+   */
+  async requestAiWorldScopeExpansion(
+    projectId: ProjectId,
+    opts: {
+      readonly dimensionId?: DimensionId | string;
+      readonly chunks: readonly ChunkCoord[];
+      readonly reason?: string;
+      readonly client: string;
+      readonly expectedRevision?: number;
+    },
+  ): Promise<
+    AiScopeExpansionOutcome & {
+      readonly dimensionId: DimensionId;
+      readonly scope: WorldChunkWorkScopeState;
+      readonly islands: readonly ChunkScopeIsland[];
+      readonly syncHeader: StatelessSyncHeader;
+    }
+  > {
+    return await this.runExclusiveProjectWrite(projectId, async () => {
+      const state = this.readPersistedState(projectId);
+      const ref = this.resolveProjectWholeWorldRef(state);
+      if (opts.expectedRevision !== undefined) {
+        this.checkExpectedRevision(state, opts.expectedRevision);
+      }
+
+      const projectDir = getProjectDir(this.homeDir, projectId);
+      const dim = normalizeDimensionId(String(opts.dimensionId ?? ref.defaultDimensionId));
+      const curScope = this.getWorldScope(projectId);
+
+      const protectedBounds = extractProtectedWorldBoundsFromRules(
+        state.record.zoneRules,
+        dim,
+        state.activeWindow
+          ? {
+              dimensionId: state.activeWindow.dimensionId,
+              origin: state.activeWindow.writableBounds.min,
+            }
+          : null,
+      );
+
+      const outcome = await applyAiScopeExpansionRequest(
+        curScope,
+        dim,
+        opts.chunks,
+        opts.reason ?? "AI requested chunk scope expansion",
+        opts.client,
+        {
+          chunkEligibilityChecker: async (checkDim, chunk) => {
+            const inspected = await inspectWorldChunkEligibility(
+              ref.realWorldDir,
+              checkDim,
+              chunk,
+              ref.dataVersion > 0 ? ref.dataVersion : undefined,
+            );
+            return inspected.status;
+          },
+          protectedBounds,
+        },
+      );
+
+      let finalState = state;
+      if (outcome.outcome === "auto_applied" || outcome.outcome === "proposal_created") {
+        await writeWorldScope(projectDir, outcome.state);
+        this.worldScopeByProject.set(projectId, outcome.state);
+        const actor = `mcp:${opts.client}`;
+        const summary =
+          outcome.outcome === "auto_applied"
+            ? `AI auto-added ${outcome.addedChunks.length} adjacent chunk(s) in ${dim}`
+            : `AI proposed ${outcome.proposal.chunks.length} chunk(s) in ${dim} (${outcome.proposal.proposalId})`;
+        finalState = this.appendRevision(state, actor, summary, ["world.scope"]);
+        await this.writePersistedState(finalState);
+
+        const islands = getIslandsForDimension(outcome.state, dim);
+        this.emitRawSse(
+          "world.scope",
+          {
+            projectId,
+            dimensionId: dim,
+            outcome: outcome.outcome,
+            scope: outcome.state,
+            islands,
+            revision: finalState.record.revision,
+          },
+          projectId,
+        );
+      }
+
+      const islands = getIslandsForDimension(outcome.state, dim);
+      return {
+        ...outcome,
+        dimensionId: dim,
+        scope: outcome.state,
+        islands,
+        syncHeader: this.buildSyncHeader(finalState),
+      };
+    });
+  }
+
+  /**
+   * Loads a read-only live 3D window around `center`/`radiusChunks` or explicit `bounds` for a `whole_world_ref` project.
+   * Auto-trims Y to occupied terrain/build + margin, overlays active uncommitted `WorldDelta`, and warms 3D scene cache.
+   */
+  async loadWorldWindow(
+    projectId: ProjectId,
+    opts: {
+      readonly dimensionId?: DimensionId | string;
+      readonly center?: Vec3;
+      readonly radiusChunks?: number;
+      readonly bounds?: Bounds3;
+      readonly actor?: string;
+    },
+  ): Promise<{
+    readonly activeWindow: WorldWindowSessionRef;
+    readonly project: PersistedProjectState;
+    readonly detail: Record<string, unknown>;
+    readonly vanillaAssetsMissing: boolean;
+  }> {
+    return await this.runExclusiveProjectWrite(projectId, async () => {
+      const state = this.readPersistedState(projectId);
+      const ref = this.resolveProjectWholeWorldRef(state);
+      const dim = normalizeDimensionId(String(opts.dimensionId ?? ref.defaultDimensionId));
+      const [dimMinY, dimMaxY] = getWorldDimensionYRange(dim);
+
+      let rawBounds: Bounds3;
+      let autoTrimY = true;
+      if (opts.bounds && opts.bounds.min && opts.bounds.max) {
+        const minX = Math.trunc(Math.min(opts.bounds.min.x, opts.bounds.max.x));
+        const maxX = Math.trunc(Math.max(opts.bounds.min.x, opts.bounds.max.x));
+        const minY = Math.max(dimMinY, Math.trunc(Math.min(opts.bounds.min.y, opts.bounds.max.y)));
+        const maxY = Math.min(dimMaxY, Math.trunc(Math.max(opts.bounds.min.y, opts.bounds.max.y)));
+        const minZ = Math.trunc(Math.min(opts.bounds.min.z, opts.bounds.max.z));
+        const maxZ = Math.trunc(Math.max(opts.bounds.min.z, opts.bounds.max.z));
+        rawBounds = {
+          min: { x: minX, y: Math.min(minY, maxY), z: minZ },
+          max: { x: maxX, y: Math.max(minY, maxY), z: maxZ },
+        };
+        // Only auto-trim explicit bounds when user requested a very tall vertical column (> 160 blocks)
+        autoTrimY = rawBounds.max.y - rawBounds.min.y + 1 > 160;
+      } else {
+        let center = opts.center;
+        if (!center) {
+          const ov = await scanWorldMapOverview(ref.realWorldDir, {
+            worldId: ref.worldId,
+            dimensionId: dim,
+          });
+          center = { x: ov.initialFocus.x, y: ov.initialFocus.y, z: ov.initialFocus.z };
+        }
+        const radiusChunks = Math.max(
+          0,
+          Math.min(6, Math.trunc(opts.radiusChunks !== undefined ? opts.radiusChunks : 3)),
+        );
+        const ccx = Math.floor(center.x / 16);
+        const ccz = Math.floor(center.z / 16);
+        rawBounds = {
+          min: { x: (ccx - radiusChunks) * 16, y: dimMinY, z: (ccz - radiusChunks) * 16 },
+          max: { x: (ccx + radiusChunks) * 16 + 15, y: dimMaxY, z: (ccz + radiusChunks) * 16 + 15 },
+        };
+        autoTrimY = true;
+      }
+
+      // Clamp volume safely within DEFAULT_MAX_VOXELS so 3D view never blows memory
+      const sx = rawBounds.max.x - rawBounds.min.x + 1;
+      const sz = rawBounds.max.z - rawBounds.min.z + 1;
+      let sy = rawBounds.max.y - rawBounds.min.y + 1;
+      if (sx * sy * sz > DEFAULT_MAX_VOXELS) {
+        const maxSy = Math.max(16, Math.floor(DEFAULT_MAX_VOXELS / Math.max(1, sx * sz)));
+        const midY = Math.trunc(opts.center?.y ?? Math.floor((rawBounds.min.y + rawBounds.max.y) / 2));
+        const clampedMinY = Math.max(dimMinY, midY - Math.floor(maxSy / 2));
+        const clampedMaxY = Math.min(dimMaxY, clampedMinY + maxSy - 1);
+        rawBounds = {
+          min: { x: rawBounds.min.x, y: clampedMinY, z: rawBounds.min.z },
+          max: { x: rawBounds.max.x, y: clampedMaxY, z: rawBounds.max.z },
+        };
+        sy = rawBounds.max.y - rawBounds.min.y + 1;
+      }
+
+      let extracted = await extractWorldWindowToIr(ref.realWorldDir, rawBounds, {
+        dimensionId: dim,
+        maxVoxels: DEFAULT_MAX_VOXELS,
+      });
+      let finalBounds = rawBounds;
+
+      if (autoTrimY) {
+        const ir = extracted.ir;
+        const layerSize = ir.size.x * ir.size.z;
+        let minOccY = ir.size.y;
+        let maxOccY = -1;
+        for (let y = 0; y < ir.size.y; y++) {
+          const baseIdx = y * layerSize;
+          let found = false;
+          for (let i = 0; i < layerSize; i++) {
+            if (ir.presence[baseIdx + i] === VoxelPresence.BLOCK) {
+              found = true;
+              break;
+            }
+          }
+          if (found) {
+            if (y < minOccY) minOccY = y;
+            if (y > maxOccY) maxOccY = y;
+          }
+        }
+        let trimY0: number;
+        let trimY1: number;
+        if (maxOccY >= minOccY) {
+          trimY0 = Math.max(0, minOccY - 4);
+          trimY1 = Math.min(ir.size.y - 1, maxOccY + 8);
+        } else {
+          const fallbackLocalY = Math.max(
+            0,
+            Math.min(ir.size.y - 1, Math.trunc((opts.center?.y ?? 64) - rawBounds.min.y)),
+          );
+          trimY0 = Math.max(0, fallbackLocalY - 16);
+          trimY1 = Math.min(ir.size.y - 1, fallbackLocalY + 15);
+        }
+        if (trimY0 > 0 || trimY1 < ir.size.y - 1) {
+          finalBounds = {
+            min: { x: rawBounds.min.x, y: rawBounds.min.y + trimY0, z: rawBounds.min.z },
+            max: { x: rawBounds.max.x, y: rawBounds.min.y + trimY1, z: rawBounds.max.z },
+          };
+          extracted = await extractWorldWindowToIr(ref.realWorldDir, finalBounds, {
+            dimensionId: dim,
+            maxVoxels: DEFAULT_MAX_VOXELS,
+          });
+        }
+      }
+
+      // Overlay any active uncommitted WorldDelta entries inside this window
+      const deltaStore = this.getWorldDeltaStore(projectId);
+      const overlaid = applyWorldDeltaOverlayToIr(extracted.ir, finalBounds.min, deltaStore, dim);
+
+      const windowId = `win_${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}`;
+      const projectDir = getProjectDir(this.homeDir, projectId);
+      const windowBaseRelPath = `windows/${windowId}/base.litematic`;
+      const windowBaseAbsPath = assertPathInside(projectDir, path.join(projectDir, windowBaseRelPath));
+
+      const litematicBytes = await writeLitematic(overlaid.ir, { allowUnsetAsAir: true });
+      await atomicWriteBytes(windowBaseAbsPath, litematicBytes);
+      const sha256 = crypto.createHash("sha256").update(litematicBytes).digest("hex");
+
+      const scope = this.getWorldScope(projectId);
+      const worldStamp = captureWorldWindowStamp(ref.realWorldDir, dim, finalBounds);
+      const inputDigest = crypto
+        .createHash("sha256")
+        .update(
+          JSON.stringify({
+            worldId: ref.worldId,
+            dim,
+            bounds: finalBounds,
+            sha256,
+            overlaidDeltaCount: overlaid.appliedCount,
+          }),
+        )
+        .digest("hex")
+        .slice(0, 16);
+
+      const activeWindow: WorldWindowSessionRef = {
+        windowId,
+        dimensionId: dim,
+        writableBounds: finalBounds,
+        readHaloBounds: finalBounds,
+        inputDigest,
+        scopeRevision: scope.scopeRevision,
+        parentRevision: state.record.revision,
+      };
+
+      const actor = opts.actor ?? "webui";
+      const nextState = this.appendRevision(
+        state,
+        actor,
+        `Loaded 3D window ${windowId} in ${dim} [${finalBounds.min.x},${finalBounds.min.y},${finalBounds.min.z}]..[${finalBounds.max.x},${finalBounds.max.y},${finalBounds.max.z}]${overlaid.appliedCount > 0 ? ` (+${overlaid.appliedCount} delta voxels)` : ""}`,
+        ["activeWindow", "worldSource"],
+        {
+          ...(extracted.ir.dataVersion > 0 && state.record.dataVersion !== extracted.ir.dataVersion
+            ? {
+                dataVersion: extracted.ir.dataVersion,
+                versionId: extracted.ir.versionId,
+              }
+            : {}),
+        },
+        {
+          activeWindow,
+          activeWindowBaseRelPath: windowBaseRelPath,
+          activeWindowBaseSha256: sha256,
+          activeIteration: null,
+          worldSource: {
+            worldDir: ref.worldDir,
+            dimensionId: dim,
+            bounds: finalBounds,
+            ...(worldStamp.length > 0 ? { lastSyncedWorldStamp: worldStamp } : {}),
+          },
+        },
+      );
+
+      await this.writePersistedState(nextState);
+
+      // Clear stale scene/project caches and warm the new active 3D scene cache immediately
+      this.cacheByProject.delete(projectId);
+      for (const key of [...this.binarySceneCache.keys()]) {
+        if (key.startsWith(`${projectId}|`) || key.includes(`"projectId":"${projectId}"`)) {
+          this.binarySceneCache.delete(key);
+        }
+      }
+      await this.ensureProjectCache(nextState);
+
+      this.emitRawSse(
+        "world.window",
+        {
+          projectId,
+          activeWindow,
+          revision: nextState.record.revision,
+        },
+        projectId,
+      );
+
+      const fullDetail = await this.getProjectDetail(projectId);
+      return {
+        activeWindow,
+        project: nextState,
+        detail: fullDetail.detail as Record<string, unknown>,
+        vanillaAssetsMissing: Boolean(fullDetail.vanillaAssetsMissing),
       };
     });
   }

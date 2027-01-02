@@ -236,15 +236,23 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
     });
   };
 
-  // 1. projects (list | overview | create | configure | scan_world | create_from_world — strictly NO delete!)
+  // 1. projects (list | overview | create | configure | scan_world | create_from_world | request_scope — strictly NO delete!)
   server.registerTool(
     "projects",
     {
-      title: "Manage Renoblock Projects & Read-Only World Windows",
+      title: "Manage Renoblock Projects, Read-Only World Windows & Chunk Scope",
       description:
-        "List projects, inspect full project overview + renders, create a project from a .litematic / .schem / .nbt blueprint file, scan a read-only .mca world (scan_world), extract a clean world window with automatic out-of-box boundary lock injection (create_from_world), or configure profile/zoneRules/survivalFilter/displayName. Never deletes projects and never writes to world directories.",
+        "List projects, inspect full project overview + renders (including whole-world scope & dimensions), create a project from a .litematic / .schem / .nbt blueprint file, scan a read-only .mca world (scan_world), extract a clean world window with automatic out-of-box boundary lock injection (create_from_world), request chunk work-scope expansion under P0-5 anti-bypass rules (request_scope), or configure profile/zoneRules/survivalFilter/displayName. Never deletes projects and never writes to world directories.",
       inputSchema: {
-        action: z.enum(["list", "overview", "create", "configure", "scan_world", "create_from_world"]),
+        action: z.enum([
+          "list",
+          "overview",
+          "create",
+          "configure",
+          "scan_world",
+          "create_from_world",
+          "request_scope",
+        ]),
         projectId: z.string().optional(),
         schematicPath: z.string().optional(),
         regionName: z.string().optional(),
@@ -255,7 +263,17 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         dimensionId: z
           .string()
           .optional()
-          .describe('For action="scan_world"|"create_from_world": dimension ID (e.g. minecraft:overworld, minecraft:the_nether, minecraft:the_end, or mod:dim)'),
+          .describe('For action="scan_world"|"create_from_world"|"request_scope": dimension ID (e.g. minecraft:overworld, minecraft:the_nether, minecraft:the_end, or mod:dim)'),
+        chunks: z
+          .array(z.object({ cx: z.number().int(), cz: z.number().int() }))
+          .min(1)
+          .max(32)
+          .optional()
+          .describe('For action="request_scope": requested chunk coordinates [{ cx, cz }]'),
+        reason: z
+          .string()
+          .optional()
+          .describe('For action="request_scope": concise architectural rationale for requesting these chunks'),
         sampleRegions: z
           .union([
             z.number().int().min(0).max(32),
@@ -405,6 +423,41 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
         if (!args.projectId) {
           throw new Error(`projects(action="${args.action}") requires explicit \`projectId\``);
         }
+        if (args.action === "request_scope") {
+          if (!args.chunks || args.chunks.length === 0) {
+            throw new Error('projects(action="request_scope") requires non-empty `chunks: [{ cx, cz }]`');
+          }
+          const reqRes = await runWithAiBusy(args.projectId, "projects:request_scope", () =>
+            store.requestAiWorldScopeExpansion(args.projectId!, {
+              dimensionId: args.dimensionId,
+              chunks: args.chunks!,
+              reason: args.reason,
+              client: reqCtx.client,
+              expectedRevision: args.expectedRevision,
+            }),
+          );
+          markAiSynced(args.projectId, "projects:request_scope", reqRes.syncHeader.currentRevision);
+          return formatToolResponse(
+            {
+              outcome: reqRes.outcome,
+              syncHeader: reqRes.syncHeader,
+              dimensionId: reqRes.dimensionId,
+              ...("addedChunks" in reqRes ? { addedChunks: reqRes.addedChunks } : {}),
+              ...("proposal" in reqRes ? { proposal: reqRes.proposal, proposalReasons: reqRes.proposalReasons } : {}),
+              ...("rejectedChunks" in reqRes
+                ? {
+                    reasonCode: reqRes.reasonCode,
+                    rejectedChunks: reqRes.rejectedChunks,
+                    message: reqRes.message,
+                  }
+                : {}),
+              worldScope: reqRes.scope,
+              islands: reqRes.islands,
+            },
+            undefined,
+            reqCtx,
+          );
+        }
         if (args.action === "overview") {
           const requestedSections = args.sections as readonly OverviewSection[] | undefined;
           const ov = await store.getProjectOverview({
@@ -439,10 +492,23 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
               if (ov.rebasedLiveSiteDigest) partial.rebasedLiveSiteDigest = ov.rebasedLiveSiteDigest;
               if (ov.confirmedHandEditNotes) partial.confirmedHandEditNotes = ov.confirmedHandEditNotes;
               if (ov.handEditAdvisoryReminder) partial.handEditAdvisoryReminder = ov.handEditAdvisoryReminder;
+              if (ov.isWholeWorld) {
+                partial.isWholeWorld = true;
+                partial.hasActiveWindow = ov.hasActiveWindow;
+                partial.activeWindow = ov.activeWindow ?? null;
+                partial.worldScope = ov.worldScope;
+                partial.islands = ov.islands;
+                partial.availableDimensions = ov.availableDimensions;
+                partial.worldDeltaSummary = ov.worldDeltaSummary ?? null;
+              }
             }
             if (want.has("zones")) {
               partial.zoneRules = ov.state.record.zoneRules;
               partial.survivalFilter = ov.state.record.survivalFilter;
+              if (ov.isWholeWorld) {
+                partial.worldScope = ov.worldScope;
+                partial.islands = ov.islands;
+              }
             }
             if (want.has("annotations")) {
               partial.annotations = ov.annotations;
@@ -488,6 +554,17 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
               requireWebUiApproval: Boolean(ov.state.record.requireWebUiApproval),
               approvalBindingStatus: ov.approvalBindingStatus,
               handoffSummary: ov.handoffSummary,
+              ...(ov.isWholeWorld
+                ? {
+                    isWholeWorld: true,
+                    hasActiveWindow: ov.hasActiveWindow,
+                    activeWindow: ov.activeWindow ?? null,
+                    worldScope: ov.worldScope,
+                    islands: ov.islands,
+                    availableDimensions: ov.availableDimensions,
+                    worldDeltaSummary: ov.worldDeltaSummary ?? null,
+                  }
+                : {}),
               ...(ov.rebasedLiveSiteDigest ? { rebasedLiveSiteDigest: ov.rebasedLiveSiteDigest } : {}),
               ...(ov.confirmedHandEditNotes ? { confirmedHandEditNotes: ov.confirmedHandEditNotes } : {}),
               ...(ov.handEditAdvisoryReminder ? { handEditAdvisoryReminder: ov.handEditAdvisoryReminder } : {}),
@@ -1009,23 +1086,29 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
       title: "Toggle Groups or Trial-Revert Groups",
       description:
         "List renovation groups, enable/disable groups independently, run `trial_revert` on a specific groupId, or run `trial_revert_all` to verify every group in one call.",
-      inputSchema: {
-        projectId: z.string().min(1),
-        action: z.enum(["list", "toggle", "trial_revert", "trial_revert_all"]),
-        groupId: z.string().optional(),
-        enabled: z.boolean().optional(),
-        enabledGroupIds: z.array(z.string()).optional(),
-        permanentReject: z.boolean().optional(),
-        restoreRejected: z.boolean().optional(),
-        decision: z.enum(["enabled", "temporarily_hidden", "deferred", "permanently_rejected"]).optional(),
-        reason: z.string().optional(),
-        expectedRevision: z.number().int().min(1).optional(),
-        opId: z.string().optional(),
-      },
+      inputSchema: z
+        .object({
+          projectId: z.string().min(1),
+          action: z.enum(["list", "toggle", "trial_revert", "trial_revert_all"]),
+          groupId: z.string().optional(),
+          enabled: z.boolean().optional(),
+          enabledGroupIds: z.array(z.string()).optional(),
+          decision: z.enum(["enabled", "temporarily_hidden", "deferred", "permanently_rejected"]).optional(),
+          reason: z.string().optional(),
+          expectedRevision: z.number().int().min(1).optional(),
+          opId: z.string().optional(),
+        })
+        .passthrough(),
     },
     async (args) => {
       try {
         store.events.recordClientSeen(reqCtx.client, `manage_groups:${args.action}`, args.projectId);
+        // Preserve server-side rejection if an AI client manually passes hidden player-only parameters
+        const rawArgs = args as Record<string, unknown>;
+        const permanentReject =
+          typeof rawArgs.permanentReject === "boolean" ? rawArgs.permanentReject : undefined;
+        const restoreRejected =
+          typeof rawArgs.restoreRejected === "boolean" ? rawArgs.restoreRejected : undefined;
         const runGroups = () =>
           store.manageGroups({
             projectId: args.projectId,
@@ -1033,8 +1116,8 @@ export function createRenoblockMcpServer(store: ProjectStore, reqCtx: McpRequest
             groupId: args.groupId,
             enabled: args.enabled,
             enabledGroupIds: args.enabledGroupIds,
-            permanentReject: args.permanentReject,
-            restoreRejected: args.restoreRejected,
+            permanentReject,
+            restoreRejected,
             decision: args.decision as GroupToggleState | undefined,
             reason: args.reason,
             expectedRevision: args.expectedRevision,

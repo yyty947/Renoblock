@@ -8,12 +8,17 @@ import type {
   BlueprintFormat,
   Bounds3,
   BuildProfile,
+  ChunkCoord,
+  ChunkScopeMode,
+  DimensionId,
   GroupToggleState,
   ProjectEdgePolicy,
   ProjectId,
   SurvivalPaletteFilter,
   TransformD4,
   Vec3,
+  WorldMapRenderMode,
+  WorldMapZoomLevel,
   ZoneIntentRule,
 } from "@renoblock/contracts";
 import type { RegionCoord } from "@renoblock/io";
@@ -31,7 +36,12 @@ import {
   getProjectDir,
   type DaemonRuntimeInfo,
 } from "./paths.js";
-import { ExportFormatLossyBlockedError, ProjectStore, type HandEditProtectMode } from "./project-store.js";
+import {
+  ExportFormatLossyBlockedError,
+  ProjectStore,
+  ScopeEraseHasUncommittedError,
+  type HandEditProtectMode,
+} from "./project-store.js";
 import { buildCopyPasteAiPrompt, getHostSetupPlan, SUPPORTED_HOSTS } from "./setup.js";
 
 export const DAEMON_VERSION = "0.1.0-alpha.1";
@@ -528,16 +538,43 @@ export class RenoblockDaemonServer {
       }
 
       if (pathname === "/api/settings/global" && method === "PUT") {
-        const body = (await readJsonBody(req)) as { allowAiBlueprintTextRead?: unknown };
-        if (typeof body.allowAiBlueprintTextRead !== "boolean") {
+        const body = (await readJsonBody(req)) as {
+          allowAiBlueprintTextRead?: unknown;
+          mapRenderThreads?: unknown;
+        };
+        const hasTextToggle = body.allowAiBlueprintTextRead !== undefined;
+        const hasThreads = body.mapRenderThreads !== undefined;
+        if (!hasTextToggle && !hasThreads) {
           sendJson(res, 400, {
             error: "BAD_REQUEST",
-            message: "boolean `allowAiBlueprintTextRead` is required",
+            message: "At least one of `allowAiBlueprintTextRead` (boolean) or `mapRenderThreads` (integer >= 0) is required",
+          });
+          return;
+        }
+        if (hasTextToggle && typeof body.allowAiBlueprintTextRead !== "boolean") {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "`allowAiBlueprintTextRead` must be a boolean",
+          });
+          return;
+        }
+        if (
+          hasThreads &&
+          (typeof body.mapRenderThreads !== "number" ||
+            !Number.isInteger(body.mapRenderThreads) ||
+            body.mapRenderThreads < 0)
+        ) {
+          sendJson(res, 400, {
+            error: "BAD_REQUEST",
+            message: "`mapRenderThreads` must be an integer >= 0 (0 = auto)",
           });
           return;
         }
         const updated = await this.store.updateGlobalSettings(
-          { allowAiBlueprintTextRead: body.allowAiBlueprintTextRead },
+          {
+            ...(hasTextToggle ? { allowAiBlueprintTextRead: body.allowAiBlueprintTextRead as boolean } : {}),
+            ...(hasThreads ? { mapRenderThreads: body.mapRenderThreads as number } : {}),
+          },
           actor,
         );
         sendJson(res, 200, updated);
@@ -675,6 +712,28 @@ export class RenoblockDaemonServer {
           inspectChunkHeaders: body.inspectChunkHeaders,
         });
         sendJson(res, 200, scanned);
+        return;
+      }
+
+      if (pathname === "/api/projects/open-world" && method === "POST") {
+        const body = (await readJsonBody(req)) as {
+          worldDir?: string;
+          displayName?: string;
+          buildProfile?: BuildProfile;
+          defaultDimensionId?: DimensionId;
+        };
+        if (!body.worldDir || typeof body.worldDir !== "string" || !body.worldDir.trim()) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "worldDir is required" });
+          return;
+        }
+        const opened = await this.store.openWorldProject({
+          worldDir: body.worldDir,
+          displayName: body.displayName,
+          buildProfile: body.buildProfile,
+          defaultDimensionId: body.defaultDimensionId,
+          actor,
+        });
+        sendJson(res, opened.created ? 201 : 200, opened);
         return;
       }
 
@@ -1135,6 +1194,244 @@ export class RenoblockDaemonServer {
         return;
       }
 
+      if (sub === "map/overview" && method === "GET") {
+        const dimensionId = url.searchParams.get("dimensionId") ?? undefined;
+        const result = await this.store.getWorldMapOverview(projectId, dimensionId);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (sub === "map/tile" && method === "GET") {
+        const dimensionId = url.searchParams.get("dimensionId") ?? undefined;
+        const modeRaw = url.searchParams.get("mode") ?? "surface";
+        if (modeRaw !== "surface" && modeRaw !== "cave" && modeRaw !== "slice_y") {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: `Invalid map mode "${modeRaw}"` });
+          return;
+        }
+        const mode = modeRaw as WorldMapRenderMode;
+        const cutYRaw = url.searchParams.get("cutY");
+        const cutY = cutYRaw !== null && cutYRaw !== "" ? Number(cutYRaw) : undefined;
+        if (cutY !== undefined && !Number.isInteger(cutY)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: `Invalid cutY "${String(cutYRaw)}"` });
+          return;
+        }
+        const zoomRaw = Number(url.searchParams.get("zoom") ?? "1");
+        if (zoomRaw !== 1 && zoomRaw !== 2 && zoomRaw !== 4 && zoomRaw !== 8 && zoomRaw !== 16) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "zoom must be one of 1, 2, 4, 8, 16" });
+          return;
+        }
+        const tileX = Number(url.searchParams.get("tileX"));
+        const tileZ = Number(url.searchParams.get("tileZ"));
+        if (!Number.isInteger(tileX) || !Number.isInteger(tileZ)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "Integer tileX and tileZ are required" });
+          return;
+        }
+        const includeUncommittedRaw = url.searchParams.get("includeUncommitted");
+        const includeUncommitted =
+          includeUncommittedRaw === null
+            ? true
+            : includeUncommittedRaw !== "0" && includeUncommittedRaw !== "false";
+        const includeTopTexRaw = url.searchParams.get("includeTopTex");
+        const includeTopTex =
+          includeTopTexRaw === null
+            ? true
+            : includeTopTexRaw !== "0" && includeTopTexRaw !== "false";
+        const prioRaw = url.searchParams.get("priority");
+        const priority = prioRaw !== null && prioRaw !== "" && Number.isFinite(Number(prioRaw))
+          ? Number(prioRaw)
+          : undefined;
+        const genRaw = url.searchParams.get("gen") ?? url.searchParams.get("generation");
+        const generation = genRaw !== null && genRaw !== "" && Number.isInteger(Number(genRaw))
+          ? Number(genRaw)
+          : undefined;
+
+        const tileRes = await this.store.getWorldMapTile(projectId, {
+          dimensionId,
+          mode,
+          cutY,
+          zoom: zoomRaw as WorldMapZoomLevel,
+          tileX,
+          tileZ,
+          includeUncommitted,
+          includeTopTex,
+          priority,
+          generation,
+        });
+        res.writeHead(200, {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(tileRes.binary.byteLength),
+          "Cache-Control": "no-store",
+          "X-Renoblock-Cache-Hit": tileRes.cacheHit ? "1" : "0",
+        });
+        res.end(
+          Buffer.from(tileRes.binary.buffer, tileRes.binary.byteOffset, tileRes.binary.byteLength),
+        );
+        return;
+      }
+
+      if (sub === "map/top-atlas" && method === "GET") {
+        const atlas = await this.store.getWorldMapTopAtlas(projectId);
+        const etag = `"${atlas.atlasKey}"`;
+        if (req.headers["if-none-match"] === etag) {
+          res.writeHead(304, {
+            ETag: etag,
+            "Cache-Control": "no-cache",
+            "X-Renoblock-Atlas-Key": atlas.atlasKey,
+          });
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(atlas.binary.byteLength),
+          ETag: etag,
+          "Cache-Control": "no-cache",
+          "X-Renoblock-Atlas-Key": atlas.atlasKey,
+        });
+        res.end(
+          Buffer.from(atlas.binary.buffer, atlas.binary.byteOffset, atlas.binary.byteLength),
+        );
+        return;
+      }
+
+      if (sub === "world/scope" && method === "POST") {
+        const body = (await readJsonBody(req)) as Record<string, unknown>;
+        const action = body.action;
+        const expectedRevision =
+          typeof body.expectedRevision === "number" && Number.isInteger(body.expectedRevision)
+            ? body.expectedRevision
+            : undefined;
+        if (action === "add_chunks") {
+          if (typeof body.dimensionId !== "string" || !Array.isArray(body.chunks)) {
+            sendJson(res, 400, { error: "BAD_REQUEST", message: "dimensionId and chunks[] are required for add_chunks" });
+            return;
+          }
+          const updated = await this.store.mutateWorldScope(projectId, {
+            action: "add_chunks",
+            dimensionId: body.dimensionId,
+            chunks: body.chunks as ChunkCoord[],
+            expectedRevision,
+            actor,
+          });
+          sendJson(res, 200, updated);
+          return;
+        }
+        if (action === "erase_chunks") {
+          if (typeof body.dimensionId !== "string" || !Array.isArray(body.chunks)) {
+            sendJson(res, 400, { error: "BAD_REQUEST", message: "dimensionId and chunks[] are required for erase_chunks" });
+            return;
+          }
+          const policy =
+            body.uncommittedPolicy === "keep_draft" || body.uncommittedPolicy === "revert_draft"
+              ? body.uncommittedPolicy
+              : undefined;
+          const updated = await this.store.mutateWorldScope(projectId, {
+            action: "erase_chunks",
+            dimensionId: body.dimensionId,
+            chunks: body.chunks as ChunkCoord[],
+            uncommittedPolicy: policy,
+            expectedRevision,
+            actor,
+          });
+          sendJson(res, 200, updated);
+          return;
+        }
+        if (action === "set_mode") {
+          if (body.mode !== "strict" && body.mode !== "allow_adjacent_2") {
+            sendJson(res, 400, { error: "BAD_REQUEST", message: 'mode must be "strict" or "allow_adjacent_2"' });
+            return;
+          }
+          const updated = await this.store.mutateWorldScope(projectId, {
+            action: "set_mode",
+            mode: body.mode as ChunkScopeMode,
+            dimensionId: typeof body.dimensionId === "string" ? body.dimensionId : undefined,
+            expectedRevision,
+            actor,
+          });
+          sendJson(res, 200, updated);
+          return;
+        }
+        if (action === "label_anchor") {
+          if (
+            typeof body.dimensionId !== "string" ||
+            !body.anchor ||
+            typeof body.anchor !== "object" ||
+            typeof body.label !== "string"
+          ) {
+            sendJson(res, 400, { error: "BAD_REQUEST", message: "dimensionId, anchor, and label are required for label_anchor" });
+            return;
+          }
+          const updated = await this.store.mutateWorldScope(projectId, {
+            action: "label_anchor",
+            dimensionId: body.dimensionId,
+            anchor: body.anchor as ChunkCoord,
+            label: body.label,
+            expectedRevision,
+            actor,
+          });
+          sendJson(res, 200, updated);
+          return;
+        }
+        if (action === "decide_proposal") {
+          if (
+            typeof body.dimensionId !== "string" ||
+            typeof body.proposalId !== "string" ||
+            (body.decision !== "approved" && body.decision !== "rejected")
+          ) {
+            sendJson(res, 400, {
+              error: "BAD_REQUEST",
+              message: 'dimensionId, proposalId, and decision ("approved"|"rejected") are required',
+            });
+            return;
+          }
+          const updated = await this.store.mutateWorldScope(projectId, {
+            action: "decide_proposal",
+            dimensionId: body.dimensionId,
+            proposalId: body.proposalId,
+            decision: body.decision,
+            expectedRevision,
+            actor,
+          });
+          sendJson(res, 200, updated);
+          return;
+        }
+        if (action === "revoke_ai_chunk") {
+          if (typeof body.dimensionId !== "string" || !Array.isArray(body.chunks)) {
+            sendJson(res, 400, { error: "BAD_REQUEST", message: "dimensionId and chunks[] are required for revoke_ai_chunk" });
+            return;
+          }
+          const updated = await this.store.mutateWorldScope(projectId, {
+            action: "revoke_ai_chunk",
+            dimensionId: body.dimensionId,
+            chunks: body.chunks as ChunkCoord[],
+            expectedRevision,
+            actor,
+          });
+          sendJson(res, 200, updated);
+          return;
+        }
+        sendJson(res, 400, { error: "BAD_REQUEST", message: `Unsupported world/scope action "${String(action)}"` });
+        return;
+      }
+
+      if (sub === "world/load-window" && method === "POST") {
+        const body = (await readJsonBody(req)) as {
+          dimensionId?: string;
+          center?: Vec3;
+          radiusChunks?: number;
+          bounds?: Bounds3;
+        };
+        const loaded = await this.store.loadWorldWindow(projectId, {
+          dimensionId: body.dimensionId,
+          center: body.center,
+          radiusChunks: typeof body.radiusChunks === "number" ? body.radiusChunks : undefined,
+          bounds: body.bounds,
+          actor,
+        });
+        sendJson(res, 200, loaded);
+        return;
+      }
+
       if (sub === "world/freshness" && method === "GET") {
         sendJson(res, 200, this.store.getWorldFreshness(projectId));
         return;
@@ -1531,6 +1828,10 @@ export class RenoblockDaemonServer {
       }
       if (err instanceof PayloadTooLargeError) {
         sendJson(res, 413, { error: "PAYLOAD_TOO_LARGE", message: err.message });
+        return;
+      }
+      if (err instanceof ScopeEraseHasUncommittedError) {
+        sendJson(res, 409, err.toPayload());
         return;
       }
       if (err instanceof ConflictRevisionStaleError) {
