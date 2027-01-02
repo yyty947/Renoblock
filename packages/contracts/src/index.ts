@@ -382,7 +382,7 @@ export type ExteriorOrnamentIntensity = "minimal" | "balanced" | "ornate";
 export type LandmarkProtectionLevel = "none" | "tweakable" | "strict";
 export type SurvivalProgressPreset = "early" | "mid_nether" | "late_end";
 export type ProjectId = string; // Pure ASCII slug: `proj_<8hex>`
-export type ProjectStorageMode = "embedded_schematic" | "readonly_world_ref";
+export type ProjectStorageMode = "embedded_schematic" | "readonly_world_ref" | "whole_world_ref";
 export type PlanApprovalMode = "chat_or_ui" | "strict_webui";
 export type PlanProposalStatus = "proposed" | "approved" | "changes_requested" | "superseded";
 export type ProjectEdgePolicy = "preserve_seamless" | "standalone_framed" | "ask_if_cut";
@@ -393,7 +393,9 @@ export function isValidProjectId(id: string): boolean { return PROJECT_ID_RE.tes
 export interface ZoneIntentRule {
   readonly id: string;
   readonly label?: string;
-  readonly bounds?: Bounds3; // Base-anchored inclusive 3D box (may contain negative coords after expansion)
+  readonly dimensionId?: DimensionId;
+  readonly coordSpace?: "local" | "world";
+  readonly bounds?: Bounds3; // Base-anchored inclusive 3D box (or world-anchored when coordSpace==="world")
   readonly clusterId?: string;
   /** 4th tier `"locked"` unifies manual Do-Not-Touch protection alongside the 3 renovation intensities (D-20). */
   readonly intensity: ZoneIntentIntensity;
@@ -410,6 +412,8 @@ export interface ZoneIntentRule {
 export interface ZoneAnnotation {
   readonly id: string;
   readonly label?: string;
+  readonly dimensionId?: DimensionId;
+  readonly coordSpace?: "local" | "world";
   readonly bounds: Bounds3;
   readonly quickTags?: readonly string[];
   readonly comment: string;
@@ -464,6 +468,19 @@ export type ProjectSourceRef =
       readonly dimension: "overworld" | "the_nether" | "the_end" | DimensionId;
       readonly selectionBounds: Bounds3;
       readonly regionFilesWhitelist: readonly string[]; // Strict whitelist: level.dat + hit region/entities/*.mca only
+    }
+  | {
+      readonly mode: "whole_world_ref";
+      /** Stable project-world binding slug (`world_<8hex>`). */
+      readonly worldId: string;
+      /** User-facing canonical path to the local save directory. */
+      readonly worldDir: string;
+      /** Realpath-resolved physical directory key (used for 1-physical-world = 1-project dedup). */
+      readonly realWorldDir: string;
+      readonly bindingEpoch: number;
+      readonly levelName?: string;
+      readonly defaultDimensionId: DimensionId;
+      readonly availableDimensions: readonly DimensionId[];
     };
 
 export interface GlobalResourcePackEntry {
@@ -731,6 +748,10 @@ export interface ModifiedCandidateSample {
 export interface GlobalWorkbenchSettings {
   /** Global opt-in (default false): allow AI hosts to read untrusted blueprint text (signs/books/item CustomName/command strings) on demand via inspect_space. */
   readonly allowAiBlueprintTextRead: boolean;
+  /**
+   * D-34: 2D map background worker thread count (`0` or undefined = auto `min(floor(availableParallelism/2), 6)`).
+   */
+  readonly mapRenderThreads?: number;
 }
 
 export interface PatchMaterializationImpact {
@@ -987,4 +1008,479 @@ export interface MultiWindowDeltaRef {
   readonly patchRelPath: string;
   readonly baseSiteDigest: string;
   readonly revision: number;
+}
+
+// ===========================================================================
+// 11. Milestone D3-A1 Whole-World Chunk Scope, Sparse Delta & 2D Tile Protocol (D-34)
+// ===========================================================================
+
+export interface ChunkCoord {
+  readonly cx: number;
+  readonly cz: number;
+}
+
+export function chunkKey(cx: number, cz: number): string {
+  return `${Math.trunc(cx)},${Math.trunc(cz)}`;
+}
+
+export function parseChunkKey(key: string): ChunkCoord | null {
+  const comma = key.indexOf(",");
+  if (comma <= 0 || comma >= key.length - 1) return null;
+  const cx = Number(key.slice(0, comma));
+  const cz = Number(key.slice(comma + 1));
+  if (!Number.isSafeInteger(cx) || !Number.isSafeInteger(cz)) return null;
+  return { cx, cz };
+}
+
+export type ChunkScopeMode = "strict" | "allow_adjacent_2";
+
+export interface ChunkScopeAnchoredLabel {
+  readonly id: string;
+  readonly anchor: ChunkCoord;
+  readonly label: string;
+}
+
+export interface ChunkScopeExpansionProposal {
+  readonly proposalId: string;
+  readonly dimensionId: DimensionId;
+  readonly chunks: readonly ChunkCoord[];
+  readonly reason: string;
+  readonly proposedByClient: string;
+  readonly createdAtIso: string;
+  readonly status: "pending" | "approved" | "rejected";
+}
+
+/**
+ * P0-5 anti-bypass AI chunk-expansion ledger persisted per dimension.
+ * `consumedAutoChunks` (`U`) tracks ALL distinct chunks ever auto-added during `epochId`;
+ * undo/retry/session-switch NEVER refund `U` — only an explicit player baseline change opens a new `epochId`.
+ */
+export interface ChunkScopeAiExpansionLedger {
+  readonly epochId: string;
+  readonly maxAutoChunks: number;
+  readonly baselineChunks: readonly string[];
+  readonly consumedAutoChunks: readonly string[];
+  readonly pendingProposals: readonly ChunkScopeExpansionProposal[];
+}
+
+export interface DimensionChunkWorkScope {
+  readonly dimensionId: DimensionId;
+  /** Player-authorized full-Y chunk set (`S0`), sorted `"cx,cz"` keys. */
+  readonly playerChunks: readonly string[];
+  /** Player-erased excluded chunks (always overrides AI expansion). */
+  readonly excludedChunks: readonly string[];
+  /** Active AI auto-added chunks (subset of `aiLedger.consumedAutoChunks`, rendered dashed in 2D). */
+  readonly aiAddedChunks: readonly string[];
+  readonly anchoredLabels: readonly ChunkScopeAnchoredLabel[];
+  readonly aiLedger: ChunkScopeAiExpansionLedger;
+}
+
+export interface WorldChunkWorkScopeState {
+  readonly scopeRevision: number;
+  readonly mode: ChunkScopeMode;
+  readonly byDimension: Readonly<Record<string, DimensionChunkWorkScope>>;
+  readonly updatedAtIso: string;
+}
+
+export interface ChunkScopeIsland {
+  readonly islandId: string;
+  readonly label?: string;
+  readonly dimensionId: DimensionId;
+  readonly chunkCount: number;
+  readonly aiChunkCount: number;
+  readonly boundsChunk: {
+    readonly minCx: number;
+    readonly maxCx: number;
+    readonly minCz: number;
+    readonly maxCz: number;
+  };
+  readonly boundsBlockXZ: {
+    readonly minX: number;
+    readonly maxX: number;
+    readonly minZ: number;
+    readonly maxZ: number;
+  };
+  readonly anchorChunk: ChunkCoord;
+}
+
+/**
+ * Derives deterministic 4-connected chunk islands from active (`playerChunks ∪ aiAddedChunks`) chunks
+ * and attaches any matching anchored player label (earliest anchor wins on merge).
+ */
+export function computeConnectedChunkIslands(
+  dimensionId: DimensionId,
+  playerChunks: readonly string[],
+  aiAddedChunks: readonly string[] = [],
+  anchoredLabels: readonly ChunkScopeAnchoredLabel[] = [],
+): readonly ChunkScopeIsland[] {
+  const activeSet = new Set<string>();
+  const aiSet = new Set<string>();
+  for (const k of playerChunks) {
+    if (parseChunkKey(k)) activeSet.add(k);
+  }
+  for (const k of aiAddedChunks) {
+    if (parseChunkKey(k)) {
+      activeSet.add(k);
+      aiSet.add(k);
+    }
+  }
+  if (activeSet.size === 0) return [];
+
+  const labelByChunk = new Map<string, string>();
+  for (const al of anchoredLabels) {
+    const k = chunkKey(al.anchor.cx, al.anchor.cz);
+    if (!labelByChunk.has(k) && al.label.trim()) {
+      labelByChunk.set(k, al.label.trim());
+    }
+  }
+
+  const visited = new Set<string>();
+  const sortedKeys = [...activeSet].sort((a, b) => {
+    const pa = parseChunkKey(a)!;
+    const pb = parseChunkKey(b)!;
+    return pa.cx - pb.cx || pa.cz - pb.cz;
+  });
+
+  const islands: ChunkScopeIsland[] = [];
+  const DIRS: readonly [number, number][] = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ];
+
+  for (const startKey of sortedKeys) {
+    if (visited.has(startKey)) continue;
+    const queue: string[] = [startKey];
+    visited.add(startKey);
+    let minCx = Infinity, maxCx = -Infinity, minCz = Infinity, maxCz = -Infinity;
+    let count = 0;
+    let aiCount = 0;
+    let anchor: ChunkCoord | null = null;
+    let matchedLabel: string | undefined;
+
+    for (let qi = 0; qi < queue.length; qi++) {
+      const curKey = queue[qi]!;
+      const c = parseChunkKey(curKey)!;
+      count++;
+      if (aiSet.has(curKey)) aiCount++;
+      if (c.cx < minCx) minCx = c.cx;
+      if (c.cx > maxCx) maxCx = c.cx;
+      if (c.cz < minCz) minCz = c.cz;
+      if (c.cz > maxCz) maxCz = c.cz;
+      if (!anchor || c.cx < anchor.cx || (c.cx === anchor.cx && c.cz < anchor.cz)) {
+        anchor = c;
+      }
+      if (!matchedLabel) {
+        const lbl = labelByChunk.get(curKey);
+        if (lbl) matchedLabel = lbl;
+      }
+      for (const [dx, dz] of DIRS) {
+        const nk = chunkKey(c.cx + dx, c.cz + dz);
+        if (activeSet.has(nk) && !visited.has(nk)) {
+          visited.add(nk);
+          queue.push(nk);
+        }
+      }
+    }
+
+    const a = anchor!;
+    islands.push({
+      islandId: `isl_${a.cx}_${a.cz}`,
+      ...(matchedLabel ? { label: matchedLabel } : {}),
+      dimensionId,
+      chunkCount: count,
+      aiChunkCount: aiCount,
+      boundsChunk: { minCx, maxCx, minCz, maxCz },
+      boundsBlockXZ: {
+        minX: minCx * 16,
+        maxX: maxCx * 16 + 15,
+        minZ: minCz * 16,
+        maxZ: maxCz * 16 + 15,
+      },
+      anchorChunk: a,
+    });
+  }
+
+  return islands;
+}
+
+export interface WorldDeltaEntry {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  /** `null` represents confirmed air; `string` is canonical `stateStr`. */
+  readonly prevStateStr: string | null;
+  readonly nextStateStr: string | null;
+  readonly groupId: string;
+}
+
+export interface WorldDeltaLayerSummary {
+  readonly dimensionId: DimensionId;
+  readonly changedVoxelCount: number;
+  readonly touchedChunks: readonly ChunkCoord[];
+  readonly touchedRegionFiles: readonly string[];
+  readonly groupIds: readonly string[];
+}
+
+export interface WorldWindowSessionRef {
+  readonly windowId: string;
+  readonly dimensionId: DimensionId;
+  readonly writableBounds: Bounds3;
+  readonly readHaloBounds: Bounds3;
+  readonly inputDigest: string;
+  readonly scopeRevision: number;
+  readonly parentRevision: number;
+}
+
+export type WorldMapRenderMode = "surface" | "cave" | "slice_y";
+export type WorldMapZoomLevel = 1 | 2 | 4 | 8 | 16;
+
+export interface WorldMapHeaderRegionEntry {
+  readonly rx: number;
+  readonly rz: number;
+  readonly fileSizeBytes: number;
+  readonly mtimeMs: number;
+  readonly populatedCount: number;
+  /** Base64 of 128-byte (1024-bit) LSB-first chunk-presence bitmap for `slotIdx = lx + lz * 32`. */
+  readonly slotBitmapBase64: string;
+}
+
+export interface WorldMapOverviewSummary {
+  readonly worldId: string;
+  readonly worldDir: string;
+  readonly levelName?: string;
+  readonly dataVersion: number;
+  readonly versionId: string;
+  readonly dimensionId: DimensionId;
+  readonly availableDimensions: readonly DimensionId[];
+  readonly yRange: readonly [number, number];
+  readonly initialFocus: {
+    readonly x: number;
+    readonly y: number;
+    readonly z: number;
+    readonly source: "last_location" | "player_pos" | "spawn_pos" | "densest_region" | "origin";
+  };
+  readonly totalRegions: number;
+  readonly totalPopulatedChunks: number;
+  readonly regions: readonly WorldMapHeaderRegionEntry[];
+  readonly elapsedMs: number;
+}
+
+/**
+ * `RBT2` (Renoblock 2D Tile v2) compact binary protocol shared 1:1 between `@renoblock/io`,
+ * `@renoblock/render`, `@renoblock/daemon`, and `@renoblock/web` (pure TypedArray, browser-safe!).
+ */
+export const WORLD_MAP_TILE_SIZE = 256;
+export const WORLD_MAP_EMPTY_HEIGHT = -32768;
+export const WORLD_MAP_TILE_MAGIC = 0x32544252; // "RBT2" little-endian
+export const WORLD_MAP_TILE_VERSION = 1;
+export const WORLD_MAP_TILE_FLAG_HEIGHT = 1 << 0;
+export const WORLD_MAP_TILE_FLAG_LIGHT = 1 << 1;
+export const WORLD_MAP_TILE_FLAG_TOP_TEX = 1 << 2;
+export const WORLD_MAP_TILE_FLAG_OVERLAY_DELTA = 1 << 3;
+export const WORLD_MAP_TILE_FLAG_SYNTH_LIGHT = 1 << 4;
+
+/** 3-tier chunk traffic light encoded inside `RBT2` eligibilityGrid cells. */
+export const WORLD_MAP_ELIG_EMPTY = 0;
+export const WORLD_MAP_ELIG_GREEN = 1;
+export const WORLD_MAP_ELIG_YELLOW = 2;
+export const WORLD_MAP_ELIG_RED = 3;
+
+export interface WorldMapTileData {
+  readonly tileSize: number;
+  readonly zoomLevel: WorldMapZoomLevel;
+  readonly tileX: number;
+  readonly tileZ: number;
+  readonly minY: number;
+  readonly maxY: number;
+  readonly hasOverlayDelta: boolean;
+  readonly hasSynthesizedLight: boolean;
+  /** `eligibilityGridSize x eligibilityGridSize` (default 16x16 = 256 bytes) 0/1/2/3 traffic-light grid. */
+  readonly eligibilityGridSize: number;
+  readonly eligibilityGrid: Uint8Array;
+  /** Base unshaded block RGB + alpha (`tileSize * tileSize * 4`). */
+  readonly colorRgba: Uint8Array;
+  /** Optional top surface Y (`WORLD_MAP_EMPTY_HEIGHT` for empty/void). */
+  readonly surfaceHeight?: Int16Array;
+  /** Optional seabed Y (equals `surfaceHeight` on dry land; `surface - seabed` = water depth). */
+  readonly seabedHeight?: Int16Array;
+  /** Optional separate LINEAR-filterable RG8 light map (`R = blockLight*17, G = skyLight*17`). */
+  readonly lightRg?: Uint8Array;
+  /** Optional top-face texture array layer index (`0 = flat color fallback`, `1..N = atlas layer`). */
+  readonly topTexMeta?: Uint16Array;
+}
+
+const RBT2_HEADER_BYTES = 32;
+
+export function encodeWorldMapTileBinary(tile: WorldMapTileData): Uint8Array {
+  const n = tile.tileSize * tile.tileSize;
+  const eligLen = tile.eligibilityGridSize * tile.eligibilityGridSize;
+  if (tile.eligibilityGrid.byteLength !== eligLen) {
+    throw new RangeError(`RBT2 eligibilityGrid length mismatch: ${tile.eligibilityGrid.byteLength} !== ${eligLen}`);
+  }
+  if (tile.colorRgba.byteLength !== n * 4) {
+    throw new RangeError(`RBT2 colorRgba length mismatch: ${tile.colorRgba.byteLength} !== ${n * 4}`);
+  }
+  const hasHeight = Boolean(tile.surfaceHeight && tile.seabedHeight);
+  const hasLight = Boolean(tile.lightRg);
+  const hasTopTex = Boolean(tile.topTexMeta);
+  if (hasHeight && (tile.surfaceHeight!.length !== n || tile.seabedHeight!.length !== n)) {
+    throw new RangeError("RBT2 height array length mismatch");
+  }
+  if (hasLight && tile.lightRg!.byteLength !== n * 2) {
+    throw new RangeError("RBT2 lightRg length mismatch");
+  }
+  if (hasTopTex && tile.topTexMeta!.length !== n) {
+    throw new RangeError("RBT2 topTexMeta length mismatch");
+  }
+
+  let flags = 0;
+  if (hasHeight) flags |= WORLD_MAP_TILE_FLAG_HEIGHT;
+  if (hasLight) flags |= WORLD_MAP_TILE_FLAG_LIGHT;
+  if (hasTopTex) flags |= WORLD_MAP_TILE_FLAG_TOP_TEX;
+  if (tile.hasOverlayDelta) flags |= WORLD_MAP_TILE_FLAG_OVERLAY_DELTA;
+  if (tile.hasSynthesizedLight) flags |= WORLD_MAP_TILE_FLAG_SYNTH_LIGHT;
+
+  const eligPadded = (eligLen + 3) & ~3;
+  const totalBytes =
+    RBT2_HEADER_BYTES +
+    eligPadded +
+    n * 4 +
+    (hasHeight ? n * 4 : 0) +
+    (hasLight ? n * 2 : 0) +
+    (hasTopTex ? n * 2 : 0);
+
+  const out = new Uint8Array(totalBytes);
+  const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  dv.setUint32(0, WORLD_MAP_TILE_MAGIC, true);
+  dv.setUint16(4, WORLD_MAP_TILE_VERSION, true);
+  dv.setUint16(6, tile.tileSize, true);
+  dv.setUint16(8, tile.zoomLevel, true);
+  dv.setUint16(10, flags, true);
+  dv.setInt16(12, tile.minY, true);
+  dv.setInt16(14, tile.maxY, true);
+  dv.setInt32(16, tile.tileX, true);
+  dv.setInt32(20, tile.tileZ, true);
+  dv.setUint16(24, tile.eligibilityGridSize, true);
+  dv.setUint16(26, 0, true);
+  dv.setUint32(28, 0, true);
+
+  let off = RBT2_HEADER_BYTES;
+  out.set(tile.eligibilityGrid, off);
+  off += eligPadded;
+  out.set(tile.colorRgba, off);
+  off += n * 4;
+
+  if (hasHeight) {
+    const sh = tile.surfaceHeight!;
+    const sb = tile.seabedHeight!;
+    for (let i = 0; i < n; i++) {
+      dv.setInt16(off + i * 2, sh[i]!, true);
+    }
+    off += n * 2;
+    for (let i = 0; i < n; i++) {
+      dv.setInt16(off + i * 2, sb[i]!, true);
+    }
+    off += n * 2;
+  }
+  if (hasLight) {
+    out.set(tile.lightRg!, off);
+    off += n * 2;
+  }
+  if (hasTopTex) {
+    const tm = tile.topTexMeta!;
+    for (let i = 0; i < n; i++) {
+      dv.setUint16(off + i * 2, tm[i]!, true);
+    }
+  }
+  return out;
+}
+
+export function decodeWorldMapTileBinary(bytes: ArrayBuffer | Uint8Array): WorldMapTileData {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (u8.byteLength < RBT2_HEADER_BYTES) {
+    throw new RangeError(`Truncated RBT2 tile buffer (${u8.byteLength}B)`);
+  }
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const magic = dv.getUint32(0, true);
+  if (magic !== WORLD_MAP_TILE_MAGIC) {
+    throw new RangeError(`Invalid RBT2 magic: 0x${magic.toString(16)}`);
+  }
+  const version = dv.getUint16(4, true);
+  if (version !== WORLD_MAP_TILE_VERSION) {
+    throw new RangeError(`Unsupported RBT2 version: ${version}`);
+  }
+  const tileSize = dv.getUint16(6, true);
+  const zoomLevel = dv.getUint16(8, true) as WorldMapZoomLevel;
+  const flags = dv.getUint16(10, true);
+  const minY = dv.getInt16(12, true);
+  const maxY = dv.getInt16(14, true);
+  const tileX = dv.getInt32(16, true);
+  const tileZ = dv.getInt32(20, true);
+  const eligibilityGridSize = dv.getUint16(24, true);
+
+  const n = tileSize * tileSize;
+  const eligLen = eligibilityGridSize * eligibilityGridSize;
+  const eligPadded = (eligLen + 3) & ~3;
+  const hasHeight = (flags & WORLD_MAP_TILE_FLAG_HEIGHT) !== 0;
+  const hasLight = (flags & WORLD_MAP_TILE_FLAG_LIGHT) !== 0;
+  const hasTopTex = (flags & WORLD_MAP_TILE_FLAG_TOP_TEX) !== 0;
+  const expectedBytes =
+    RBT2_HEADER_BYTES +
+    eligPadded +
+    n * 4 +
+    (hasHeight ? n * 4 : 0) +
+    (hasLight ? n * 2 : 0) +
+    (hasTopTex ? n * 2 : 0);
+  if (u8.byteLength < expectedBytes) {
+    throw new RangeError(`Truncated RBT2 payload: expected ${expectedBytes}B, got ${u8.byteLength}B`);
+  }
+
+  let off = RBT2_HEADER_BYTES;
+  const eligibilityGrid = u8.slice(off, off + eligLen);
+  off += eligPadded;
+  const colorRgba = u8.slice(off, off + n * 4);
+  off += n * 4;
+
+  let surfaceHeight: Int16Array | undefined;
+  let seabedHeight: Int16Array | undefined;
+  if (hasHeight) {
+    surfaceHeight = new Int16Array(n);
+    for (let i = 0; i < n; i++) surfaceHeight[i] = dv.getInt16(off + i * 2, true);
+    off += n * 2;
+    seabedHeight = new Int16Array(n);
+    for (let i = 0; i < n; i++) seabedHeight[i] = dv.getInt16(off + i * 2, true);
+    off += n * 2;
+  }
+
+  let lightRg: Uint8Array | undefined;
+  if (hasLight) {
+    lightRg = u8.slice(off, off + n * 2);
+    off += n * 2;
+  }
+
+  let topTexMeta: Uint16Array | undefined;
+  if (hasTopTex) {
+    topTexMeta = new Uint16Array(n);
+    for (let i = 0; i < n; i++) topTexMeta[i] = dv.getUint16(off + i * 2, true);
+  }
+
+  return {
+    tileSize,
+    zoomLevel,
+    tileX,
+    tileZ,
+    minY,
+    maxY,
+    hasOverlayDelta: (flags & WORLD_MAP_TILE_FLAG_OVERLAY_DELTA) !== 0,
+    hasSynthesizedLight: (flags & WORLD_MAP_TILE_FLAG_SYNTH_LIGHT) !== 0,
+    eligibilityGridSize,
+    eligibilityGrid,
+    colorRgba,
+    ...(surfaceHeight ? { surfaceHeight } : {}),
+    ...(seabedHeight ? { seabedHeight } : {}),
+    ...(lightRg ? { lightRg } : {}),
+    ...(topTexMeta ? { topTexMeta } : {}),
+  };
 }

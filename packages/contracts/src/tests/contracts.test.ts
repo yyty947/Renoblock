@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  chunkKey,
+  computeConnectedChunkIslands,
   coordsFromIndex,
+  decodeWorldMapTileBinary,
+  encodeWorldMapTileBinary,
   formatStateStr,
   isApprovalBindingValid,
   isValidDimensionId,
@@ -9,11 +13,15 @@ import {
   makeBlockState,
   MC_1_21_11_VERSION_CONTEXT,
   normalizeDimensionId,
+  parseChunkKey,
   parseStateStr,
   posKey,
   resolveZoneIntentRule,
   voxelIndex,
   VoxelPresence,
+  WORLD_MAP_ELIG_GREEN,
+  WORLD_MAP_ELIG_YELLOW,
+  WORLD_MAP_EMPTY_HEIGHT,
   type CoverageRegionSpec,
   type GroupedPatchArtifact,
   type PlanProposal,
@@ -278,4 +286,72 @@ test("D-29 Wave 0 contracts: DimensionId normalization, VersionContext, Coverage
     updatedAtIso: "2026-12-31T00:00:00Z",
   };
   assert.equal(note.quickTags?.length, 2);
+});
+
+test("D3-A1 Wave 0 contracts: ChunkWorkScope islands & RBT2 binary tile codec round-trip", () => {
+  assert.equal(chunkKey(-3, 5), "-3,5");
+  assert.deepEqual(parseChunkKey("-3,5"), { cx: -3, cz: 5 });
+  assert.equal(parseChunkKey("bad"), null);
+
+  // Two disjoint islands + one AI-bridged chunk merging into an island
+  const islands = computeConnectedChunkIslands(
+    "minecraft:overworld",
+    ["0,0", "1,0", "10,10"],
+    ["2,0"],
+    [{ id: "lbl_1", anchor: { cx: 0, cz: 0 }, label: "主基地" }],
+  );
+  assert.equal(islands.length, 2);
+  assert.equal(islands[0]!.label, "主基地");
+  assert.equal(islands[0]!.chunkCount, 3);
+  assert.equal(islands[0]!.aiChunkCount, 1);
+  assert.deepEqual(islands[0]!.boundsBlockXZ, { minX: 0, maxX: 47, minZ: 0, maxZ: 15 });
+  assert.equal(islands[1]!.chunkCount, 1);
+
+  // RBT2 binary tile encode/decode round-trip (4x4 miniature tile)
+  const tileSize = 4;
+  const n = tileSize * tileSize;
+  const eligibilityGrid = new Uint8Array(4);
+  eligibilityGrid[0] = WORLD_MAP_ELIG_GREEN;
+  eligibilityGrid[1] = WORLD_MAP_ELIG_YELLOW;
+  const colorRgba = new Uint8Array(n * 4);
+  colorRgba[0] = 90; colorRgba[1] = 160; colorRgba[2] = 60; colorRgba[3] = 255;
+  const surfaceHeight = new Int16Array(n).fill(WORLD_MAP_EMPTY_HEIGHT);
+  const seabedHeight = new Int16Array(n).fill(WORLD_MAP_EMPTY_HEIGHT);
+  surfaceHeight[0] = 64; seabedHeight[0] = 56;
+  const lightRg = new Uint8Array(n * 2);
+  lightRg[0] = 15 * 17; lightRg[1] = 12 * 17;
+  const topTexMeta = new Uint16Array(n);
+  topTexMeta[0] = 42;
+
+  const encoded = encodeWorldMapTileBinary({
+    tileSize,
+    zoomLevel: 1,
+    tileX: -2,
+    tileZ: 3,
+    minY: -64,
+    maxY: 319,
+    hasOverlayDelta: true,
+    hasSynthesizedLight: true,
+    eligibilityGridSize: 2,
+    eligibilityGrid,
+    colorRgba,
+    surfaceHeight,
+    seabedHeight,
+    lightRg,
+    topTexMeta,
+  });
+  const decoded = decodeWorldMapTileBinary(encoded);
+  assert.equal(decoded.tileSize, 4);
+  assert.equal(decoded.tileX, -2);
+  assert.equal(decoded.tileZ, 3);
+  assert.equal(decoded.minY, -64);
+  assert.equal(decoded.maxY, 319);
+  assert.equal(decoded.hasOverlayDelta, true);
+  assert.equal(decoded.hasSynthesizedLight, true);
+  assert.equal(decoded.eligibilityGrid[0], WORLD_MAP_ELIG_GREEN);
+  assert.equal(decoded.eligibilityGrid[1], WORLD_MAP_ELIG_YELLOW);
+  assert.equal(decoded.surfaceHeight?.[0], 64);
+  assert.equal(decoded.seabedHeight?.[0], 56);
+  assert.equal(decoded.lightRg?.[0], 255);
+  assert.equal(decoded.topTexMeta?.[0], 42);
 });
