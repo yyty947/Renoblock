@@ -17,14 +17,25 @@ import {
   type WorldMapTileData,
 } from "@renoblock/contracts";
 import {
+  classifyDecodedChunkEligibility,
+  classifyFastChunkEligibility,
   createDefaultWorldMapVisualResolver,
+  DecompressionLimitError,
   decodeRegionSlotBitmap,
+  decompressMcaChunkZeroAlloc,
   downsampleFourRbt2TilesToParent,
+  gunzipChunkZeroAlloc,
+  isFastChunkStatusFull,
   isRegionSlotBitSet,
+  parseFastChunkNbt,
   renderWorldMapTile,
   sampleSingleBlockIndexFromPackedLongs,
+  sampleSinglePackedU32,
   scanWorldMapOverview,
+  unpackNonSpanningU32,
+  unzlibChunkZeroAlloc,
   WorldMapTileCancelledError,
+  ZERO_ALLOC_SCRATCH_BYTES,
 } from "../index.js";
 
 // ---------------------------------------------------------------------------
@@ -1331,7 +1342,7 @@ test("P0 real-world City 3 multi-zoom performance & correctness: zoom=1, zoom=4,
   assert.equal(z4.tile.topTexMeta, undefined);
   assert.ok(z4.elapsedMs < 3500, `Expected City 3 zoom=4 <3.5s, took ${z4.elapsedMs}ms`);
 
-  // zoom=8 (1,-2): 13,894 chunks incl. 1,791 isLightOn=0 chunks — previously 9.6-10.9s, now well under 2.5s!
+  // zoom=8 (1,-2): 13,894 chunks incl. 1,791 isLightOn=0 chunks — direct sampling (NO 2x2 chunk mosaic!)
   const z8a = await renderWorldMapTile({
     worldDir: city3Dir,
     dataVersion: 4671,
@@ -1339,16 +1350,16 @@ test("P0 real-world City 3 multi-zoom performance & correctness: zoom=1, zoom=4,
     tileZ: -2,
     zoomLevel: 8,
   });
-  assert.ok(z8a.sampledChunkCount <= 4096, `Expected 1-of-(2x2) chunk sampling <=4096, got ${z8a.sampledChunkCount}`);
+  assert.ok(z8a.sampledChunkCount > 13_000, `Expected direct sampling of all populated chunks (>13,000), got ${z8a.sampledChunkCount}`);
   assert.ok(z8a.populatedPixelCount > 45_000, `Expected dense populated coverage >45k px, got ${z8a.populatedPixelCount}`);
   assert.equal(z8a.synthesizedChunkCount, 0, "zoom>=4 MUST NOT run 3D light BFS");
   assert.equal(z8a.tile.topTexMeta, undefined);
-  assert.ok(z8a.elapsedMs < 2500, `Expected City 3 zoom=8 (1,-2) <2.5s, took ${z8a.elapsedMs}ms`);
+  assert.ok(z8a.elapsedMs < 5000, `Expected City 3 zoom=8 (1,-2) direct 13.8k-chunk stream <5s, took ${z8a.elapsedMs}ms`);
   const z8Dec = decodeWorldMapTileBinary(z8a.binary);
   assert.equal(z8Dec.zoomLevel, 8);
   assert.deepEqual(z8Dec.surfaceHeight, z8a.tile.surfaceHeight);
 
-  // zoom=8 (0,-1): 5,750 isLightOn=0 chunks — previously 11.6s, now <2.5s!
+  // zoom=8 (0,-1): 5,792 chunks incl. incomplete/isLightOn=0 fringes — direct streaming <2.5s!
   const z8b = await renderWorldMapTile({
     worldDir: city3Dir,
     dataVersion: 4671,
@@ -1356,6 +1367,7 @@ test("P0 real-world City 3 multi-zoom performance & correctness: zoom=1, zoom=4,
     tileZ: -1,
     zoomLevel: 8,
   });
+  assert.ok(z8b.sampledChunkCount > 5_000, `Expected direct sampling of all populated chunks (>5,000), got ${z8b.sampledChunkCount}`);
   assert.equal(z8b.synthesizedChunkCount, 0);
   assert.ok(z8b.populatedPixelCount > 18_000);
   assert.ok(z8b.elapsedMs < 2500, `Expected City 3 zoom=8 (0,-1) <2.5s, took ${z8b.elapsedMs}ms`);
@@ -1523,4 +1535,635 @@ test("P0 downsampleFourRbt2TilesToParent produces valid RBT2 preserving color/he
   assert.deepEqual(rt.surfaceHeight, tile.surfaceHeight);
   assert.deepEqual(rt.seabedHeight, tile.seabedHeight);
   assert.deepEqual(rt.lightRg, tile.lightRg);
+});
+
+// ---------------------------------------------------------------------------
+// 9. Wave R2-A: Zero-Alloc Decompression, Skip-Reading Fast NBT Parser Parity,
+//    Direct Zoom>=8 Sampling (No 2x2 Mosaic) & Incomplete-Chunk BFS Bypass
+// ---------------------------------------------------------------------------
+
+test("R2-A zero-alloc decompression: scratch reuse, >1 MiB overflow fallback without silent truncation, and DecompressionLimitError", () => {
+  const makePattern = (len: number, seed: number): Uint8Array => {
+    const buf = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      buf[i] = (Math.imul(i + seed, 131) ^ (i >>> 8)) & 0xff;
+    }
+    return buf;
+  };
+
+  // 1. Sub-1MiB payloads reuse the exact same workerScratch backing ArrayBuffer (zero heap alloc!)
+  const smallA = makePattern(4096, 1);
+  const smallB = makePattern(8192, 7);
+  const outZ1 = unzlibChunkZeroAlloc(zlibSync(smallA));
+  assert.deepEqual(outZ1, smallA);
+  const scratchBufRef = outZ1.buffer;
+  const outZ2 = unzlibChunkZeroAlloc(zlibSync(smallB));
+  assert.deepEqual(outZ2, smallB);
+  assert.equal(outZ2.buffer, scratchBufRef, "Expected zero-alloc reuse of module workerScratch ArrayBuffer");
+
+  const outG1 = gunzipChunkZeroAlloc(gzipSync(smallA));
+  assert.deepEqual(outG1, smallA);
+  assert.equal(outG1.buffer, scratchBufRef, "Expected gunzipChunkZeroAlloc to reuse workerScratch");
+
+  // 2. Boundary around ZERO_ALLOC_SCRATCH_BYTES (1 MiB):
+  //    - 1MiB - 1 stays on zero-alloc scratch
+  //    - exact 1MiB and 1.5 MiB fall back to node:zlib WITHOUT silent truncation!
+  const underCap = makePattern(ZERO_ALLOC_SCRATCH_BYTES - 1, 11);
+  const outUnderZ = unzlibChunkZeroAlloc(zlibSync(underCap));
+  assert.equal(outUnderZ.byteLength, ZERO_ALLOC_SCRATCH_BYTES - 1);
+  assert.equal(outUnderZ.buffer, scratchBufRef);
+  assert.deepEqual(outUnderZ, underCap);
+
+  const exactCap = makePattern(ZERO_ALLOC_SCRATCH_BYTES, 13);
+  const outExactZ = unzlibChunkZeroAlloc(zlibSync(exactCap));
+  assert.equal(outExactZ.byteLength, ZERO_ALLOC_SCRATCH_BYTES);
+  assert.deepEqual(outExactZ, exactCap);
+  const outExactG = gunzipChunkZeroAlloc(gzipSync(exactCap));
+  assert.equal(outExactG.byteLength, ZERO_ALLOC_SCRATCH_BYTES);
+  assert.deepEqual(outExactG, exactCap);
+
+  const overCapLen = 1_500_000; // > 1 MiB
+  const overCap = makePattern(overCapLen, 19);
+  const overZ = zlibSync(overCap);
+  const overG = gzipSync(overCap);
+
+  const outOverZ = unzlibChunkZeroAlloc(overZ);
+  assert.equal(outOverZ.byteLength, overCapLen, "Must NOT silently truncate >1 MiB Zlib payload");
+  assert.deepEqual(outOverZ, overCap);
+
+  const outOverG = gunzipChunkZeroAlloc(overG);
+  assert.equal(outOverG.byteLength, overCapLen, "Must NOT silently truncate >1 MiB GZip payload");
+  assert.deepEqual(outOverG, overCap);
+
+  // 3. DecompressionLimitError enforcement below, at, and above 1 MiB
+  const payload64 = makePattern(64, 23);
+  const payload65 = makePattern(65, 29);
+  assert.deepEqual(unzlibChunkZeroAlloc(zlibSync(payload64), 64), payload64);
+  assert.deepEqual(gunzipChunkZeroAlloc(gzipSync(payload64), 64), payload64);
+  assert.throws(() => unzlibChunkZeroAlloc(zlibSync(payload65), 64), DecompressionLimitError);
+  assert.throws(() => gunzipChunkZeroAlloc(gzipSync(payload65), 64), DecompressionLimitError);
+
+  // Exact 1 MiB cap: exactCap passes, exactCap+1 throws DecompressionLimitError
+  assert.equal(unzlibChunkZeroAlloc(zlibSync(exactCap), ZERO_ALLOC_SCRATCH_BYTES).byteLength, ZERO_ALLOC_SCRATCH_BYTES);
+  const capPlusOne = makePattern(ZERO_ALLOC_SCRATCH_BYTES + 1, 31);
+  assert.throws(
+    () => unzlibChunkZeroAlloc(zlibSync(capPlusOne), ZERO_ALLOC_SCRATCH_BYTES),
+    DecompressionLimitError,
+  );
+  assert.throws(
+    () => gunzipChunkZeroAlloc(gzipSync(capPlusOne), ZERO_ALLOC_SCRATCH_BYTES),
+    DecompressionLimitError,
+  );
+
+  // Over-1MiB maxBytes limit enforced through node:zlib fallback
+  assert.throws(() => unzlibChunkZeroAlloc(overZ, 1_200_000), DecompressionLimitError);
+  assert.throws(() => gunzipChunkZeroAlloc(overG, 1_200_000), DecompressionLimitError);
+
+  // 4. decompressMcaChunkZeroAlloc dispatch (1=GZip, 2=Zlib, 3=Uncompressed, invalid)
+  assert.deepEqual(decompressMcaChunkZeroAlloc(gzipSync(smallA), 1), smallA);
+  assert.deepEqual(decompressMcaChunkZeroAlloc(zlibSync(smallA), 2), smallA);
+  assert.equal(decompressMcaChunkZeroAlloc(smallA, 3, 4096), smallA);
+  assert.throws(() => decompressMcaChunkZeroAlloc(smallA, 3, 4095), DecompressionLimitError);
+  assert.throws(() => decompressMcaChunkZeroAlloc(smallA, 4), RangeError);
+  assert.throws(() => decompressMcaChunkZeroAlloc(smallA, 0x82), RangeError);
+});
+
+test("R2-A parseFastChunkNbt + classifyFastChunkEligibility 1:1 parity vs nbtify + classifyDecodedChunkEligibility across modern, legacy, retrogen, blending, non-full, corrupt light & strict errors", async () => {
+  const serializeNbt = async (obj: Record<string, unknown>): Promise<Uint8Array> =>
+    new Uint8Array(
+      await NBT.write(obj as unknown as NBT.RootTagLike, {
+        endian: "big",
+        compression: null,
+        bedrockLevel: false,
+        rootName: "",
+      }),
+    );
+
+  const assertParity = async (
+    label: string,
+    rawNbtObj: Record<string, unknown>,
+    cx: number,
+    cz: number,
+    expectedDv?: number,
+  ) => {
+    const raw = await serializeNbt(rawNbtObj);
+    const nbtifyRes = await NBT.read(raw, {
+      endian: "big",
+      compression: null,
+      bedrockLevel: false,
+    });
+    const refReport = classifyDecodedChunkEligibility(
+      nbtifyRes.data as Record<string, unknown>,
+      cx,
+      cz,
+      expectedDv,
+    );
+    const fastParsed = parseFastChunkNbt(raw);
+    const fastReport = classifyFastChunkEligibility(fastParsed, cx, cz, expectedDv);
+
+    assert.equal(fastReport.stability, refReport.stability, `[${label}] stability mismatch`);
+    assert.equal(fastReport.trafficLight, refReport.trafficLight, `[${label}] trafficLight mismatch`);
+    assert.equal(fastReport.writable, refReport.writable, `[${label}] writable mismatch`);
+    assert.equal(
+      fastReport.canFillAbsentSectionsAsAir,
+      refReport.canFillAbsentSectionsAsAir,
+      `[${label}] canFillAbsentSectionsAsAir mismatch`,
+    );
+    assert.equal(fastReport.status, refReport.status, `[${label}] status mismatch`);
+    assert.equal(fastReport.dataVersion, refReport.dataVersion, `[${label}] dataVersion mismatch`);
+    assert.equal(fastReport.hasBlendingData, refReport.hasBlendingData, `[${label}] hasBlendingData mismatch`);
+    assert.equal(
+      fastReport.hasBelowZeroRetrogen,
+      refReport.hasBelowZeroRetrogen,
+      `[${label}] hasBelowZeroRetrogen mismatch`,
+    );
+    assert.equal(fastReport.hasLegacySections, refReport.hasLegacySections, `[${label}] hasLegacySections mismatch`);
+    return { fastParsed, fastReport, refData: nbtifyRes.data as Record<string, unknown> };
+  };
+
+  // 1. Modern 1.21.11 chunk with heavy skipped tags, properties, 4x4x4 biomes, valid light & light-only boundary section
+  const biomeIndices = Array.from({ length: 64 }, (_, i) => i % 3);
+  const bl = makeNibbleArray(5);
+  setNibble(bl, 3, 2, 7, 14);
+  const sl = makeNibbleArray(15);
+  setNibble(sl, 1, 4, 9, 8);
+  const modernChunk: Record<string, unknown> = {
+    // Heavy irrelevant tags that MUST be skipped with zero allocation:
+    structures: { starts: { village: { id: "minecraft:village", ChunkX: new NBT.Int32(0) } }, References: {} },
+    block_entities: [{ id: "minecraft:chest", x: new NBT.Int32(1), y: new NBT.Int32(64), z: new NBT.Int32(1), Items: [] }],
+    entities: [{ id: "minecraft:pig", Pos: [1.5, 65.0, 2.5] }],
+    Heightmaps: { WORLD_SURFACE: new BigInt64Array(37), MOTION_BLOCKING: new BigInt64Array(37) },
+    PostProcessing: [[], [new NBT.Int16(1), new NBT.Int16(2)]],
+    block_ticks: [{ i: "minecraft:water", p: new NBT.Int32(0), t: new NBT.Int32(1), x: new NBT.Int32(0), y: new NBT.Int32(64), z: new NBT.Int32(0) }],
+    fluid_ticks: [],
+    CarvingMasks: { AIR: new Int8Array(128) },
+    Lights: [[new NBT.Int16(4)]],
+    InhabitedTime: 12345n,
+    LastUpdate: 999999n,
+    DataVersion: new NBT.Int32(4671),
+    xPos: new NBT.Int32(3),
+    zPos: new NBT.Int32(-2),
+    Status: "minecraft:full",
+    isLightOn: new NBT.Int8(1),
+    UpgradeData: {}, // empty UpgradeData stays GREEN!
+    sections: [
+      { Y: new NBT.Int8(-5), SkyLight: makeNibbleArray(0) }, // valid light-only boundary section
+      makeFlatFloorSection(
+        4,
+        0,
+        "minecraft:oak_stairs",
+        [{ lx: 5, ly: 1, lz: 6, Name: "minecraft:lantern", Properties: { hanging: "true", waterlogged: "false" } }],
+        {
+          biomePalette: ["minecraft:plains", "minecraft:desert", "minecraft:jungle"],
+          biomeIndices,
+          blockLight: bl,
+          skyLight: sl,
+        },
+      ),
+    ],
+  };
+
+  const rModern = await assertParity("modern_1.21.11", modernChunk, 3, -2, 4671);
+  assert.equal(rModern.fastReport.trafficLight, "green");
+  assert.equal(rModern.fastParsed.isLightOn, true);
+  assert.equal(rModern.fastParsed.hasNonEmptyUpgradeData, false);
+  assert.equal(rModern.fastParsed.sections.length, 2);
+  assert.equal(rModern.fastParsed.sections[0]!.sy, -5);
+  assert.equal(rModern.fastParsed.sections[0]!.blockPalette, null);
+  assert.equal(rModern.fastParsed.sections[0]!.hasCorruptBlockStates, false);
+
+  const sec4 = rModern.fastParsed.sections[1]!;
+  assert.equal(sec4.sy, 4);
+  assert.equal(sec4.hasCorruptBlockStates, false);
+  assert.equal(sec4.hasCorruptLightArray, false);
+  assert.ok(sec4.blockPalette && sec4.blockDataU32);
+  assert.ok(sec4.biomePalette && sec4.biomeDataU32);
+  assert.equal(sec4.blockLight?.byteLength, 2048);
+  assert.equal(sec4.skyLight?.byteLength, 2048);
+
+  // Verify unpacked blockDataU32 and biomeDataU32 bit-for-bit parity
+  const unpackedBlocks = unpackNonSpanningU32(sec4.blockDataU32, sec4.blockDataLongCount, 4096, 4, sec4.blockPalette.length);
+  const lanternIdx = unpackedBlocks[(1 << 8) | (6 << 4) | 5]!;
+  assert.equal(sec4.blockPalette[lanternIdx]!.name, "minecraft:lantern");
+  assert.deepEqual(sec4.blockPalette[lanternIdx]!.properties, { hanging: "true", waterlogged: "false" });
+  const unpackedBiomes = unpackNonSpanningU32(sec4.biomeDataU32, sec4.biomeDataLongCount, 64, 2, sec4.biomePalette.length);
+  assert.deepEqual(Array.from(unpackedBiomes), biomeIndices);
+
+  // 2. blending_data stays GREEN
+  const rBlend = await assertParity(
+    "blending_data_green",
+    { ...modernChunk, blending_data: { min_section: new NBT.Int32(-4), max_section: new NBT.Int32(20) } },
+    3,
+    -2,
+    4671,
+  );
+  assert.equal(rBlend.fastReport.trafficLight, "green");
+  assert.equal(rBlend.fastReport.hasBlendingData, true);
+
+  // 3. below_zero_retrogen -> YELLOW
+  const rRetrogen = await assertParity(
+    "below_zero_retrogen",
+    { ...modernChunk, below_zero_retrogen: { target_status: "minecraft:full" } },
+    3,
+    -2,
+    4671,
+  );
+  assert.equal(rRetrogen.fastReport.stability, "retrogen_pending");
+  assert.equal(rRetrogen.fastReport.trafficLight, "yellow");
+
+  // 4. Non-empty UpgradeData -> YELLOW
+  const rUpgrade = await assertParity(
+    "upgrade_data_non_empty",
+    { ...modernChunk, UpgradeData: { Sides: new NBT.Int8(1) } },
+    3,
+    -2,
+    4671,
+  );
+  assert.equal(rUpgrade.fastReport.stability, "retrogen_pending");
+  assert.equal(rUpgrade.fastReport.trafficLight, "yellow");
+  assert.equal(rUpgrade.fastParsed.hasNonEmptyUpgradeData, true);
+
+  // 5. Non-full status ("minecraft:structure_starts") -> YELLOW; isFastChunkStatusFull check
+  const rIncomplete = await assertParity(
+    "structure_starts",
+    { ...modernChunk, Status: "minecraft:structure_starts", isLightOn: new NBT.Int8(0) },
+    3,
+    -2,
+    4671,
+  );
+  assert.equal(rIncomplete.fastReport.stability, "incomplete");
+  assert.equal(rIncomplete.fastReport.trafficLight, "yellow");
+  assert.equal(isFastChunkStatusFull("full"), true);
+  assert.equal(isFastChunkStatusFull("minecraft:full"), true);
+  assert.equal(isFastChunkStatusFull("minecraft:structure_starts"), false);
+  assert.equal(isFastChunkStatusFull("unknown"), false);
+
+  // 6. Legacy pre-1.18 Level.Sections -> YELLOW
+  const legacyChunk: Record<string, unknown> = {
+    DataVersion: new NBT.Int32(2730),
+    Level: {
+      xPos: new NBT.Int32(1),
+      zPos: new NBT.Int32(2),
+      Status: "full",
+      isLightOn: new NBT.Int8(1),
+      Sections: [
+        {
+          Y: new NBT.Int8(4),
+          Palette: [{ Name: "minecraft:air" }, { Name: "minecraft:stone" }],
+          BlockStates: packNonSpanning(new Array<number>(4096).fill(1), 4),
+        },
+      ],
+    },
+  };
+  const rLegacy = await assertParity("legacy_pre118", legacyChunk, 1, 2, 4671);
+  assert.equal(rLegacy.fastReport.stability, "legacy_unconverted");
+  assert.equal(rLegacy.fastReport.trafficLight, "yellow");
+  assert.equal(rLegacy.fastParsed.hasLegacyLevelContainer, true);
+  assert.equal(rLegacy.fastParsed.sections[0]!.isLegacyPre118, true);
+  assert.equal(rLegacy.fastParsed.sections[0]!.blockPalette?.length, 2);
+  assert.ok(rLegacy.fastParsed.sections[0]!.blockDataU32);
+
+  // 7. Corrupt light array (wrong byte length & wrong tag type)
+  const corruptLightChunk: Record<string, unknown> = {
+    ...modernChunk,
+    sections: [
+      {
+        Y: new NBT.Int8(4),
+        block_states: { palette: [{ Name: "minecraft:stone" }] },
+        BlockLight: new Int8Array(1024), // corrupt != 2048
+        SkyLight: new NBT.Int32(99), // corrupt tag type
+      },
+    ],
+  };
+  const rCorruptLight = await assertParity("corrupt_light", corruptLightChunk, 3, -2, 4671);
+  assert.equal(rCorruptLight.fastParsed.sections[0]!.hasCorruptLightArray, true);
+  assert.equal(rCorruptLight.fastParsed.sections[0]!.blockLight, null);
+  assert.equal(rCorruptLight.fastParsed.sections[0]!.skyLight, null);
+
+  // 8. Slot mismatch (wrong xPos int & non-strict-int TAG_Float zPos) -> RED
+  const rMismatch = await assertParity("slot_mismatch_int", { ...modernChunk, xPos: new NBT.Int32(99) }, 3, -2, 4671);
+  assert.equal(rMismatch.fastReport.stability, "slot_mismatch");
+  assert.equal(rMismatch.fastReport.trafficLight, "red");
+
+  const rMismatchFloat = await assertParity(
+    "slot_mismatch_float",
+    { ...modernChunk, zPos: new NBT.Float32(-2) },
+    3,
+    -2,
+    4671,
+  );
+  assert.equal(rMismatchFloat.fastReport.stability, "slot_mismatch");
+  assert.equal(rMismatchFloat.fastReport.trafficLight, "red");
+
+  // 9. Missing DataVersion (MUST stay 0, NEVER forged to 4671!) & mismatched expectedDataVersion -> RED
+  const { DataVersion: _omitDv, ...noDvChunk } = modernChunk;
+  const rNoDv = await assertParity("missing_dv", noDvChunk, 3, -2, 4671);
+  assert.equal(rNoDv.fastParsed.dataVersion, 0);
+  assert.equal(rNoDv.fastReport.stability, "unsupported_version");
+  assert.equal(rNoDv.fastReport.trafficLight, "red");
+
+  const rWrongDv = await assertParity("mismatched_dv", modernChunk, 3, -2, 4780);
+  assert.equal(rWrongDv.fastReport.stability, "unsupported_version");
+  assert.equal(rWrongDv.fastReport.trafficLight, "red");
+
+  // 10. Strict corrupt sections & corrupt block_states cases
+  await assertParity("missing_Y", { ...modernChunk, sections: [{ block_states: { palette: [{ Name: "minecraft:stone" }] } }] }, 3, -2, 4671);
+  await assertParity("float_Y", { ...modernChunk, sections: [{ Y: new NBT.Float32(4), block_states: { palette: [{ Name: "minecraft:stone" }] } }] }, 3, -2, 4671);
+  await assertParity(
+    "dup_Y",
+    {
+      ...modernChunk,
+      sections: [
+        { Y: new NBT.Int8(4), block_states: { palette: [{ Name: "minecraft:stone" }] } },
+        { Y: new NBT.Int8(4), block_states: { palette: [{ Name: "minecraft:dirt" }] } },
+      ],
+    },
+    3,
+    -2,
+    4671,
+  );
+  await assertParity("non_compound_section", { ...modernChunk, sections: [new NBT.Int32(1)] }, 3, -2, 4671);
+
+  const corruptBsCases: Array<[string, Record<string, unknown>]> = [
+    ["single_palette_with_data", { palette: [{ Name: "minecraft:stone" }], data: new BigInt64Array(256) }],
+    ["empty_palette_name", { palette: [{ Name: "" }] }],
+    ["missing_palette_name", { palette: [{}] }],
+    ["bad_data_length", { palette: [{ Name: "minecraft:air" }, { Name: "minecraft:stone" }], data: new BigInt64Array(10) }],
+    ["missing_data_multi", { palette: [{ Name: "minecraft:air" }, { Name: "minecraft:stone" }] }],
+    ["non_compound_palette_entry", { palette: ["minecraft:stone"] }],
+  ];
+  for (const [caseName, bsObj] of corruptBsCases) {
+    const raw = await serializeNbt({
+      ...modernChunk,
+      sections: [{ Y: new NBT.Int8(4), block_states: bsObj }],
+    });
+    const parsed = parseFastChunkNbt(raw);
+    assert.equal(parsed.sections[0]!.hasCorruptBlockStates, true, `Expected hasCorruptBlockStates=true for ${caseName}`);
+  }
+
+  // Truncated / non-compound binary NBT MUST throw RangeError
+  assert.throws(() => parseFastChunkNbt(new Uint8Array([1, 0, 0])), RangeError);
+  assert.throws(() => parseFastChunkNbt(new Uint8Array([10, 0])), RangeError);
+});
+
+test("R2-A real-world read-only 1:1 parity on City 3 compressed/region/r.4.-7.mca (every populated chunk)", async (t) => {
+  const city3Dir = resolveLocalRealWorld("City 3 compressed");
+  if (!city3Dir) {
+    t.skip("temp/存档或建筑/City 3 compressed not present");
+    return;
+  }
+  const regionPath = path.join(city3Dir, "region", "r.4.-7.mca");
+  if (!fs.existsSync(regionPath)) {
+    t.skip("City 3 compressed/region/r.4.-7.mca not present");
+    return;
+  }
+
+  const statBefore = fs.statSync(regionPath);
+  const regBuf = fs.readFileSync(regionPath);
+  const rx = 4;
+  const rz = -7;
+
+  let checkedChunks = 0;
+  let greenCount = 0;
+  let yellowCount = 0;
+  let redCount = 0;
+
+  for (let slot = 0; slot < 1024; slot++) {
+    const loc = regBuf.readUInt32BE(slot * 4);
+    if (loc === 0) continue;
+    const off = (loc >>> 8) * 4096;
+    if (off < 8192 || off + 5 > regBuf.length) continue;
+    const len = regBuf.readUInt32BE(off);
+    const comp = regBuf[off + 4]!;
+    if ((comp & 0x80) !== 0 || comp < 1 || comp > 3 || len <= 1 || off + 4 + len > regBuf.length) {
+      continue;
+    }
+
+    const lx = slot & 31;
+    const lz = slot >>> 5;
+    const cx = rx * 32 + lx;
+    const cz = rz * 32 + lz;
+    const payload = regBuf.subarray(off + 5, off + 4 + len);
+
+    const raw = decompressMcaChunkZeroAlloc(payload, comp);
+    // Copy raw for nbtify comparison BEFORE next zero-alloc call
+    const rawCopy = raw.slice();
+    const fastParsed = parseFastChunkNbt(raw);
+    const fastReport = classifyFastChunkEligibility(fastParsed, cx, cz, 4671);
+
+    const nbtifyParsed = await NBT.read(rawCopy, {
+      endian: "big",
+      compression: null,
+      bedrockLevel: false,
+    });
+    const refNbt = nbtifyParsed.data as Record<string, unknown>;
+    const refReport = classifyDecodedChunkEligibility(refNbt, cx, cz, 4671);
+
+    assert.equal(fastReport.stability, refReport.stability, `chunk (${cx},${cz}) stability`);
+    assert.equal(fastReport.trafficLight, refReport.trafficLight, `chunk (${cx},${cz}) trafficLight`);
+    assert.equal(fastReport.writable, refReport.writable, `chunk (${cx},${cz}) writable`);
+    assert.equal(fastReport.status, refReport.status, `chunk (${cx},${cz}) status`);
+    assert.equal(fastReport.dataVersion, refReport.dataVersion, `chunk (${cx},${cz}) dataVersion`);
+    assert.equal(fastReport.hasBlendingData, refReport.hasBlendingData, `chunk (${cx},${cz}) hasBlendingData`);
+    assert.equal(fastReport.hasBelowZeroRetrogen, refReport.hasBelowZeroRetrogen, `chunk (${cx},${cz}) hasBelowZeroRetrogen`);
+    assert.equal(fastReport.hasLegacySections, refReport.hasLegacySections, `chunk (${cx},${cz}) hasLegacySections`);
+
+    // Spot-check block & biome sampling parity on every 16th chunk
+    if ((checkedChunks & 15) === 0 && Array.isArray(refNbt.sections)) {
+      const refSections = refNbt.sections as Array<Record<string, unknown>>;
+      assert.equal(fastParsed.sections.length, refSections.length, `chunk (${cx},${cz}) section count`);
+      for (let si = 0; si < refSections.length; si++) {
+        const refSec = refSections[si]!;
+        const fastSec = fastParsed.sections[si]!;
+        assert.equal(fastSec.sy, Number((refSec.Y as { valueOf(): number }).valueOf()));
+        const refBs = refSec.block_states as { palette?: Array<{ Name: string }>; data?: BigInt64Array } | undefined;
+        if (refBs && Array.isArray(refBs.palette) && refBs.palette.length > 1 && refBs.data instanceof BigInt64Array) {
+          assert.ok(fastSec.blockDataU32 && fastSec.blockPalette);
+          assert.equal(fastSec.blockPalette.length, refBs.palette.length);
+          const bits = Math.max(4, Math.ceil(Math.log2(refBs.palette.length)));
+          const epl = Math.floor(64 / bits);
+          const mask = (1 << bits) - 1;
+          for (const sampleIdx of [0, 17, 513, 2047, 4095]) {
+            const refP = sampleSingleBlockIndexFromPackedLongs(refBs.data, refBs.palette.length, sampleIdx);
+            const fastP = sampleSinglePackedU32(
+              fastSec.blockDataU32,
+              fastSec.blockDataLongCount,
+              bits,
+              epl,
+              mask,
+              fastSec.blockPalette.length,
+              sampleIdx,
+            );
+            assert.equal(fastP, refP, `chunk (${cx},${cz}) sy=${fastSec.sy} idx=${sampleIdx}`);
+            assert.equal(fastSec.blockPalette[fastP]!.name, refBs.palette[refP]!.Name);
+          }
+        }
+      }
+    }
+
+    if (fastReport.trafficLight === "green") greenCount++;
+    else if (fastReport.trafficLight === "yellow") yellowCount++;
+    else redCount++;
+    checkedChunks++;
+  }
+
+  assert.ok(checkedChunks > 0, "Expected populated chunks in r.4.-7.mca");
+  assert.equal(greenCount + yellowCount + redCount, checkedChunks);
+  const statAfter = fs.statSync(regionPath);
+  assert.equal(statAfter.mtimeMs, statBefore.mtimeMs, "r.4.-7.mca must remain strictly read-only");
+});
+
+test("R2-A zoom=8 and zoom=16 sample every populated chunk directly with ZERO 2x2 chunk mosaic duplication", async () => {
+  const worldDir = makeTempWorldDir("r2a-no-mosaic");
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    await writeLevelDat(worldDir, { dataVersion: 4671 });
+
+    // 4 adjacent distinct chunks in a 2x2 block: each with a distinct material & distinct height!
+    // (0,0): gold_block    at Y=64 (sy=4, ly=0) — GREEN
+    // (1,0): diamond_block at Y=72 (sy=4, ly=8) — GREEN
+    // (0,1): emerald_block at Y=80 (sy=5, ly=0) — GREEN
+    // (1,1): red_wool      at Y=88 (sy=5, ly=8) — RED (slot mismatch to also verify eligibility isn't skipped!)
+    const c00 = makeChunkNbt(0, 0, [makeFlatFloorSection(4, 0, "minecraft:gold_block")]);
+    const c10 = makeChunkNbt(1, 0, [makeFlatFloorSection(4, 8, "minecraft:diamond_block")]);
+    const c01 = makeChunkNbt(0, 1, [makeFlatFloorSection(5, 0, "minecraft:emerald_block")]);
+    const c11 = makeChunkNbt(1, 1, [makeFlatFloorSection(5, 8, "minecraft:red_wool")], {
+      xPosOverride: 99,
+    });
+
+    fs.writeFileSync(
+      path.join(worldDir, "region", "r.0.0.mca"),
+      await buildMcaBuffer([
+        { lx: 0, lz: 0, nbt: c00 },
+        { lx: 1, lz: 0, nbt: c10 },
+        { lx: 0, lz: 1, nbt: c01 },
+        { lx: 1, lz: 1, nbt: c11 },
+      ]),
+    );
+
+    const resolver = createDefaultWorldMapVisualResolver();
+    const goldRgb = resolver("minecraft:gold_block", "minecraft:plains");
+    const diamondRgb = resolver("minecraft:diamond_block", "minecraft:plains");
+    const emeraldRgb = resolver("minecraft:emerald_block", "minecraft:plains");
+    const redRgb = resolver("minecraft:red_wool", "minecraft:plains");
+
+    // zoom=8: each chunk covers 2x2 pixels -> (0..1,0..1), (2..3,0..1), (0..1,2..3), (2..3,2..3)
+    const z8 = await renderWorldMapTile({
+      worldDir,
+      tileX: 0,
+      tileZ: 0,
+      zoomLevel: 8,
+    });
+    assert.equal(z8.sampledChunkCount, 4, "zoom=8 MUST sample all 4 distinct chunks directly");
+    assert.equal(z8.populatedPixelCount, 16, "4 chunks * 2x2 pixels = 16 populated pixels");
+    assert.equal(z8.tile.eligibilityGrid[0], WORLD_MAP_ELIG_RED, "RED chunk (1,1) MUST NOT be skipped by 2x2 sampling");
+
+    const checkPx = (tile: WorldMapTileData, px: number, pz: number, expectedY: number, rgb: { r: number; g: number; b: number }) => {
+      const idx = pixelIdxOf(256, px, pz);
+      assert.equal(tile.surfaceHeight![idx], expectedY, `pixel (${px},${pz}) surfaceHeight`);
+      assert.equal(tile.colorRgba[idx * 4], rgb.r, `pixel (${px},${pz}) R`);
+      assert.equal(tile.colorRgba[idx * 4 + 1], rgb.g, `pixel (${px},${pz}) G`);
+      assert.equal(tile.colorRgba[idx * 4 + 2], rgb.b, `pixel (${px},${pz}) B`);
+    };
+
+    checkPx(z8.tile, 0, 0, 64, goldRgb);
+    checkPx(z8.tile, 1, 1, 64, goldRgb);
+    checkPx(z8.tile, 2, 0, 72, diamondRgb);
+    checkPx(z8.tile, 3, 1, 72, diamondRgb);
+    checkPx(z8.tile, 0, 2, 80, emeraldRgb);
+    checkPx(z8.tile, 1, 3, 80, emeraldRgb);
+    checkPx(z8.tile, 2, 2, 88, redRgb);
+    checkPx(z8.tile, 3, 3, 88, redRgb);
+
+    // zoom=16: each chunk covers 1x1 pixel -> (0,0), (1,0), (0,1), (1,1)
+    const z16 = await renderWorldMapTile({
+      worldDir,
+      tileX: 0,
+      tileZ: 0,
+      zoomLevel: 16,
+    });
+    assert.equal(z16.sampledChunkCount, 4, "zoom=16 MUST sample all 4 distinct chunks directly");
+    assert.equal(z16.populatedPixelCount, 4);
+    checkPx(z16.tile, 0, 0, 64, goldRgb);
+    checkPx(z16.tile, 1, 0, 72, diamondRgb);
+    checkPx(z16.tile, 0, 1, 80, emeraldRgb);
+    checkPx(z16.tile, 1, 1, 88, redRgb);
+  } finally {
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});
+
+test("R2-A incomplete Status=minecraft:structure_starts with isLightOn=0 skips synthesized 3D BFS (fast daylight fallback) unless delta-dirty", async () => {
+  const worldDir = makeTempWorldDir("r2a-incomplete-bfs");
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    await writeLevelDat(worldDir, { dataVersion: 4671 });
+
+    // Incomplete chunk (0,0): Status="minecraft:structure_starts", isLightOn=0,
+    // stone floor at Y=64 + lantern at (8, 65, 8) + uninitialized all-0 SkyLight array!
+    const secIncomplete = makeFlatFloorSection(
+      4,
+      0,
+      "minecraft:stone",
+      [{ lx: 8, ly: 1, lz: 8, Name: "minecraft:lantern" }],
+      { skyLight: makeNibbleArray(0) },
+    );
+    const incompleteChunk = makeChunkNbt(0, 0, [secIncomplete], {
+      status: "minecraft:structure_starts",
+      isLightOn: 0,
+    });
+
+    fs.writeFileSync(
+      path.join(worldDir, "region", "r.0.0.mca"),
+      await buildMcaBuffer([{ lx: 0, lz: 0, nbt: incompleteChunk }]),
+    );
+
+    // 1. Without deltas: MUST NOT trigger synthesized 3D BFS; fast daylight fallback (sky=15, block=0)!
+    const noDelta = await renderWorldMapTile({
+      worldDir,
+      tileX: 0,
+      tileZ: 0,
+      zoomLevel: 1,
+    });
+    assert.equal(noDelta.synthesizedChunkCount, 0, "Incomplete chunk MUST NOT trigger synthesized 3D BFS without deltas");
+    assert.equal(noDelta.tile.hasSynthesizedLight, false);
+    assert.equal(noDelta.tile.eligibilityGrid[0], WORLD_MAP_ELIG_YELLOW);
+
+    const idxCenter = pixelIdxOf(256, 8, 8);
+    const idxNeighbor = pixelIdxOf(256, 9, 8);
+    assert.equal(noDelta.tile.lightRg![idxCenter * 2], 0, "Fast daylight fallback sets blockLight=0");
+    assert.equal(noDelta.tile.lightRg![idxCenter * 2 + 1], 15 * 17, "Fast daylight fallback sets skyLight=15 on surface");
+    assert.equal(noDelta.tile.lightRg![idxNeighbor * 2], 0, "No 3D BFS propagation to neighbor pixel");
+    assert.equal(noDelta.tile.lightRg![idxNeighbor * 2 + 1], 15 * 17);
+
+    // 2. slice_y mode without deltas: still synthesizedChunkCount === 0, sky=0, block=0
+    const sliceRes = await renderWorldMapTile({
+      worldDir,
+      mode: "slice_y",
+      cutY: 64,
+      tileX: 0,
+      tileZ: 0,
+      zoomLevel: 1,
+    });
+    assert.equal(sliceRes.synthesizedChunkCount, 0);
+    assert.equal(sliceRes.tile.lightRg![idxNeighbor * 2], 0);
+    assert.equal(sliceRes.tile.lightRg![idxNeighbor * 2 + 1], 0);
+
+    // 3. With uncommitted delta inside this incomplete chunk: deltaSet.dirtyChunkKeys DOES trigger BFS!
+    const withDelta = await renderWorldMapTile({
+      worldDir,
+      tileX: 0,
+      tileZ: 0,
+      zoomLevel: 1,
+      uncommittedDeltas: new Map<string, string | null>([["4,65,4", "minecraft:sea_lantern"]]),
+    });
+    assert.ok(withDelta.synthesizedChunkCount >= 1, "Delta-dirty incomplete chunk MUST run synthesized 3D BFS");
+    assert.equal(withDelta.tile.hasSynthesizedLight, true);
+    const idxDelta = pixelIdxOf(256, 4, 4);
+    const idxDeltaAdj = pixelIdxOf(256, 5, 4);
+    assert.equal(Math.round(withDelta.tile.lightRg![idxDelta * 2]! / 17), 15);
+    assert.equal(Math.round(withDelta.tile.lightRg![idxDeltaAdj * 2]! / 17), 14);
+  } finally {
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
 });

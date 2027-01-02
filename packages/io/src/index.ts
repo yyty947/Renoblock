@@ -5,6 +5,7 @@ export * from "./litematic.js";
 export * from "./schem.js";
 export * from "./structure-nbt.js";
 export * from "./blueprint.js";
+export * from "./fast-chunk-nbt.js";
 export * from "./mca-reader.js";
 export * from "./mca-writer.js";
 export * from "./world-map-scanner.js";

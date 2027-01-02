@@ -1,8 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import zlib from "node:zlib";
-import * as NBT from "nbtify";
 import {
   encodeWorldMapTileBinary,
   makeBlockState,
@@ -20,11 +18,18 @@ import {
   type WorldMapTileData,
   type WorldMapZoomLevel,
 } from "@renoblock/contracts";
-import { DecompressionLimitError } from "./gzip.js";
 import {
-  classifyDecodedChunkEligibility,
-  resolveDimensionSubdirs,
-} from "./mca-reader.js";
+  classifyFastChunkEligibility,
+  decompressMcaChunkZeroAlloc,
+  isFastChunkStatusFull,
+  parseFastChunkNbt,
+  sampleSinglePackedU32,
+  unpackNonSpanningU32,
+  type FastParsedChunkNbt,
+  type FastParsedChunkSection,
+  type FastParsedPaletteEntry,
+} from "./fast-chunk-nbt.js";
+import { resolveDimensionSubdirs } from "./mca-reader.js";
 import {
   getBlockPhysics,
   isCanonicalAirBlockId,
@@ -40,7 +45,6 @@ const MCA_LOCATION_HEADER_BYTES = 4096;
 const MCA_FULL_HEADER_BYTES = 8192;
 const MCA_SECTOR_BYTES = 4096;
 const DEFAULT_MAX_CHUNK_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
-const LIGHT_ARRAY_BYTES = 2048;
 const MAX_WATER_DEPTH_SCAN = 48;
 const MAX_GLASS_HOPS = 2;
 const MAX_GLASS_VERTICAL_SCAN = 48;
@@ -626,24 +630,11 @@ function floorMod(n: number, d: number): number {
   return ((n % d) + d) % d;
 }
 
-function toNum(v: unknown, fallback = 0): number {
-  if (typeof v === "number") return v;
-  if (typeof v === "bigint") return Number(v);
-  if (v && typeof v === "object" && "valueOf" in v) {
-    const prim = (v as { valueOf(): unknown }).valueOf();
-    if (typeof prim === "number") return prim;
-    if (typeof prim === "bigint") return Number(prim);
-  }
-  return fallback;
-}
+const CHUNK_KEY_BIAS = 0x2000000; // 2^25 (~33.5M chunks, 17x MC world border)
+const CHUNK_KEY_STRIDE = 0x4000000; // 2^26 (product < 2^52 < MAX_SAFE_INTEGER)
 
-function isStrictNbtInt(v: unknown): boolean {
-  if (typeof v === "number") return Number.isSafeInteger(v);
-  if (typeof v === "bigint") return true;
-  if (v instanceof NBT.Int8 || v instanceof NBT.Int16 || v instanceof NBT.Int32) {
-    return Number.isSafeInteger(v.valueOf());
-  }
-  return false;
+function coordKeyNum(a: number, b: number): number {
+  return (a + CHUNK_KEY_BIAS) * CHUNK_KEY_STRIDE + (b + CHUNK_KEY_BIAS);
 }
 
 const IS_LITTLE_ENDIAN =
@@ -653,181 +644,7 @@ const HI_U32_OFFSET = IS_LITTLE_ENDIAN ? 1 : 0;
 const WHOLE_REGION_READ_MIN_CHUNKS = 32;
 const WHOLE_REGION_READ_MAX_BYTES = 32 * 1024 * 1024;
 const VALID_SURFACE_HEIGHT_THRESHOLD = -32000;
-
-function isZlibOutputLimitError(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-  const code = (err as { code?: unknown }).code;
-  if (code === "ERR_BUFFER_TOO_LARGE") return true;
-  return err instanceof RangeError;
-}
-
-function unzlibSafe(input: Uint8Array, maxBytes: number): Uint8Array {
-  try {
-    return zlib.inflateSync(input, { maxOutputLength: maxBytes });
-  } catch (err) {
-    if (isZlibOutputLimitError(err)) {
-      throw new DecompressionLimitError(maxBytes);
-    }
-    throw err;
-  }
-}
-
-function gunzipSafe(input: Uint8Array, maxBytes: number): Uint8Array {
-  try {
-    return zlib.gunzipSync(input, { maxOutputLength: maxBytes });
-  } catch (err) {
-    if (isZlibOutputLimitError(err)) {
-      throw new DecompressionLimitError(maxBytes);
-    }
-    throw err;
-  }
-}
-
-function unpackNonSpanningLongs(
-  data: BigInt64Array,
-  count: number,
-  bitsPerEntry: number,
-  paletteLength: number,
-): Uint16Array {
-  const entriesPerLong = Math.floor(64 / bitsPerEntry);
-  const requiredLongs = Math.ceil(count / entriesPerLong);
-  if (data.length !== requiredLongs) {
-    throw new RangeError(
-      `Invalid packed data length: got ${data.length}, expected ${requiredLongs} (bits=${bitsPerEntry}, count=${count})`,
-    );
-  }
-  const out = new Uint16Array(count);
-  const u32 = new Uint32Array(data.buffer, data.byteOffset, requiredLongs * 2);
-
-  // Fast path for the dominant 4-bit block_states case (256 longs * 16 = 4096)
-  if (bitsPerEntry === 4 && count === 4096) {
-    if (paletteLength === 16) {
-      for (let li = 0, idx = 0; li < 256; li++) {
-        const base = li << 1;
-        const lo = u32[base + LO_U32_OFFSET]!;
-        const hi = u32[base + HI_U32_OFFSET]!;
-        out[idx] = lo & 0xf;
-        out[idx + 1] = (lo >>> 4) & 0xf;
-        out[idx + 2] = (lo >>> 8) & 0xf;
-        out[idx + 3] = (lo >>> 12) & 0xf;
-        out[idx + 4] = (lo >>> 16) & 0xf;
-        out[idx + 5] = (lo >>> 20) & 0xf;
-        out[idx + 6] = (lo >>> 24) & 0xf;
-        out[idx + 7] = (lo >>> 28) & 0xf;
-        out[idx + 8] = hi & 0xf;
-        out[idx + 9] = (hi >>> 4) & 0xf;
-        out[idx + 10] = (hi >>> 8) & 0xf;
-        out[idx + 11] = (hi >>> 12) & 0xf;
-        out[idx + 12] = (hi >>> 16) & 0xf;
-        out[idx + 13] = (hi >>> 20) & 0xf;
-        out[idx + 14] = (hi >>> 24) & 0xf;
-        out[idx + 15] = (hi >>> 28) & 0xf;
-        idx += 16;
-      }
-      return out;
-    }
-    for (let li = 0, idx = 0; li < 256; li++) {
-      const base = li << 1;
-      let w = u32[base + LO_U32_OFFSET]!;
-      for (let j = 0; j < 8; j++, idx++) {
-        const pIdx = w & 0xf;
-        if (pIdx >= paletteLength) {
-          throw new RangeError(`Palette index ${pIdx} >= paletteLength ${paletteLength}`);
-        }
-        out[idx] = pIdx;
-        w >>>= 4;
-      }
-      w = u32[base + HI_U32_OFFSET]!;
-      for (let j = 0; j < 8; j++, idx++) {
-        const pIdx = w & 0xf;
-        if (pIdx >= paletteLength) {
-          throw new RangeError(`Palette index ${pIdx} >= paletteLength ${paletteLength}`);
-        }
-        out[idx] = pIdx;
-        w >>>= 4;
-      }
-    }
-    return out;
-  }
-
-  // General fast 32-bit Uint32 unpacker for all non-spanning bit widths (1..30)
-  const mask = (1 << bitsPerEntry) - 1;
-  const loCount = Math.floor(32 / bitsPerEntry);
-  const straddleBit = loCount * bitsPerEntry;
-  const hasStraddle = straddleBit < 32 && loCount < entriesPerLong;
-  const loRem = 32 - straddleBit;
-  const hiConsume = bitsPerEntry - loRem;
-  const hiCount = entriesPerLong - loCount - (hasStraddle ? 1 : 0);
-
-  let idx = 0;
-  for (let li = 0; li < requiredLongs && idx < count; li++) {
-    const base = li << 1;
-    let lo = u32[base + LO_U32_OFFSET]!;
-    let hi = u32[base + HI_U32_OFFSET]!;
-
-    for (let j = 0; j < loCount && idx < count; j++, idx++) {
-      const pIdx = lo & mask;
-      if (pIdx >= paletteLength) {
-        throw new RangeError(`Palette index ${pIdx} >= paletteLength ${paletteLength}`);
-      }
-      out[idx] = pIdx;
-      lo >>>= bitsPerEntry;
-    }
-
-    if (hasStraddle && idx < count) {
-      const pIdx = (lo | (hi << loRem)) & mask;
-      if (pIdx >= paletteLength) {
-        throw new RangeError(`Palette index ${pIdx} >= paletteLength ${paletteLength}`);
-      }
-      out[idx] = pIdx;
-      idx++;
-      hi >>>= hiConsume;
-    }
-
-    for (let j = 0; j < hiCount && idx < count; j++, idx++) {
-      const pIdx = hi & mask;
-      if (pIdx >= paletteLength) {
-        throw new RangeError(`Palette index ${pIdx} >= paletteLength ${paletteLength}`);
-      }
-      out[idx] = pIdx;
-      hi >>>= bitsPerEntry;
-    }
-  }
-  return out;
-}
-
-function sampleSinglePackedU32(
-  u32: Uint32Array,
-  longCount: number,
-  bitsPerEntry: number,
-  entriesPerLong: number,
-  mask: number,
-  paletteLen: number,
-  localIdx: number,
-): number {
-  const longIdx = Math.floor(localIdx / entriesPerLong);
-  if (longIdx < 0 || longIdx >= longCount) {
-    throw new RangeError(
-      `Packed long index ${longIdx} out of range [0, ${longCount}) for localIdx=${localIdx}`,
-    );
-  }
-  const bitPos = (localIdx - longIdx * entriesPerLong) * bitsPerEntry;
-  const base = longIdx << 1;
-  let pIdx: number;
-  if (bitPos + bitsPerEntry <= 32) {
-    pIdx = (u32[base + LO_U32_OFFSET]! >>> bitPos) & mask;
-  } else if (bitPos >= 32) {
-    pIdx = (u32[base + HI_U32_OFFSET]! >>> (bitPos - 32)) & mask;
-  } else {
-    const lo = u32[base + LO_U32_OFFSET]!;
-    const hi = u32[base + HI_U32_OFFSET]!;
-    pIdx = ((lo >>> bitPos) | (hi << (32 - bitPos))) & mask;
-  }
-  if (pIdx >= paletteLen) {
-    throw new RangeError(`Palette index ${pIdx} >= paletteLength ${paletteLen}`);
-  }
-  return pIdx;
-}
+const DEFAULT_BIOME_PALETTE: readonly string[] = ["minecraft:plains"];
 
 /**
  * O(1) single-voxel palette index read from MC Java 1.16+ non-spanning packed 64-bit `block_states.data`
@@ -856,48 +673,50 @@ export function sampleSingleBlockIndexFromPackedLongs(
     mask,
     paletteLen,
     localIdx,
+    LO_U32_OFFSET,
+    HI_U32_OFFSET,
   );
 }
 
 interface DecodedMapSection {
   readonly sy: number;
-  readonly raw: Record<string, unknown>;
-  /** True when the section has no `block_states` or a single-entry air palette (O(1) skippable!). */
+  /** True when the section has no `block_states` or only skippable air blocks (O(1) skippable!). */
   readonly isAllAir: boolean;
   /** True when the section has a single non-air palette entry (no 4096 unpack needed!). */
   readonly singleBlockSpec: BlockStateSpec | null;
   /** Valid 2048-byte BlockLight array, or null when validly omitted. */
-  readonly blockLight: Int8Array | Uint8Array | null;
+  readonly blockLight: Uint8Array | null;
   /** Valid 2048-byte SkyLight array, or null when validly omitted. */
-  readonly skyLight: Int8Array | Uint8Array | null;
+  readonly skyLight: Uint8Array | null;
   /** True if BlockLight or SkyLight existed with invalid byte length (!== 2048). */
   readonly hasCorruptLightArray: boolean;
-  // Lazily prepared block_states metadata & either full unpack (zoom=1) or O(1) single-voxel sampling (zoom>=2)
-  blocksPrepared: boolean;
-  blocksDecoded: boolean;
-  rawPalette: readonly unknown[] | null;
+  // Pre-parsed canonical [lo, hi] Uint32Array block_states (zero BigInt!)
+  readonly blockPalette: readonly FastParsedPaletteEntry[] | null;
   /** `undefined` = not parsed yet, `null` = skippable air/barrier/light/structure_void. */
-  parsedPaletteCache: (BlockStateSpec | null | undefined)[] | null;
+  readonly parsedPaletteCache: (BlockStateSpec | null | undefined)[] | null;
+  readonly blockDataU32: Uint32Array | null;
+  readonly blockDataLongCount: number;
+  readonly blockBitsPerEntry: number;
+  readonly blockEntriesPerLong: number;
+  readonly blockBitMask: number;
+  blocksDecoded: boolean;
   blockIndices: Uint16Array | null;
-  packedBlockData: BigInt64Array | null;
-  packedBlockU32: Uint32Array | null;
-  blockBitsPerEntry: number;
-  // Lazily prepared biomes metadata & either full unpack (zoom=1) or O(1) single-cell sampling (zoom>=2)
-  biomesPrepared: boolean;
+  // Pre-parsed canonical [lo, hi] Uint32Array biomes
+  readonly biomePalette: readonly string[];
+  readonly biomeDataU32: Uint32Array | null;
+  readonly biomeDataLongCount: number;
+  readonly biomeBitsPerEntry: number;
+  readonly biomeEntriesPerLong: number;
+  readonly biomeBitMask: number;
   biomesDecoded: boolean;
-  biomePalette: readonly string[];
   biomeIndices: Uint8Array | null;
-  packedBiomeData: BigInt64Array | null;
-  packedBiomeU32: Uint32Array | null;
-  biomeBitsPerEntry: number;
-  biomeEntriesPerLong: number;
-  biomeBitMask: number;
 }
 
 interface DecodedMapChunk {
   readonly cx: number;
   readonly cz: number;
   readonly eligibility: number; // WORLD_MAP_ELIG_*
+  readonly isFullStatus: boolean;
   readonly isLightOn: boolean;
   readonly hasCorruptLight: boolean;
   readonly minSectionY: number;
@@ -905,28 +724,6 @@ interface DecodedMapChunk {
   readonly sections: ReadonlyMap<number, DecodedMapSection>;
   /** Sorted descending section Y values that contain non-air blocks. */
   readonly nonAirSectionYsDesc: readonly number[];
-}
-
-function parsePaletteEntry(entry: unknown): BlockStateSpec {
-  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-    throw new RangeError("Corrupt section palette entry");
-  }
-  const obj = entry as Record<string, unknown>;
-  if (typeof obj.Name !== "string" || obj.Name.length === 0) {
-    throw new RangeError("Corrupt section palette entry Name");
-  }
-  const rawProps = obj.Properties;
-  if (rawProps !== undefined) {
-    if (!rawProps || typeof rawProps !== "object" || Array.isArray(rawProps)) {
-      throw new RangeError("Corrupt section palette entry Properties");
-    }
-    const strProps: Record<string, string> = {};
-    for (const [k, v] of Object.entries(rawProps as Record<string, unknown>)) {
-      strProps[k] = String(v);
-    }
-    return makeBlockState(obj.Name, strProps);
-  }
-  return makeBlockState(obj.Name);
 }
 
 function isSkippableAirId(blockId: string): boolean {
@@ -938,187 +735,96 @@ function isSkippableAirId(blockId: string): boolean {
   );
 }
 
-function extractRawLightArray(rawVal: unknown): {
-  readonly arr: Int8Array | Uint8Array | null;
-  readonly corrupt: boolean;
-} {
-  if (rawVal === undefined || rawVal === null) {
-    return { arr: null, corrupt: false };
+function buildDecodedSectionFromFast(sec: FastParsedChunkSection): DecodedMapSection {
+  const biomePalette =
+    sec.biomePalette && sec.biomePalette.length > 0
+      ? sec.biomePalette
+      : DEFAULT_BIOME_PALETTE;
+  let biomeBitsPerEntry = 0;
+  let biomeEntriesPerLong = 0;
+  let biomeBitMask = 0;
+  let biomesDecoded = true;
+  if (biomePalette.length > 1 && sec.biomeDataU32 !== null) {
+    biomeBitsPerEntry = Math.max(1, Math.ceil(Math.log2(biomePalette.length)));
+    biomeEntriesPerLong = Math.floor(64 / biomeBitsPerEntry);
+    biomeBitMask = (1 << biomeBitsPerEntry) - 1;
+    biomesDecoded = false;
   }
-  if (rawVal instanceof Int8Array || rawVal instanceof Uint8Array) {
-    if (rawVal.length === LIGHT_ARRAY_BYTES) {
-      return { arr: rawVal, corrupt: false };
-    }
-    return { arr: null, corrupt: true };
-  }
-  return { arr: null, corrupt: true };
-}
-
-function buildDecodedSection(sy: number, sec: Record<string, unknown>): DecodedMapSection {
-  const blRes = extractRawLightArray(sec.BlockLight);
-  const slRes = extractRawLightArray(sec.SkyLight);
-  const hasCorruptLightArray = blRes.corrupt || slRes.corrupt;
 
   let isAllAir = true;
   let singleBlockSpec: BlockStateSpec | null = null;
-  let blocksDecoded = false;
+  let blocksDecoded = true;
+  let blockBitsPerEntry = 0;
+  let blockEntriesPerLong = 0;
+  let blockBitMask = 0;
+  let parsedPaletteCache: (BlockStateSpec | null | undefined)[] | null = null;
 
-  const bsRaw = sec.block_states;
-  if (bsRaw !== undefined) {
-    if (!bsRaw || typeof bsRaw !== "object" || Array.isArray(bsRaw)) {
-      throw new RangeError("Corrupt block_states");
+  const pal = sec.blockPalette;
+  if (pal && pal.length === 1) {
+    const entry = pal[0]!;
+    if (!isSkippableAirId(entry.name)) {
+      isAllAir = false;
+      singleBlockSpec = makeBlockState(entry.name, entry.properties);
+      parsedPaletteCache = [singleBlockSpec];
     }
-    const bs = bsRaw as Record<string, unknown>;
-    if (!Array.isArray(bs.palette) || bs.palette.length === 0) {
-      throw new RangeError("Corrupt block_states palette");
+  } else if (pal && pal.length > 1 && sec.blockDataU32 !== null) {
+    let allAir = true;
+    for (let i = 0; i < pal.length; i++) {
+      if (!isSkippableAirId(pal[i]!.name)) {
+        allAir = false;
+        break;
+      }
     }
-    if (bs.palette.length === 1) {
-      if (bs.data !== undefined) {
-        throw new RangeError("Single-entry palette must omit data");
-      }
-      const spec = parsePaletteEntry(bs.palette[0]);
-      blocksDecoded = true;
-      if (isSkippableAirId(spec.blockId)) {
-        isAllAir = true;
-      } else {
-        isAllAir = false;
-        singleBlockSpec = spec;
-      }
-    } else {
-      // Multi-entry palette: defer 4096-entry unpack until column scan actually enters this section!
+    if (!allAir) {
       isAllAir = false;
       blocksDecoded = false;
+      blockBitsPerEntry = Math.max(4, Math.ceil(Math.log2(pal.length)));
+      blockEntriesPerLong = Math.floor(64 / blockBitsPerEntry);
+      blockBitMask = (1 << blockBitsPerEntry) - 1;
+      parsedPaletteCache = new Array<BlockStateSpec | null | undefined>(pal.length);
     }
-  } else if (Array.isArray(sec.Palette) && sec.Palette.length > 0) {
-    // Legacy pre-1.18 (yellow read-only) support
-    if (sec.Palette.length === 1) {
-      const spec = parsePaletteEntry(sec.Palette[0]);
-      blocksDecoded = true;
-      if (isSkippableAirId(spec.blockId)) {
-        isAllAir = true;
-      } else {
-        isAllAir = false;
-        singleBlockSpec = spec;
-      }
-    } else {
-      isAllAir = false;
-      blocksDecoded = false;
-    }
-  } else {
-    blocksDecoded = true;
-    isAllAir = true;
   }
 
   return {
-    sy,
-    raw: sec,
+    sy: sec.sy,
     isAllAir,
     singleBlockSpec,
-    blockLight: blRes.arr,
-    skyLight: slRes.arr,
-    hasCorruptLightArray,
-    blocksPrepared: blocksDecoded,
+    blockLight: sec.blockLight,
+    skyLight: sec.skyLight,
+    hasCorruptLightArray: sec.hasCorruptLightArray,
+    blockPalette: pal,
+    parsedPaletteCache,
+    blockDataU32: sec.blockDataU32,
+    blockDataLongCount: sec.blockDataLongCount,
+    blockBitsPerEntry,
+    blockEntriesPerLong,
+    blockBitMask,
     blocksDecoded,
-    rawPalette: null,
-    parsedPaletteCache: singleBlockSpec ? [singleBlockSpec] : null,
     blockIndices: null,
-    packedBlockData: null,
-    packedBlockU32: null,
-    blockBitsPerEntry: 0,
-    biomesPrepared: false,
-    biomesDecoded: false,
-    biomePalette: ["minecraft:plains"],
+    biomePalette,
+    biomeDataU32: sec.biomeDataU32,
+    biomeDataLongCount: sec.biomeDataLongCount,
+    biomeBitsPerEntry,
+    biomeEntriesPerLong,
+    biomeBitMask,
+    biomesDecoded,
     biomeIndices: null,
-    packedBiomeData: null,
-    packedBiomeU32: null,
-    biomeBitsPerEntry: 0,
-    biomeEntriesPerLong: 0,
-    biomeBitMask: 0,
   };
-}
-
-function ensureSectionBlocksPrepared(sec: DecodedMapSection): boolean {
-  if (sec.blocksPrepared) {
-    return !sec.isAllAir && (sec.rawPalette !== null || sec.parsedPaletteCache !== null);
-  }
-  sec.blocksPrepared = true;
-
-  const bsRaw = sec.raw.block_states;
-  if (bsRaw && typeof bsRaw === "object" && !Array.isArray(bsRaw)) {
-    const bs = bsRaw as Record<string, unknown>;
-    const rawPal = bs.palette as unknown[];
-    if (rawPal.length === 1) {
-      const spec = parsePaletteEntry(rawPal[0]);
-      sec.rawPalette = rawPal;
-      sec.parsedPaletteCache = [spec];
-      sec.blocksDecoded = true;
-      return !isSkippableAirId(spec.blockId);
-    }
-    if (!(bs.data instanceof BigInt64Array)) {
-      throw new RangeError("Missing block_states.data");
-    }
-    const bitsPerEntry = Math.max(4, Math.ceil(Math.log2(rawPal.length)));
-    const entriesPerLong = Math.floor(64 / bitsPerEntry);
-    const requiredLongs = Math.ceil(4096 / entriesPerLong);
-    if (bs.data.length !== requiredLongs) {
-      throw new RangeError(
-        `Invalid packed data length: got ${bs.data.length}, expected ${requiredLongs} (bits=${bitsPerEntry}, count=4096)`,
-      );
-    }
-    sec.rawPalette = rawPal;
-    sec.parsedPaletteCache = new Array<BlockStateSpec | null | undefined>(rawPal.length);
-    sec.packedBlockData = bs.data;
-    sec.packedBlockU32 = new Uint32Array(bs.data.buffer, bs.data.byteOffset, bs.data.length * 2);
-    sec.blockBitsPerEntry = bitsPerEntry;
-    return true;
-  }
-
-  // Legacy pre-1.18 read-only fallback (1.16/1.17 non-spanning)
-  if (Array.isArray(sec.raw.Palette) && sec.raw.BlockStates instanceof BigInt64Array) {
-    const rawPal = sec.raw.Palette as unknown[];
-    if (rawPal.length === 1) {
-      const spec = parsePaletteEntry(rawPal[0]);
-      sec.rawPalette = rawPal;
-      sec.parsedPaletteCache = [isSkippableAirId(spec.blockId) ? null : spec];
-      sec.blocksDecoded = true;
-      return !isSkippableAirId(spec.blockId);
-    }
-    const bitsPerEntry = Math.max(4, Math.ceil(Math.log2(rawPal.length)));
-    const entriesPerLong = Math.floor(64 / bitsPerEntry);
-    const nonSpanningLongs = Math.ceil(4096 / entriesPerLong);
-    if (sec.raw.BlockStates.length === nonSpanningLongs) {
-      sec.rawPalette = rawPal;
-      sec.parsedPaletteCache = new Array<BlockStateSpec | null | undefined>(rawPal.length);
-      sec.packedBlockData = sec.raw.BlockStates;
-      sec.packedBlockU32 = new Uint32Array(
-        sec.raw.BlockStates.buffer,
-        sec.raw.BlockStates.byteOffset,
-        sec.raw.BlockStates.length * 2,
-      );
-      sec.blockBitsPerEntry = bitsPerEntry;
-      return true;
-    }
-  }
-
-  return false;
 }
 
 function ensureSectionBlocksDecoded(sec: DecodedMapSection): boolean {
   if (sec.blocksDecoded) return !sec.isAllAir;
-  if (!ensureSectionBlocksPrepared(sec)) {
-    sec.blocksDecoded = true;
-    return false;
-  }
   sec.blocksDecoded = true;
-  if (sec.packedBlockData && sec.rawPalette && !sec.blockIndices) {
-    sec.blockIndices = unpackNonSpanningLongs(
-      sec.packedBlockData,
+  if (sec.blockDataU32 && sec.blockPalette && !sec.blockIndices) {
+    sec.blockIndices = unpackNonSpanningU32(
+      sec.blockDataU32,
+      sec.blockDataLongCount,
       4096,
       sec.blockBitsPerEntry,
-      sec.rawPalette.length,
+      sec.blockPalette.length,
     );
   }
-  return true;
+  return !sec.isAllAir;
 }
 
 function resolveSectionPaletteEntry(
@@ -1129,80 +835,25 @@ function resolveSectionPaletteEntry(
   if (!cache) return null;
   const cached = cache[pIdx];
   if (cached !== undefined) return cached;
-  if (!sec.rawPalette || pIdx >= sec.rawPalette.length) return null;
-  const rawEntry = sec.rawPalette[pIdx];
-  if (
-    rawEntry &&
-    typeof rawEntry === "object" &&
-    !Array.isArray(rawEntry) &&
-    typeof (rawEntry as Record<string, unknown>).Name === "string" &&
-    isSkippableAirId((rawEntry as Record<string, unknown>).Name as string)
-  ) {
+  if (!sec.blockPalette || pIdx >= sec.blockPalette.length) return null;
+  const entry = sec.blockPalette[pIdx]!;
+  if (isSkippableAirId(entry.name)) {
     cache[pIdx] = null;
     return null;
   }
-  const spec = parsePaletteEntry(rawEntry);
-  const resolved = isSkippableAirId(spec.blockId) ? null : spec;
-  cache[pIdx] = resolved;
-  return resolved;
-}
-
-function ensureSectionBiomesPrepared(sec: DecodedMapSection): void {
-  if (sec.biomesPrepared) return;
-  sec.biomesPrepared = true;
-
-  const biomesRaw = sec.raw.biomes;
-  if (!biomesRaw || typeof biomesRaw !== "object" || Array.isArray(biomesRaw)) {
-    sec.biomesDecoded = true;
-    return;
-  }
-  const biomes = biomesRaw as Record<string, unknown>;
-  if (!Array.isArray(biomes.palette) || biomes.palette.length === 0) {
-    sec.biomesDecoded = true;
-    return;
-  }
-  const pal: string[] = [];
-  for (let i = 0; i < biomes.palette.length; i++) {
-    const b = biomes.palette[i];
-    pal.push(typeof b === "string" && b.length > 0 ? b : "minecraft:plains");
-  }
-  sec.biomePalette = pal;
-
-  if (pal.length === 1 || !(biomes.data instanceof BigInt64Array)) {
-    sec.biomeIndices = null;
-    sec.biomesDecoded = true;
-    return;
-  }
-
-  const bitsPerEntry = Math.max(1, Math.ceil(Math.log2(pal.length)));
-  const entriesPerLong = Math.floor(64 / bitsPerEntry);
-  const requiredLongs = Math.ceil(64 / entriesPerLong);
-  if (biomes.data.length !== requiredLongs) {
-    sec.biomeIndices = null;
-    sec.biomesDecoded = true;
-    return;
-  }
-  sec.packedBiomeData = biomes.data;
-  sec.packedBiomeU32 = new Uint32Array(
-    biomes.data.buffer,
-    biomes.data.byteOffset,
-    biomes.data.length * 2,
-  );
-  sec.biomeBitsPerEntry = bitsPerEntry;
-  sec.biomeEntriesPerLong = entriesPerLong;
-  sec.biomeBitMask = (1 << bitsPerEntry) - 1;
+  const spec = makeBlockState(entry.name, entry.properties);
+  cache[pIdx] = spec;
+  return spec;
 }
 
 function ensureSectionBiomesDecoded(sec: DecodedMapSection): void {
   if (sec.biomesDecoded) return;
-  ensureSectionBiomesPrepared(sec);
-  if (sec.biomesDecoded) return;
   sec.biomesDecoded = true;
-  if (!sec.packedBiomeData) return;
-
+  if (!sec.biomeDataU32) return;
   try {
-    const unpacked = unpackNonSpanningLongs(
-      sec.packedBiomeData,
+    const unpacked = unpackNonSpanningU32(
+      sec.biomeDataU32,
+      sec.biomeDataLongCount,
       64,
       sec.biomeBitsPerEntry,
       sec.biomePalette.length,
@@ -1227,15 +878,17 @@ function getSectionBlockAt(
   if (sec.singleBlockSpec) return sec.singleBlockSpec;
   const idx = (ly << 8) | (lz << 4) | lx;
   if (useSingleVoxelSample && !sec.blockIndices) {
-    if (!ensureSectionBlocksPrepared(sec)) return null;
-    if (!sec.packedBlockData || !sec.rawPalette) {
+    if (!sec.blockDataU32 || !sec.blockPalette) {
       return resolveSectionPaletteEntry(sec, 0);
     }
-    const pIdx = sampleSingleBlockIndexFromPackedLongs(
-      sec.packedBlockData,
-      sec.rawPalette.length,
+    const pIdx = sampleSinglePackedU32(
+      sec.blockDataU32,
+      sec.blockDataLongCount,
+      sec.blockBitsPerEntry,
+      sec.blockEntriesPerLong,
+      sec.blockBitMask,
+      sec.blockPalette.length,
       idx,
-      sec.packedBlockU32 ?? undefined,
     );
     return resolveSectionPaletteEntry(sec, pIdx);
   }
@@ -1251,19 +904,16 @@ function getSectionBiomeAt(
   lz: number,
   useSingleVoxelSample = false,
 ): string {
+  if (!sec.biomeDataU32) return sec.biomePalette[0] ?? "minecraft:plains";
   const bx = lx >> 2;
   const by = ly >> 2;
   const bz = lz >> 2;
   const cellIdx = (by << 4) | (bz << 2) | bx;
   if (useSingleVoxelSample && !sec.biomeIndices) {
-    ensureSectionBiomesPrepared(sec);
-    if (!sec.packedBiomeU32 || !sec.packedBiomeData) {
-      return sec.biomePalette[0] ?? "minecraft:plains";
-    }
     try {
       const pIdx = sampleSinglePackedU32(
-        sec.packedBiomeU32,
-        sec.packedBiomeData.length,
+        sec.biomeDataU32,
+        sec.biomeDataLongCount,
         sec.biomeBitsPerEntry,
         sec.biomeEntriesPerLong,
         sec.biomeBitMask,
@@ -1367,8 +1017,8 @@ class TileChunkLoader {
   private readonly expectedDataVersion: number | undefined;
   private readonly maxChunkBytes: number;
   private readonly shouldCancel: (() => boolean) | undefined;
-  private readonly regionHandles = new Map<string, OpenRegionHandle | null>();
-  private readonly chunkCache = new Map<string, DecodedMapChunk | null>();
+  private readonly regionHandles = new Map<number, OpenRegionHandle | null>();
+  private readonly chunkCache = new Map<number, DecodedMapChunk | null>();
 
   constructor(
     regionDir: string,
@@ -1386,7 +1036,7 @@ class TileChunkLoader {
   }
 
   private getRegionHandle(rx: number, rz: number): OpenRegionHandle | null {
-    const key = `${rx},${rz}`;
+    const key = coordKeyNum(rx, rz);
     if (this.regionHandles.has(key)) {
       return this.regionHandles.get(key) ?? null;
     }
@@ -1453,19 +1103,22 @@ class TileChunkLoader {
     if (this.shouldCancel?.()) {
       throw new WorldMapTileCancelledError();
     }
-    const byRegion = new Map<string, { rx: number; rz: number; list: Array<readonly [number, number]> }>();
-    for (const [cx, cz] of coords) {
-      const ck = `${cx},${cz}`;
+    const byRegion = new Map<number, { rx: number; rz: number; list: Array<readonly [number, number]> }>();
+    for (let i = 0; i < coords.length; i++) {
+      const coord = coords[i]!;
+      const cx = coord[0];
+      const cz = coord[1];
+      const ck = coordKeyNum(cx, cz);
       if (this.chunkCache.has(ck)) continue;
       const rx = floorDiv(cx, 32);
       const rz = floorDiv(cz, 32);
-      const rk = `${rx},${rz}`;
+      const rk = coordKeyNum(rx, rz);
       let group = byRegion.get(rk);
       if (!group) {
         group = { rx, rz, list: [] };
         byRegion.set(rk, group);
       }
-      group.list.push([cx, cz]);
+      group.list.push(coord);
     }
 
     let chunksProcessed = 0;
@@ -1476,8 +1129,9 @@ class TileChunkLoader {
       }
       const handle = this.getRegionHandle(group.rx, group.rz);
       if (!handle) {
-        for (const [cx, cz] of group.list) {
-          this.chunkCache.set(`${cx},${cz}`, null);
+        for (let i = 0; i < group.list.length; i++) {
+          const [cx, cz] = group.list[i]!;
+          this.chunkCache.set(coordKeyNum(cx, cz), null);
         }
         continue;
       }
@@ -1489,12 +1143,13 @@ class TileChunkLoader {
       ) {
         try {
           const regionBuf = fs.readFileSync(handle.filePath);
-          for (const [cx, cz] of group.list) {
+          for (let i = 0; i < group.list.length; i++) {
             if ((chunksProcessed & 7) === 0 && this.shouldCancel?.()) {
               throw new WorldMapTileCancelledError();
             }
             chunksProcessed++;
-            const ck = `${cx},${cz}`;
+            const [cx, cz] = group.list[i]!;
+            const ck = coordKeyNum(cx, cz);
             if (this.chunkCache.has(ck)) continue;
             const lx = floorMod(cx, 32);
             const lz = floorMod(cz, 32);
@@ -1504,13 +1159,14 @@ class TileChunkLoader {
               this.chunkCache.set(ck, null);
               continue;
             }
-            const chunk = await this.decodeSingleChunkFromBuffer(regionBuf, loc, cx, cz);
+            const chunk = this.decodeSingleChunkFromBuffer(regionBuf, loc, cx, cz);
             this.chunkCache.set(ck, chunk);
           }
         } catch (err) {
           if (err instanceof WorldMapTileCancelledError) throw err;
-          for (const [cx, cz] of group.list) {
-            const ck = `${cx},${cz}`;
+          for (let i = 0; i < group.list.length; i++) {
+            const [cx, cz] = group.list[i]!;
+            const ck = coordKeyNum(cx, cz);
             if (!this.chunkCache.has(ck)) {
               this.chunkCache.set(ck, makeCorruptChunkPlaceholder(cx, cz));
             }
@@ -1522,12 +1178,13 @@ class TileChunkLoader {
       let fd = -1;
       try {
         fd = fs.openSync(handle.filePath, "r");
-        for (const [cx, cz] of group.list) {
+        for (let i = 0; i < group.list.length; i++) {
           if ((chunksProcessed & 7) === 0 && this.shouldCancel?.()) {
             throw new WorldMapTileCancelledError();
           }
           chunksProcessed++;
-          const ck = `${cx},${cz}`;
+          const [cx, cz] = group.list[i]!;
+          const ck = coordKeyNum(cx, cz);
           if (this.chunkCache.has(ck)) continue;
           const lx = floorMod(cx, 32);
           const lz = floorMod(cz, 32);
@@ -1537,13 +1194,14 @@ class TileChunkLoader {
             this.chunkCache.set(ck, null);
             continue;
           }
-          const chunk = await this.decodeSingleChunkFromFd(fd, handle.fileSize, loc, cx, cz);
+          const chunk = this.decodeSingleChunkFromFd(fd, handle.fileSize, loc, cx, cz);
           this.chunkCache.set(ck, chunk);
         }
       } catch (err) {
         if (err instanceof WorldMapTileCancelledError) throw err;
-        for (const [cx, cz] of group.list) {
-          const ck = `${cx},${cz}`;
+        for (let i = 0; i < group.list.length; i++) {
+          const [cx, cz] = group.list[i]!;
+          const ck = coordKeyNum(cx, cz);
           if (!this.chunkCache.has(ck)) {
             this.chunkCache.set(ck, makeCorruptChunkPlaceholder(cx, cz));
           }
@@ -1560,8 +1218,111 @@ class TileChunkLoader {
     }
   }
 
+  /**
+   * Streams decoded chunks grouped by region directly into `onChunk` without retaining them in
+   * `chunkCache` — keeping peak heap O(1) (~1 MiB) for large low-zoom tiles (`zoomLevel >= 4`)
+   * where every pixel depends solely on its own chunk (no cross-chunk BFS)!
+   */
+  streamChunksForTile(
+    coords: ReadonlyArray<readonly [number, number]>,
+    onChunk: (cx: number, cz: number, chunk: DecodedMapChunk) => void,
+  ): void {
+    if (this.shouldCancel?.()) {
+      throw new WorldMapTileCancelledError();
+    }
+    const byRegion = new Map<
+      number,
+      { rx: number; rz: number; list: Array<readonly [number, number]> }
+    >();
+    for (let i = 0; i < coords.length; i++) {
+      const coord = coords[i]!;
+      const rx = floorDiv(coord[0], 32);
+      const rz = floorDiv(coord[1], 32);
+      const rk = coordKeyNum(rx, rz);
+      let group = byRegion.get(rk);
+      if (!group) {
+        group = { rx, rz, list: [] };
+        byRegion.set(rk, group);
+      }
+      group.list.push(coord);
+    }
+
+    let chunksProcessed = 0;
+
+    for (const group of byRegion.values()) {
+      if (this.shouldCancel?.()) {
+        throw new WorldMapTileCancelledError();
+      }
+      const handle = this.getRegionHandle(group.rx, group.rz);
+      if (!handle) continue;
+
+      if (
+        group.list.length >= WHOLE_REGION_READ_MIN_CHUNKS &&
+        handle.fileSize <= WHOLE_REGION_READ_MAX_BYTES
+      ) {
+        let i = 0;
+        try {
+          const regionBuf = fs.readFileSync(handle.filePath);
+          for (; i < group.list.length; i++) {
+            if ((chunksProcessed & 7) === 0 && this.shouldCancel?.()) {
+              throw new WorldMapTileCancelledError();
+            }
+            chunksProcessed++;
+            const [cx, cz] = group.list[i]!;
+            const lx = floorMod(cx, 32);
+            const lz = floorMod(cz, 32);
+            const loc = handle.locationTable.readUInt32BE((lx + lz * 32) * 4);
+            if (loc === 0) continue;
+            const chunk = this.decodeSingleChunkFromBuffer(regionBuf, loc, cx, cz);
+            onChunk(cx, cz, chunk);
+          }
+        } catch (err) {
+          if (err instanceof WorldMapTileCancelledError) throw err;
+          for (; i < group.list.length; i++) {
+            const [cx, cz] = group.list[i]!;
+            onChunk(cx, cz, makeCorruptChunkPlaceholder(cx, cz));
+          }
+        }
+        continue;
+      }
+
+      let fd = -1;
+      let i = 0;
+      try {
+        fd = fs.openSync(handle.filePath, "r");
+        for (; i < group.list.length; i++) {
+          if ((chunksProcessed & 7) === 0 && this.shouldCancel?.()) {
+            throw new WorldMapTileCancelledError();
+          }
+          chunksProcessed++;
+          const [cx, cz] = group.list[i]!;
+          const lx = floorMod(cx, 32);
+          const lz = floorMod(cz, 32);
+          const loc = handle.locationTable.readUInt32BE((lx + lz * 32) * 4);
+          if (loc === 0) continue;
+          const chunk = this.decodeSingleChunkFromFd(fd, handle.fileSize, loc, cx, cz);
+          onChunk(cx, cz, chunk);
+        }
+      } catch (err) {
+        if (err instanceof WorldMapTileCancelledError) throw err;
+        for (; i < group.list.length; i++) {
+          const [cx, cz] = group.list[i]!;
+          onChunk(cx, cz, makeCorruptChunkPlaceholder(cx, cz));
+        }
+      } finally {
+        if (fd >= 0) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            // Ignore close errors
+          }
+        }
+      }
+    }
+  }
+
   async getChunk(cx: number, cz: number): Promise<DecodedMapChunk | null> {
-    const ck = `${cx},${cz}`;
+    const ck = coordKeyNum(cx, cz);
     if (this.chunkCache.has(ck)) {
       return this.chunkCache.get(ck) ?? null;
     }
@@ -1570,15 +1331,15 @@ class TileChunkLoader {
   }
 
   getLoadedChunk(cx: number, cz: number): DecodedMapChunk | null {
-    return this.chunkCache.get(`${cx},${cz}`) ?? null;
+    return this.chunkCache.get(coordKeyNum(cx, cz)) ?? null;
   }
 
-  private async decodeSingleChunkFromBuffer(
+  private decodeSingleChunkFromBuffer(
     regionBuf: Buffer,
     loc: number,
     cx: number,
     cz: number,
-  ): Promise<DecodedMapChunk> {
+  ): DecodedMapChunk {
     const sectorOffset = loc >>> 8;
     const sectorCount = loc & 0xff;
     const byteOffset = sectorOffset * MCA_SECTOR_BYTES;
@@ -1599,13 +1360,13 @@ class TileChunkLoader {
     return this.decodeChunkPayload(payload, compressionType, cx, cz);
   }
 
-  private async decodeSingleChunkFromFd(
+  private decodeSingleChunkFromFd(
     fd: number,
     fileSize: number,
     loc: number,
     cx: number,
     cz: number,
-  ): Promise<DecodedMapChunk> {
+  ): DecodedMapChunk {
     const sectorOffset = loc >>> 8;
     const sectorCount = loc & 0xff;
     const byteOffset = sectorOffset * MCA_SECTOR_BYTES;
@@ -1642,44 +1403,27 @@ class TileChunkLoader {
     return this.decodeChunkPayload(payload, compressionType, cx, cz);
   }
 
-  private async decodeChunkPayload(
+  private decodeChunkPayload(
     payload: Uint8Array,
     compressionType: number,
     cx: number,
     cz: number,
-  ): Promise<DecodedMapChunk> {
+  ): DecodedMapChunk {
     let rawNbtBytes: Uint8Array;
     try {
-      if (compressionType === 2) {
-        rawNbtBytes = unzlibSafe(payload, this.maxChunkBytes);
-      } else if (compressionType === 1) {
-        rawNbtBytes = gunzipSafe(payload, this.maxChunkBytes);
-      } else {
-        if (payload.byteLength > this.maxChunkBytes) {
-          throw new DecompressionLimitError(this.maxChunkBytes);
-        }
-        rawNbtBytes = payload;
-      }
+      rawNbtBytes = decompressMcaChunkZeroAlloc(payload, compressionType, this.maxChunkBytes);
     } catch {
       return makeCorruptChunkPlaceholder(cx, cz);
     }
 
-    let nbt: Record<string, unknown>;
+    let parsed: FastParsedChunkNbt;
     try {
-      const parsed = await NBT.read(rawNbtBytes, {
-        endian: "big",
-        compression: null,
-        bedrockLevel: false,
-      });
-      if (!parsed.data || typeof parsed.data !== "object") {
-        return makeCorruptChunkPlaceholder(cx, cz);
-      }
-      nbt = parsed.data as Record<string, unknown>;
+      parsed = parseFastChunkNbt(rawNbtBytes);
     } catch {
       return makeCorruptChunkPlaceholder(cx, cz);
     }
 
-    const report = classifyDecodedChunkEligibility(nbt, cx, cz, this.expectedDataVersion);
+    const report = classifyFastChunkEligibility(parsed, cx, cz, this.expectedDataVersion);
     const eligibility =
       report.trafficLight === "green"
         ? WORLD_MAP_ELIG_GREEN
@@ -1687,49 +1431,29 @@ class TileChunkLoader {
           ? WORLD_MAP_ELIG_YELLOW
           : WORLD_MAP_ELIG_RED;
 
-    // P0-8: strict scalar conversion of nbtify Int8 wrapper (default 0/false if omitted!)
-    const levelObj =
-      nbt.Level && typeof nbt.Level === "object" && !Array.isArray(nbt.Level)
-        ? (nbt.Level as Record<string, unknown>)
-        : undefined;
-    const rawIsLightOn = nbt.isLightOn !== undefined ? nbt.isLightOn : levelObj?.isLightOn;
-    const isLightOn = toNum(rawIsLightOn, 0) !== 0;
+    if (parsed.hasCorruptSections) {
+      return makeCorruptChunkPlaceholder(cx, cz);
+    }
 
-    // Extract raw sections array without trusting HEIGHTMAPS
-    let rawSections: unknown;
-    if (nbt.sections !== undefined) rawSections = nbt.sections;
-    else if (nbt.Sections !== undefined) rawSections = nbt.Sections;
-    else if (levelObj && levelObj.Sections !== undefined) rawSections = levelObj.Sections;
-    else rawSections = [];
-
+    const isFullStatus = isFastChunkStatusFull(parsed.status);
     const sections = new Map<number, DecodedMapSection>();
     const nonAirYs: number[] = [];
     let minSectionY = Number.POSITIVE_INFINITY;
     let maxSectionY = Number.NEGATIVE_INFINITY;
     let hasCorruptLight = false;
 
-    if (Array.isArray(rawSections)) {
-      for (let i = 0; i < rawSections.length; i++) {
-        const rawSec = rawSections[i];
-        if (!rawSec || typeof rawSec !== "object" || Array.isArray(rawSec)) {
-          return makeCorruptChunkPlaceholder(cx, cz);
-        }
-        const secObj = rawSec as Record<string, unknown>;
-        if (!isStrictNbtInt(secObj.Y)) {
-          return makeCorruptChunkPlaceholder(cx, cz);
-        }
-        const sy = toNum(secObj.Y, NaN);
-        try {
-          const decoded = buildDecodedSection(sy, secObj);
-          sections.set(sy, decoded);
-          if (sy < minSectionY) minSectionY = sy;
-          if (sy > maxSectionY) maxSectionY = sy;
-          if (!decoded.isAllAir) nonAirYs.push(sy);
-          if (decoded.hasCorruptLightArray) hasCorruptLight = true;
-        } catch {
-          return makeCorruptChunkPlaceholder(cx, cz);
-        }
+    for (let i = 0; i < parsed.sections.length; i++) {
+      const rawSec = parsed.sections[i]!;
+      if (rawSec.hasCorruptBlockStates) {
+        return makeCorruptChunkPlaceholder(cx, cz);
       }
+      const decoded = buildDecodedSectionFromFast(rawSec);
+      const sy = rawSec.sy;
+      sections.set(sy, decoded);
+      if (sy < minSectionY) minSectionY = sy;
+      if (sy > maxSectionY) maxSectionY = sy;
+      if (!decoded.isAllAir) nonAirYs.push(sy);
+      if (decoded.hasCorruptLightArray) hasCorruptLight = true;
     }
 
     nonAirYs.sort((a, b) => b - a);
@@ -1737,7 +1461,8 @@ class TileChunkLoader {
       cx,
       cz,
       eligibility,
-      isLightOn,
+      isFullStatus,
+      isLightOn: parsed.isLightOn,
       hasCorruptLight,
       minSectionY: Number.isFinite(minSectionY) ? minSectionY : 0,
       maxSectionY: Number.isFinite(maxSectionY) ? maxSectionY : -1,
@@ -1752,6 +1477,7 @@ function makeCorruptChunkPlaceholder(cx: number, cz: number): DecodedMapChunk {
     cx,
     cz,
     eligibility: WORLD_MAP_ELIG_RED,
+    isFullStatus: false,
     isLightOn: false,
     hasCorruptLight: true,
     minSectionY: 0,
@@ -2253,7 +1979,6 @@ export async function renderWorldMapTile(
   const includeTopTex = zoomLevel === 1 && opts.includeTopTex !== false;
   const useSingleVoxelSample = zoomLevel >= 2;
   const skipSynthesizedLightBfs = zoomLevel >= 4;
-  const useLowZoom2x2BlockSampling = zoomLevel >= 8;
 
   const tileSpan = tileSize * zoomLevel;
   const worldX0 = opts.tileX * tileSpan;
@@ -2356,154 +2081,24 @@ export async function renderWorldMapTile(
   const getBlockAtten = (spec: BlockStateSpec): number =>
     getBlockLightProps(spec).lightBlock;
 
-  // Phase 1: Batch-load chunks covered by the tile
-  // For zoomLevel >= 8, sample at most 1 representative chunk per 2x2 chunk block using O(1) header presence!
+  // Phase 1: Collect every populated chunk covered by the tile directly (zero 2x2 chunk mosaic duplication!)
   const loader = new TileChunkLoader(regionDir, dataVersion, maxChunkBytes, shouldCancel);
   const tileChunkCoords: Array<readonly [number, number]> = [];
-  const populatedChunkKeys = useLowZoom2x2BlockSampling ? new Set<string>() : null;
-  const blockRepChunk = useLowZoom2x2BlockSampling
-    ? new Map<string, readonly [number, number]>()
-    : null;
-
-  if (useLowZoom2x2BlockSampling) {
-    const deltaDirectChunkKeys = new Set<string>();
-    if (deltaSet.tileAffected) {
-      for (const colKey of deltaSet.byColumn.keys()) {
-        const comma = colKey.indexOf(",");
-        if (comma <= 0) continue;
-        const wx = Number(colKey.slice(0, comma));
-        const wz = Number(colKey.slice(comma + 1));
-        const cx = floorDiv(wx, 16);
-        const cz = floorDiv(wz, 16);
-        if (cx >= minCx && cx <= maxCx && cz >= minCz && cz <= maxCz) {
-          deltaDirectChunkKeys.add(`${cx},${cz}`);
-        }
-      }
-    }
-
-    const startBx = minCx & ~1;
-    const endBx = maxCx & ~1;
-    const startBz = minCz & ~1;
-    const endBz = maxCz & ~1;
-    const queuedCoords = new Set<string>();
-    let blocksScanned = 0;
-
-    for (let bz = startBz; bz <= endBz; bz += 2) {
-      for (let bx = startBx; bx <= endBx; bx += 2) {
-        if ((blocksScanned & 7) === 0) checkCancel();
-        blocksScanned++;
-
-        let repCx = 0;
-        let repCz = 0;
-        let hasRep = false;
-        let repIsDelta = false;
-
-        for (let dz = 0; dz < 2; dz++) {
-          const cz = bz + dz;
-          if (cz < minCz || cz > maxCz) continue;
-          for (let dx = 0; dx < 2; dx++) {
-            const cx = bx + dx;
-            if (cx < minCx || cx > maxCx) continue;
-            if (!loader.hasChunkOnDisk(cx, cz)) continue;
-            const ck = `${cx},${cz}`;
-            populatedChunkKeys!.add(ck);
-            const isDelta = deltaDirectChunkKeys.has(ck);
-            if (!hasRep || (isDelta && !repIsDelta)) {
-              repCx = cx;
-              repCz = cz;
-              hasRep = true;
-              repIsDelta = isDelta;
-            }
-          }
-        }
-
-        if (hasRep) {
-          blockRepChunk!.set(`${bx},${bz}`, [repCx, repCz]);
-          const repKey = `${repCx},${repCz}`;
-          if (!queuedCoords.has(repKey)) {
-            queuedCoords.add(repKey);
-            tileChunkCoords.push([repCx, repCz]);
-          }
-        }
-      }
-    }
-
-    // Also load any non-representative chunks directly touched by uncommitted deltas
-    for (const ck of deltaDirectChunkKeys) {
-      if (queuedCoords.has(ck)) continue;
-      const comma = ck.indexOf(",");
-      const cx = Number(ck.slice(0, comma));
-      const cz = Number(ck.slice(comma + 1));
+  let scanIdx = 0;
+  for (let cz = minCz; cz <= maxCz; cz++) {
+    for (let cx = minCx; cx <= maxCx; cx++) {
+      if ((scanIdx & 255) === 0) checkCancel();
+      scanIdx++;
       if (loader.hasChunkOnDisk(cx, cz)) {
-        queuedCoords.add(ck);
-        tileChunkCoords.push([cx, cz]);
-      }
-    }
-  } else {
-    for (let cz = minCz; cz <= maxCz; cz++) {
-      for (let cx = minCx; cx <= maxCx; cx++) {
         tileChunkCoords.push([cx, cz]);
       }
     }
   }
-  await loader.loadChunksForTile(tileChunkCoords);
-  checkCancel();
 
-  // Fill 16x16 eligibilityGrid (worst-severity priority RED > YELLOW > GREEN > EMPTY)
-  // and detect which chunks genuinely require synthesized light!
   let sampledChunkCount = 0;
   const synthesizedChunkKeys = new Set<string>(deltaSet.dirtyChunkKeys);
-
-  if (useLowZoom2x2BlockSampling) {
-    for (const [cx, cz] of tileChunkCoords) {
-      const chunk = loader.getLoadedChunk(cx, cz);
-      if (!chunk) continue;
-      sampledChunkCount++;
-      const cellX = Math.min(
-        eligibilityGridSize - 1,
-        Math.floor(((cx - minCx) * eligibilityGridSize) / chunksPerAxisX),
-      );
-      const cellZ = Math.min(
-        eligibilityGridSize - 1,
-        Math.floor(((cz - minCz) * eligibilityGridSize) / chunksPerAxisZ),
-      );
-      const cellIdx = cellZ * eligibilityGridSize + cellX;
-      if (chunk.eligibility > eligibilityGrid[cellIdx]!) {
-        eligibilityGrid[cellIdx] = chunk.eligibility;
-      }
-      if (!chunk.isLightOn || chunk.hasCorruptLight) {
-        synthesizedChunkKeys.add(`${cx},${cz}`);
-      }
-    }
-  } else {
-    for (let cz = minCz; cz <= maxCz; cz++) {
-      const cellZ = Math.min(
-        eligibilityGridSize - 1,
-        Math.floor(((cz - minCz) * eligibilityGridSize) / chunksPerAxisZ),
-      );
-      for (let cx = minCx; cx <= maxCx; cx++) {
-        const chunk = loader.getLoadedChunk(cx, cz);
-        if (!chunk) continue;
-        sampledChunkCount++;
-        const cellX = Math.min(
-          eligibilityGridSize - 1,
-          Math.floor(((cx - minCx) * eligibilityGridSize) / chunksPerAxisX),
-        );
-        const cellIdx = cellZ * eligibilityGridSize + cellX;
-        if (chunk.eligibility > eligibilityGrid[cellIdx]!) {
-          eligibilityGrid[cellIdx] = chunk.eligibility;
-        }
-        // P0-8: ONLY trigger synthesized light when isLightOn === false or corrupt light array
-        // (NEVER for valid omitted BlockLight/SkyLight on isLightOn=1 chunks!)
-        if (!chunk.isLightOn || chunk.hasCorruptLight) {
-          synthesizedChunkKeys.add(`${cx},${cz}`);
-        }
-      }
-    }
-  }
-
   const hasAnyDelta = deltaSet.byColumn.size > 0;
-  const hasAnySynth = synthesizedChunkKeys.size > 0;
+  let hasAnySynth = synthesizedChunkKeys.size > 0;
 
   // Group deferred light queries by (SYNTH_SUBBLOCK_CHUNKS x SYNTH_SUBBLOCK_CHUNKS) sub-blocks
   const deferredBySubBlock = new Map<string, DeferredPixelLightQuery[]>();
@@ -2944,8 +2539,10 @@ export async function renderWorldMapTile(
       outSeabedY = hitY;
     }
 
+    const sampleChunkKey = hasAnySynth || hasAnyDelta ? `${sampleCx},${sampleCz}` : "";
+    const isDeltaDirty = hasAnyDelta && deltaSet.dirtyChunkKeys.has(sampleChunkKey);
     const needsSynthLight =
-      !chunk || (hasAnySynth && synthesizedChunkKeys.has(`${sampleCx},${sampleCz}`));
+      !chunk || (hasAnySynth && synthesizedChunkKeys.has(sampleChunkKey));
 
     if (needsSynthLight) {
       if (skipSynthesizedLightBfs) {
@@ -2991,6 +2588,22 @@ export async function renderWorldMapTile(
               }
             : {}),
         },
+      };
+    }
+
+    // Incomplete border chunks (!chunk.isFullStatus) without deltas & without valid light arrays
+    // use fast daylight fallback (sky=15 on surface, block=0) so ungenerated fringes never stall workers!
+    if (!chunk.isFullStatus && !isDeltaDirty && (!chunk.isLightOn || chunk.hasCorruptLight)) {
+      const sl = dimensionHasSkyLight && mode === "surface" ? 15 : 0;
+      return {
+        r: outR,
+        g: outG,
+        b: outB,
+        surfaceY: outSurfaceY,
+        seabedY: outSeabedY,
+        topTex: outTopTex,
+        blByte: 0,
+        slByte: sl * 17,
       };
     }
 
@@ -3048,63 +2661,157 @@ export async function renderWorldMapTile(
   // Pixel sample offset inside each zoomLevel x zoomLevel footprint (0 for z=1, z/2 for z>1)
   const sampleOffset = zoomLevel > 1 ? zoomLevel >>> 1 : 0;
   let populatedPixelCount = 0;
-  const repSampleCache = useLowZoom2x2BlockSampling
-    ? new Map<string, ScannedColumnSample | null>()
-    : null;
 
-  // Phase 2: Top-down section-skipping scan for every pixel
-  let cachedChunkCx = Number.NaN;
-  let cachedChunkCz = Number.NaN;
-  let cachedChunkObj: DecodedMapChunk | null = null;
+  if (skipSynthesizedLightBfs) {
+    // Streaming low-zoom path (`zoomLevel >= 4`): decode -> sample pixels -> drop chunk immediately!
+    // Eliminates multi-hundred-MiB chunkCache retention & major GC stalls across thousands of chunks.
+    const updateEligibility = (cx: number, cz: number, elig: number): void => {
+      const cellX = Math.min(
+        eligibilityGridSize - 1,
+        Math.floor(((cx - minCx) * eligibilityGridSize) / chunksPerAxisX),
+      );
+      const cellZ = Math.min(
+        eligibilityGridSize - 1,
+        Math.floor(((cz - minCz) * eligibilityGridSize) / chunksPerAxisZ),
+      );
+      const cellIdx = cellZ * eligibilityGridSize + cellX;
+      if (elig > eligibilityGrid[cellIdx]!) {
+        eligibilityGrid[cellIdx] = elig;
+      }
+    };
 
-  for (let pz = 0; pz < tileSize; pz++) {
-    if ((pz & 7) === 0) checkCancel();
-    const wz = worldZ0 + pz * zoomLevel + sampleOffset;
-    const cz = floorDiv(wz, 16);
-    const lz = floorMod(wz, 16);
+    loader.streamChunksForTile(tileChunkCoords, (cx, cz, chunk) => {
+      sampledChunkCount++;
+      updateEligibility(cx, cz, chunk.eligibility);
+      if (chunk.isFullStatus && (!chunk.isLightOn || chunk.hasCorruptLight)) {
+        synthesizedChunkKeys.add(`${cx},${cz}`);
+        hasAnySynth = true;
+      }
 
-    for (let px = 0; px < tileSize; px++) {
-      const wx = worldX0 + px * zoomLevel + sampleOffset;
-      const cx = floorDiv(wx, 16);
-      const lx = floorMod(wx, 16);
+      const chunkWorldX0 = cx << 4;
+      const chunkWorldZ0 = cz << 4;
+      const pxMin = Math.max(0, Math.ceil((chunkWorldX0 - worldX0 - sampleOffset) / zoomLevel));
+      const pxMax = Math.min(
+        tileSize - 1,
+        Math.floor((chunkWorldX0 + 15 - worldX0 - sampleOffset) / zoomLevel),
+      );
+      const pzMin = Math.max(0, Math.ceil((chunkWorldZ0 - worldZ0 - sampleOffset) / zoomLevel));
+      const pzMax = Math.min(
+        tileSize - 1,
+        Math.floor((chunkWorldZ0 + 15 - worldZ0 - sampleOffset) / zoomLevel),
+      );
 
-      const colDelta = hasAnyDelta ? deltaSet.byColumn.get(`${wx},${wz}`) : undefined;
-      let sample: ScannedColumnSample | null;
+      for (let pz = pzMin; pz <= pzMax; pz++) {
+        const wz = worldZ0 + pz * zoomLevel + sampleOffset;
+        const lz = wz - chunkWorldZ0;
+        const rowOff = pz * tileSize;
+        for (let px = pxMin; px <= pxMax; px++) {
+          const wx = worldX0 + px * zoomLevel + sampleOffset;
+          const lx = wx - chunkWorldX0;
+          const colDelta = hasAnyDelta ? deltaSet.byColumn.get(`${wx},${wz}`) : undefined;
+          const sample = scanColumnSample(chunk, colDelta, cx, cz, lx, lz);
+          if (!sample) continue;
 
-      if (useLowZoom2x2BlockSampling && !colDelta) {
-        if (!populatedChunkKeys!.has(`${cx},${cz}`)) continue;
-        const rep = blockRepChunk!.get(`${cx & ~1},${cz & ~1}`);
-        if (!rep) continue;
-        const repCx = rep[0];
-        const repCz = rep[1];
-        const sampleLx =
-          zoomLevel >= 16
-            ? 8
-            : cx === repCx && cz === repCz
-              ? lx
-              : cx > repCx
-                ? 12
-                : 4;
-        const sampleLz =
-          zoomLevel >= 16
-            ? 8
-            : cx === repCx && cz === repCz
-              ? lz
-              : cz > repCz
-                ? 12
-                : 4;
-        const cacheKey = `${repCx},${repCz},${sampleLx},${sampleLz}`;
-        const cached = repSampleCache!.get(cacheKey);
-        if (cached !== undefined) {
-          sample = cached;
-        } else {
-          const repChunk = loader.getLoadedChunk(repCx, repCz);
-          sample = repChunk
-            ? scanColumnSample(repChunk, undefined, repCx, repCz, sampleLx, sampleLz)
-            : null;
-          repSampleCache!.set(cacheKey, sample);
+          const pixelIdx = rowOff + px;
+          const rgbaOff = pixelIdx * 4;
+          populatedPixelCount++;
+          colorRgba[rgbaOff] = sample.r;
+          colorRgba[rgbaOff + 1] = sample.g;
+          colorRgba[rgbaOff + 2] = sample.b;
+          colorRgba[rgbaOff + 3] = 255;
+          surfaceHeight[pixelIdx] = sample.surfaceY;
+          seabedHeight[pixelIdx] = sample.seabedY;
+          lightRg[pixelIdx * 2] = sample.blByte;
+          lightRg[pixelIdx * 2 + 1] = sample.slByte;
         }
-      } else {
+      }
+    });
+
+    // Also render any uncommitted deltas located inside empty (non-disk) chunks!
+    if (hasAnyDelta) {
+      for (const [colKey, colDelta] of deltaSet.byColumn.entries()) {
+        const comma = colKey.indexOf(",");
+        if (comma <= 0) continue;
+        const wx = Number(colKey.slice(0, comma));
+        const wz = Number(colKey.slice(comma + 1));
+        const relX = wx - worldX0 - sampleOffset;
+        const relZ = wz - worldZ0 - sampleOffset;
+        if (relX < 0 || relZ < 0 || relX % zoomLevel !== 0 || relZ % zoomLevel !== 0) continue;
+        const px = relX / zoomLevel;
+        const pz = relZ / zoomLevel;
+        if (px >= tileSize || pz >= tileSize) continue;
+        const cx = floorDiv(wx, 16);
+        const cz = floorDiv(wz, 16);
+        if (loader.hasChunkOnDisk(cx, cz)) continue;
+        const sample = scanColumnSample(null, colDelta, cx, cz, floorMod(wx, 16), floorMod(wz, 16));
+        if (!sample) continue;
+
+        const pixelIdx = pz * tileSize + px;
+        const rgbaOff = pixelIdx * 4;
+        populatedPixelCount++;
+        colorRgba[rgbaOff] = sample.r;
+        colorRgba[rgbaOff + 1] = sample.g;
+        colorRgba[rgbaOff + 2] = sample.b;
+        colorRgba[rgbaOff + 3] = 255;
+        surfaceHeight[pixelIdx] = sample.surfaceY;
+        seabedHeight[pixelIdx] = sample.seabedY;
+        lightRg[pixelIdx * 2] = sample.blByte;
+        lightRg[pixelIdx * 2 + 1] = sample.slByte;
+      }
+    }
+  } else {
+    // High-zoom path (`zoomLevel === 1 | 2`): batch-load tile chunks so Phase 3 3D BFS can reuse neighbors
+    await loader.loadChunksForTile(tileChunkCoords);
+    checkCancel();
+
+    // Fill 16x16 eligibilityGrid (worst-severity priority RED > YELLOW > GREEN > EMPTY)
+    // and detect which chunks genuinely require synthesized light!
+    for (let i = 0; i < tileChunkCoords.length; i++) {
+      const coord = tileChunkCoords[i]!;
+      const cx = coord[0];
+      const cz = coord[1];
+      const chunk = loader.getLoadedChunk(cx, cz);
+      if (!chunk) continue;
+      sampledChunkCount++;
+      const cellX = Math.min(
+        eligibilityGridSize - 1,
+        Math.floor(((cx - minCx) * eligibilityGridSize) / chunksPerAxisX),
+      );
+      const cellZ = Math.min(
+        eligibilityGridSize - 1,
+        Math.floor(((cz - minCz) * eligibilityGridSize) / chunksPerAxisZ),
+      );
+      const cellIdx = cellZ * eligibilityGridSize + cellX;
+      if (chunk.eligibility > eligibilityGrid[cellIdx]!) {
+        eligibilityGrid[cellIdx] = chunk.eligibility;
+      }
+      // P0-8 + R2-A: ONLY trigger synthesized 3D BFS light when:
+      // - chunk is complete (`Status === full | minecraft:full`) AND (`!isLightOn || hasCorruptLight`), OR
+      // - chunk is in `deltaSet.dirtyChunkKeys` (already seeded above).
+      // Incomplete border chunks (`!chunk.isFullStatus`) skip heavy 3D +/-15-block BFS!
+      if (chunk.isFullStatus && (!chunk.isLightOn || chunk.hasCorruptLight)) {
+        synthesizedChunkKeys.add(`${cx},${cz}`);
+        hasAnySynth = true;
+      }
+    }
+
+    // Phase 2: Top-down section-skipping scan for every pixel
+    let cachedChunkCx = Number.NaN;
+    let cachedChunkCz = Number.NaN;
+    let cachedChunkObj: DecodedMapChunk | null = null;
+
+    for (let pz = 0; pz < tileSize; pz++) {
+      if ((pz & 7) === 0) checkCancel();
+      const wz = worldZ0 + pz * zoomLevel + sampleOffset;
+      const cz = floorDiv(wz, 16);
+      const lz = floorMod(wz, 16);
+
+      for (let px = 0; px < tileSize; px++) {
+        const wx = worldX0 + px * zoomLevel + sampleOffset;
+        const cx = floorDiv(wx, 16);
+        const lx = floorMod(wx, 16);
+
+        const colDelta = hasAnyDelta ? deltaSet.byColumn.get(`${wx},${wz}`) : undefined;
         let chunk: DecodedMapChunk | null;
         if (cx === cachedChunkCx && cz === cachedChunkCz) {
           chunk = cachedChunkObj;
@@ -3115,35 +2822,35 @@ export async function renderWorldMapTile(
           cachedChunkObj = chunk;
         }
         if (!chunk && !colDelta) continue;
-        sample = scanColumnSample(chunk, colDelta, cx, cz, lx, lz);
-      }
+        const sample = scanColumnSample(chunk, colDelta, cx, cz, lx, lz);
 
-      if (!sample) continue;
+        if (!sample) continue;
 
-      const pixelIdx = pz * tileSize + px;
-      const rgbaOff = pixelIdx * 4;
-      populatedPixelCount++;
+        const pixelIdx = pz * tileSize + px;
+        const rgbaOff = pixelIdx * 4;
+        populatedPixelCount++;
 
-      colorRgba[rgbaOff] = sample.r;
-      colorRgba[rgbaOff + 1] = sample.g;
-      colorRgba[rgbaOff + 2] = sample.b;
-      colorRgba[rgbaOff + 3] = 255;
-      surfaceHeight[pixelIdx] = sample.surfaceY;
-      seabedHeight[pixelIdx] = sample.seabedY;
-      if (topTexMeta) {
-        topTexMeta[pixelIdx] = sample.topTex;
-      }
+        colorRgba[rgbaOff] = sample.r;
+        colorRgba[rgbaOff + 1] = sample.g;
+        colorRgba[rgbaOff + 2] = sample.b;
+        colorRgba[rgbaOff + 3] = 255;
+        surfaceHeight[pixelIdx] = sample.surfaceY;
+        seabedHeight[pixelIdx] = sample.seabedY;
+        if (topTexMeta) {
+          topTexMeta[pixelIdx] = sample.topTex;
+        }
 
-      if (sample.deferredLight) {
-        enqueueDeferredLight(cx, cz, {
-          pixelIdx,
-          wx,
-          wz,
-          ...sample.deferredLight,
-        });
-      } else {
-        lightRg[pixelIdx * 2] = sample.blByte;
-        lightRg[pixelIdx * 2 + 1] = sample.slByte;
+        if (sample.deferredLight) {
+          enqueueDeferredLight(cx, cz, {
+            pixelIdx,
+            wx,
+            wz,
+            ...sample.deferredLight,
+          });
+        } else {
+          lightRg[pixelIdx * 2] = sample.blByte;
+          lightRg[pixelIdx * 2 + 1] = sample.slByte;
+        }
       }
     }
   }
