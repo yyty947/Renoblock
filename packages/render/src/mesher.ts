@@ -122,7 +122,7 @@ export interface BuildSceneMeshOptions {
   readonly snapshot?: McVersionSnapshot;
 }
 
-const CLAY_SWATCHES: Readonly<Record<string, readonly [number, number, number, number]>> = {
+export const CLAY_SWATCHES: Readonly<Record<string, readonly [number, number, number, number]>> = {
   wall: [226, 222, 214, 255],
   pillar: [96, 118, 152, 255],
   roof: [188, 102, 74, 255],
@@ -152,7 +152,7 @@ function stripNs(s: string): string {
 }
 
 /** 1-pixel alpha bleed so transparent fringes on leaves/bars/glass don't darken on edge sampling. */
-function alphaBleed(img: RgbaImage): RgbaImage {
+export function alphaBleed(img: RgbaImage): RgbaImage {
   const { width, height, data } = img;
   const out = new Uint8Array(data);
   for (let y = 0; y < height; y++) {
@@ -178,7 +178,7 @@ function alphaBleed(img: RgbaImage): RgbaImage {
   return { width, height, data: out };
 }
 
-function makeSolidTile(rgba: readonly [number, number, number, number], size = 16): RgbaImage {
+export function makeSolidTile(rgba: readonly [number, number, number, number], size = 16): RgbaImage {
   const data = new Uint8Array(size * size * 4);
   for (let i = 0; i < size * size; i++) {
     data[i * 4] = rgba[0]; data[i * 4 + 1] = rgba[1]; data[i * 4 + 2] = rgba[2]; data[i * 4 + 3] = rgba[3];
@@ -186,7 +186,7 @@ function makeSolidTile(rgba: readonly [number, number, number, number], size = 1
   return { width: size, height: size, data };
 }
 
-function makeMissingTile(size = 16): RgbaImage {
+export function makeMissingTile(size = 16): RgbaImage {
   const data = new Uint8Array(size * size * 4);
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
@@ -198,7 +198,7 @@ function makeMissingTile(size = 16): RgbaImage {
   return { width: size, height: size, data };
 }
 
-class DynamicCpuAtlas implements TextureAtlasProvider {
+export class DynamicCpuAtlas implements TextureAtlasProvider {
   readonly width: number;
   readonly height: number;
   readonly pngBytes: Uint8Array;
@@ -264,6 +264,20 @@ class DynamicCpuAtlas implements TextureAtlasProvider {
 
   getUvByKey(key: string): UV {
     return this.uvMap.get(key) ?? this.fallbackUv;
+  }
+
+  getFallbackUv(): UV {
+    return this.fallbackUv;
+  }
+
+  exportUvRecord(): Record<string, UV> {
+    const out: Record<string, UV> = {};
+    const keys = [...this.uvMap.keys()].sort();
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      out[k] = this.uvMap.get(k)!;
+    }
+    return out;
   }
 
   hasKey(key: string): boolean {
@@ -493,7 +507,7 @@ export class MeshAccumulator {
   }
 }
 
-function emptyPackedMesh(): PackedMeshBuffers {
+export function emptyPackedMesh(): PackedMeshBuffers {
   return {
     positions: new Float32Array(0),
     normals: new Float32Array(0),
@@ -505,7 +519,7 @@ function emptyPackedMesh(): PackedMeshBuffers {
   };
 }
 
-function mergePackedMeshes(a: PackedMeshBuffers, b: PackedMeshBuffers): PackedMeshBuffers {
+export function mergePackedMeshes(a: PackedMeshBuffers, b: PackedMeshBuffers): PackedMeshBuffers {
   if (a.quadCount === 0) return b;
   if (b.quadCount === 0) return a;
   const aVerts = a.positions.length / 3;
@@ -531,7 +545,7 @@ function mergePackedMeshes(a: PackedMeshBuffers, b: PackedMeshBuffers): PackedMe
   return { positions, normals, uvs, colors, lights, indices, quadCount: a.quadCount + b.quadCount };
 }
 
-function classifyClayColorKey(blockId: string): keyof typeof CLAY_SWATCHES {
+export function classifyClayColorKey(blockId: string): keyof typeof CLAY_SWATCHES {
   if (!blockId.startsWith("minecraft:")) return "mod";
   if (/(redstone|repeater|comparator|piston|observer|hopper|dispenser|dropper|crafter|rail|slime_block|honey_block|copper_bulb|lever|button|pressure_plate)/.test(blockId)) return "redstone";
   if (/(chest|furnace|enchanting_table|bed|crafting_table|barrel|anvil|shulker_box|sign|lectern|brewing_stand|smoker)/.test(blockId)) return "functional";
@@ -542,7 +556,7 @@ function classifyClayColorKey(blockId: string): keyof typeof CLAY_SWATCHES {
   return "wall";
 }
 
-function isSemiTransparentBlock(blockId: string): boolean {
+export function isSemiTransparentBlock(blockId: string): boolean {
   return (
     blockId.includes("stained_glass") ||
     blockId === "minecraft:water" ||
@@ -553,7 +567,7 @@ function isSemiTransparentBlock(blockId: string): boolean {
   );
 }
 
-function hasPartialAlpha(img: RgbaImage): boolean {
+export function hasPartialAlpha(img: RgbaImage): boolean {
   const { data } = img;
   for (let i = 3; i < data.length; i += 4) {
     const a = data[i]!;
@@ -562,7 +576,7 @@ function hasPartialAlpha(img: RgbaImage): boolean {
   return false;
 }
 
-function resolveChestTextureBase(blockId: string): string | null {
+export function resolveChestTextureBase(blockId: string): string | null {
   if (blockId === "minecraft:chest") return "normal";
   if (blockId === "minecraft:trapped_chest") return "trapped";
   if (blockId === "minecraft:ender_chest") return "ender";
@@ -578,7 +592,7 @@ function resolveChestTextureBase(blockId: string): string | null {
  * Emits a real MC 1.15–1.21.11 entity-textured Chest / Double Chest (`single` / `left` / `right`)
  * with proper Y-flipped entity UVs, seamless connected double-chest halves, and centered 2px latch.
  */
-function emitTexturedChest(
+export function emitTexturedChest(
   acc: MeshAccumulator,
   x: number,
   y: number,
@@ -796,14 +810,14 @@ function computeVertexAoAndLight(
   };
 }
 
-function directionalShade(n: Vec3): number {
+export function directionalShade(n: Vec3): number {
   const ax = Math.abs(n.x), ay = Math.abs(n.y), az = Math.abs(n.z);
   if (ay >= ax && ay >= az) return n.y >= 0 ? 1.0 : 0.56;
   if (az >= ax) return 0.86;
   return 0.74;
 }
 
-type ResourceProviderBundle = {
+export type ResourceProviderBundle = {
   definitions: Map<string, BlockDefinition>;
   models: Map<string, BlockModel>;
   modelProvider: BlockModelProvider;
@@ -812,7 +826,7 @@ type ResourceProviderBundle = {
 
 const resourceProviderCache = new WeakMap<ResolvedResourceStack, ResourceProviderBundle>();
 
-function createResourceProviders(stack: ResolvedResourceStack): ResourceProviderBundle {
+export function createResourceProviders(stack: ResolvedResourceStack): ResourceProviderBundle {
   const cached = resourceProviderCache.get(stack);
   if (cached) return cached;
   const definitions = new Map<string, BlockDefinition>();
@@ -870,7 +884,7 @@ function createResourceProviders(stack: ResolvedResourceStack): ResourceProvider
   return result;
 }
 
-function resolveFacingOffsets(facing: CardinalDir | undefined): { dx: number; dz: number } {
+export function resolveFacingOffsets(facing: CardinalDir | undefined): { dx: number; dz: number } {
   if (facing === "north") return { dx: 0, dz: -1 };
   if (facing === "south") return { dx: 0, dz: 1 };
   if (facing === "east") return { dx: 1, dz: 0 };
@@ -886,7 +900,7 @@ type DecodedTileCacheEntry = {
 const atlasByStackCache = new WeakMap<ResolvedResourceStack, Map<string, DynamicCpuAtlas>>();
 const decodedTileByStackCache = new WeakMap<ResolvedResourceStack, Map<string, DecodedTileCacheEntry>>();
 
-interface BakedQuadTemplate {
+export interface BakedQuadTemplate {
   readonly nx: number;
   readonly ny: number;
   readonly nz: number;
@@ -927,9 +941,9 @@ interface BakedQuadTemplate {
   readonly cx3: number; readonly cy3: number; readonly cz3: number;
 }
 
-const AO_LEVEL_TABLE = [0.52, 0.70, 0.85, 1.0] as const;
+export const AO_LEVEL_TABLE = [0.52, 0.70, 0.85, 1.0] as const;
 
-function bakeDeepslateMeshTemplates(
+export function bakeDeepslateMeshTemplates(
   mesh: Mesh,
   whiteMidU: number,
   whiteMidV: number,

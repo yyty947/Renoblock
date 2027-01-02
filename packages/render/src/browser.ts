@@ -8,3 +8,4 @@ export * from "./shaders.js";
 export * from "./world-map-shaders.js";
 export * from "./dda-raycast.js";
 export * from "./scene-binary.js";
+export * from "./chunk-mesh-binary.js";
