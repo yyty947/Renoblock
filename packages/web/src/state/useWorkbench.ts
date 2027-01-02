@@ -98,11 +98,11 @@ export interface AssetDownloadProgress {
 }
 
 const WORLD_3D_RADIUS_STORAGE_KEY = "renoblock.world3dRadiusChunks.v1";
-const DEFAULT_WORLD_3D_RADIUS_CHUNKS = 4;
+const DEFAULT_WORLD_3D_RADIUS_CHUNKS = 6;
 
 function clampWorld3dRadiusChunks(value: number): number {
   if (!Number.isFinite(value)) return DEFAULT_WORLD_3D_RADIUS_CHUNKS;
-  return Math.max(2, Math.min(8, Math.round(value)));
+  return Math.max(4, Math.min(16, Math.round(value)));
 }
 
 function loadStoredWorld3dRadiusChunks(): number {
@@ -573,6 +573,7 @@ export function useWorkbench() {
   const worldMapDimByProjectRef = useRef<Map<ProjectId, DimensionId>>(new Map());
   const worldMapCameraByKeyRef = useRef<Map<string, WorldMapCameraState>>(new Map());
   const worldMapModeByKeyRef = useRef<Map<string, { readonly mode: WorldMapRenderMode; readonly cutY: number }>>(new Map());
+  const last3dWorldFocusByKeyRef = useRef<Map<string, { readonly x: number; readonly z: number }>>(new Map());
   const isMap2DActiveRef = useRef<boolean>(false);
   const cameraModeRef = useRef<ViewportCameraMode>(cameraMode);
   cameraModeRef.current = cameraMode;
@@ -743,6 +744,7 @@ export function useWorkbench() {
     setLastExport(null);
     setPendingLossyExport(null);
     setDismissedFreshnessKey(null);
+    last3dWorldFocusByKeyRef.current.clear();
   }, [abortProjectScopedRequests]);
 
   const setLocalWriteBackRed = useCallback(
@@ -1877,6 +1879,26 @@ export function useWorkbench() {
     [],
   );
 
+  const setLast3dWorldFocus = useCallback((dimensionId: DimensionId, worldX: number, worldZ: number) => {
+    const pid = activeProjectIdRef.current;
+    if (!pid || !Number.isFinite(worldX) || !Number.isFinite(worldZ)) return;
+    last3dWorldFocusByKeyRef.current.set(`${pid}::${dimensionId}`, { x: worldX, z: worldZ });
+  }, []);
+
+  const consumeLast3dWorldFocus = useCallback(
+    (dimensionId: DimensionId): { readonly x: number; readonly z: number } | null => {
+      const pid = activeProjectIdRef.current;
+      if (!pid) return null;
+      const key = `${pid}::${dimensionId}`;
+      const found = last3dWorldFocusByKeyRef.current.get(key) ?? null;
+      if (found) {
+        last3dWorldFocusByKeyRef.current.delete(key);
+      }
+      return found;
+    },
+    [],
+  );
+
   const mutateWorldScope = useCallback(
     async (req: WorldScopeActionRequest): Promise<WorldScopeMutationOutcome> => {
       const pid = activeProjectIdRef.current;
@@ -1935,15 +1957,22 @@ export function useWorkbench() {
     }): Promise<boolean> => {
       const pid = activeProjectIdRef.current;
       if (!pid) return false;
+      // Cap single-IR activeWindow extraction to radius <= 4 (<= 9x9 chunks) so entering 3D stays <150ms
+      // and never hits vertical Y clamping; full-height world3dRadiusChunks (4..16) streams dynamically in 3D!
+      const effectiveIrRadius =
+        !opts.bounds && opts.radiusChunks !== undefined
+          ? Math.min(4, Math.max(0, Math.round(opts.radiusChunks)))
+          : opts.radiusChunks;
       const res = await runMutation("加载 3D 视口区域", () =>
         renoblockApi.loadWorldWindow(pid, {
           dimensionId: opts.dimensionId,
           ...(opts.center ? { center: opts.center } : {}),
-          ...(opts.radiusChunks !== undefined ? { radiusChunks: opts.radiusChunks } : {}),
+          ...(effectiveIrRadius !== undefined ? { radiusChunks: effectiveIrRadius } : {}),
           ...(opts.bounds ? { bounds: opts.bounds } : {}),
         }),
       );
       if (!res) return false;
+      last3dWorldFocusByKeyRef.current.delete(`${pid}::${opts.dimensionId}`);
 
       setDetail((prev) => {
         if (!prev || prev.project.record.projectId !== pid) return prev;
@@ -3300,6 +3329,8 @@ export function useWorkbench() {
     saveWorldMapCamera,
     getSavedWorldMapMode,
     saveWorldMapMode,
+    setLast3dWorldFocus,
+    consumeLast3dWorldFocus,
     openWholeWorld,
     mutateWorldScope,
     loadWorldWindow,

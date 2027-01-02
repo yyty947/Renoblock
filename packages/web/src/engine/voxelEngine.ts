@@ -11,6 +11,7 @@ import {
   SKY_VERTEX_SHADER,
   VOXEL_FRAGMENT_SHADER,
   VOXEL_VERTEX_SHADER,
+  type DecodedBinaryChunkMesh,
   type DecodedBinaryScene,
   type DecodedGpuLines,
   type DecodedGpuMesh,
@@ -97,6 +98,31 @@ interface SceneGpuSlot {
   diffRemoved?: GpuMeshHandles;
 }
 
+export interface WorldStreamingConfig {
+  readonly worldOrigin: Vec3;
+  readonly activeWindowMinCx: number;
+  readonly activeWindowMaxCx: number;
+  readonly activeWindowMinCz: number;
+  readonly activeWindowMaxCz: number;
+  readonly activeWindowOriginY: number;
+  readonly activeWindowSizeY: number;
+  readonly preferStreamingForCenter: boolean;
+}
+
+interface ChunkGpuSlot {
+  key: string;
+  cx: number;
+  cz: number;
+  minY: number;
+  maxY: number;
+  sizeY: number;
+  empty: boolean;
+  opaque: GpuMeshHandles | null;
+  transparent: GpuMeshHandles | null;
+  occBits: Uint8Array;
+  occOccupiedCount: number;
+}
+
 interface CameraState {
   target: Vec3;
   yaw: number;
@@ -134,6 +160,7 @@ export interface VoxelViewportCallbacks {
   onFlySpeedChange?: (speed: number) => void;
   onFlySprintChange?: (sprinting: boolean) => void;
   onCameraAnglesChange?: (yaw: number, pitch: number) => void;
+  onWorldCameraChunkChange?: (cx: number, cz: number, worldPos: Vec3) => void;
 }
 
 function compileShader(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader {
@@ -431,6 +458,91 @@ function pointInPolygon(px: number, py: number, poly: readonly { x: number; y: n
   return inside;
 }
 
+/**
+ * Extracts 6 normalized Gribb-Hartmann frustum planes (Left, Right, Bottom, Top, Near, Far)
+ * from a column-major WebGL MVP matrix into a flat 24-float array `[a, b, c, d, ...]`.
+ */
+function extractFrustumPlanes(mvp: Float32Array): Float32Array {
+  const out = new Float32Array(24);
+  const m0 = mvp[0]!, m1 = mvp[1]!, m2 = mvp[2]!, m3 = mvp[3]!;
+  const m4 = mvp[4]!, m5 = mvp[5]!, m6 = mvp[6]!, m7 = mvp[7]!;
+  const m8 = mvp[8]!, m9 = mvp[9]!, m10 = mvp[10]!, m11 = mvp[11]!;
+  const m12 = mvp[12]!, m13 = mvp[13]!, m14 = mvp[14]!, m15 = mvp[15]!;
+
+  const setPlane = (idx: number, a: number, b: number, c: number, d: number) => {
+    const len = Math.hypot(a, b, c);
+    const inv = len > 1e-8 ? 1 / len : 1;
+    const o = idx * 4;
+    out[o] = a * inv;
+    out[o + 1] = b * inv;
+    out[o + 2] = c * inv;
+    out[o + 3] = d * inv;
+  };
+
+  setPlane(0, m3 + m0, m7 + m4, m11 + m8, m15 + m12); // Left
+  setPlane(1, m3 - m0, m7 - m4, m11 - m8, m15 - m12); // Right
+  setPlane(2, m3 + m1, m7 + m5, m11 + m9, m15 + m13); // Bottom
+  setPlane(3, m3 - m1, m7 - m5, m11 - m9, m15 - m13); // Top
+  setPlane(4, m3 + m2, m7 + m6, m11 + m10, m15 + m14); // Near
+  setPlane(5, m3 - m2, m7 - m6, m11 - m10, m15 - m14); // Far
+  return out;
+}
+
+/** Tests whether an axis-aligned box `[x0..x1, y0..y1, z0..z1]` intersects the 6-plane frustum. */
+function isAabbInFrustum(
+  planes: Float32Array,
+  x0: number, y0: number, z0: number,
+  x1: number, y1: number, z1: number,
+): boolean {
+  for (let i = 0; i < 6; i++) {
+    const o = i * 4;
+    const a = planes[o]!;
+    const b = planes[o + 1]!;
+    const c = planes[o + 2]!;
+    const d = planes[o + 3]!;
+    const px = a >= 0 ? x1 : x0;
+    const py = b >= 0 ? y1 : y0;
+    const pz = c >= 0 ? z1 : z0;
+    if (a * px + b * py + c * pz + d < 0) return false;
+  }
+  return true;
+}
+
+/** Exact continuous ray-AABB slab intersection returning entry distance `t >= 0` or `null`. */
+function intersectRayAabbT(
+  origin: Vec3,
+  dir: Vec3,
+  x0: number, y0: number, z0: number,
+  x1: number, y1: number, z1: number,
+): number | null {
+  let tMin = -Infinity;
+  let tMax = Infinity;
+
+  const slab = (o: number, d: number, mn: number, mx: number): boolean => {
+    if (Math.abs(d) < 1e-8) return o >= mn && o <= mx;
+    let t1 = (mn - o) / d;
+    let t2 = (mx - o) / d;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    return tMin <= tMax;
+  };
+
+  if (
+    !slab(origin.x, dir.x, x0, x1) ||
+    !slab(origin.y, dir.y, y0, y1) ||
+    !slab(origin.z, dir.z, z0, z1)
+  ) {
+    return null;
+  }
+  if (tMax < 0) return null;
+  return tMin >= 0 ? tMin : 0;
+}
+
 export class VoxelViewportEngine {
   private readonly canvas: HTMLCanvasElement;
   private readonly gl: WebGL2RenderingContext;
@@ -475,6 +587,13 @@ export class VoxelViewportEngine {
 
   private baseSlot: SceneGpuSlot | null = null;
   private currentSlot: SceneGpuSlot | null = null;
+
+  private readonly chunkSlots = new Map<string, ChunkGpuSlot>();
+  private sharedChunkAtlasTex: WebGLTexture | null = null;
+  private sharedChunkAtlasKey = "";
+  private worldStreamingConfig: WorldStreamingConfig | null = null;
+  private lastWorldCamCx = Number.NaN;
+  private lastWorldCamCz = Number.NaN;
 
   private settings: ViewportRenderSettings;
   private cam: CameraState = { target: { x: 8, y: 6, z: 8 }, yaw: Math.PI * 0.25, pitch: 0.52, distance: 42 };
@@ -632,6 +751,7 @@ export class VoxelViewportEngine {
     if (prevMip !== nextMip) {
       if (this.baseSlot) this.applyAtlasFiltering(this.baseSlot.atlasTex, nextMip);
       if (this.currentSlot) this.applyAtlasFiltering(this.currentSlot.atlasTex, nextMip);
+      if (this.sharedChunkAtlasTex) this.applyAtlasFiltering(this.sharedChunkAtlasTex, nextMip);
     }
     if (prevDpr !== nextDpr) {
       this.resize();
@@ -665,6 +785,7 @@ export class VoxelViewportEngine {
       // Pick natural orbit target distance along current look ray so switching back never jumps!
       let dist = Math.max(8, Math.min(36, this.savedOrbitDist));
       const slot = this.settings.showBaseOnly ? (this.baseSlot ?? this.currentSlot) : (this.currentSlot ?? this.baseSlot);
+      let bestHitT: number | null = null;
       if (slot) {
         const hdr = slot.scene.header;
         const hit = pickVoxelDDA(
@@ -681,9 +802,14 @@ export class VoxelViewportEngine {
             max: { x: this.settings.clipMax.x + 1, y: this.settings.clipMax.y + 1, z: this.settings.clipMax.z + 1 },
           },
         );
-        if (hit && hit.t >= 3 && hit.t <= 80) {
-          dist = hit.t;
-        }
+        if (hit) bestHitT = hit.t;
+      }
+      const chunkHit = this.pickRayChunkSlots(this.flyPos, fwd, bestHitT);
+      if (chunkHit && (bestHitT === null || chunkHit.t < bestHitT)) {
+        bestHitT = chunkHit.t;
+      }
+      if (bestHitT !== null && bestHitT >= 3 && bestHitT <= 80) {
+        dist = bestHitT;
       }
       this.cam = {
         target: {
@@ -755,6 +881,139 @@ export class VoxelViewportEngine {
       this.currentSlot = null;
       this.requestRender();
     }
+  }
+
+  /** Uploads the shared 3D chunk atlas texture once (skips re-upload when `atlasKey` is unchanged). */
+  setSharedChunkAtlas(bitmap: ImageBitmap, atlasKey: string): void {
+    if (this.sharedChunkAtlasTex && this.sharedChunkAtlasKey === atlasKey) {
+      return;
+    }
+    const gl = this.gl;
+    if (this.sharedChunkAtlasTex) {
+      gl.deleteTexture(this.sharedChunkAtlasTex);
+      this.sharedChunkAtlasTex = null;
+    }
+    const tex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 0);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 2);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    this.applyAtlasFiltering(tex, this.settings.mipmapAniso !== false);
+    this.sharedChunkAtlasTex = tex;
+    this.sharedChunkAtlasKey = atlasKey;
+    this.requestRender();
+  }
+
+  /** Configures whole-world streaming alignment & coexistence policy alongside `activeWindow` (`RBS3`). */
+  setWorldStreamingConfig(cfg: WorldStreamingConfig | null): void {
+    const prev = this.worldStreamingConfig;
+    const originChanged =
+      !prev ||
+      !cfg ||
+      prev.worldOrigin.x !== cfg.worldOrigin.x ||
+      prev.worldOrigin.y !== cfg.worldOrigin.y ||
+      prev.worldOrigin.z !== cfg.worldOrigin.z;
+    this.worldStreamingConfig = cfg;
+    if (originChanged) {
+      this.lastWorldCamCx = Number.NaN;
+      this.lastWorldCamCz = Number.NaN;
+    }
+    this.requestRender();
+  }
+
+  /** Uploads or replaces one full-height `RBM3` chunk slot, preserving empty markers without allocating empty VBOs. */
+  upsertChunkMesh(mesh: DecodedBinaryChunkMesh): void {
+    const h = mesh.header;
+    const key = `${h.chunkX},${h.chunkZ}`;
+    const existing = this.chunkSlots.get(key);
+    if (existing) {
+      if (existing.opaque) this.disposeMesh(existing.opaque);
+      if (existing.transparent) this.disposeMesh(existing.transparent);
+    }
+
+    if (h.empty || h.sizeY <= 0) {
+      this.chunkSlots.set(key, {
+        key,
+        cx: h.chunkX,
+        cz: h.chunkZ,
+        minY: h.minY,
+        maxY: h.maxY,
+        sizeY: 0,
+        empty: true,
+        opaque: null,
+        transparent: null,
+        occBits: new Uint8Array(0),
+        occOccupiedCount: 0,
+      });
+      this.requestRender();
+      return;
+    }
+
+    const opaque = mesh.opaque.indexCount > 0 ? this.uploadMesh(mesh.opaque) : null;
+    const transparent = mesh.transparent.indexCount > 0 ? this.uploadMesh(mesh.transparent) : null;
+    // Clone occBits into its own compact Uint8Array so GC can immediately reclaim the large RBM3 vertex ArrayBuffer!
+    const occBits = mesh.occBits.byteLength > 0 ? new Uint8Array(mesh.occBits) : new Uint8Array(0);
+    this.chunkSlots.set(key, {
+      key,
+      cx: h.chunkX,
+      cz: h.chunkZ,
+      minY: h.minY,
+      maxY: h.maxY,
+      sizeY: h.sizeY,
+      empty: false,
+      opaque,
+      transparent,
+      occBits,
+      occOccupiedCount: h.occOccupiedCount,
+    });
+    this.requestRender();
+  }
+
+  /** Frees GPU buffers for any streamed chunk outside the active `renderDistance + 1` keep set. */
+  evictChunksOutside(keepKeys: ReadonlySet<string>): void {
+    let evicted = 0;
+    for (const [key, slot] of this.chunkSlots) {
+      if (keepKeys.has(key)) continue;
+      if (slot.opaque) this.disposeMesh(slot.opaque);
+      if (slot.transparent) this.disposeMesh(slot.transparent);
+      this.chunkSlots.delete(key);
+      evicted++;
+    }
+    if (evicted > 0) {
+      this.requestRender();
+    }
+  }
+
+  /** Clears all streamed 3D chunk GPU slots cleanly (on project/dimension/mode/hideFluids change & dispose). */
+  clearChunkMeshes(): void {
+    if (this.chunkSlots.size === 0) return;
+    for (const slot of this.chunkSlots.values()) {
+      if (slot.opaque) this.disposeMesh(slot.opaque);
+      if (slot.transparent) this.disposeMesh(slot.transparent);
+    }
+    this.chunkSlots.clear();
+    this.requestRender();
+  }
+
+  /** Returns the current camera chunk & world-space position when whole-world streaming is configured and camera has fitted. */
+  getWorldCameraInfo(): { cx: number; cz: number; worldPos: Vec3 } | null {
+    const cfg = this.worldStreamingConfig;
+    if (!cfg || !this.hasFittedOnce) return null;
+    const refPos = this.cameraMode === "fly" ? this.flyPos : this.cam.target;
+    const worldPos: Vec3 = {
+      x: refPos.x + cfg.worldOrigin.x,
+      y: refPos.y + cfg.worldOrigin.y,
+      z: refPos.z + cfg.worldOrigin.z,
+    };
+    return {
+      cx: Math.floor(worldPos.x / 16),
+      cz: Math.floor(worldPos.z / 16),
+      worldPos,
+    };
   }
 
   resetCameraView(): void {
@@ -1261,7 +1520,48 @@ export class VoxelViewportEngine {
     gl.depthMask(true);
   }
 
-  private renderSlot(slot: SceneGpuSlot, mvp: Float32Array, allowDiff: boolean): void {
+  private getChunkYCutState(): {
+    readonly isYMinCut: boolean;
+    readonly isYMaxCut: boolean;
+    readonly isYCutActive: boolean;
+    readonly clipMinY: number;
+    readonly clipMaxY: number;
+  } {
+    const refSlot = this.currentSlot ?? this.baseSlot;
+    let isYMinCut = false;
+    let isYMaxCut = false;
+    if (refSlot) {
+      const h = refSlot.scene.header;
+      const offY = -h.baseOffset.y;
+      const sceneMinY = Math.min(0, offY);
+      const sceneMaxY = Math.max(h.baseSize.y - 1, h.size.y - 1 + offY);
+      isYMinCut = this.settings.clipMin.y > sceneMinY;
+      isYMaxCut = this.settings.clipMax.y < sceneMaxY;
+    }
+    return {
+      isYMinCut,
+      isYMaxCut,
+      isYCutActive: isYMinCut || isYMaxCut,
+      clipMinY: isYMinCut ? this.settings.clipMin.y : -1e6,
+      clipMaxY: isYMaxCut ? this.settings.clipMax.y + 1 : 1e6,
+    };
+  }
+
+  private isStreamingCenterOwned(canCurtain: boolean): boolean {
+    const cfg = this.worldStreamingConfig;
+    if (!cfg || !this.sharedChunkAtlasTex || this.chunkSlots.size === 0) return false;
+    if (canCurtain || !cfg.preferStreamingForCenter) return false;
+    const centerCx = Math.floor((cfg.activeWindowMinCx + cfg.activeWindowMaxCx) / 2);
+    const centerCz = Math.floor((cfg.activeWindowMinCz + cfg.activeWindowMaxCz) / 2);
+    return this.chunkSlots.has(`${centerCx},${centerCz}`);
+  }
+
+  private renderSlot(
+    slot: SceneGpuSlot,
+    mvp: Float32Array,
+    allowDiff: boolean,
+    passes?: { readonly skipOpaque?: boolean; readonly skipTransparent?: boolean; readonly skipOverlays?: boolean },
+  ): void {
     const gl = this.gl;
     const h = slot.scene.header;
     const offX = -h.baseOffset.x;
@@ -1318,107 +1618,287 @@ export class VoxelViewportEngine {
 
     const focus = this.settings.focusBounds ?? this.activeFocusBounds;
     const focusEased = easeOutCubic(this.animFocusMix);
+    const drawOpaque = !passes?.skipOpaque;
+    const drawTransparent = !passes?.skipTransparent;
+    const drawOverlays = !passes?.skipOverlays;
+
+    if (drawOpaque || drawTransparent) {
+      if (focus && focusEased > 0.005) {
+        const spanX = focus.max.x - focus.min.x + 1;
+        const spanY = focus.max.y - focus.min.y + 1;
+        const spanZ = focus.max.z - focus.min.z + 1;
+        const pad = spanX <= 2 && spanY <= 2 && spanZ <= 2 ? 1.5 : 0.5;
+        gl.uniform3f(this.uFocusMin, focus.min.x - pad, focus.min.y - pad, focus.min.z - pad);
+        gl.uniform3f(this.uFocusMax, focus.max.x + 1 + pad, focus.max.y + 1 + pad, focus.max.z + 1 + pad);
+        gl.uniform3f(this.uOffset, offX, offY, offZ);
+
+        if (drawOpaque) {
+          // Sub-pass 1A: Crisp solid target core (full depth write!)
+          gl.uniform1i(this.uFocusMode, 1);
+          gl.uniform1f(this.uAlphaCutoff, 0.5);
+          if (isClipped) gl.disable(gl.CULL_FACE);
+          else { gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW); }
+          gl.disable(gl.BLEND);
+          gl.depthMask(true);
+          drawMeshTwoPass(slot.opaque, h.opaqueUnchangedIdxCount);
+
+          // Sub-pass 1B: Translucent ghosted surrounding structure (smoothly fades 1.0 <-> 0.15 on enter & exit!)
+          gl.uniform1i(this.uFocusMode, 2);
+          gl.uniform1f(this.uFocusGhostAlpha, lerp(0.95, 0.15, focusEased));
+          gl.enable(gl.CULL_FACE);
+          gl.cullFace(gl.BACK);
+          gl.frontFace(gl.CCW);
+          gl.enable(gl.BLEND);
+          gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+          gl.depthMask(false);
+          drawMeshTwoPass(slot.opaque, h.opaqueUnchangedIdxCount);
+        }
+
+        if (drawTransparent) {
+          // Pass 2: Transparent geometry inside focus core, then faint ghost outside
+          gl.disable(gl.CULL_FACE);
+          gl.uniform1f(this.uAlphaCutoff, 0.01);
+          gl.enable(gl.BLEND);
+          gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+          gl.depthMask(false);
+          gl.enable(gl.POLYGON_OFFSET_FILL);
+          gl.polygonOffset(1.0, 1.0);
+          gl.uniform1i(this.uFocusMode, 1);
+          drawMeshTwoPass(slot.transparent, h.transparentUnchangedIdxCount);
+          gl.uniform1i(this.uFocusMode, 2);
+          gl.uniform1f(this.uFocusGhostAlpha, lerp(0.92, 0.12, focusEased));
+          drawMeshTwoPass(slot.transparent, h.transparentUnchangedIdxCount);
+          gl.disable(gl.POLYGON_OFFSET_FILL);
+        }
+        gl.uniform1i(this.uFocusMode, 0);
+      } else {
+        gl.uniform1i(this.uFocusMode, 0);
+        gl.uniform3f(this.uOffset, offX, offY, offZ);
+        if (drawOpaque) {
+          // Pass 1: Opaque geometry (Spectator backface culling when unclipped!)
+          gl.uniform1f(this.uAlphaCutoff, 0.5);
+          if (isClipped) gl.disable(gl.CULL_FACE);
+          else { gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW); }
+          gl.disable(gl.BLEND);
+          gl.depthMask(true);
+          drawMeshTwoPass(slot.opaque, h.opaqueUnchangedIdxCount);
+        }
+
+        if (drawTransparent) {
+          // Pass 2: Transparent geometry (water first, then glass/custom translucent pack blocks)
+          gl.disable(gl.CULL_FACE);
+          gl.uniform1f(this.uAlphaCutoff, 0.01);
+          gl.enable(gl.BLEND);
+          gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+          gl.depthMask(false);
+          gl.enable(gl.POLYGON_OFFSET_FILL);
+          gl.polygonOffset(1.0, 1.0);
+          drawMeshTwoPass(slot.transparent, h.transparentUnchangedIdxCount);
+          gl.disable(gl.POLYGON_OFFSET_FILL);
+        }
+      }
+    }
+
+    if (drawOverlays) {
+      // Pass 3: Detached overlays (0ms toggles; CULL_FACE on solid lock/entity shells prevents double-blended backfaces)
+      gl.uniform1f(this.uAlphaCutoff, 0.01);
+      gl.uniform2f(this.uDiffDim, 0, 0);
+      gl.uniform1i(this.uFocusMode, 0);
+      gl.uniform1f(this.uNightMix, 0.0);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.enable(gl.CULL_FACE);
+      gl.cullFace(gl.BACK);
+      gl.frontFace(gl.CCW);
+      if (this.settings.showLocks && slot.locks && slot.locks.indexCount > 0) {
+        gl.uniform3f(this.uOffset, 0, 0, 0);
+        gl.bindVertexArray(slot.locks.vao);
+        gl.drawElements(gl.TRIANGLES, slot.locks.indexCount, gl.UNSIGNED_INT, 0);
+      }
+      if (this.settings.showEntities && slot.entities && slot.entities.indexCount > 0) {
+        gl.uniform3f(this.uOffset, offX, offY, offZ);
+        gl.bindVertexArray(slot.entities.vao);
+        gl.drawElements(gl.TRIANGLES, slot.entities.indexCount, gl.UNSIGNED_INT, 0);
+      }
+      if (allowDiff && this.animDiffMix > 0.05 && slot.diffRemoved && slot.diffRemoved.indexCount > 0) {
+        gl.uniform3f(this.uOffset, 0, 0, 0);
+        gl.bindVertexArray(slot.diffRemoved.vao);
+        gl.drawElements(gl.TRIANGLES, slot.diffRemoved.indexCount, gl.UNSIGNED_INT, 0);
+      }
+      gl.disable(gl.CULL_FACE);
+      if (this.settings.showDarkSpots && slot.darkQuads && slot.darkQuads.indexCount > 0) {
+        gl.uniform3f(this.uOffset, offX, offY, offZ);
+        gl.bindVertexArray(slot.darkQuads.vao);
+        gl.drawElements(gl.TRIANGLES, slot.darkQuads.indexCount, gl.UNSIGNED_INT, 0);
+      }
+
+      if (this.settings.showDarkSpots && slot.darkLines && slot.darkLines.vertexCount > 0) {
+        gl.useProgram(this.lineProg);
+        gl.uniformMatrix4fv(this.uLineMvp, false, mvp);
+        gl.uniform3f(this.uLineOffset, offX, offY, offZ);
+        gl.uniform3f(this.uLineClipMin, cMin.x - 0.1, cMin.y - 0.1, cMin.z - 0.1);
+        gl.uniform3f(this.uLineClipMax, clipMaxX + 0.1, clipMaxY + 0.1, clipMaxZ + 0.1);
+        gl.bindVertexArray(slot.darkLines.vao);
+        gl.drawArrays(gl.LINES, 0, slot.darkLines.vertexCount);
+      }
+    }
+
+    gl.depthMask(true);
+    gl.bindVertexArray(null);
+  }
+
+  private renderStreamedChunksPass(
+    mvp: Float32Array,
+    frustumPlanes: Float32Array,
+    pass: "opaque" | "transparent",
+    includeCenter: boolean,
+    dimUnchangedDiff: boolean,
+  ): void {
+    const cfg = this.worldStreamingConfig;
+    const atlasTex = this.sharedChunkAtlasTex;
+    if (!cfg || !atlasTex || this.chunkSlots.size === 0) return;
+
+    const gl = this.gl;
+    const o = cfg.worldOrigin;
+    const yCut = this.getChunkYCutState();
+
+    // Collect frustum-visible chunks for this pass
+    const visible: { slot: ChunkGpuSlot; offX: number; offY: number; offZ: number; mesh: GpuMeshHandles }[] = [];
+    for (const slot of this.chunkSlots.values()) {
+      if (slot.empty || slot.sizeY <= 0) continue;
+      if (
+        !includeCenter &&
+        slot.cx >= cfg.activeWindowMinCx &&
+        slot.cx <= cfg.activeWindowMaxCx &&
+        slot.cz >= cfg.activeWindowMinCz &&
+        slot.cz <= cfg.activeWindowMaxCz
+      ) {
+        continue;
+      }
+      const mesh = pass === "opaque" ? slot.opaque : slot.transparent;
+      if (!mesh || mesh.indexCount === 0) continue;
+
+      const x0 = slot.cx * 16 - o.x;
+      const y0 = slot.minY - o.y;
+      const z0 = slot.cz * 16 - o.z;
+      if (!isAabbInFrustum(frustumPlanes, x0, y0, z0, x0 + 16, y0 + slot.sizeY, z0 + 16)) {
+        continue;
+      }
+      visible.push({ slot, offX: x0, offY: y0, offZ: z0, mesh });
+    }
+    if (visible.length === 0) return;
+
+    gl.useProgram(this.voxelProg);
+    gl.uniformMatrix4fv(this.uMvp, false, mvp);
+    gl.uniform1i(this.uAtlas, 0);
+    gl.uniform1f(this.uNightMix, this.animNightMix);
+    gl.uniform1f(this.uNightTemp, this.settings.nightTemp ?? 0);
+    gl.uniform1f(this.uDayLightMix, this.settings.smoothDayLight === false ? 0 : 0.16);
+    // CRITICAL Clip Uniform Rule: NEVER clip streamed chunks to activeWindow X/Z/Y bounds!
+    // Only apply Y cutaway when user actively dragged Y slider inside scene bounds.
+    gl.uniform3f(this.uClipMin, -1e6, yCut.clipMinY, -1e6);
+    gl.uniform3f(this.uClipMax, 1e6, yCut.clipMaxY, 1e6);
+    if (dimUnchangedDiff && this.animDiffMix > 0.005) {
+      gl.uniform2f(this.uDiffDim, 0.84 * this.animDiffMix, 0.50 * this.animDiffMix);
+    } else {
+      gl.uniform2f(this.uDiffDim, 0, 0);
+    }
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+
+    const drawList = (
+      list: readonly { slot: ChunkGpuSlot; offX: number; offY: number; offZ: number; mesh: GpuMeshHandles }[],
+    ) => {
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i]!;
+        gl.uniform3f(this.uOffset, item.offX, item.offY, item.offZ);
+        gl.bindVertexArray(item.mesh.vao);
+        gl.drawElements(gl.TRIANGLES, item.mesh.indexCount, gl.UNSIGNED_INT, 0);
+      }
+    };
+
+    const focus = this.settings.focusBounds ?? this.activeFocusBounds;
+    const focusEased = easeOutCubic(this.animFocusMix);
     if (focus && focusEased > 0.005) {
       const spanX = focus.max.x - focus.min.x + 1;
       const spanY = focus.max.y - focus.min.y + 1;
       const spanZ = focus.max.z - focus.min.z + 1;
       const pad = spanX <= 2 && spanY <= 2 && spanZ <= 2 ? 1.5 : 0.5;
-      gl.uniform3f(this.uFocusMin, focus.min.x - pad, focus.min.y - pad, focus.min.z - pad);
-      gl.uniform3f(this.uFocusMax, focus.max.x + 1 + pad, focus.max.y + 1 + pad, focus.max.z + 1 + pad);
+      const fMinX = focus.min.x - pad;
+      const fMinY = focus.min.y - pad;
+      const fMinZ = focus.min.z - pad;
+      const fMaxX = focus.max.x + 1 + pad;
+      const fMaxY = focus.max.y + 1 + pad;
+      const fMaxZ = focus.max.z + 1 + pad;
+      gl.uniform3f(this.uFocusMin, fMinX, fMinY, fMinZ);
+      gl.uniform3f(this.uFocusMax, fMaxX, fMaxY, fMaxZ);
 
-      // Sub-pass 1A: Crisp solid target core (full depth write!)
-      gl.uniform1i(this.uFocusMode, 1);
-      gl.uniform3f(this.uOffset, offX, offY, offZ);
-      gl.uniform1f(this.uAlphaCutoff, 0.5);
-      if (isClipped) gl.disable(gl.CULL_FACE);
-      else { gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW); }
-      gl.disable(gl.BLEND);
-      gl.depthMask(true);
-      drawMeshTwoPass(slot.opaque, h.opaqueUnchangedIdxCount);
+      const coreChunks = visible.filter(
+        (v) =>
+          v.offX + 16 >= fMinX && v.offX <= fMaxX &&
+          v.offY + v.slot.sizeY >= fMinY && v.offY <= fMaxY &&
+          v.offZ + 16 >= fMinZ && v.offZ <= fMaxZ,
+      );
 
-      // Sub-pass 1B: Translucent ghosted surrounding structure (smoothly fades 1.0 <-> 0.15 on enter & exit!)
-      gl.uniform1i(this.uFocusMode, 2);
-      gl.uniform1f(this.uFocusGhostAlpha, lerp(0.95, 0.15, focusEased));
-      gl.enable(gl.CULL_FACE);
-      gl.cullFace(gl.BACK);
-      gl.frontFace(gl.CCW);
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      gl.depthMask(false);
-      drawMeshTwoPass(slot.opaque, h.opaqueUnchangedIdxCount);
-
-      // Pass 2: Transparent geometry inside focus core, then faint ghost outside
-      gl.disable(gl.CULL_FACE);
-      gl.uniform1f(this.uAlphaCutoff, 0.01);
-      gl.enable(gl.POLYGON_OFFSET_FILL);
-      gl.polygonOffset(1.0, 1.0);
-      gl.uniform1i(this.uFocusMode, 1);
-      drawMeshTwoPass(slot.transparent, h.transparentUnchangedIdxCount);
-      gl.uniform1i(this.uFocusMode, 2);
-      gl.uniform1f(this.uFocusGhostAlpha, lerp(0.92, 0.12, focusEased));
-      drawMeshTwoPass(slot.transparent, h.transparentUnchangedIdxCount);
-      gl.disable(gl.POLYGON_OFFSET_FILL);
+      if (pass === "opaque") {
+        if (coreChunks.length > 0) {
+          gl.uniform1i(this.uFocusMode, 1);
+          gl.uniform1f(this.uAlphaCutoff, 0.5);
+          if (yCut.isYCutActive) gl.disable(gl.CULL_FACE);
+          else { gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW); }
+          gl.disable(gl.BLEND);
+          gl.depthMask(true);
+          drawList(coreChunks);
+        }
+        gl.uniform1i(this.uFocusMode, 2);
+        gl.uniform1f(this.uAlphaCutoff, 0.5);
+        gl.uniform1f(this.uFocusGhostAlpha, lerp(0.95, 0.15, focusEased));
+        gl.enable(gl.CULL_FACE);
+        gl.cullFace(gl.BACK);
+        gl.frontFace(gl.CCW);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.depthMask(false);
+        drawList(visible);
+      } else {
+        gl.disable(gl.CULL_FACE);
+        gl.uniform1f(this.uAlphaCutoff, 0.01);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.depthMask(false);
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(1.0, 1.0);
+        if (coreChunks.length > 0) {
+          gl.uniform1i(this.uFocusMode, 1);
+          drawList(coreChunks);
+        }
+        gl.uniform1i(this.uFocusMode, 2);
+        gl.uniform1f(this.uFocusGhostAlpha, lerp(0.92, 0.12, focusEased));
+        drawList(visible);
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+      }
       gl.uniform1i(this.uFocusMode, 0);
     } else {
       gl.uniform1i(this.uFocusMode, 0);
-      // Pass 1: Opaque geometry (Spectator backface culling when unclipped!)
-      gl.uniform3f(this.uOffset, offX, offY, offZ);
-      gl.uniform1f(this.uAlphaCutoff, 0.5);
-      if (isClipped) gl.disable(gl.CULL_FACE);
-      else { gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW); }
-      gl.disable(gl.BLEND);
-      gl.depthMask(true);
-      drawMeshTwoPass(slot.opaque, h.opaqueUnchangedIdxCount);
-
-      // Pass 2: Transparent geometry (water first, then glass/custom translucent pack blocks)
-      gl.disable(gl.CULL_FACE);
-      gl.uniform1f(this.uAlphaCutoff, 0.01);
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      gl.depthMask(false);
-      gl.enable(gl.POLYGON_OFFSET_FILL);
-      gl.polygonOffset(1.0, 1.0);
-      drawMeshTwoPass(slot.transparent, h.transparentUnchangedIdxCount);
-      gl.disable(gl.POLYGON_OFFSET_FILL);
-    }
-
-    // Pass 3: Detached overlays (0ms toggles; CULL_FACE on solid lock/entity shells prevents double-blended backfaces)
-    gl.uniform2f(this.uDiffDim, 0, 0);
-    gl.uniform1i(this.uFocusMode, 0);
-    gl.uniform1f(this.uNightMix, 0.0);
-    gl.enable(gl.CULL_FACE);
-    gl.cullFace(gl.BACK);
-    gl.frontFace(gl.CCW);
-    if (this.settings.showLocks && slot.locks && slot.locks.indexCount > 0) {
-      gl.uniform3f(this.uOffset, 0, 0, 0);
-      gl.bindVertexArray(slot.locks.vao);
-      gl.drawElements(gl.TRIANGLES, slot.locks.indexCount, gl.UNSIGNED_INT, 0);
-    }
-    if (this.settings.showEntities && slot.entities && slot.entities.indexCount > 0) {
-      gl.uniform3f(this.uOffset, offX, offY, offZ);
-      gl.bindVertexArray(slot.entities.vao);
-      gl.drawElements(gl.TRIANGLES, slot.entities.indexCount, gl.UNSIGNED_INT, 0);
-    }
-    if (allowDiff && this.animDiffMix > 0.05 && slot.diffRemoved && slot.diffRemoved.indexCount > 0) {
-      gl.uniform3f(this.uOffset, 0, 0, 0);
-      gl.bindVertexArray(slot.diffRemoved.vao);
-      gl.drawElements(gl.TRIANGLES, slot.diffRemoved.indexCount, gl.UNSIGNED_INT, 0);
-    }
-    gl.disable(gl.CULL_FACE);
-    if (this.settings.showDarkSpots && slot.darkQuads && slot.darkQuads.indexCount > 0) {
-      gl.uniform3f(this.uOffset, offX, offY, offZ);
-      gl.bindVertexArray(slot.darkQuads.vao);
-      gl.drawElements(gl.TRIANGLES, slot.darkQuads.indexCount, gl.UNSIGNED_INT, 0);
-    }
-
-    if (this.settings.showDarkSpots && slot.darkLines && slot.darkLines.vertexCount > 0) {
-      gl.useProgram(this.lineProg);
-      gl.uniformMatrix4fv(this.uLineMvp, false, mvp);
-      gl.uniform3f(this.uLineOffset, offX, offY, offZ);
-      gl.uniform3f(this.uLineClipMin, cMin.x - 0.1, cMin.y - 0.1, cMin.z - 0.1);
-      gl.uniform3f(this.uLineClipMax, clipMaxX + 0.1, clipMaxY + 0.1, clipMaxZ + 0.1);
-      gl.bindVertexArray(slot.darkLines.vao);
-      gl.drawArrays(gl.LINES, 0, slot.darkLines.vertexCount);
+      if (pass === "opaque") {
+        gl.uniform1f(this.uAlphaCutoff, 0.5);
+        if (yCut.isYCutActive) gl.disable(gl.CULL_FACE);
+        else { gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW); }
+        gl.disable(gl.BLEND);
+        gl.depthMask(true);
+        drawList(visible);
+      } else {
+        gl.disable(gl.CULL_FACE);
+        gl.uniform1f(this.uAlphaCutoff, 0.01);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.depthMask(false);
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(1.0, 1.0);
+        drawList(visible);
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+      }
     }
 
     gl.depthMask(true);
@@ -1449,9 +1929,9 @@ export class VoxelViewportEngine {
     // Distance-adaptive beam half-thickness (~3px visual width on screen across zoom levels)
     const beamR = Math.max(0.028, Math.min(0.13, this.cam.distance * 0.0028));
 
-    // Subtle ground footprint border for spatial orientation
+    // Subtle ground footprint border for spatial orientation (standalone blueprints only; skipped when streaming whole-world chunks)
     const refSlot = this.baseSlot ?? this.currentSlot;
-    if (refSlot) {
+    if (refSlot && !(this.worldStreamingConfig && this.chunkSlots.size > 0)) {
       const bs = refSlot.scene.header.baseSize;
       const isLightDay = this.settings.colorMode === "light" && this.animNightMix < 0.5;
       const gCol: readonly [number, number, number, number] = isLightDay
@@ -1781,6 +2261,10 @@ export class VoxelViewportEngine {
       nearPlane = Math.max(0.18, Math.min(2.5, distOutside * 0.15 + 0.18));
       farPlane = Math.max(nearPlane + 120, distToCenter + radius * 1.8 + 80);
     }
+    if (this.chunkSlots.size > 0) {
+      nearPlane = Math.min(nearPlane, 0.35);
+      farPlane = Math.max(farPlane, 1800);
+    }
     const proj = mat4Perspective(fovRad, aspect, nearPlane, farPlane);
     const view = mat4LookAt(eye, lookTarget);
     const mvp = mat4Mul(proj, view);
@@ -1801,25 +2285,93 @@ export class VoxelViewportEngine {
       this.callbacks.onCameraAnglesChange?.(repYaw, repPitch);
     }
 
+    if (this.worldStreamingConfig) {
+      const worldCam = this.getWorldCameraInfo();
+      if (worldCam && (worldCam.cx !== this.lastWorldCamCx || worldCam.cz !== this.lastWorldCamCz)) {
+        this.lastWorldCamCx = worldCam.cx;
+        this.lastWorldCamCz = worldCam.cz;
+        this.callbacks.onWorldCameraChunkChange?.(worldCam.cx, worldCam.cz, worldCam.worldPos);
+      }
+    }
+
     const canCurtain = this.settings.curtainEnabled && this.baseSlot !== null && this.currentSlot !== null;
-    if (canCurtain) {
-      const splitPx = Math.max(0, Math.min(w, Math.round(w * this.settings.curtainRatio)));
-      gl.enable(gl.SCISSOR_TEST);
-      if (splitPx > 0) {
-        gl.scissor(0, 0, splitPx, h);
-        this.renderSlot(this.baseSlot!, mvp, false);
+    const hasStreamedWorld =
+      this.worldStreamingConfig !== null && this.chunkSlots.size > 0 && this.sharedChunkAtlasTex !== null;
+
+    if (!hasStreamedWorld) {
+      if (canCurtain) {
+        const splitPx = Math.max(0, Math.min(w, Math.round(w * this.settings.curtainRatio)));
+        gl.enable(gl.SCISSOR_TEST);
+        if (splitPx > 0) {
+          gl.scissor(0, 0, splitPx, h);
+          this.renderSlot(this.baseSlot!, mvp, false);
+        }
+        if (splitPx < w) {
+          gl.scissor(splitPx, 0, w - splitPx, h);
+          this.renderSlot(this.currentSlot!, mvp, true);
+        }
+        gl.disable(gl.SCISSOR_TEST);
+      } else {
+        const activeSlot = this.settings.showBaseOnly
+          ? (this.baseSlot ?? this.currentSlot)
+          : (this.currentSlot ?? this.baseSlot);
+        if (activeSlot) {
+          this.renderSlot(activeSlot, mvp, activeSlot === this.currentSlot);
+        }
       }
-      if (splitPx < w) {
-        gl.scissor(splitPx, 0, w - splitPx, h);
-        this.renderSlot(this.currentSlot!, mvp, true);
-      }
-      gl.disable(gl.SCISSOR_TEST);
     } else {
-      const activeSlot = this.settings.showBaseOnly
-        ? (this.baseSlot ?? this.currentSlot)
-        : (this.currentSlot ?? this.baseSlot);
-      if (activeSlot) {
-        this.renderSlot(activeSlot, mvp, activeSlot === this.currentSlot);
+      const frustumPlanes = extractFrustumPlanes(mvp);
+      if (canCurtain) {
+        const splitPx = Math.max(0, Math.min(w, Math.round(w * this.settings.curtainRatio)));
+        // Pass 1: All opaque (outer streamed world unscissored + scissored RBS3 base/current)
+        this.renderStreamedChunksPass(mvp, frustumPlanes, "opaque", false, false);
+        gl.enable(gl.SCISSOR_TEST);
+        if (splitPx > 0) {
+          gl.scissor(0, 0, splitPx, h);
+          this.renderSlot(this.baseSlot!, mvp, false, { skipTransparent: true, skipOverlays: true });
+        }
+        if (splitPx < w) {
+          gl.scissor(splitPx, 0, w - splitPx, h);
+          this.renderSlot(this.currentSlot!, mvp, true, { skipTransparent: true, skipOverlays: true });
+        }
+        gl.disable(gl.SCISSOR_TEST);
+
+        // Pass 2: All transparent (outer streamed world + scissored RBS3 base/current)
+        this.renderStreamedChunksPass(mvp, frustumPlanes, "transparent", false, false);
+        gl.enable(gl.SCISSOR_TEST);
+        if (splitPx > 0) {
+          gl.scissor(0, 0, splitPx, h);
+          this.renderSlot(this.baseSlot!, mvp, false, { skipOpaque: true });
+        }
+        if (splitPx < w) {
+          gl.scissor(splitPx, 0, w - splitPx, h);
+          this.renderSlot(this.currentSlot!, mvp, true, { skipOpaque: true });
+        }
+        gl.disable(gl.SCISSOR_TEST);
+      } else {
+        const activeSlot = this.settings.showBaseOnly
+          ? (this.baseSlot ?? this.currentSlot)
+          : (this.currentSlot ?? this.baseSlot);
+        const allowDiff = activeSlot !== null && activeSlot === this.currentSlot;
+        const streamingOwnsCenter = this.isStreamingCenterOwned(false);
+        const dimOuterForDiff = allowDiff && !streamingOwnsCenter;
+
+        // Pass 1: All opaque
+        if (activeSlot && !streamingOwnsCenter) {
+          this.renderSlot(activeSlot, mvp, allowDiff, { skipTransparent: true, skipOverlays: true });
+        }
+        this.renderStreamedChunksPass(mvp, frustumPlanes, "opaque", streamingOwnsCenter, dimOuterForDiff);
+
+        // Pass 2: All transparent
+        if (activeSlot && !streamingOwnsCenter) {
+          this.renderSlot(activeSlot, mvp, allowDiff, { skipOpaque: true, skipOverlays: true });
+        }
+        this.renderStreamedChunksPass(mvp, frustumPlanes, "transparent", streamingOwnsCenter, dimOuterForDiff);
+
+        // Pass 3: RBS3 detached overlays (locks, entities, diffRemoved, dark spots) ALWAYS stay on top
+        if (activeSlot) {
+          this.renderSlot(activeSlot, mvp, allowDiff, { skipOpaque: true, skipTransparent: true });
+        }
       }
     }
 
@@ -1839,6 +2391,80 @@ export class VoxelViewportEngine {
     return { origin: ray.origin, dir: ray.dir, relX };
   }
 
+  private pickRayChunkSlots(
+    origin: Vec3,
+    dir: Vec3,
+    maxT: number | null,
+    includeCenter?: boolean,
+  ): PickHit | null {
+    const cfg = this.worldStreamingConfig;
+    if (!cfg || this.chunkSlots.size === 0) return null;
+
+    const o = cfg.worldOrigin;
+    const allowCenter = includeCenter ?? this.isStreamingCenterOwned(false);
+    const yCut = this.getChunkYCutState();
+    const chunkClipWorld = {
+      min: { x: -1e6, y: yCut.clipMinY, z: -1e6 },
+      max: { x: 1e6, y: yCut.clipMaxY, z: 1e6 },
+    };
+
+    const candidates: {
+      slot: ChunkGpuSlot;
+      entryT: number;
+      x0: number;
+      y0: number;
+      z0: number;
+    }[] = [];
+
+    for (const slot of this.chunkSlots.values()) {
+      if (slot.empty || slot.sizeY <= 0 || slot.occOccupiedCount <= 0 || slot.occBits.byteLength === 0) {
+        continue;
+      }
+      if (
+        !allowCenter &&
+        slot.cx >= cfg.activeWindowMinCx &&
+        slot.cx <= cfg.activeWindowMaxCx &&
+        slot.cz >= cfg.activeWindowMinCz &&
+        slot.cz <= cfg.activeWindowMaxCz
+      ) {
+        continue;
+      }
+      const x0 = slot.cx * 16 - o.x;
+      const y0 = slot.minY - o.y;
+      const z0 = slot.cz * 16 - o.z;
+      const entryT = intersectRayAabbT(origin, dir, x0, y0, z0, x0 + 16, y0 + slot.sizeY, z0 + 16);
+      if (entryT === null) continue;
+      if (maxT !== null && entryT >= maxT) continue;
+      candidates.push({ slot, entryT, x0, y0, z0 });
+    }
+
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => a.entryT - b.entryT);
+
+    let best: PickHit | null = null;
+    let bestT = maxT ?? Infinity;
+    for (let i = 0; i < candidates.length; i++) {
+      const cand = candidates[i]!;
+      if (cand.entryT >= bestT) break;
+      const hit = pickVoxelDDA(
+        origin,
+        dir,
+        {
+          size: { x: 16, y: cand.slot.sizeY, z: 16 },
+          meshOffset: { x: cand.x0, y: cand.y0, z: cand.z0 },
+          baseOffset: { x: -cand.x0, y: -cand.y0, z: -cand.z0 },
+          occBits: cand.slot.occBits,
+        },
+        chunkClipWorld,
+      );
+      if (hit && hit.t < bestT) {
+        best = hit;
+        bestT = hit.t;
+      }
+    }
+    return best;
+  }
+
   private pickAtClientPos(clientX: number, clientY: number): { hit: PickHit; side: "base" | "current" } | null {
     const ray = this.rayAtClientPos(clientX, clientY);
     if (!ray) return null;
@@ -1848,30 +2474,48 @@ export class VoxelViewportEngine {
       ? ray.relX < this.settings.curtainRatio
       : this.settings.showBaseOnly || this.currentSlot === null;
     const slot = useBase ? (this.baseSlot ?? this.currentSlot) : (this.currentSlot ?? this.baseSlot);
-    if (!slot) return null;
+    const streamingOwnsCenter = this.isStreamingCenterOwned(canCurtain);
 
-    const hdr = slot.scene.header;
-    const skipNat = hdr.mode === "manmade" && slot.scene.occNaturalBits
-      ? (idx: number) => isOccupancyBitSet(slot.scene.occNaturalBits!, idx)
-      : undefined;
+    let best: { hit: PickHit; side: "base" | "current" } | null = null;
+    if (slot && !streamingOwnsCenter) {
+      const hdr = slot.scene.header;
+      const skipNat = hdr.mode === "manmade" && slot.scene.occNaturalBits
+        ? (idx: number) => isOccupancyBitSet(slot.scene.occNaturalBits!, idx)
+        : undefined;
 
-    const hit = pickVoxelDDA(
-      ray.origin,
-      ray.dir,
-      {
-        size: hdr.size,
-        baseOffset: hdr.baseOffset,
-        meshOffset: { x: -hdr.baseOffset.x, y: -hdr.baseOffset.y, z: -hdr.baseOffset.z },
-        occBits: slot.scene.occBits,
-      },
-      {
-        min: this.settings.clipMin,
-        max: { x: this.settings.clipMax.x + 1, y: this.settings.clipMax.y + 1, z: this.settings.clipMax.z + 1 },
-      },
-      skipNat,
-    );
-    if (!hit) return null;
-    return { hit, side: useBase ? "base" : "current" };
+      const hit = pickVoxelDDA(
+        ray.origin,
+        ray.dir,
+        {
+          size: hdr.size,
+          baseOffset: hdr.baseOffset,
+          meshOffset: { x: -hdr.baseOffset.x, y: -hdr.baseOffset.y, z: -hdr.baseOffset.z },
+          occBits: slot.scene.occBits,
+        },
+        {
+          min: this.settings.clipMin,
+          max: { x: this.settings.clipMax.x + 1, y: this.settings.clipMax.y + 1, z: this.settings.clipMax.z + 1 },
+        },
+        skipNat,
+      );
+      if (hit) {
+        best = { hit, side: useBase ? "base" : "current" };
+      }
+    }
+
+    if (this.worldStreamingConfig && this.chunkSlots.size > 0) {
+      const chunkHit = this.pickRayChunkSlots(
+        ray.origin,
+        ray.dir,
+        best ? best.hit.t : null,
+        streamingOwnsCenter,
+      );
+      if (chunkHit && (!best || chunkHit.t < best.hit.t)) {
+        best = { hit: chunkHit, side: "base" };
+      }
+    }
+
+    return best;
   }
 
   /**
@@ -2764,6 +3408,12 @@ export class VoxelViewportEngine {
     }
     if (this.baseSlot) this.disposeSlot(this.baseSlot);
     if (this.currentSlot) this.disposeSlot(this.currentSlot);
+    this.clearChunkMeshes();
+    if (this.sharedChunkAtlasTex) {
+      this.gl.deleteTexture(this.sharedChunkAtlasTex);
+      this.sharedChunkAtlasTex = null;
+      this.sharedChunkAtlasKey = "";
+    }
     this.gl.deleteVertexArray(this.dynLineVao);
     this.gl.deleteVertexArray(this.skyVao);
     this.gl.deleteBuffer(this.dynLinePosBuf);
