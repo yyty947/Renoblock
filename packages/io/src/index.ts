@@ -10,3 +10,4 @@ export * from "./mca-reader.js";
 export * from "./mca-writer.js";
 export * from "./world-map-scanner.js";
 export * from "./world-map-tile.js";
+export * from "./world-region-pyramid.js";
