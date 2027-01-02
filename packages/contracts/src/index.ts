@@ -1313,6 +1313,8 @@ export interface WorldMapTileData {
 
 const RBT2_HEADER_BYTES = 32;
 
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+
 export function encodeWorldMapTileBinary(tile: WorldMapTileData): Uint8Array {
   const n = tile.tileSize * tile.tileSize;
   const eligLen = tile.eligibilityGridSize * tile.eligibilityGridSize;
@@ -1375,14 +1377,21 @@ export function encodeWorldMapTileBinary(tile: WorldMapTileData): Uint8Array {
   if (hasHeight) {
     const sh = tile.surfaceHeight!;
     const sb = tile.seabedHeight!;
-    for (let i = 0; i < n; i++) {
-      dv.setInt16(off + i * 2, sh[i]!, true);
+    if (IS_LITTLE_ENDIAN) {
+      out.set(new Uint8Array(sh.buffer, sh.byteOffset, n * 2), off);
+      off += n * 2;
+      out.set(new Uint8Array(sb.buffer, sb.byteOffset, n * 2), off);
+      off += n * 2;
+    } else {
+      for (let i = 0; i < n; i++) {
+        dv.setInt16(off + i * 2, sh[i]!, true);
+      }
+      off += n * 2;
+      for (let i = 0; i < n; i++) {
+        dv.setInt16(off + i * 2, sb[i]!, true);
+      }
+      off += n * 2;
     }
-    off += n * 2;
-    for (let i = 0; i < n; i++) {
-      dv.setInt16(off + i * 2, sb[i]!, true);
-    }
-    off += n * 2;
   }
   if (hasLight) {
     out.set(tile.lightRg!, off);
@@ -1390,8 +1399,12 @@ export function encodeWorldMapTileBinary(tile: WorldMapTileData): Uint8Array {
   }
   if (hasTopTex) {
     const tm = tile.topTexMeta!;
-    for (let i = 0; i < n; i++) {
-      dv.setUint16(off + i * 2, tm[i]!, true);
+    if (IS_LITTLE_ENDIAN) {
+      out.set(new Uint8Array(tm.buffer, tm.byteOffset, n * 2), off);
+    } else {
+      for (let i = 0; i < n; i++) {
+        dv.setUint16(off + i * 2, tm[i]!, true);
+      }
     }
   }
   return out;
@@ -1447,10 +1460,18 @@ export function decodeWorldMapTileBinary(bytes: ArrayBuffer | Uint8Array): World
   let seabedHeight: Int16Array | undefined;
   if (hasHeight) {
     surfaceHeight = new Int16Array(n);
-    for (let i = 0; i < n; i++) surfaceHeight[i] = dv.getInt16(off + i * 2, true);
+    if (IS_LITTLE_ENDIAN) {
+      new Uint8Array(surfaceHeight.buffer).set(u8.subarray(off, off + n * 2));
+    } else {
+      for (let i = 0; i < n; i++) surfaceHeight[i] = dv.getInt16(off + i * 2, true);
+    }
     off += n * 2;
     seabedHeight = new Int16Array(n);
-    for (let i = 0; i < n; i++) seabedHeight[i] = dv.getInt16(off + i * 2, true);
+    if (IS_LITTLE_ENDIAN) {
+      new Uint8Array(seabedHeight.buffer).set(u8.subarray(off, off + n * 2));
+    } else {
+      for (let i = 0; i < n; i++) seabedHeight[i] = dv.getInt16(off + i * 2, true);
+    }
     off += n * 2;
   }
 
@@ -1463,7 +1484,11 @@ export function decodeWorldMapTileBinary(bytes: ArrayBuffer | Uint8Array): World
   let topTexMeta: Uint16Array | undefined;
   if (hasTopTex) {
     topTexMeta = new Uint16Array(n);
-    for (let i = 0; i < n; i++) topTexMeta[i] = dv.getUint16(off + i * 2, true);
+    if (IS_LITTLE_ENDIAN) {
+      new Uint8Array(topTexMeta.buffer).set(u8.subarray(off, off + n * 2));
+    } else {
+      for (let i = 0; i < n; i++) topTexMeta[i] = dv.getUint16(off + i * 2, true);
+    }
   }
 
   return {
