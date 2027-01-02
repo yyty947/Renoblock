@@ -1220,7 +1220,16 @@ test("Wave 2.5 · P0-09: script-worker strips raw NBT sidecar (0 sentinel leakag
     });
     assert.equal(putRes.status, 200);
     const getRes = await fetch(`${baseUrl}/api/settings/global`);
-    assert.deepEqual(await getRes.json(), { allowAiBlueprintTextRead: true });
+    const getSettings = (await getRes.json()) as {
+      allowAiBlueprintTextRead: boolean;
+      mapRenderThreads: number;
+      effectiveMapRenderThreads: number;
+      cpuThreads: number;
+    };
+    assert.equal(getSettings.allowAiBlueprintTextRead, true);
+    assert.equal(getSettings.mapRenderThreads, 0);
+    assert.ok(Number.isInteger(getSettings.effectiveMapRenderThreads) && getSettings.effectiveMapRenderThreads >= 1);
+    assert.ok(Number.isInteger(getSettings.cpuThreads) && getSettings.cpuThreads >= 1);
     assert.ok(fs.existsSync(path.join(tmpHome, "global-settings.json")));
 
     // 4. Now inspect_space(includeText: true) returns wrapped untrusted text entries!
