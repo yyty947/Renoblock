@@ -928,7 +928,49 @@ export function auditSurvival(
     }
   }
 
-  // --- CHECK 2: Class C Creative Block Rejection + New Leaves persistent="true" + Unwaxed Copper Advisory ---
+  // --- CHECK 2a: P0-10 (D-34) Survival Unbreakable Bedrock Demolition (independent of editedIndices & palettePolicy!) ---
+  if (profile === "survival_base") {
+    const baseBedrockPaletteIndices = new Set<number>();
+    for (let pi = 0; pi < baseIr.palette.length; pi++) {
+      if (baseIr.palette[pi]!.blockId === "minecraft:bedrock") {
+        baseBedrockPaletteIndices.add(pi);
+      }
+    }
+    if (baseBedrockPaletteIndices.size > 0) {
+      const bSize = baseIr.size;
+      for (let by = 0; by < bSize.y; by++) {
+        for (let bz = 0; bz < bSize.z; bz++) {
+          for (let bx = 0; bx < bSize.x; bx++) {
+            const bIdx = voxelIndex(bx, by, bz, bSize);
+            if (baseIr.presence[bIdx] !== VoxelPresence.BLOCK) continue;
+            if (!baseBedrockPaletteIndices.has(baseIr.paletteIndices[bIdx]!)) continue;
+            const ex = bx + ox, ey = by + oy, ez = bz + oz;
+            let keptBedrock = false;
+            if (ex >= 0 && ey >= 0 && ez >= 0 && ex < size.x && ey < size.y && ez < size.z) {
+              const eIdx = voxelIndex(ex, ey, ez, size);
+              if (presence[eIdx] === VoxelPresence.BLOCK && palette[paletteIndices[eIdx]!]!.blockId === "minecraft:bedrock") {
+                keptBedrock = true;
+              }
+            }
+            if (!keptBedrock) {
+              pushBaseFinding(
+                translateToBaseFinding({
+                  ruleId: "SURVIVAL_UNBREAKABLE_DEMOLITION",
+                  severity: "ERROR",
+                  pos: { x: ex, y: ey, z: ez },
+                  causeSignature: "minecraft:bedrock",
+                  fingerprintCause: "minecraft:bedrock",
+                  message: `Survival mode cannot demolish or replace unbreakable minecraft:bedrock at (${bx},${by},${bz})`,
+                }),
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // --- CHECK 2b: Class C Creative Block Rejection + New Leaves persistent="true" + Unwaxed Copper Advisory ---
   for (const idx of editedIndices) {
     if (presence[idx] !== VoxelPresence.BLOCK) continue;
     const spec = palette[paletteIndices[idx]!]!;
@@ -3299,6 +3341,20 @@ function accumulateBomVoxelDelta(
   }
 }
 
+function isNonRecyclableSurvivalBlock(blockId: string): boolean {
+  return (
+    blockId === "minecraft:bedrock" ||
+    blockId === "minecraft:barrier" ||
+    blockId === "minecraft:light" ||
+    blockId === "minecraft:end_portal_frame" ||
+    blockId === "minecraft:command_block" ||
+    blockId === "minecraft:chain_command_block" ||
+    blockId === "minecraft:repeating_command_block" ||
+    blockId === "minecraft:structure_block" ||
+    blockId === "minecraft:jigsaw"
+  );
+}
+
 function finalizeDeliveryBom(
   demolishMap: Map<string, { count: number; hazard?: "waterlogged" | "gravity" }>,
   toolMap: Map<string, { fromBlockId: string; toBlockId: string; tool: "axe_strip" | "honeycomb_wax" | "shovel_path"; count: number }>,
@@ -3311,6 +3367,9 @@ function finalizeDeliveryBom(
   const silkTouchDemolished = new Map<string, number>();
   if (recycleFirst) {
     for (const [id, info] of demolishMap.entries()) {
+      if (isNonRecyclableSurvivalBlock(id)) {
+        continue;
+      }
       if (requiresSilkTouchToRecover(id)) {
         silkTouchDemolished.set(id, (silkTouchDemolished.get(id) ?? 0) + info.count);
       } else if (id === "minecraft:stone") {

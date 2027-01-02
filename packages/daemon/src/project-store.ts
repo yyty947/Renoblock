@@ -3979,6 +3979,7 @@ export function checkWorldWindowBudget(
   bounds: Bounds3,
   dimensionId?: DimensionId | string,
   overrides?: Partial<WorldWindowBudgetLimits>,
+  dataVersion?: number,
 ): WorldWindowBudgetReport {
   const resolvedWorldDir = path.resolve(worldDir);
   if (!fs.existsSync(resolvedWorldDir) || !fs.statSync(resolvedWorldDir).isDirectory()) {
@@ -4031,7 +4032,7 @@ export function checkWorldWindowBudget(
   const rz1 = Math.floor(cz1 / 32);
   const spannedRegionFiles = (rx1 - rx0 + 1) * (rz1 - rz0 + 1);
 
-  const subdirs = resolveDimensionSubdirs(resolvedWorldDir, dimensionId);
+  const subdirs = resolveDimensionSubdirs(resolvedWorldDir, dimensionId, dataVersion);
   let existingRegionFiles = 0;
   let existingRegionBytes = 0;
   if (spannedRegionFiles <= Math.max(limits.maxSpannedRegionFiles, 16) && fs.existsSync(subdirs.regionDir)) {
@@ -6827,6 +6828,7 @@ export class ProjectStore {
     readonly playerPos?: Vec3;
     readonly playerDimension?: DimensionId;
     readonly spawnPos?: Vec3;
+    readonly spawnDimension?: DimensionId;
     readonly regionCount: number;
     readonly validRegionCount: number;
     readonly populatedChunkSlots: number;
@@ -6900,6 +6902,7 @@ export class ProjectStore {
       ...(scan.playerPos !== undefined ? { playerPos: scan.playerPos } : {}),
       ...(scan.playerDimension !== undefined ? { playerDimension: scan.playerDimension } : {}),
       ...(scan.spawnPos !== undefined ? { spawnPos: scan.spawnPos } : {}),
+      ...(scan.spawnDimension !== undefined ? { spawnDimension: scan.spawnDimension } : {}),
       regionCount: scan.regionCount,
       validRegionCount: scan.validRegionCount,
       populatedChunkSlots: scan.populatedChunkSlots,

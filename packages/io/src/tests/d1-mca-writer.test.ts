@@ -1620,7 +1620,8 @@ test("P1-13, P1-15 & P2 regression: freshness unknown, bounds size mismatch, lev
     assert.equal(prepBadBe.ok, false);
     assert.ok(prepBadBe.blockers.some((b) => b.code === "LIVE_BLOCK_ENTITIES_MALFORMED"));
 
-    // 6. Nether Y=130 allowed (buildable 0..255!), Nether Y=256 rejected, custom dimension rejected!
+    // 6. P0-4 (D-34): Nether write-back is blocked by default until live 1.21.11 per-dimension drill passes,
+    //    while internal harness opt-in still validates Nether Y=130 allowed (0..255!) & Y=256 rejected!
     fs.mkdirSync(path.join(tmpDir, "DIM-1", "region"), { recursive: true });
     const netherChunk = await buildChunkNbt({
       cx: 0,
@@ -1635,6 +1636,19 @@ test("P1-13, P1-15 & P2 regression: freshness unknown, bounds size mismatch, lev
     );
     const netherBounds: Bounds3 = { min: { x: 0, y: 128, z: 0 }, max: { x: 4, y: 132, z: 4 } };
     const extNether = await extractWorldWindowToIr(tmpDir, netherBounds, { dimensionId: "minecraft:the_nether" });
+    const prepNetherDefaultBlocked = await prepareSingleRegionWriteBack({
+      worldDir: tmpDir,
+      dimensionId: "minecraft:the_nether",
+      worldBounds: netherBounds,
+      baseIr: extNether.ir,
+      targetIr: cloneIrWithOverrides(extNether.ir, [
+        { localPos: { x: 2, y: 2, z: 2 }, spec: makeBlockState("minecraft:blackstone") },
+      ]),
+      baseOffset: { x: 0, y: 0, z: 0 },
+    });
+    assert.equal(prepNetherDefaultBlocked.ok, false);
+    assert.ok(prepNetherDefaultBlocked.blockers.some((b) => b.code === "DIMENSION_WRITEBACK_UNVERIFIED"));
+
     const prepNether130 = await prepareSingleRegionWriteBack({
       worldDir: tmpDir,
       dimensionId: "minecraft:the_nether",
@@ -1644,6 +1658,7 @@ test("P1-13, P1-15 & P2 regression: freshness unknown, bounds size mismatch, lev
         { localPos: { x: 2, y: 2, z: 2 }, spec: makeBlockState("minecraft:blackstone") },
       ]),
       baseOffset: { x: 0, y: 0, z: 0 },
+      allowUnverifiedDimensionForTest: true,
     });
     assert.equal(prepNether130.ok, true, !prepNether130.ok ? JSON.stringify(prepNether130.blockers) : "");
 
@@ -1665,6 +1680,7 @@ test("P1-13, P1-15 & P2 regression: freshness unknown, bounds size mismatch, lev
         { localPos: { x: 0, y: 1, z: 0 }, spec: makeBlockState("minecraft:blackstone") }, // Y=256
       ]),
       baseOffset: { x: 0, y: 0, z: 0 },
+      allowUnverifiedDimensionForTest: true,
     });
     assert.equal(prepNether256.ok, false);
     assert.ok(prepNether256.blockers.some((b) => b.code === "Y_OUT_OF_DIMENSION_RANGE"));

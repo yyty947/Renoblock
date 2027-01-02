@@ -70,6 +70,15 @@ const D1_SUPPORTED_DIMENSIONS: ReadonlySet<DimensionId> = new Set<DimensionId>([
   "minecraft:the_nether",
   "minecraft:the_end",
 ]);
+/**
+ * D-34 / P0-4: Dimensions that have passed live Minecraft Java 1.21.11 server write-back verification.
+ * New write-back commits in unverified dimensions (`the_nether`, `the_end`) are blocked at the execution
+ * layer until per-dimension live server drills pass (existing rollback/recovery remains unblocked via
+ * `D1_SUPPORTED_DIMENSIONS`).
+ */
+export const VERIFIED_LIVE_WRITEBACK_DIMENSIONS: ReadonlySet<DimensionId> = new Set<DimensionId>([
+  "minecraft:overworld",
+]);
 
 // ---------------------------------------------------------------------------
 // Complete MC Java 1.21.11 (DataVersion 4671) BlockEntity & POI block tables
@@ -2380,6 +2389,11 @@ export interface PrepareSingleRegionWriteBackOptions {
   readonly snapshot?: McVersionSnapshot;
   /** Optional epoch seconds timestamp for modified chunks (defaults to current Unix seconds). */
   readonly nowEpochSeconds?: number;
+  /**
+   * Internal harness opt-in for synthetic dimension tests before live MC 1.21.11 per-dimension drills pass.
+   * Production callers MUST leave this unset/false (enforces `VERIFIED_LIVE_WRITEBACK_DIMENSIONS`).
+   */
+  readonly allowUnverifiedDimensionForTest?: boolean;
 }
 
 export type PrepareSingleRegionWriteBackResult =
@@ -2462,6 +2476,7 @@ export async function prepareSingleRegionWriteBack(
   const { dimensionId, regionDir } = resolveDimensionSubdirs(
     resolvedWorldDir,
     opts.dimensionId,
+    opts.baseIr.dataVersion > 0 ? opts.baseIr.dataVersion : undefined,
   );
   const snapshot = opts.snapshot ?? loadMc12111Snapshot();
   const staleModLodCaches = detectStaleModLodCaches(resolvedWorldDir);
@@ -2474,6 +2489,28 @@ export async function prepareSingleRegionWriteBack(
       code: "UNSUPPORTED_CUSTOM_DIMENSION_IN_D1",
       message: `Refusing D1 write-back: custom dimension "${dimensionId}" has unknown height/worldgen rules; D1 write-back supports minecraft:overworld, minecraft:the_nether, and minecraft:the_end only.`,
       humanLabel: `自定义维度 ${dimensionId} 缺少高度与环境定义，D1 直写仅支持主世界/下界/末地，请保持只读或改用蓝图导出`,
+    });
+    return buildFailureResult({
+      worldDir: resolvedWorldDir,
+      dimensionId,
+      dataVersion: opts.baseIr.dataVersion,
+      targetRegionFile: null,
+      targetRegionCoord: null,
+      touchedRegionCount: 0,
+      modifiedChunkCoords: [],
+      netChangedVoxels: 0,
+      staleModLodCaches,
+      blockers,
+      warnings,
+    });
+  }
+
+  // P0-4 (D-34): Execution-layer dimension gate — block new write-back in dimensions not yet live-MC verified!
+  if (!VERIFIED_LIVE_WRITEBACK_DIMENSIONS.has(dimensionId) && !opts.allowUnverifiedDimensionForTest) {
+    blockers.push({
+      code: "DIMENSION_WRITEBACK_UNVERIFIED",
+      message: `Refusing new write-back in "${dimensionId}": only [${[...VERIFIED_LIVE_WRITEBACK_DIMENSIONS].join(", ")}] has completed live Minecraft 1.21.11 server verification; use lossless blueprint export until per-dimension live verification passes.`,
+      humanLabel: `维度 ${dimensionId} 尚未完成真机 1.21.11 服务端直写验收，当前新直写仅开放主世界；请改用原位蓝图导出`,
     });
     return buildFailureResult({
       worldDir: resolvedWorldDir,
@@ -4307,9 +4344,10 @@ export function captureWorldWindowStamp(
   worldDir: string,
   dimensionId: DimensionId | string,
   worldBounds: Bounds3,
+  dataVersion?: number,
 ): readonly WorldWindowRegionStamp[] {
   const resolvedWorldDir = path.resolve(worldDir);
-  const { regionDir } = resolveDimensionSubdirs(resolvedWorldDir, dimensionId);
+  const { regionDir } = resolveDimensionSubdirs(resolvedWorldDir, dimensionId, dataVersion);
   const cx0 = floorDiv(worldBounds.min.x, 16);
   const cx1 = floorDiv(worldBounds.max.x, 16);
   const cz0 = floorDiv(worldBounds.min.z, 16);
@@ -4402,6 +4440,7 @@ export function checkWorldWindowFreshness(
   dimensionId: DimensionId | string,
   savedStamps: readonly WorldWindowRegionStamp[] | undefined,
   worldBounds?: Bounds3,
+  dataVersion?: number,
 ): WorldWindowFreshnessCheck {
   const checkedAtIso = new Date().toISOString();
   if (!savedStamps || savedStamps.length === 0) {
@@ -4415,7 +4454,7 @@ export function checkWorldWindowFreshness(
   const resolvedWorldDir = path.resolve(worldDir);
   let regionDir: string;
   try {
-    regionDir = resolveDimensionSubdirs(resolvedWorldDir, dimensionId).regionDir;
+    regionDir = resolveDimensionSubdirs(resolvedWorldDir, dimensionId, dataVersion).regionDir;
   } catch (err) {
     return {
       checkedAtIso,

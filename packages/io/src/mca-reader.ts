@@ -131,6 +131,38 @@ export interface WorldLevelMetadata {
   readonly playerPos?: Vec3;
   readonly playerDimension?: DimensionId;
   readonly spawnPos?: Vec3;
+  readonly spawnDimension?: DimensionId;
+}
+
+/**
+ * D-34 / P0-4 unified chunk stability classification & 3-tier player traffic light:
+ * - `green`: `stable` (complete, same-version, modern format, no pending retrogen/upgrade; `blending_data` allowed!)
+ * - `yellow`: `empty_slot | incomplete | retrogen_pending | legacy_unconverted` (read-only preview/reserve, never writable)
+ * - `red`: `slot_mismatch | corrupt | unsupported_version` (hard read-only protection)
+ */
+export type ChunkStabilityState =
+  | "stable"
+  | "empty_slot"
+  | "incomplete"
+  | "retrogen_pending"
+  | "legacy_unconverted"
+  | "slot_mismatch"
+  | "corrupt"
+  | "unsupported_version";
+
+export type ChunkTrafficLight = "green" | "yellow" | "red";
+
+export interface ChunkEligibilityReport {
+  readonly stability: ChunkStabilityState;
+  readonly trafficLight: ChunkTrafficLight;
+  readonly writable: boolean;
+  readonly canFillAbsentSectionsAsAir: boolean;
+  readonly status: string;
+  readonly dataVersion: number;
+  readonly hasBlendingData: boolean;
+  readonly hasBelowZeroRetrogen: boolean;
+  readonly hasLegacySections: boolean;
+  readonly reason: string;
 }
 
 export interface RegionCoord {
@@ -235,6 +267,7 @@ export interface ScanWorldRegionsResult {
   readonly playerPos?: Vec3;
   readonly playerDimension?: DimensionId;
   readonly spawnPos?: Vec3;
+  readonly spawnDimension?: DimensionId;
   readonly regionCount: number;
   /** Explicit total region denominator (always equal to total `.mca` files in dimension, unaffected by pagination). */
   readonly totalRegionCount: number;
@@ -586,10 +619,14 @@ async function readWorldLevelDat(
       }
     }
     let spawnPos: Vec3 | undefined;
+    let spawnDimension: DimensionId | undefined;
     const spawnObj =
       data.spawn && typeof data.spawn === "object"
         ? (data.spawn as Record<string, unknown>)
         : undefined;
+    if (spawnObj && typeof spawnObj.dimension === "string" && spawnObj.dimension.trim()) {
+      spawnDimension = normalizeDimensionId(spawnObj.dimension);
+    }
     if (spawnObj && spawnObj.pos && typeof (spawnObj.pos as { length?: number }).length === "number") {
       const arr = spawnObj.pos as ArrayLike<unknown>;
       if (arr.length >= 3) {
@@ -606,6 +643,7 @@ async function readWorldLevelDat(
       const sz = toNum(data.SpawnZ, Number.NaN);
       if (Number.isFinite(sx) && Number.isFinite(sy) && Number.isFinite(sz)) {
         spawnPos = { x: Math.floor(sx), y: Math.floor(sy), z: Math.floor(sz) };
+        spawnDimension = "minecraft:overworld";
       }
     }
     return {
@@ -615,6 +653,7 @@ async function readWorldLevelDat(
       ...(playerPos !== undefined ? { playerPos } : {}),
       ...(playerDimension !== undefined ? { playerDimension } : {}),
       ...(spawnPos !== undefined ? { spawnPos } : {}),
+      ...(spawnDimension !== undefined ? { spawnDimension } : {}),
     };
   } catch (err) {
     warnings.push(`Failed to parse level.dat: ${err instanceof Error ? err.message : String(err)}`);
@@ -869,6 +908,211 @@ function extractChunkStatus(nbt: Record<string, unknown>): string {
     if (typeof st === "string" && st.length > 0) return st;
   }
   return "unknown";
+}
+
+/** First Java 1.18 DataVersion introducing `sections[].block_states` (21w43a). */
+const JAVA_1_18_MODERN_SECTIONS_DATA_VERSION = 2844;
+
+function isLegacyPre118Section(sec: Record<string, unknown> | undefined): boolean {
+  if (!sec || sec.block_states !== undefined) return false;
+  return sec.Palette !== undefined || sec.BlockStates !== undefined || sec.Blocks !== undefined;
+}
+
+function getChunkTagContainer(nbt: Record<string, unknown>): Record<string, unknown> {
+  if (nbt.Level && typeof nbt.Level === "object" && !Array.isArray(nbt.Level) && nbt.sections === undefined) {
+    return nbt.Level as Record<string, unknown>;
+  }
+  return nbt;
+}
+
+function hasBelowZeroRetrogenTag(nbt: Record<string, unknown>): boolean {
+  const c = getChunkTagContainer(nbt);
+  return nbt.below_zero_retrogen !== undefined || c.below_zero_retrogen !== undefined;
+}
+
+function hasNonEmptyUpgradeDataTag(nbt: Record<string, unknown>): boolean {
+  const c = getChunkTagContainer(nbt);
+  for (const cand of [nbt.UpgradeData, c.UpgradeData]) {
+    if (cand && typeof cand === "object" && !Array.isArray(cand) && Object.keys(cand as Record<string, unknown>).length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasBlendingDataTag(nbt: Record<string, unknown>): boolean {
+  const c = getChunkTagContainer(nbt);
+  return nbt.blending_data !== undefined || c.blending_data !== undefined;
+}
+
+/**
+ * Shared D-34 / P0-4 chunk stability & eligibility classifier.
+ * Strictly separates "what can be decoded read-only" from "what is stable & eligible for editing/writing".
+ * - Complete `blending_data` chunks WITHOUT `below_zero_retrogen` stay `stable` (`green`).
+ * - Legacy pre-1.18 `Level.Sections` (`Palette`/`BlockStates`/`Blocks`), pending `below_zero_retrogen`,
+ *   non-empty `UpgradeData`, or non-`full` chunks are classified `yellow` (NEVER fill absent sections as `AIR`!).
+ * - Slot coordinate mismatches (`xPos !== cx || zPos !== cz`) or corrupt sections are `red`.
+ */
+export function classifyDecodedChunkEligibility(
+  nbt: Record<string, unknown>,
+  expectedCx: number,
+  expectedCz: number,
+  expectedDataVersion?: number,
+): ChunkEligibilityReport {
+  const chunkDv = toNum(nbt.DataVersion, 0);
+  const status = extractChunkStatus(nbt);
+  const hasBlendingData = hasBlendingDataTag(nbt);
+  const hasBelowZeroRetrogen = hasBelowZeroRetrogenTag(nbt);
+  const hasUpgradeData = hasNonEmptyUpgradeDataTag(nbt);
+
+  const container = getChunkTagContainer(nbt);
+  const rawXPos = nbt.xPos !== undefined ? nbt.xPos : container.xPos;
+  const rawZPos = nbt.zPos !== undefined ? nbt.zPos : container.zPos;
+  if (
+    (rawXPos !== undefined && (!isStrictNbtInt(rawXPos) || toNum(rawXPos, NaN) !== expectedCx)) ||
+    (rawZPos !== undefined && (!isStrictNbtInt(rawZPos) || toNum(rawZPos, NaN) !== expectedCz))
+  ) {
+    return {
+      stability: "slot_mismatch",
+      trafficLight: "red",
+      writable: false,
+      canFillAbsentSectionsAsAir: false,
+      status,
+      dataVersion: chunkDv,
+      hasBlendingData,
+      hasBelowZeroRetrogen,
+      hasLegacySections: false,
+      reason: `chunk_slot_mismatch:expected=(${expectedCx},${expectedCz}),actual=(${String(rawXPos)},${String(rawZPos)})`,
+    };
+  }
+
+  let hasLegacySections = false;
+  let sectionByY: Map<number, Record<string, unknown>>;
+  try {
+    sectionByY = indexChunkSectionsStrict(nbt);
+    for (const sec of sectionByY.values()) {
+      if (isLegacyPre118Section(sec)) {
+        hasLegacySections = true;
+        break;
+      }
+    }
+  } catch (err) {
+    return {
+      stability: "corrupt",
+      trafficLight: "red",
+      writable: false,
+      canFillAbsentSectionsAsAir: false,
+      status,
+      dataVersion: chunkDv,
+      hasBlendingData,
+      hasBelowZeroRetrogen,
+      hasLegacySections: false,
+      reason: `corrupt_sections:${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (hasLegacySections || (chunkDv > 0 && chunkDv < JAVA_1_18_MODERN_SECTIONS_DATA_VERSION) || (nbt.Level !== undefined && nbt.sections === undefined)) {
+    return {
+      stability: "legacy_unconverted",
+      trafficLight: "yellow",
+      writable: false,
+      canFillAbsentSectionsAsAir: false,
+      status,
+      dataVersion: chunkDv,
+      hasBlendingData,
+      hasBelowZeroRetrogen,
+      hasLegacySections: true,
+      reason: `legacy_unconverted_chunk:dv=${chunkDv}`,
+    };
+  }
+
+  if (chunkDv <= 0) {
+    return {
+      stability: "unsupported_version",
+      trafficLight: "red",
+      writable: false,
+      canFillAbsentSectionsAsAir: false,
+      status,
+      dataVersion: 0,
+      hasBlendingData,
+      hasBelowZeroRetrogen,
+      hasLegacySections: false,
+      reason: "missing_chunk_data_version",
+    };
+  }
+
+  if (expectedDataVersion !== undefined && expectedDataVersion > 0 && chunkDv !== expectedDataVersion) {
+    return {
+      stability: "unsupported_version",
+      trafficLight: "red",
+      writable: false,
+      canFillAbsentSectionsAsAir: false,
+      status,
+      dataVersion: chunkDv,
+      hasBlendingData,
+      hasBelowZeroRetrogen,
+      hasLegacySections: false,
+      reason: `mismatched_chunk_data_version:${chunkDv}!=${expectedDataVersion}`,
+    };
+  }
+
+  if (hasBelowZeroRetrogen) {
+    return {
+      stability: "retrogen_pending",
+      trafficLight: "yellow",
+      writable: false,
+      canFillAbsentSectionsAsAir: false,
+      status,
+      dataVersion: chunkDv,
+      hasBlendingData,
+      hasBelowZeroRetrogen: true,
+      hasLegacySections: false,
+      reason: `below_zero_retrogen_pending:status=${status}`,
+    };
+  }
+
+  if (hasUpgradeData) {
+    return {
+      stability: "retrogen_pending",
+      trafficLight: "yellow",
+      writable: false,
+      canFillAbsentSectionsAsAir: false,
+      status,
+      dataVersion: chunkDv,
+      hasBlendingData,
+      hasBelowZeroRetrogen: false,
+      hasLegacySections: false,
+      reason: `upgrade_data_pending:status=${status}`,
+    };
+  }
+
+  if (!isChunkStatusFull(status)) {
+    return {
+      stability: "incomplete",
+      trafficLight: "yellow",
+      writable: false,
+      canFillAbsentSectionsAsAir: false,
+      status,
+      dataVersion: chunkDv,
+      hasBlendingData,
+      hasBelowZeroRetrogen: false,
+      hasLegacySections: false,
+      reason: `chunk_status:${status}`,
+    };
+  }
+
+  return {
+    stability: "stable",
+    trafficLight: "green",
+    writable: true,
+    canFillAbsentSectionsAsAir: true,
+    status,
+    dataVersion: chunkDv,
+    hasBlendingData,
+    hasBelowZeroRetrogen: false,
+    hasLegacySections: false,
+    reason: "stable",
+  };
 }
 
 function parsePaletteEntryToSpec(entry: unknown): BlockStateSpec {
@@ -1293,6 +1537,7 @@ export async function scanWorldRegionsProgressive(
       ...(levelMeta.playerPos !== undefined ? { playerPos: levelMeta.playerPos } : {}),
       ...(levelMeta.playerDimension !== undefined ? { playerDimension: levelMeta.playerDimension } : {}),
       ...(levelMeta.spawnPos !== undefined ? { spawnPos: levelMeta.spawnPos } : {}),
+      ...(levelMeta.spawnDimension !== undefined ? { spawnDimension: levelMeta.spawnDimension } : {}),
       regionCount: 0,
       totalRegionCount: 0,
       sampledRegionCount: 0,
@@ -1779,16 +2024,39 @@ export async function scanWorldRegionsProgressive(
         if (inferredDataVersion === undefined) inferredDataVersion = dv;
       }
 
-      const status = extractChunkStatus(nbt);
+      const eligibility = classifyDecodedChunkEligibility(nbt, cx, cz);
+      const status = eligibility.status;
       statusHistogram[status] = (statusHistogram[status] ?? 0) + 1;
-      if (!isChunkStatusFull(status)) {
+      if (!eligibility.writable) {
+        if (eligibility.trafficLight === "red") {
+          sampleCorruptCount++;
+          const ck = `${cx},${cz}`;
+          if (!coveredCorruptChunkKeys.has(ck)) {
+            coveredCorruptChunkKeys.add(ck);
+            extraCorruptSlots++;
+            if (!extraFirstReason) {
+              extraFirstReason = "corrupt_chunk_payload";
+              extraFirstDetail = `${eligibility.reason}:chunk=${cx},${cz}`;
+            }
+            coverage.push({
+              bounds: makeChunkBounds(cx, cz, dimMinY, dimMaxY),
+              dataState: "corrupt_or_unsupported",
+              boundarySource: "unknown",
+              evidenceNote: `${eligibility.reason}:chunk=${cx},${cz}`,
+            });
+          }
+          continue;
+        }
         sampleIncompleteCount++;
         coverage.push({
           bounds: makeChunkBounds(cx, cz, dimMinY, dimMaxY),
           dataState: "unloaded",
           boundarySource: "likely_ungenerated",
-          evidenceNote: `chunk_status:${status}`,
+          evidenceNote: eligibility.reason,
         });
+        if (eligibility.stability === "legacy_unconverted") {
+          continue;
+        }
       }
 
       let sectionByY: Map<number, Record<string, unknown>>;
@@ -1948,6 +2216,7 @@ export async function scanWorldRegionsProgressive(
     ...(levelMeta.playerPos !== undefined ? { playerPos: levelMeta.playerPos } : {}),
     ...(levelMeta.playerDimension !== undefined ? { playerDimension: levelMeta.playerDimension } : {}),
     ...(levelMeta.spawnPos !== undefined ? { spawnPos: levelMeta.spawnPos } : {}),
+    ...(levelMeta.spawnDimension !== undefined ? { spawnDimension: levelMeta.spawnDimension } : {}),
     regionCount: regionFiles.length,
     totalRegionCount: regionFiles.length,
     sampledRegionCount: sampleTargets.length,
@@ -2169,14 +2438,46 @@ export async function extractWorldWindowToIr(
 
       const nbt = decoded.nbt;
       const chunkDv = toNum(nbt.DataVersion, 0);
-      observedDataVersions.add(chunkDv);
-      if (detectedDataVersion === undefined && chunkDv > 0) {
-        detectedDataVersion = chunkDv;
+      if (chunkDv > 0) {
+        observedDataVersions.add(chunkDv);
+        if (detectedDataVersion === undefined) {
+          detectedDataVersion = chunkDv;
+        }
+      } else {
+        observedDataVersions.add(0);
       }
 
-      const status = extractChunkStatus(nbt);
+      const eligibility = classifyDecodedChunkEligibility(nbt, cx, cz);
+      const status = eligibility.status;
       chunkStatusCounts[status] = (chunkStatusCounts[status] ?? 0) + 1;
-      const isFull = isChunkStatusFull(status);
+
+      if (eligibility.stability === "slot_mismatch" || eligibility.stability === "corrupt") {
+        corruptChunkCount++;
+        warnings.push(`Rejected chunk (${cx},${cz}): ${eligibility.reason}`);
+        coverage.push({
+          bounds: chunkClippedBounds,
+          dataState: "corrupt_or_unsupported",
+          boundarySource: "unknown",
+          evidenceNote: `${eligibility.reason}:chunk=${cx},${cz}`,
+        });
+        continue;
+      }
+
+      if (eligibility.stability === "legacy_unconverted") {
+        incompleteChunkCount++;
+        warnings.push(
+          `Legacy pre-1.18 chunk (${cx},${cz}) has unconverted Level.Sections (dv=${chunkDv}); leaving voxels UNSET instead of AIR.`,
+        );
+        coverage.push({
+          bounds: chunkClippedBounds,
+          dataState: "unloaded",
+          boundarySource: "likely_ungenerated",
+          evidenceNote: `${eligibility.reason}:chunk=${cx},${cz}`,
+        });
+        continue;
+      }
+
+      const canFillAbsentAsAir = eligibility.canFillAbsentSectionsAsAir;
 
       // Decode & strictly validate sections (incl. duplicate Y & corrupt block_states) BEFORE mutating presence/paletteIndices
       interface DecodedSectionWork {
@@ -2226,13 +2527,13 @@ export async function extractWorldWindowToIr(
         continue;
       }
 
-      if (!isFull) {
+      if (!eligibility.writable) {
         incompleteChunkCount++;
         coverage.push({
           bounds: chunkClippedBounds,
           dataState: "unloaded",
           boundarySource: "likely_ungenerated",
-          evidenceNote: `chunk_status:${status}`,
+          evidenceNote: eligibility.reason,
         });
       }
 
@@ -2241,7 +2542,7 @@ export async function extractWorldWindowToIr(
         const wy0 = Math.max(bounds.min.y, work.sy * 16);
         const wy1 = Math.min(bounds.max.y, work.sy * 16 + 15);
         if ("empty" in work) {
-          if (isFull) {
+          if (canFillAbsentAsAir) {
             for (let wy = wy0; wy <= wy1; wy++) {
               const lyOut = wy - bounds.min.y;
               for (let wz = chunkMinZ; wz <= chunkMaxZ; wz++) {
@@ -2255,7 +2556,7 @@ export async function extractWorldWindowToIr(
               }
             }
           }
-          // For !isFull, intentionally leave presence as VoxelPresence.UNSET!
+          // For !canFillAbsentAsAir (incomplete / below_zero_retrogen / missing DataVersion), leave UNSET!
           continue;
         }
 
@@ -2274,11 +2575,11 @@ export async function extractWorldWindowToIr(
               const pLocal = indices[secYZBase + lxSec]!;
               const outIdx = outRowBase + (wx - bounds.min.x);
               if (isAirMask[pLocal] === 1) {
-                if (isFull) {
+                if (canFillAbsentAsAir) {
                   presence[outIdx] = VoxelPresence.AIR;
                   paletteIndices[outIdx] = globalPaletteIdx[pLocal]!;
                 }
-                // For !isFull, intentionally leave presence[outIdx] === VoxelPresence.UNSET!
+                // For !canFillAbsentAsAir, intentionally leave presence[outIdx] === VoxelPresence.UNSET!
               } else {
                 presence[outIdx] = VoxelPresence.BLOCK;
                 paletteIndices[outIdx] = globalPaletteIdx[pLocal]!;
@@ -2438,11 +2739,14 @@ export async function extractWorldWindowToIr(
     );
   }
 
-  const finalDataVersion = detectedDataVersion ?? SUPPORTED_RENOVATION_DATA_VERSION;
+  // P0-4 (D-34): NEVER silently forge 4671 when neither level.dat nor any chunk declared a valid DataVersion!
+  const finalDataVersion = detectedDataVersion ?? 0;
   const finalVersionId =
     finalDataVersion === SUPPORTED_RENOVATION_DATA_VERSION
       ? SUPPORTED_RENOVATION_VERSION_ID
-      : (levelMeta.versionName ?? getVersionContext(finalDataVersion).versionId);
+      : finalDataVersion > 0
+        ? (levelMeta.versionName ?? getVersionContext(finalDataVersion).versionId)
+        : "unknown";
   const resolvedRegionName =
     options.regionName ??
     `${levelMeta.levelName ?? path.basename(resolvedWorldDir)}_${bounds.min.x}_${bounds.min.y}_${bounds.min.z}`;

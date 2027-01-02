@@ -1955,7 +1955,9 @@ export class RenoblockScriptContext {
     this.snapshot = snapshot;
     this.mcSnapshot = mcSnapshot;
     this.seed = seed;
-    this.lockReasons = (lockResult ?? computeTopologicalPermissionMask(baseIr, mcSnapshot)).lockReasons;
+    this.lockReasons = (
+      lockResult ?? computeTopologicalPermissionMask(baseIr, mcSnapshot, { buildProfile: snapshot.buildProfile })
+    ).lockReasons;
     this.boundsMin = { x: 0, y: 0, z: 0 };
     this.boundsMax = { x: baseIr.size.x - 1, y: baseIr.size.y - 1, z: baseIr.size.z - 1 };
   }
@@ -3940,6 +3942,13 @@ export class RenoblockScriptContext {
   }
 
   compile(lockResult?: LockComputationResult): MaterializeResult {
-    return materialize(this.snapshot, this.base, this.getGroups(), undefined, lockResult ?? computeTopologicalPermissionMask(this.base, this.mcSnapshot), this.mcSnapshot);
+    return materialize(
+      this.snapshot,
+      this.base,
+      this.getGroups(),
+      undefined,
+      lockResult ?? computeTopologicalPermissionMask(this.base, this.mcSnapshot, { buildProfile: this.snapshot.buildProfile }),
+      this.mcSnapshot,
+    );
   }
 }

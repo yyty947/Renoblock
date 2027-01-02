@@ -186,6 +186,7 @@ export function getHumanLabelForRule(codeOrReason: string): HumanRuleLabel {
     FLOATING_26ADJ: { humanLabel: "方块悬空未连接支撑", humanHint: "请把它接到地面或主结构上，避免在世界里凭空漂浮。" },
     GRAVITY_NO_SUPPORT: { humanLabel: "重力方块正下方悬空", humanHint: "沙子、砂砾、混凝土粉末或铁砧正下方必须有支撑块，否则加载后会掉落。" },
     CREATIVE_ONLY_BLOCK: { humanLabel: "生存模式无法获取的方块", humanHint: "请换回生存可合成或可采集的常规方块。" },
+    SURVIVAL_UNBREAKABLE_DEMOLITION: { humanLabel: "生存模式无法拆除或替换基岩", humanHint: "请保留原有基岩不动，或改在上方/周围施工。" },
     UNPERSISTENT_LEAF: { humanLabel: "新放树叶未设常驻属性", humanHint: "装饰树叶需要设置 persistent=true，否则生存里会自动枯萎消失。" },
     UNWAXED_COPPER: { humanLabel: "铜块未涂蜡会氧化变色", humanHint: "若想保持当前色泽，请改用涂蜡铜（waxed_*）变体。" },
     CHEST_LID_BLOCKED: { humanLabel: "箱子上方被挡住打不开", humanHint: "请保留箱顶留空，或换成玻璃、半砖、楼梯等不挡盖的方块。" },
@@ -228,6 +229,7 @@ export function getHumanLabelForRule(codeOrReason: string): HumanRuleLabel {
     enchanting_bookshelf: { humanLabel: "附魔台有效书架受保护", humanHint: "保留书架以维持原有附魔等级。" },
     enchanting_air_gap: { humanLabel: "附魔台与书架间必须留空", humanHint: "保持这 1 格空气畅通，避免遮挡书架符文传导。" },
     active_rail_network: { humanLabel: "运行中的铁路线路受保护", humanHint: "该铁轨与动力轨、红石或矿车相连，受保护不可随意改动。" },
+    survival_unbreakable_bedrock: { humanLabel: "生存模式不可破坏的基岩受保护", humanHint: "生存模式下无法挖除或替换原有基岩，请保留不动。" },
     rail_slope_backing: { humanLabel: "斜坡铁轨的靠背支撑块", humanHint: "仅允许等形实体实心块原位换材，不可挖空。" },
     fluid_retaining_wall: { humanLabel: "挡水/挡岩浆侧壁", humanHint: "仅允许等形且保持挡水与含水状态一致的换材，不可挖漏。" },
     fluid_floor: { humanLabel: "水体或岩浆底部承托层", humanHint: "仅允许等形且保持防漏的换材，不可挖空。" },
@@ -515,8 +517,31 @@ export const PROTECTED_SPECIAL_BLOCK_IDS: ReadonlySet<string> = new Set<string>(
   "minecraft:light",
 ]);
 
+/**
+ * Blocks that cannot be legitimately mined/demolished by a survival player (`P0-10` / `D-34`).
+ * Kept separate from creative-only *placement* rules so survival demolition is always blocked
+ * even when custom palette filters are toggled off, while creative builds remain free to edit
+ * bedrock when explicitly authorized.
+ */
+export const SURVIVAL_UNBREAKABLE_BLOCK_IDS: ReadonlySet<string> = new Set<string>([
+  "minecraft:bedrock",
+  "minecraft:barrier",
+  "minecraft:light",
+  "minecraft:command_block",
+  "minecraft:chain_command_block",
+  "minecraft:repeating_command_block",
+  "minecraft:structure_block",
+  "minecraft:jigsaw",
+  "minecraft:end_portal_frame",
+  "minecraft:reinforced_deepslate",
+]);
+
 export function isProtectedSpecialBlock(blockId: string): boolean {
   return PROTECTED_SPECIAL_BLOCK_IDS.has(blockId);
+}
+
+export function isSurvivalUnbreakableBlock(blockId: string): boolean {
+  return SURVIVAL_UNBREAKABLE_BLOCK_IDS.has(blockId);
 }
 
 /** Complete 1.21.11 vanilla painting variant dimensions [width, height] (all 48 variants). */
@@ -1550,6 +1575,12 @@ export function computeTopologicalPermissionMask(
         // barrier & light remain RED by default in all profiles
         setPerm(x, y, z, PermissionCode.RED, `protected_special_block:${id}`);
       }
+    }
+
+    // 1c. P0-10 (D-34): Existing unbreakable bedrock is strictly RED in survival_base
+    // (cannot be demolished or replaced, independent of Y coordinate or material filter toggles).
+    if (buildProfile === "survival_base" && id === "minecraft:bedrock") {
+      setPerm(x, y, z, PermissionCode.RED, "survival_unbreakable_bedrock");
     }
 
     // 2. Functional blocks, containers, beds, signs, portals

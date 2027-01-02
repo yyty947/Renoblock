@@ -551,6 +551,7 @@ const AUDIT_RULE_TITLES: Readonly<Record<string, string>> = {
   SPAWN_DARK_SPOT: "光照不足，生存模式下可能刷怪",
   CREATIVE_ONLY_BLOCK: "用到了生存无法获取的创造方块",
   CLASS_C_CREATIVE_BLOCK: "用到了生存无法获取的创造方块",
+  SURVIVAL_UNBREAKABLE_DEMOLITION: "生存模式无法拆除或替换基岩",
   UNPERSISTENT_LEAF: "新放的树叶未锁定常绿（生存下会自然腐烂）",
   LEAF_WILL_DECAY: "新放的树叶未锁定常绿（生存下会自然腐烂）",
   BLOCKED_CORE_ROUTE: "原有门厅或常用生活通道被堵住",

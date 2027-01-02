@@ -11,6 +11,7 @@ import {
   type Bounds3,
 } from "@renoblock/contracts";
 import {
+  classifyDecodedChunkEligibility,
   DEFAULT_MAX_VOXELS,
   extractWorldWindowToIr,
   readLitematic,
@@ -1614,6 +1615,125 @@ test("scanWorldRegionsProgressive extracts optional playerPos, playerDimension, 
     assert.deepEqual(scan.playerPos, { x: -193, y: 96, z: 128 });
     assert.equal(scan.playerDimension, "minecraft:overworld");
     assert.deepEqual(scan.spawnPos, { x: -208, y: 64, z: 108 });
+    assert.equal(scan.spawnDimension, "minecraft:overworld");
+  } finally {
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});
+
+test("P0-4 (D-34): legacy pre-1.18 sections never turn into AIR, below_zero_retrogen stays UNSET, blending_data full stays green, slot mismatch & missing DataVersion rejected", async () => {
+  const worldDir = fs.mkdtempSync(path.join(os.tmpdir(), "renoblock-p04-probes-"));
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    await writeSyntheticLevelDat(worldDir, "P04World");
+
+    // 1. Legacy 1.17.1 (dv=2730) Level.Sections with Palette -> MUST stay UNSET (NEVER AIR!)
+    const legacyNbt = {
+      DataVersion: new NBT.Int32(2730),
+      Level: {
+        Status: "full",
+        xPos: new NBT.Int32(0),
+        zPos: new NBT.Int32(0),
+        Sections: [
+          {
+            Y: new NBT.Int8(0),
+            Palette: [{ Name: "minecraft:stone" }],
+          },
+        ],
+      },
+    };
+    assert.equal(classifyDecodedChunkEligibility(legacyNbt, 0, 0).stability, "legacy_unconverted");
+    assert.equal(classifyDecodedChunkEligibility(legacyNbt, 0, 0).trafficLight, "yellow");
+
+    fs.writeFileSync(
+      path.join(worldDir, "region", "r.0.0.mca"),
+      await buildSyntheticMcaBuffer([{ lx: 0, lz: 0, compressionType: 2, nbt: legacyNbt }]),
+    );
+    const extLegacy = await extractWorldWindowToIr(worldDir, {
+      min: { x: 0, y: -1, z: 0 },
+      max: { x: 0, y: 0, z: 0 },
+    });
+    assert.equal(extLegacy.incompleteChunkCount, 1);
+    assert.equal(extLegacy.ir.presence[voxelIndex(0, 0, 0, extLegacy.ir.size)], VoxelPresence.UNSET);
+    assert.equal(extLegacy.ir.presence[voxelIndex(0, 1, 0, extLegacy.ir.size)], VoxelPresence.UNSET);
+
+    // 2. Contradictory 4671 full chunk WITH below_zero_retrogen -> yellow retrogen_pending, absent Y=-1 stays UNSET!
+    const retrogenNbt = {
+      DataVersion: new NBT.Int32(4671),
+      Status: "minecraft:full",
+      xPos: new NBT.Int32(0),
+      zPos: new NBT.Int32(0),
+      below_zero_retrogen: { target_status: "minecraft:spawn" },
+      sections: [makeSection(0, [], { Name: "minecraft:stone" })],
+    };
+    assert.equal(classifyDecodedChunkEligibility(retrogenNbt, 0, 0).stability, "retrogen_pending");
+    assert.equal(classifyDecodedChunkEligibility(retrogenNbt, 0, 0).trafficLight, "yellow");
+    fs.writeFileSync(
+      path.join(worldDir, "region", "r.0.0.mca"),
+      await buildSyntheticMcaBuffer([{ lx: 0, lz: 0, compressionType: 2, nbt: retrogenNbt }]),
+    );
+    const extRetrogen = await extractWorldWindowToIr(worldDir, {
+      min: { x: 0, y: -1, z: 0 },
+      max: { x: 0, y: 0, z: 0 },
+    });
+    assert.equal(extRetrogen.incompleteChunkCount, 1);
+    assert.equal(extRetrogen.ir.presence[voxelIndex(0, 0, 0, extRetrogen.ir.size)], VoxelPresence.UNSET);
+    assert.equal(extRetrogen.ir.presence[voxelIndex(0, 1, 0, extRetrogen.ir.size)], VoxelPresence.BLOCK);
+
+    // 3. Complete 4671 full chunk WITH blending_data (NO below_zero_retrogen) -> GREEN stable!
+    const blendingFullNbt = {
+      DataVersion: new NBT.Int32(4671),
+      Status: "minecraft:full",
+      xPos: new NBT.Int32(0),
+      zPos: new NBT.Int32(0),
+      blending_data: { min_section: new NBT.Int32(-4), max_section: new NBT.Int32(20) },
+      sections: [makeSection(0, [], { Name: "minecraft:stone" })],
+    };
+    const blendElig = classifyDecodedChunkEligibility(blendingFullNbt, 0, 0, 4671);
+    assert.equal(blendElig.stability, "stable");
+    assert.equal(blendElig.trafficLight, "green");
+    assert.equal(blendElig.writable, true);
+
+    // 4. Slot mismatch (xPos=7 inside slot 0,0) -> RED corruptChunkCount=1, UNSET!
+    const mismatchNbt = {
+      DataVersion: new NBT.Int32(4671),
+      Status: "minecraft:full",
+      xPos: new NBT.Int32(7),
+      zPos: new NBT.Int32(0),
+      sections: [makeSection(0, [], { Name: "minecraft:stone" })],
+    };
+    assert.equal(classifyDecodedChunkEligibility(mismatchNbt, 0, 0).stability, "slot_mismatch");
+    assert.equal(classifyDecodedChunkEligibility(mismatchNbt, 0, 0).trafficLight, "red");
+    fs.writeFileSync(
+      path.join(worldDir, "region", "r.0.0.mca"),
+      await buildSyntheticMcaBuffer([{ lx: 0, lz: 0, compressionType: 2, nbt: mismatchNbt }]),
+    );
+    const extMismatch = await extractWorldWindowToIr(worldDir, {
+      min: { x: 0, y: 0, z: 0 },
+      max: { x: 0, y: 0, z: 0 },
+    });
+    assert.equal(extMismatch.corruptChunkCount, 1);
+    assert.equal(extMismatch.ir.presence[0], VoxelPresence.UNSET);
+
+    // 5. Missing DataVersion in BOTH level.dat and chunk -> ir.dataVersion === 0 (NEVER silently 4671!)
+    fs.rmSync(path.join(worldDir, "level.dat"), { force: true });
+    const noDvNbt = {
+      Status: "minecraft:full",
+      xPos: new NBT.Int32(0),
+      zPos: new NBT.Int32(0),
+      sections: [makeSection(0, [], { Name: "minecraft:stone" })],
+    };
+    fs.writeFileSync(
+      path.join(worldDir, "region", "r.0.0.mca"),
+      await buildSyntheticMcaBuffer([{ lx: 0, lz: 0, compressionType: 2, nbt: noDvNbt }]),
+    );
+    const extNoDv = await extractWorldWindowToIr(worldDir, {
+      min: { x: 0, y: 0, z: 0 },
+      max: { x: 0, y: 0, z: 0 },
+    });
+    assert.equal(extNoDv.ir.dataVersion, 0);
+    assert.equal(extNoDv.ir.versionId, "unknown");
+    assert.equal(extNoDv.incompleteChunkCount, 1);
   } finally {
     fs.rmSync(worldDir, { recursive: true, force: true });
   }
