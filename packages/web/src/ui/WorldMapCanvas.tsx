@@ -834,11 +834,17 @@ export function WorldMapCanvas({
       wb.pushToast("warning", "该区块暂不可读或已损坏", "请双击绿色可编辑区域进入 3D 视口。");
       return;
     }
-    const defaultY = overview?.initialFocus.y ?? (dimensionId === "minecraft:the_nether" ? 64 : 72);
+    const targetX = cx * 16 + 8;
+    const targetZ = cz * 16 + 8;
+    const fallbackY = overview?.initialFocus.y ?? (dimensionId === "minecraft:the_nether" ? 64 : 72);
+    const sampledY =
+      engineRef.current?.sampleSurfaceHeightAt(targetX, targetZ) ??
+      engineRef.current?.sampleSurfaceHeightAt(bx, bz) ??
+      null;
     setPreview3dCenter(null);
     await wb.loadWorldWindow({
       dimensionId,
-      center: { x: cx * 16 + 8, y: Math.round(defaultY), z: cz * 16 + 8 },
+      center: { x: targetX, y: Math.round(sampledY ?? fallbackY), z: targetZ },
       radiusChunks: wb.world3dRadiusChunks,
       switchTo3D: true,
     });
@@ -847,7 +853,9 @@ export function WorldMapCanvas({
   const handleEnter3DAtPreview = async () => {
     const center = preview3dCenter;
     if (!center) return;
-    const cy = Math.round(overview?.initialFocus.y ?? (dimensionId === "minecraft:the_nether" ? 64 : 72));
+    const fallbackY = overview?.initialFocus.y ?? (dimensionId === "minecraft:the_nether" ? 64 : 72);
+    const sampledY = engineRef.current?.sampleSurfaceHeightAt(center.x, center.z);
+    const cy = Math.round(sampledY ?? fallbackY);
     setPreview3dCenter(null);
     await wb.loadWorldWindow({
       dimensionId,
@@ -864,12 +872,14 @@ export function WorldMapCanvas({
     }
     const engine = engineRef.current;
     const cam = engine?.getCamera();
-    const cx = Math.round(cam?.centerX ?? overview?.initialFocus.x ?? 0);
-    const cz = Math.round(cam?.centerZ ?? overview?.initialFocus.z ?? 0);
-    const cy = Math.round(overview?.initialFocus.y ?? (dimensionId === "minecraft:the_nether" ? 64 : 72));
+    const targetX = Math.round(cam?.centerX ?? overview?.initialFocus.x ?? 0);
+    const targetZ = Math.round(cam?.centerZ ?? overview?.initialFocus.z ?? 0);
+    const fallbackY = overview?.initialFocus.y ?? (dimensionId === "minecraft:the_nether" ? 64 : 72);
+    const sampledY = engineRef.current?.sampleSurfaceHeightAt(targetX, targetZ);
+    const cy = Math.round(sampledY ?? fallbackY);
     await wb.loadWorldWindow({
       dimensionId,
-      center: { x: cx, y: cy, z: cz },
+      center: { x: targetX, y: cy, z: targetZ },
       radiusChunks: wb.world3dRadiusChunks,
       switchTo3D: true,
     });

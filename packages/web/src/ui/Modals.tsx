@@ -616,20 +616,24 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
               {(() => {
                 const cpuThreads = Math.max(1, wb.globalSettings.cpuThreads ?? (typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 8 : 8));
                 const configuredThreads = wb.globalSettings.mapRenderThreads ?? 0;
+                const autoDefaultThreads =
+                  cpuThreads <= 6
+                    ? Math.max(1, Math.floor(cpuThreads / 2))
+                    : Math.min(20, Math.max(4, cpuThreads - 4));
                 const effectiveThreads =
                   wb.globalSettings.effectiveMapRenderThreads ??
                   (configuredThreads > 0
                     ? Math.min(configuredThreads, cpuThreads)
-                    : Math.min(16, Math.max(1, Math.floor(cpuThreads / 2))));
-                const baseChoices = [1, 2, 4, 6, 8, 12, 16].filter((n) => n <= cpuThreads);
+                    : autoDefaultThreads);
+                const baseChoices = [1, 2, 4, 6, 8, 12, 16, 20].filter((n) => n <= cpuThreads);
                 if (cpuThreads > 1 && !baseChoices.includes(cpuThreads) && cpuThreads <= 32) {
                   baseChoices.push(cpuThreads);
                 }
                 if (configuredThreads > 0 && !baseChoices.includes(configuredThreads)) {
                   baseChoices.push(configuredThreads);
-                  baseChoices.sort((a, b) => a - b);
                 }
-                const autoLabel = `自动（CPU 线程数一半 · 当前 ${effectiveThreads} 线程）`;
+                baseChoices.sort((a, b) => a - b);
+                const autoLabel = `自动（推荐 · 当前 ${effectiveThreads} 线程）`;
                 const currentLabel = configuredThreads === 0 ? autoLabel : `${configuredThreads} 线程`;
                 return (
                   <Field

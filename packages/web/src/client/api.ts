@@ -273,8 +273,10 @@ export interface WorldMapTileStreamRequest {
   readonly zoom: WorldMapZoomLevel;
   readonly includeUncommitted?: boolean;
   readonly includeTopTex?: boolean;
+  readonly acceptGzip?: boolean;
   readonly generation: number;
   readonly tiles: readonly WorldMapTileStreamTileRequest[];
+  readonly retainTiles?: readonly { readonly tileX: number; readonly tileZ: number }[];
 }
 
 export interface WorldMapTileStreamCallbacks {
@@ -1029,12 +1031,21 @@ export class RenoblockApiClient {
       zoom: req.zoom,
       ...(req.includeUncommitted !== undefined ? { includeUncommitted: req.includeUncommitted } : {}),
       ...(req.includeTopTex !== undefined ? { includeTopTex: req.includeTopTex } : {}),
+      acceptGzip: req.acceptGzip ?? (typeof DecompressionStream === "function"),
       generation: req.generation,
       tiles: req.tiles.map((t) => ({
         tileX: Math.trunc(t.tileX),
         tileZ: Math.trunc(t.tileZ),
         priority: t.priority,
       })),
+      ...(req.retainTiles && req.retainTiles.length > 0
+        ? {
+            retainTiles: req.retainTiles.map((t) => ({
+              tileX: Math.trunc(t.tileX),
+              tileZ: Math.trunc(t.tileZ),
+            })),
+          }
+        : {}),
     };
 
     const res = await fetch(`/api/projects/${projectId}/map/tiles/stream`, {
@@ -1060,6 +1071,7 @@ export class RenoblockApiClient {
     const reader = res.body.getReader();
     const FRAME_HEADER_BYTES = 16;
     const MAX_FRAME_PAYLOAD_BYTES = 64 * 1024 * 1024;
+    const pendingDecodes: Promise<void>[] = [];
     let buf = new Uint8Array(256 * 1024);
     let readPos = 0;
     let writePos = 0;
@@ -1121,6 +1133,25 @@ export class RenoblockApiClient {
                   callbacks.onTileError?.(tileX, tileZ);
                 }
               }
+            } else if (frameType === 3 && payloadByteLen > 0) {
+              const gzCopy = buf.slice(payloadStart, payloadEnd);
+              const decodePromise = (async () => {
+                try {
+                  const rawBuf = await new Response(
+                    new Blob([gzCopy]).stream().pipeThrough(new DecompressionStream("gzip")),
+                  ).arrayBuffer();
+                  if (signal?.aborted) return;
+                  const tile = decodeWorldMapTileBinary(rawBuf);
+                  if (!signal?.aborted) {
+                    callbacks.onTile(tileX, tileZ, tile);
+                  }
+                } catch {
+                  if (!signal?.aborted) {
+                    callbacks.onTileError?.(tileX, tileZ);
+                  }
+                }
+              })();
+              pendingDecodes.push(decodePromise);
             } else if (frameType === 2) {
               if (!signal?.aborted) {
                 callbacks.onTileError?.(tileX, tileZ);
@@ -1145,6 +1176,9 @@ export class RenoblockApiClient {
         reader.releaseLock();
       } catch {
         // ignore if already released
+      }
+      if (pendingDecodes.length > 0) {
+        await Promise.allSettled(pendingDecodes);
       }
     }
   }
