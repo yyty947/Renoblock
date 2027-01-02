@@ -42,8 +42,10 @@ import {
   type ZoneIntentRule,
 } from "@renoblock/contracts";
 import {
+  decodeBinaryChunkMesh,
   decodeBinaryScene,
   decodeWorldMapTopAtlasBinary,
+  type DecodedBinaryChunkMesh,
   type DecodedBinaryScene,
   type WorldMapTopAtlasData,
 } from "@renoblock/render/browser";
@@ -282,6 +284,37 @@ export interface WorldMapTileStreamRequest {
 export interface WorldMapTileStreamCallbacks {
   readonly onTile: (tileX: number, tileZ: number, tile: WorldMapTileData) => void;
   readonly onTileError?: (tileX: number, tileZ: number) => void;
+}
+
+export type World3DAtlasMode = "textured" | "semantic_clay";
+
+export interface World3DAtlasResponse {
+  readonly atlasBitmap: ImageBitmap;
+  readonly atlasKey: string;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface WorldChunk3DStreamChunkRequest {
+  readonly cx: number;
+  readonly cz: number;
+  readonly priority: number;
+}
+
+export interface WorldChunk3DStreamRequest {
+  readonly dimensionId?: DimensionId;
+  readonly mode?: World3DAtlasMode;
+  readonly hideFluids?: boolean;
+  readonly includeUncommitted?: boolean;
+  readonly generation: number;
+  readonly acceptGzip?: boolean;
+  readonly retainChunks?: readonly { readonly cx: number; readonly cz: number }[];
+  readonly chunks: readonly WorldChunk3DStreamChunkRequest[];
+}
+
+export interface WorldChunk3DStreamCallbacks {
+  readonly onChunk: (cx: number, cz: number, mesh: DecodedBinaryChunkMesh) => void;
+  readonly onChunkError?: (cx: number, cz: number) => void;
 }
 
 export type WorldScopeActionRequest =
@@ -1240,6 +1273,225 @@ export class RenoblockApiClient {
     const buf = await res.arrayBuffer();
     if (buf.byteLength < 16) return null;
     return decodeWorldMapTopAtlasBinary(buf);
+  }
+
+  async fetchWorld3DAtlas(
+    projectId: ProjectId,
+    mode: World3DAtlasMode,
+    signal?: AbortSignal,
+  ): Promise<World3DAtlasResponse> {
+    const qs = new URLSearchParams({ mode });
+    const res = await fetch(
+      `/api/projects/${projectId}/world/atlas-3d?${qs.toString()}`,
+      signal ? { signal } : undefined,
+    );
+    if (!res.ok) {
+      const txt = await res.text().catch(() => `HTTP ${res.status}`);
+      throw new Error(`加载 3D 区块贴图图集失败：${txt}`);
+    }
+    const atlasKey = res.headers.get("X-Renoblock-Atlas-Key")?.trim() || `${projectId}:${mode}`;
+    const headerW = Number(res.headers.get("X-Renoblock-Atlas-Width") ?? 0);
+    const headerH = Number(res.headers.get("X-Renoblock-Atlas-Height") ?? 0);
+    const cacheKey = `world3d|${atlasKey}`;
+    const cached = this.atlasBitmapCache.get(cacheKey);
+    if (cached) {
+      // Refresh LRU ordering and release response stream cleanly
+      this.atlasBitmapCache.delete(cacheKey);
+      this.atlasBitmapCache.set(cacheKey, cached);
+      void res.body?.cancel().catch(() => {});
+      return {
+        atlasBitmap: cached,
+        atlasKey,
+        width: headerW > 0 ? headerW : cached.width,
+        height: headerH > 0 ? headerH : cached.height,
+      };
+    }
+    const blob = await res.blob();
+    const bitmap = await createImageBitmap(blob);
+    if (this.atlasBitmapCache.size >= 24) {
+      const oldest = this.atlasBitmapCache.keys().next().value;
+      if (oldest !== undefined) {
+        this.atlasBitmapCache.get(oldest)?.close();
+        this.atlasBitmapCache.delete(oldest);
+      }
+    }
+    this.atlasBitmapCache.set(cacheKey, bitmap);
+    return {
+      atlasBitmap: bitmap,
+      atlasKey,
+      width: headerW > 0 ? headerW : bitmap.width,
+      height: headerH > 0 ? headerH : bitmap.height,
+    };
+  }
+
+  /**
+   * Streams full-height RBM3 3D chunk meshes over a single chunked HTTP response
+   * (`POST /world/chunks/stream`) using 16-byte LE framing + async gzip decompression.
+   */
+  async streamWorldChunks3D(
+    projectId: ProjectId,
+    req: WorldChunk3DStreamRequest,
+    callbacks: WorldChunk3DStreamCallbacks,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (req.chunks.length === 0 || signal?.aborted) return;
+
+    const payload = {
+      ...(req.dimensionId ? { dimensionId: req.dimensionId } : {}),
+      ...(req.mode ? { mode: req.mode } : {}),
+      ...(req.hideFluids !== undefined ? { hideFluids: req.hideFluids } : {}),
+      ...(req.includeUncommitted !== undefined ? { includeUncommitted: req.includeUncommitted } : {}),
+      generation: req.generation,
+      acceptGzip: req.acceptGzip ?? (typeof DecompressionStream === "function"),
+      ...(req.retainChunks && req.retainChunks.length > 0
+        ? {
+            retainChunks: req.retainChunks.map((c) => ({
+              cx: Math.trunc(c.cx),
+              cz: Math.trunc(c.cz),
+            })),
+          }
+        : {}),
+      chunks: req.chunks.map((c) => ({
+        cx: Math.trunc(c.cx),
+        cz: Math.trunc(c.cz),
+        priority: c.priority,
+      })),
+    };
+
+    const res = await fetch(`/api/projects/${projectId}/world/chunks/stream`, {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(payload),
+      ...(signal ? { signal } : {}),
+    });
+
+    if (res.status === 404 || res.body === null) {
+      if (res.body) {
+        void res.body.cancel().catch(() => {});
+      }
+      return;
+    }
+
+    if (!res.ok) {
+      const txt = await res.text().catch(() => `HTTP ${res.status}`);
+      throw new Error(`流式加载 3D 区块失败：${txt}`);
+    }
+
+    const reader = res.body.getReader();
+    const FRAME_HEADER_BYTES = 16;
+    const MAX_FRAME_PAYLOAD_BYTES = 64 * 1024 * 1024;
+    const pendingDecodes: Promise<void>[] = [];
+    let buf = new Uint8Array(256 * 1024);
+    let readPos = 0;
+    let writePos = 0;
+
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          void reader.cancel().catch(() => {});
+          return;
+        }
+        const { done, value } = await reader.read();
+        if (signal?.aborted) {
+          void reader.cancel().catch(() => {});
+          return;
+        }
+        if (value && value.byteLength > 0) {
+          if (writePos + value.byteLength > buf.byteLength) {
+            if (readPos > 0) {
+              buf.copyWithin(0, readPos, writePos);
+              writePos -= readPos;
+              readPos = 0;
+            }
+            if (writePos + value.byteLength > buf.byteLength) {
+              const nextCap = Math.max(buf.byteLength * 2, writePos + value.byteLength);
+              const nextBuf = new Uint8Array(nextCap);
+              nextBuf.set(buf.subarray(0, writePos), 0);
+              buf = nextBuf;
+            }
+          }
+          buf.set(value, writePos);
+          writePos += value.byteLength;
+
+          while (writePos - readPos >= FRAME_HEADER_BYTES) {
+            const dv = new DataView(buf.buffer, buf.byteOffset + readPos, FRAME_HEADER_BYTES);
+            const frameType = dv.getUint32(0, true);
+            const cx = dv.getInt32(4, true);
+            const cz = dv.getInt32(8, true);
+            const payloadByteLen = dv.getUint32(12, true);
+            if (payloadByteLen > MAX_FRAME_PAYLOAD_BYTES) {
+              throw new RangeError(`RBM3 stream frame payload too large: ${payloadByteLen}B`);
+            }
+            const totalFrameBytes = FRAME_HEADER_BYTES + payloadByteLen;
+            if (writePos - readPos < totalFrameBytes) {
+              break;
+            }
+
+            const payloadStart = readPos + FRAME_HEADER_BYTES;
+            const payloadEnd = payloadStart + payloadByteLen;
+            readPos = payloadEnd;
+
+            if (frameType === 1 && payloadByteLen > 0) {
+              try {
+                // Copy frame bytes so zero-copy TypedArray views never alias the streaming scratch buffer
+                const frameCopy = buf.slice(payloadStart, payloadEnd);
+                const mesh = decodeBinaryChunkMesh(frameCopy);
+                if (!signal?.aborted) {
+                  callbacks.onChunk(cx, cz, mesh);
+                }
+              } catch {
+                if (!signal?.aborted) {
+                  callbacks.onChunkError?.(cx, cz);
+                }
+              }
+            } else if (frameType === 3 && payloadByteLen > 0) {
+              const gzCopy = buf.slice(payloadStart, payloadEnd);
+              const decodePromise = (async () => {
+                try {
+                  const rawBuf = await new Response(
+                    new Blob([gzCopy]).stream().pipeThrough(new DecompressionStream("gzip")),
+                  ).arrayBuffer();
+                  if (signal?.aborted) return;
+                  const mesh = decodeBinaryChunkMesh(rawBuf);
+                  if (!signal?.aborted) {
+                    callbacks.onChunk(cx, cz, mesh);
+                  }
+                } catch {
+                  if (!signal?.aborted) {
+                    callbacks.onChunkError?.(cx, cz);
+                  }
+                }
+              })();
+              pendingDecodes.push(decodePromise);
+            } else if (frameType === 2) {
+              if (!signal?.aborted) {
+                callbacks.onChunkError?.(cx, cz);
+              }
+            }
+
+            if (signal?.aborted) {
+              void reader.cancel().catch(() => {});
+              return;
+            }
+          }
+
+          if (readPos === writePos) {
+            readPos = 0;
+            writePos = 0;
+          }
+        }
+        if (done) break;
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore if already released
+      }
+      if (pendingDecodes.length > 0) {
+        await Promise.allSettled(pendingDecodes);
+      }
+    }
   }
 
   async mutateWorldScope(

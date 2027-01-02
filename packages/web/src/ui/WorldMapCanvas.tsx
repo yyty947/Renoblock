@@ -88,11 +88,11 @@ interface PendingEraseConflict {
 const MAX_CHUNKS_PER_DRAG = 2048;
 
 const WORLD_3D_RADIUS_PRESETS = [
-  { value: 2, label: "5×5 区块 (半径2)", shortLabel: "5×5" },
-  { value: 3, label: "7×7 (半径3)", shortLabel: "7×7" },
-  { value: 4, label: "9×9 推荐 (半径4)", shortLabel: "9×9" },
-  { value: 6, label: "13×13 大视距 (半径6)", shortLabel: "13×13" },
-  { value: 8, label: "17×17 超大 (半径8)", shortLabel: "17×17" },
+  { value: 4, label: "9×9 区块 (半径4)", shortLabel: "9×9" },
+  { value: 6, label: "13×13 推荐 (半径6)", shortLabel: "13×13" },
+  { value: 8, label: "17×17 大视距 (半径8)", shortLabel: "17×17" },
+  { value: 12, label: "25×25 超大 (半径12)", shortLabel: "25×25" },
+  { value: 16, label: "33×33 极限 (半径16)", shortLabel: "33×33" },
 ] as const;
 
 interface Preview3dCenter {
@@ -383,6 +383,18 @@ export function WorldMapCanvas({
       engine.setCamera(initCam, true);
     }
   }, [dimensionId, overview, projectId, wb]);
+
+  // 3D -> 2D focus sync: when returning to 2D overview after flying in 3D, smoothly center 2D map there!
+  const consumeLast3dWorldFocus = wb.consumeLast3dWorldFocus;
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine || !projectId || wb.worldViewMode !== "map2d") return;
+    const focus3d = consumeLast3dWorldFocus(dimensionId);
+    if (!focus3d) return;
+    initializedCamKeyRef.current = `${projectId}::${dimensionId}`;
+    const curPx = engine.getCamera().pxPerBlock;
+    engine.flyTo(focus3d.x, focus3d.z, Math.max(1.0, curPx));
+  }, [consumeLast3dWorldFocus, dimensionId, projectId, wb.worldViewMode]);
 
   // Push settings updates to engine
   useEffect(() => {

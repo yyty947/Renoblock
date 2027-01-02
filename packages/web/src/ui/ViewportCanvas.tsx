@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import {
   Badge,
   Button,
@@ -19,6 +27,7 @@ import {
   ChevronDownRegular,
   ChevronUpRegular,
   CommentNoteRegular,
+  CubeRegular,
   CursorRegular,
   CutRegular,
   DismissRegular,
@@ -41,14 +50,15 @@ import {
   ZoomInRegular,
   ZoomOutRegular,
 } from "@fluentui/react-icons";
-import type { Bounds3, Vec3, ZoneIntentRule } from "@renoblock/contracts";
+import type { Bounds3, DimensionId, Vec3, ZoneIntentRule } from "@renoblock/contracts";
 import type { PickHit } from "@renoblock/render/browser";
-import { renoblockApi } from "../client/api.js";
+import { renoblockApi, type World3DAtlasMode } from "../client/api.js";
 import {
   VoxelViewportEngine,
   type BoxFace,
   type SelectionSubMode,
   type ViewportRenderSettings,
+  type WorldStreamingConfig,
 } from "../engine/voxelEngine.js";
 import { t } from "../i18n/index.js";
 import {
@@ -101,6 +111,28 @@ const SUB_MODE_HINTS: Record<SelectionSubMode, string> = {
   two_point: "依次点击建筑两个对角方块拉出 3D 选框（按 Esc 退出）",
 };
 
+const WORLD_3D_RADIUS_PRESETS = [
+  { value: 4, label: "9×9 区块 (半径4)", shortLabel: "9×9" },
+  { value: 6, label: "13×13 推荐 (半径6)", shortLabel: "13×13" },
+  { value: 8, label: "17×17 大视距 (半径8)", shortLabel: "17×17" },
+  { value: 12, label: "25×25 超大 (半径12)", shortLabel: "25×25" },
+  { value: 16, label: "33×33 极限 (半径16)", shortLabel: "33×33" },
+] as const;
+
+const MAX_CONCURRENT_CHUNK_STREAMS = 3;
+const MAX_CHUNKS_PER_STREAM = 96;
+const CHUNK_STREAM_DEBOUNCE_MS = 60;
+const CHUNK_FAILED_RETRY_MS = 6000;
+const CHUNK_PENDING_THROTTLE_MS = 120;
+
+interface ActiveChunkStream {
+  readonly controller: AbortController;
+  readonly contextKey: string;
+  readonly generation: number;
+  readonly pendingKeys: Set<string>;
+  readonly pendingCoords: Map<string, { readonly cx: number; readonly cz: number }>;
+}
+
 type Overlay2DStroke =
   | { readonly kind: "rect"; readonly x0: number; readonly y0: number; readonly x1: number; readonly y1: number }
   | { readonly kind: "lasso"; readonly points: readonly { readonly x: number; readonly y: number }[] };
@@ -146,6 +178,12 @@ export function ViewportCanvas({
   const [stroke2D, setStroke2D] = useState<Overlay2DStroke | null>(null);
   const stroke2DRef = useRef<Overlay2DStroke | null>(null);
   const stroke2DCleanupRef = useRef<(() => void) | null>(null);
+  const [radiusPopoverOpen, setRadiusPopoverOpen] = useState(false);
+  const [atlasReadyToken, setAtlasReadyToken] = useState<string>("");
+  const [streamCenterChunk, setStreamCenterChunk] = useState<{ readonly cx: number; readonly cz: number } | null>(null);
+  const [streamingChunksPending, setStreamingChunksPending] = useState(0);
+  const lastNonZeroStreamingPendingRef = useRef(0);
+  if (streamingChunksPending > 0) lastNonZeroStreamingPendingRef.current = streamingChunksPending;
 
   const wbRef = useRef(wb);
   wbRef.current = wb;
@@ -157,6 +195,68 @@ export function ViewportCanvas({
     detailMatchesProject &&
     (Boolean(wb.detail?.detail.hasActiveIteration) || (wb.previewIter !== null && wb.previewIter > 0));
   const projectId = wb.activeProjectId;
+  const isWholeWorld = Boolean(
+    detailMatchesProject &&
+      (wb.isWholeWorld || wb.detail?.project.record.source.mode === "whole_world_ref"),
+  );
+  const activeWindow = wb.worldMapOverview?.activeWindow ?? wb.detail?.detail.activeWindow ?? null;
+  const worldStreamingActive = Boolean(projectId && isWholeWorld && activeWindow);
+  const streamDimensionId: DimensionId | null = activeWindow?.dimensionId ?? (isWholeWorld ? wb.worldMapDimension : null);
+  const streamAtlasMode: World3DAtlasMode = wb.renderMode === "clay" ? "semantic_clay" : "textured";
+  const preferStreamingForCenter =
+    !hasCurrent && !wb.curtainEnabled && !wb.diffEnabled && wb.renderMode !== "manmade";
+
+  const streamDimRef = useRef<DimensionId | null>(streamDimensionId);
+  streamDimRef.current = streamDimensionId;
+
+  const activeWindowCenterChunk = useMemo<{ readonly cx: number; readonly cz: number } | null>(() => {
+    if (!activeWindow) return null;
+    const minCx = Math.floor(activeWindow.writableBounds.min.x / 16);
+    const maxCx = Math.floor(activeWindow.writableBounds.max.x / 16);
+    const minCz = Math.floor(activeWindow.writableBounds.min.z / 16);
+    const maxCz = Math.floor(activeWindow.writableBounds.max.z / 16);
+    return {
+      cx: Math.floor((minCx + maxCx) / 2),
+      cz: Math.floor((minCz + maxCz) / 2),
+    };
+  }, [activeWindow]);
+
+  const worldStreamingConfig = useMemo<WorldStreamingConfig | null>(() => {
+    if (!worldStreamingActive || !activeWindow) return null;
+    const wbBounds = activeWindow.writableBounds;
+    return {
+      worldOrigin: wbBounds.min,
+      activeWindowMinCx: Math.floor(wbBounds.min.x / 16),
+      activeWindowMaxCx: Math.floor(wbBounds.max.x / 16),
+      activeWindowMinCz: Math.floor(wbBounds.min.z / 16),
+      activeWindowMaxCz: Math.floor(wbBounds.max.z / 16),
+      activeWindowOriginY: wbBounds.min.y,
+      activeWindowSizeY: wbBounds.max.y - wbBounds.min.y + 1,
+      preferStreamingForCenter,
+    };
+  }, [activeWindow, preferStreamingForCenter, worldStreamingActive]);
+
+  // Reset streaming camera chunk center whenever switching to a new loaded activeWindow
+  const activeWindowId = activeWindow?.windowId ?? null;
+  useEffect(() => {
+    setStreamCenterChunk(activeWindowCenterChunk);
+  }, [activeWindowId, activeWindowCenterChunk]);
+
+  // Streaming controller internal refs (zero-abort-storm incremental chunk streaming!)
+  const activeChunkStreamsRef = useRef<Set<ActiveChunkStream>>(new Set());
+  const loadedChunksRef = useRef<Set<string>>(new Set());
+  const failedChunksRef = useRef<Map<string, number>>(new Map());
+  const streamGenRef = useRef<number>(0);
+  const streamContextKeyRef = useRef<string>("");
+  const streamDeferredRef = useRef<boolean>(false);
+  const streamDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const streamRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const streamRetryAtMsRef = useRef<number>(Infinity);
+  const pendingThrottleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastPendingEmitMsRef = useRef<number>(0);
+  const lastEmittedPendingRef = useRef<number>(0);
+  const pendingTargetCountRef = useRef<number | null>(null);
+  const viewportMountedRef = useRef<boolean>(true);
   const isCreative = wb.detail?.project.record.buildProfile === "creative_landmark";
   const zoneRules = wb.detail?.project.record.zoneRules ?? [];
   const annotations = wb.annotations;
@@ -325,6 +425,13 @@ export function ViewportCanvas({
         onCameraAnglesChange: (yaw, pitch) => {
           setCamAngles({ yaw, pitch });
         },
+        onWorldCameraChunkChange: (cx, cz, worldPos) => {
+          const dim = streamDimRef.current;
+          if (dim) {
+            wbRef.current.setLast3dWorldFocus(dim, worldPos.x, worldPos.z);
+          }
+          setStreamCenterChunk((prev) => (prev && prev.cx === cx && prev.cz === cz ? prev : { cx, cz }));
+        },
         onVoxelClick: (hit: PickHit, side: "base" | "current") => {
           const cur = wbRef.current;
           if (!cur.activeProjectId) return;
@@ -447,11 +554,463 @@ export function ViewportCanvas({
       resetCamera: () => engine.resetCameraView(),
     };
     return () => {
+      // Save final 3D camera world focus before unmounting so switching back to 2D centers right where the player flew!
+      const camInfo = engine.getWorldCameraInfo();
+      if (camInfo && streamDimRef.current) {
+        wbRef.current.setLast3dWorldFocus(streamDimRef.current, camInfo.worldPos.x, camInfo.worldPos.z);
+      }
       viewportApiRef.current = null;
       engineRef.current = null;
       engine.dispose();
     };
   }, []);
+
+  // Push whole-world streaming alignment & coexistence policy to engine
+  useEffect(() => {
+    engineRef.current?.setWorldStreamingConfig(worldStreamingConfig);
+  }, [worldStreamingConfig]);
+
+  // Load static 3D shared chunk atlas once per (project, atlasMode, packs/assets revision)
+  const desiredAtlasToken =
+    worldStreamingActive && projectId
+      ? `${projectId}|${streamAtlasMode}|${wb.baseSceneRevisionTick}`
+      : "";
+  const isChunkAtlasReady = desiredAtlasToken !== "" && atlasReadyToken === desiredAtlasToken;
+
+  useEffect(() => {
+    if (!desiredAtlasToken || !projectId || !engineRef.current) {
+      setAtlasReadyToken("");
+      return;
+    }
+    const ac = new AbortController();
+    void renoblockApi
+      .fetchWorld3DAtlas(projectId, streamAtlasMode, ac.signal)
+      .then((atlas) => {
+        if (ac.signal.aborted) return;
+        engineRef.current?.setSharedChunkAtlas(atlas.atlasBitmap, atlas.atlasKey);
+        setAtlasReadyToken(desiredAtlasToken);
+      })
+      .catch(() => {
+        // Keep RBS3 fallback cleanly if streaming atlas endpoint is unavailable or aborted
+      });
+    return () => {
+      ac.abort();
+    };
+  }, [desiredAtlasToken, projectId, streamAtlasMode]);
+
+  const effectiveStreamCenter = streamCenterChunk ?? activeWindowCenterChunk;
+  const streamContextKey =
+    worldStreamingActive && projectId && streamDimensionId
+      ? `${projectId}|${streamDimensionId}|${streamAtlasMode}|${wb.hideFluids ? 1 : 0}|${wb.baseSceneRevisionTick}|${wb.worldMapTileRevisionTick}`
+      : "";
+
+  const streamParamsRef = useRef({
+    projectId,
+    dimensionId: streamDimensionId,
+    mode: streamAtlasMode,
+    hideFluids: wb.hideFluids,
+    contextKey: streamContextKey,
+    center: effectiveStreamCenter,
+    radius: wb.world3dRadiusChunks,
+  });
+  streamParamsRef.current = {
+    projectId,
+    dimensionId: streamDimensionId,
+    mode: streamAtlasMode,
+    hideFluids: wb.hideFluids,
+    contextKey: streamContextKey,
+    center: effectiveStreamCenter,
+    radius: wb.world3dRadiusChunks,
+  };
+
+  const emitStreamingPendingCount = useCallback((count: number) => {
+    const clean = Math.max(0, count);
+    if (!viewportMountedRef.current) return;
+    const edgeTransition =
+      (lastEmittedPendingRef.current === 0 && clean > 0) ||
+      (lastEmittedPendingRef.current > 0 && clean === 0);
+    const now = performance.now();
+    if (edgeTransition || now - lastPendingEmitMsRef.current >= CHUNK_PENDING_THROTTLE_MS) {
+      if (pendingThrottleTimerRef.current !== null) {
+        clearTimeout(pendingThrottleTimerRef.current);
+        pendingThrottleTimerRef.current = null;
+      }
+      pendingTargetCountRef.current = null;
+      if (clean !== lastEmittedPendingRef.current) {
+        lastEmittedPendingRef.current = clean;
+        lastPendingEmitMsRef.current = now;
+        setStreamingChunksPending(clean);
+      }
+      return;
+    }
+    pendingTargetCountRef.current = clean;
+    if (pendingThrottleTimerRef.current === null) {
+      const waitMs = Math.max(10, CHUNK_PENDING_THROTTLE_MS - (now - lastPendingEmitMsRef.current));
+      pendingThrottleTimerRef.current = setTimeout(() => {
+        pendingThrottleTimerRef.current = null;
+        if (!viewportMountedRef.current || pendingTargetCountRef.current === null) return;
+        const next = pendingTargetCountRef.current;
+        pendingTargetCountRef.current = null;
+        if (next !== lastEmittedPendingRef.current) {
+          lastEmittedPendingRef.current = next;
+          lastPendingEmitMsRef.current = performance.now();
+          setStreamingChunksPending(next);
+        }
+      }, waitMs);
+    }
+  }, []);
+
+  const computeUniquePendingChunks = useCallback((): number => {
+    const streams = activeChunkStreamsRef.current;
+    if (streams.size === 0) return 0;
+    if (streams.size === 1) {
+      for (const s of streams) return s.pendingKeys.size;
+    }
+    const unique = new Set<string>();
+    for (const s of streams) {
+      for (const k of s.pendingKeys) unique.add(k);
+    }
+    return unique.size;
+  }, []);
+
+  const abortAllChunkStreams = useCallback(
+    (emitIdle = true) => {
+      for (const s of activeChunkStreamsRef.current) {
+        s.controller.abort();
+        s.pendingKeys.clear();
+        s.pendingCoords.clear();
+      }
+      activeChunkStreamsRef.current.clear();
+      streamDeferredRef.current = false;
+      if (emitIdle) emitStreamingPendingCount(0);
+    },
+    [emitStreamingPendingCount],
+  );
+
+  const syncStreamingChunksRef = useRef<(allowLaunch: boolean) => void>(() => {});
+
+  const scheduleChunkStreamRetry = useCallback((retryAtMs: number) => {
+    if (!viewportMountedRef.current || !Number.isFinite(retryAtMs)) return;
+    if (streamRetryTimerRef.current !== null && streamRetryAtMsRef.current <= retryAtMs) return;
+    if (streamRetryTimerRef.current !== null) {
+      clearTimeout(streamRetryTimerRef.current);
+      streamRetryTimerRef.current = null;
+    }
+    streamRetryAtMsRef.current = retryAtMs;
+    const delayMs = Math.max(100, Math.ceil(retryAtMs - performance.now() + 60));
+    streamRetryTimerRef.current = setTimeout(() => {
+      streamRetryTimerRef.current = null;
+      streamRetryAtMsRef.current = Infinity;
+      if (!viewportMountedRef.current) return;
+      syncStreamingChunksRef.current(true);
+    }, delayMs);
+  }, []);
+
+  const scheduleDebouncedChunkSync = useCallback((delayMs: number) => {
+    if (streamDebounceTimerRef.current !== null) {
+      clearTimeout(streamDebounceTimerRef.current);
+      streamDebounceTimerRef.current = null;
+    }
+    if (!viewportMountedRef.current) return;
+    streamDebounceTimerRef.current = setTimeout(() => {
+      streamDebounceTimerRef.current = null;
+      if (!viewportMountedRef.current) return;
+      syncStreamingChunksRef.current(true);
+    }, delayMs);
+  }, []);
+
+  syncStreamingChunksRef.current = (allowLaunch: boolean) => {
+    const p = streamParamsRef.current;
+    const eng = engineRef.current;
+    if (!viewportMountedRef.current || !eng || !p.contextKey || !p.projectId || !p.dimensionId || !p.center) {
+      return;
+    }
+
+    const { cx: camCx, cz: camCz } = p.center;
+    const radius = Math.max(4, Math.min(16, Math.round(p.radius)));
+    const keepR = radius + 1;
+
+    // 1. Build keepKeys (renderDistance + 1) and evict chunks outside it
+    const keepKeys = new Set<string>();
+    for (let dz = -keepR; dz <= keepR; dz++) {
+      for (let dx = -keepR; dx <= keepR; dx++) {
+        keepKeys.add(`${camCx + dx},${camCz + dz}`);
+      }
+    }
+    for (const k of loadedChunksRef.current) {
+      if (!keepKeys.has(k)) loadedChunksRef.current.delete(k);
+    }
+    eng.evictChunksOutside(keepKeys);
+
+    // 2. Abort ONLY streams whose context changed or whose pending chunks are 100% evicted
+    const activeStreams = activeChunkStreamsRef.current;
+    for (const stream of Array.from(activeStreams)) {
+      let keepStream = stream.contextKey === p.contextKey;
+      if (keepStream) {
+        let anyInRange = false;
+        for (const k of stream.pendingKeys) {
+          if (keepKeys.has(k)) {
+            anyInRange = true;
+            break;
+          }
+        }
+        keepStream = anyInRange;
+      }
+      if (!keepStream) {
+        stream.controller.abort();
+        stream.pendingKeys.clear();
+        stream.pendingCoords.clear();
+        activeStreams.delete(stream);
+      }
+    }
+
+    if (!allowLaunch) {
+      emitStreamingPendingCount(computeUniquePendingChunks());
+      return;
+    }
+
+    // 3. Collect surviving in-flight keys + retainChunks so daemon doesn't cancel them!
+    const inFlightKeys = new Set<string>();
+    const retainSeen = new Set<string>();
+    const survivingRetain: { readonly cx: number; readonly cz: number }[] = [];
+    for (const stream of activeStreams) {
+      for (const [k, coord] of stream.pendingCoords) {
+        inFlightKeys.add(k);
+        if (keepKeys.has(k) && !retainSeen.has(k)) {
+          retainSeen.add(k);
+          survivingRetain.push(coord);
+        }
+      }
+    }
+
+    // 4. Collect missing chunks inside radius in spiral distance order (`dx*dx + dz*dz` ascending)
+    const now = performance.now();
+    const missing: { key: string; cx: number; cz: number; distSq: number }[] = [];
+    let earliestRetryAt = Infinity;
+    for (let dz = -radius; dz <= radius; dz++) {
+      for (let dx = -radius; dx <= radius; dx++) {
+        const cx = camCx + dx;
+        const cz = camCz + dz;
+        const key = `${cx},${cz}`;
+        if (loadedChunksRef.current.has(key) || inFlightKeys.has(key)) continue;
+        const failUntil = failedChunksRef.current.get(key);
+        if (failUntil !== undefined) {
+          if (now < failUntil) {
+            if (failUntil < earliestRetryAt) earliestRetryAt = failUntil;
+            continue;
+          }
+          failedChunksRef.current.delete(key);
+        }
+        missing.push({ key, cx, cz, distSq: dx * dx + dz * dz });
+      }
+    }
+
+    if (earliestRetryAt < Infinity) {
+      scheduleChunkStreamRetry(earliestRetryAt);
+    }
+
+    if (missing.length === 0) {
+      emitStreamingPendingCount(computeUniquePendingChunks());
+      return;
+    }
+
+    if (activeStreams.size >= MAX_CONCURRENT_CHUNK_STREAMS) {
+      streamDeferredRef.current = true;
+      emitStreamingPendingCount(computeUniquePendingChunks());
+      return;
+    }
+
+    missing.sort((a, b) => a.distSq - b.distSq);
+    const hasOverflow = missing.length > MAX_CHUNKS_PER_STREAM;
+    const batch = hasOverflow ? missing.slice(0, MAX_CHUNKS_PER_STREAM) : missing;
+    const retainChunks = [
+      ...survivingRetain,
+      ...batch.map((item) => ({ cx: item.cx, cz: item.cz })),
+    ];
+
+    if (streamGenRef.current === 0) streamGenRef.current = 1;
+    const reqGen = streamGenRef.current;
+    const reqContextKey = p.contextKey;
+    const controller = new AbortController();
+    const pendingKeys = new Set<string>();
+    const pendingCoords = new Map<string, { readonly cx: number; readonly cz: number }>();
+    for (const item of batch) {
+      pendingKeys.add(item.key);
+      pendingCoords.set(item.key, { cx: item.cx, cz: item.cz });
+    }
+
+    const stream: ActiveChunkStream = {
+      controller,
+      contextKey: reqContextKey,
+      generation: reqGen,
+      pendingKeys,
+      pendingCoords,
+    };
+    activeStreams.add(stream);
+    emitStreamingPendingCount(computeUniquePendingChunks());
+
+    void renoblockApi
+      .streamWorldChunks3D(
+        p.projectId,
+        {
+          dimensionId: p.dimensionId,
+          mode: p.mode,
+          hideFluids: p.hideFluids,
+          includeUncommitted: true,
+          generation: reqGen,
+          retainChunks,
+          chunks: batch.map((item) => ({
+            cx: item.cx,
+            cz: item.cz,
+            priority: item.distSq,
+          })),
+        },
+        {
+          onChunk: (cx, cz, mesh) => {
+            if (
+              !viewportMountedRef.current ||
+              controller.signal.aborted ||
+              reqGen !== streamGenRef.current ||
+              reqContextKey !== streamContextKeyRef.current
+            ) {
+              return;
+            }
+            const key = `${cx},${cz}`;
+            stream.pendingKeys.delete(key);
+            stream.pendingCoords.delete(key);
+            for (const other of activeChunkStreamsRef.current) {
+              if (other !== stream) {
+                other.pendingKeys.delete(key);
+                other.pendingCoords.delete(key);
+              }
+            }
+            loadedChunksRef.current.add(key);
+            failedChunksRef.current.delete(key);
+            engineRef.current?.upsertChunkMesh(mesh);
+            emitStreamingPendingCount(computeUniquePendingChunks());
+          },
+          onChunkError: (cx, cz) => {
+            if (
+              !viewportMountedRef.current ||
+              controller.signal.aborted ||
+              reqGen !== streamGenRef.current ||
+              reqContextKey !== streamContextKeyRef.current
+            ) {
+              return;
+            }
+            const key = `${cx},${cz}`;
+            stream.pendingKeys.delete(key);
+            stream.pendingCoords.delete(key);
+            const retryUntil = performance.now() + CHUNK_FAILED_RETRY_MS;
+            failedChunksRef.current.set(key, retryUntil);
+            scheduleChunkStreamRetry(retryUntil);
+            emitStreamingPendingCount(computeUniquePendingChunks());
+          },
+        },
+        controller.signal,
+      )
+      .then(() => {
+        if (!activeChunkStreamsRef.current.has(stream)) return;
+        const hadUnfulfilled = stream.pendingKeys.size > 0;
+        activeChunkStreamsRef.current.delete(stream);
+        stream.pendingKeys.clear();
+        stream.pendingCoords.clear();
+        emitStreamingPendingCount(computeUniquePendingChunks());
+        if (
+          viewportMountedRef.current &&
+          !controller.signal.aborted &&
+          reqContextKey === streamContextKeyRef.current &&
+          (streamDeferredRef.current || hasOverflow || hadUnfulfilled)
+        ) {
+          streamDeferredRef.current = false;
+          scheduleDebouncedChunkSync(20);
+        }
+      })
+      .catch(() => {
+        if (!activeChunkStreamsRef.current.has(stream)) return;
+        const wasAborted = controller.signal.aborted;
+        if (!wasAborted && viewportMountedRef.current && stream.pendingKeys.size > 0) {
+          const retryUntil = performance.now() + CHUNK_FAILED_RETRY_MS;
+          for (const k of stream.pendingKeys) {
+            failedChunksRef.current.set(k, retryUntil);
+          }
+          scheduleChunkStreamRetry(retryUntil);
+        }
+        activeChunkStreamsRef.current.delete(stream);
+        stream.pendingKeys.clear();
+        stream.pendingCoords.clear();
+        emitStreamingPendingCount(computeUniquePendingChunks());
+        if (
+          viewportMountedRef.current &&
+          !wasAborted &&
+          reqContextKey === streamContextKeyRef.current &&
+          streamDeferredRef.current
+        ) {
+          streamDeferredRef.current = false;
+          scheduleDebouncedChunkSync(20);
+        }
+      });
+  };
+
+  // Context reset effect: clears all streamed chunks cleanly whenever project/dimension/mode/hideFluids/packs change
+  useEffect(() => {
+    viewportMountedRef.current = true;
+    if (streamDebounceTimerRef.current !== null) {
+      clearTimeout(streamDebounceTimerRef.current);
+      streamDebounceTimerRef.current = null;
+    }
+    if (streamRetryTimerRef.current !== null) {
+      clearTimeout(streamRetryTimerRef.current);
+      streamRetryTimerRef.current = null;
+    }
+    streamRetryAtMsRef.current = Infinity;
+    abortAllChunkStreams(true);
+    streamGenRef.current += 1;
+    streamContextKeyRef.current = streamContextKey;
+    loadedChunksRef.current.clear();
+    failedChunksRef.current.clear();
+    engineRef.current?.clearChunkMeshes();
+  }, [abortAllChunkStreams, streamContextKey]);
+
+  // Cleanup all chunk streaming timers & active requests on unmount
+  useEffect(() => {
+    viewportMountedRef.current = true;
+    return () => {
+      viewportMountedRef.current = false;
+      if (streamDebounceTimerRef.current !== null) {
+        clearTimeout(streamDebounceTimerRef.current);
+        streamDebounceTimerRef.current = null;
+      }
+      if (streamRetryTimerRef.current !== null) {
+        clearTimeout(streamRetryTimerRef.current);
+        streamRetryTimerRef.current = null;
+      }
+      if (pendingThrottleTimerRef.current !== null) {
+        clearTimeout(pendingThrottleTimerRef.current);
+        pendingThrottleTimerRef.current = null;
+      }
+      abortAllChunkStreams(false);
+    };
+  }, [abortAllChunkStreams]);
+
+  // Incremental spiral trigger whenever streaming center chunk, atlas readiness, or 3D view distance changes
+  useEffect(() => {
+    if (!streamContextKey || !effectiveStreamCenter || !isChunkAtlasReady) return;
+    if (loadedChunksRef.current.size === 0) {
+      syncStreamingChunksRef.current(true);
+    } else {
+      // Evict out-of-range chunks immediately, debounce new chunk stream launch to avoid fly-sprint storms
+      syncStreamingChunksRef.current(false);
+      scheduleDebouncedChunkSync(CHUNK_STREAM_DEBOUNCE_MS);
+    }
+  }, [
+    effectiveStreamCenter?.cx,
+    effectiveStreamCenter?.cz,
+    isChunkAtlasReady,
+    scheduleDebouncedChunkSync,
+    streamContextKey,
+    wb.world3dRadiusChunks,
+  ]);
 
   // Push reactive render settings to engine at 0ms cost
   useEffect(() => {
@@ -757,6 +1316,10 @@ export function ViewportCanvas({
   const isShowingAfter = hasCurrent && !wb.curtainEnabled && !wb.showBaseOnly;
   const isShowingBefore = hasCurrent && !wb.curtainEnabled && wb.showBaseOnly;
   const isSceneLoading = baseLoading || currentLoading || wb.detailLoading;
+  const world3dSideChunks = 2 * wb.world3dRadiusChunks + 1;
+  const showStreamingChunksPill = worldStreamingActive && !isSceneLoading && streamingChunksPending > 0;
+  const displayStreamingPending =
+    streamingChunksPending > 0 ? streamingChunksPending : lastNonZeroStreamingPendingRef.current;
 
   const nightTempLabel =
     wb.nightTemp < -0.25 ? "冷白" : wb.nightTemp > 0.25 ? "暖黄" : "标准";
@@ -1199,6 +1762,76 @@ export function ViewportCanvas({
               4 批注
             </Button>
           </Tooltip>
+          {worldStreamingActive && (
+            <>
+              <span
+                aria-hidden="true"
+                style={{
+                  width: 1,
+                  height: 18,
+                  background: "var(--colorNeutralStroke1)",
+                  margin: "0 4px",
+                  flexShrink: 0,
+                  opacity: 0.7,
+                }}
+              />
+              <Popover
+                open={radiusPopoverOpen}
+                onOpenChange={(_, d) => setRadiusPopoverOpen(d.open)}
+                trapFocus={false}
+                positioning="below-start"
+              >
+                <PopoverTrigger disableButtonEnhancement>
+                  <Tooltip
+                    content={`3D 存档视距：当前流式加载 ${world3dSideChunks}×${world3dSideChunks} 区块（${world3dSideChunks * 16}×${world3dSideChunks * 16} 格，全高度）`}
+                    relationship="description"
+                  >
+                    <Button
+                      size="small"
+                      appearance="subtle"
+                      icon={<CubeRegular />}
+                      aria-label="选择 3D 存档视距"
+                    >
+                      {`3D 视距 ${world3dSideChunks}×${world3dSideChunks}`}
+                    </Button>
+                  </Tooltip>
+                </PopoverTrigger>
+                <PopoverSurface style={{ padding: "8px 10px", width: 224, display: "flex", flexDirection: "column", gap: 4 }}>
+                  <Caption1 style={{ fontWeight: 600, padding: "2px 4px", color: "var(--colorNeutralForeground2)" }}>
+                    3D 动态区块视距（随视角流式加载）
+                  </Caption1>
+                  {WORLD_3D_RADIUS_PRESETS.map((opt) => {
+                    const side = 2 * opt.value + 1;
+                    const active = wb.world3dRadiusChunks === opt.value;
+                    return (
+                      <Button
+                        key={opt.value}
+                        size="small"
+                        appearance={active ? "primary" : "subtle"}
+                        style={{ justifyContent: "space-between", width: "100%" }}
+                        onClick={() => {
+                          wb.setWorld3dRadiusChunks(opt.value);
+                          setRadiusPopoverOpen(false);
+                        }}
+                      >
+                        <span>{opt.label}</span>
+                        <span
+                          className="rb-mono"
+                          style={{
+                            fontSize: 11,
+                            opacity: active ? 0.9 : 0.68,
+                            marginLeft: 8,
+                          }}
+                        >
+                          {`${side * 16}格`}
+                        </span>
+                      </Button>
+                    );
+                  })}
+                </PopoverSurface>
+              </Popover>
+            </>
+          )}
         </div>
 
         {/* Selection Sub-Mode Pills for BOTH 2 区域规则 and 4 批注 */}
@@ -1694,10 +2327,14 @@ export function ViewportCanvas({
 
       {/* Bottom-center non-displacing loading spinner with smooth fade-out */}
       <div className="rb-loading-pill-slot">
-        <HudPop visible={isSceneLoading} unmountOnExit>
+        <HudPop visible={isSceneLoading || showStreamingChunksPill} unmountOnExit>
           <div className="rb-hud rb-loading-pill" role="status">
             <Spinner size="tiny" />
-            <Caption1>正在更新 3D 场景…</Caption1>
+            <Caption1>
+              {isSceneLoading
+                ? "正在更新 3D 场景…"
+                : `流式加载 3D 区块 (${displayStreamingPending})…`}
+            </Caption1>
           </div>
         </HudPop>
       </div>
