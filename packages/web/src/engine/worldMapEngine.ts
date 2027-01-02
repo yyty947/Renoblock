@@ -2044,7 +2044,7 @@ export class WorldMapEngine {
         ctx.strokeRect(x0, y0, bw, bh);
         ctx.restore();
         if (bw >= 26) {
-          this.drawPillLabel(ctx, x0 + bw * 0.5, y0 + bh + 12, "3D 视口范围", "#065F46", "rgba(236, 253, 245, 0.94)", "#10B981", placedLabels);
+          this.drawPillLabel(ctx, x0 + bw * 0.5, y0 + bh + 12, "3D 编辑核心窗", "#065F46", "rgba(236, 253, 245, 0.94)", "#10B981", placedLabels);
         }
       }
     }

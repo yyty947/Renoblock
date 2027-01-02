@@ -1,8 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { Unzlib } from "fflate";
-import * as NBT from "nbtify";
 import {
   chunkKey,
   computeConnectedChunkIslands,
@@ -21,9 +19,9 @@ import {
   type ZoneIntentRule,
 } from "@renoblock/contracts";
 import {
-  classifyDecodedChunkEligibility,
-  DecompressionLimitError,
-  gunzipConcatSafe,
+  classifyFastChunkEligibility,
+  decompressMcaChunkZeroAlloc,
+  parseFastChunkNbt,
   resolveDimensionSubdirs,
   type ChunkEligibilityReport,
   type ChunkTrafficLight,
@@ -698,48 +696,29 @@ export async function writeWorldScope(
 // Strictly Read-Only Single-Chunk Eligibility Inspector (P0-4 / P0-5)
 // ---------------------------------------------------------------------------
 
-function unzlibChunkSafe(input: Uint8Array, maxBytes: number): Uint8Array {
-  const chunks: Uint8Array[] = [];
-  let totalOut = 0;
-  let limitErr: Error | null = null;
-  let done = false;
+function isTransientWindowsFsError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return code === "EBUSY" || code === "EPERM" || code === "EAGAIN" || code === "EACCES";
+}
 
-  const inflater = new Unzlib();
-  inflater.ondata = (chunk: Uint8Array, final: boolean) => {
-    totalOut += chunk.length;
-    if (totalOut > maxBytes) {
-      limitErr = new DecompressionLimitError(maxBytes);
-      return;
-    }
-    if (chunk.length > 0) chunks.push(chunk);
-    if (final) done = true;
-  };
-
-  const step = 16 * 1024;
-  for (let pos = 0; pos < input.length && !done && !limitErr; pos += step) {
-    const end = Math.min(pos + step, input.length);
+async function openReadOnlyWithRetry(filePath: string): Promise<number> {
+  for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      inflater.push(input.subarray(pos, end), end === input.length);
+      return fs.openSync(filePath, "r");
     } catch (err) {
-      if (limitErr) throw limitErr;
+      if (attempt < 3 && isTransientWindowsFsError(err)) {
+        await new Promise((r) => setTimeout(r, 15 * (attempt + 1)));
+        continue;
+      }
       throw err;
     }
   }
-  if (limitErr) throw limitErr;
-  if (!done) throw new Error("Truncated zlib stream in MCA chunk");
-  if (chunks.length === 1) return chunks[0]!;
-  const out = new Uint8Array(totalOut);
-  let cursor = 0;
-  for (const c of chunks) {
-    out.set(c, cursor);
-    cursor += c.length;
-  }
-  return out;
+  return fs.openSync(filePath, "r");
 }
 
 /**
- * Inspects ONE single chunk strictly read-only from its `.mca` file using `classifyDecodedChunkEligibility`
- * from `@renoblock/io` (reads only 4B location slot + exact chunk sectors, never loads entire region file).
+ * Inspects ONE single chunk strictly read-only from its `.mca` file using `parseFastChunkNbt` +
+ * `classifyFastChunkEligibility` from `@renoblock/io` (reads only 4B location slot + exact chunk sectors).
  */
 export async function inspectWorldChunkEligibility(
   worldDir: string,
@@ -767,11 +746,11 @@ export async function inspectWorldChunkEligibility(
 
   let fd = -1;
   try {
-    const st = fs.statSync(mcaPath);
+    fd = await openReadOnlyWithRetry(mcaPath);
+    const st = fs.fstatSync(fd);
     if (st.size < MCA_FULL_HEADER_BYTES) {
       return { status: "yellow", reason: `truncated_region_header:${st.size}B` };
     }
-    fd = fs.openSync(mcaPath, "r");
     const locBuf = Buffer.allocUnsafe(4);
     if (fs.readSync(fd, locBuf, 0, 4, slotIdx * 4) < 4) {
       return { status: "red", reason: "short_header_read" };
@@ -799,39 +778,21 @@ export async function inspectWorldChunkEligibility(
     if ((compType & 0x80) !== 0) {
       return { status: "red", reason: "external_mcc_chunk_unsupported" };
     }
+    if (compType !== 1 && compType !== 2 && compType !== 3) {
+      return { status: "red", reason: `unsupported_compression:${compType}` };
+    }
     const rawCompressed = new Uint8Array(
       chunkBuf.buffer,
       chunkBuf.byteOffset + 5,
       payloadLength - 1,
     );
-    let inflated: Uint8Array;
-    if (compType === 2) {
-      inflated = unzlibChunkSafe(rawCompressed, MAX_SINGLE_CHUNK_DECOMPRESSED_BYTES);
-    } else if (compType === 1) {
-      inflated = gunzipConcatSafe(rawCompressed, MAX_SINGLE_CHUNK_DECOMPRESSED_BYTES);
-    } else if (compType === 3) {
-      if (rawCompressed.byteLength > MAX_SINGLE_CHUNK_DECOMPRESSED_BYTES) {
-        return { status: "red", reason: "uncompressed_chunk_too_large" };
-      }
-      inflated = rawCompressed;
-    } else {
-      return { status: "red", reason: `unsupported_compression:${compType}` };
-    }
-
-    const parsed = await NBT.read(inflated, {
-      endian: "big",
-      compression: null,
-      bedrockLevel: false,
-    });
-    if (!parsed.data || typeof parsed.data !== "object") {
-      return { status: "red", reason: "nbt_root_not_compound" };
-    }
-    const report = classifyDecodedChunkEligibility(
-      parsed.data as Record<string, unknown>,
-      cx,
-      cz,
-      expectedDataVersion,
+    const inflated = decompressMcaChunkZeroAlloc(
+      rawCompressed,
+      compType,
+      MAX_SINGLE_CHUNK_DECOMPRESSED_BYTES,
     );
+    const parsed = parseFastChunkNbt(inflated);
+    const report = classifyFastChunkEligibility(parsed, cx, cz, expectedDataVersion);
     return {
       status: report.trafficLight,
       reason: report.reason,
