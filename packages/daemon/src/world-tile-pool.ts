@@ -4,23 +4,50 @@ import os from "node:os";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
 import {
+  decodeWorldMapTileBinary,
   WORLD_MAP_TILE_SIZE,
   type DimensionId,
   type WorldMapRenderMode,
+  type WorldMapTileData,
   type WorldMapZoomLevel,
 } from "@renoblock/contracts";
-import { resolveDimensionSubdirs } from "@renoblock/io";
-import type {
-  TileWorkerRenderRequest,
-  TileWorkerRequest,
-  TileWorkerResponse,
-  TileWorkerTopAtlasRequest,
+import {
+  downsampleFourRbt2TilesToParent,
+  resolveDimensionSubdirs,
+} from "@renoblock/io";
+import {
+  buildWorldMapPalette,
+  createResourceStack,
+  loadPackLayer,
+  type PackAssetLayer,
+  type ResolvedResourceStack,
+  type WorldMapBlockKind,
+  type WorldMapPalette,
+} from "@renoblock/render";
+import {
+  WORLD_MAP_PALETTE_BIOME_LIST,
+  type CompactWorldMapPaletteSnapshot,
+  type TileWorkerRenderRequest,
+  type TileWorkerRequest,
+  type TileWorkerResponse,
+  type TileWorkerSetPaletteMessage,
 } from "./world-tile-worker.js";
 
 const DEFAULT_MEMORY_CACHE_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB bounded byte LRU
-const MAX_TOP_ATLAS_CACHE_ENTRIES = 8;
+const MAX_SHARED_PALETTE_CACHE_ENTRIES = 8;
 
 const WORKER_SCRIPT_URL = new URL("./world-tile-worker.js", import.meta.url);
+
+export class TileRequestCancelledError extends Error {
+  readonly code: "TILE_REQUEST_CANCELLED_STALE_GENERATION" | "TILE_REQUEST_ABORTED";
+  constructor(
+    code: "TILE_REQUEST_CANCELLED_STALE_GENERATION" | "TILE_REQUEST_ABORTED" = "TILE_REQUEST_CANCELLED_STALE_GENERATION",
+  ) {
+    super(code);
+    this.name = "TileRequestCancelledError";
+    this.code = code;
+  }
+}
 
 export function getCpuThreadCount(): number {
   const raw = typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length;
@@ -37,7 +64,7 @@ export function computeEffectiveMapRenderThreads(configured?: number): {
     typeof configured === "number" && Number.isFinite(configured)
       ? Math.max(0, Math.trunc(configured))
       : 0;
-  const autoDefault = Math.max(1, Math.min(Math.floor(cpuThreads / 2), 6));
+  const autoDefault = Math.max(1, Math.min(Math.floor(cpuThreads / 2), 16));
   const effectiveThreads = cfg > 0 ? Math.max(1, Math.min(cfg, cpuThreads)) : autoDefault;
   return { cpuThreads, configuredThreads: cfg, effectiveThreads };
 }
@@ -71,6 +98,8 @@ export interface WorldTileRequest {
   readonly generation?: number;
   /** Optional scope key grouping generation cancellations (e.g. `${projectId}:${dimensionId}`). */
   readonly scopeKey?: string;
+  /** Optional AbortSignal to cancel this request immediately if caller disconnects. */
+  readonly signal?: AbortSignal;
 }
 
 export interface WorldTileResult {
@@ -78,6 +107,7 @@ export interface WorldTileResult {
   readonly cacheHit: boolean;
   readonly cacheKey: string;
   readonly elapsedMs?: number;
+  readonly synthesizedFromChildren?: boolean;
 }
 
 export interface WorldTopAtlasRequest {
@@ -92,24 +122,41 @@ export interface WorldTopAtlasResult {
   readonly cacheHit: boolean;
 }
 
+interface SharedPaletteCacheEntry {
+  readonly snapshot: CompactWorldMapPaletteSnapshot;
+  readonly topAtlasBinary: Uint8Array;
+  readonly atlasKey: string;
+}
+
+interface TileWaiter {
+  readonly resolve: (value: Uint8Array) => void;
+  readonly reject: (err: Error) => void;
+  readonly cleanup: () => void;
+}
+
 interface WorkerSlot {
   readonly id: number;
   readonly worker: Worker;
+  readonly cancelSab: SharedArrayBuffer;
+  readonly cancelView: Int32Array;
+  readonly sentPaletteFingerprints: Set<string>;
   busy: boolean;
   retireAfterIdle: boolean;
   activeReqId: number | null;
 }
 
-interface QueuedJob {
+interface ActiveOrQueuedJob {
   readonly reqId: number;
-  readonly kind: "render_tile" | "build_top_atlas";
   readonly cacheKey: string;
+  readonly diskPath: string;
+  readonly packFingerprint: string;
   readonly scopeKey: string;
-  readonly generation: number;
-  readonly priority: number;
-  readonly payload: TileWorkerRequest;
-  readonly resolve: (value: Uint8Array) => void;
-  readonly reject: (err: Error) => void;
+  generation: number;
+  priority: number;
+  readonly payload: TileWorkerRenderRequest;
+  readonly waiters: Set<TileWaiter>;
+  runningSlot: WorkerSlot | null;
+  settled: boolean;
 }
 
 function floorDiv(n: number, d: number): number {
@@ -162,6 +209,254 @@ function sanitizePathSegment(raw: string): string {
   return cleaned || "world";
 }
 
+const STATIC_LEAVES_SET = new Set([
+  "birch_leaves",
+  "spruce_leaves",
+  "cherry_leaves",
+  "azalea_leaves",
+  "flowering_azalea_leaves",
+  "pale_oak_leaves",
+]);
+
+const GRASS_TINT_BLOCKS = new Set([
+  "grass_block",
+  "short_grass",
+  "grass",
+  "tall_grass",
+  "fern",
+  "large_fern",
+  "sugar_cane",
+  "bush",
+  "potted_fern",
+]);
+
+const FOLIAGE_TINT_BLOCKS = new Set(["vine", "lily_pad"]);
+
+const WATER_BLOCKS = new Set(["water", "flowing_water", "bubble_column"]);
+
+const KNOWN_SEED_BLOCKS: readonly string[] = [
+  "air",
+  "cave_air",
+  "void_air",
+  "barrier",
+  "light",
+  "structure_void",
+  "moving_piston",
+  "grass_block",
+  "short_grass",
+  "grass",
+  "tall_grass",
+  "fern",
+  "large_fern",
+  "sugar_cane",
+  "bush",
+  "potted_fern",
+  "vine",
+  "lily_pad",
+  "leaf_litter",
+  "water",
+  "flowing_water",
+  "bubble_column",
+  "water_cauldron",
+  "oak_leaves",
+  "jungle_leaves",
+  "acacia_leaves",
+  "dark_oak_leaves",
+  "mangrove_leaves",
+  "birch_leaves",
+  "spruce_leaves",
+  "cherry_leaves",
+  "pale_oak_leaves",
+  "azalea_leaves",
+  "flowering_azalea_leaves",
+  "stone",
+  "cobblestone",
+  "stone_bricks",
+  "deepslate",
+  "bedrock",
+  "dirt",
+  "coarse_dirt",
+  "podzol",
+  "mycelium",
+  "mud",
+  "clay",
+  "sand",
+  "red_sand",
+  "sandstone",
+  "gravel",
+  "oak_planks",
+  "spruce_planks",
+  "birch_planks",
+  "dark_oak_planks",
+  "oak_log",
+  "spruce_log",
+  "birch_log",
+  "lava",
+  "flowing_lava",
+  "netherrack",
+  "crimson_nylium",
+  "warped_nylium",
+  "soul_sand",
+  "soul_soil",
+  "basalt",
+  "blackstone",
+  "obsidian",
+  "end_stone",
+  "snow",
+  "snow_block",
+  "ice",
+  "packed_ice",
+  "blue_ice",
+  "glass",
+  "glowstone",
+  "sea_lantern",
+  "shroomlight",
+  "terracotta",
+  "bricks",
+  "seagrass",
+  "tall_seagrass",
+  "kelp",
+  "kelp_plant",
+  "sea_pickle",
+];
+
+function stripMcNs(ref: string): string {
+  return ref.startsWith("minecraft:") ? ref.slice("minecraft:".length) : ref;
+}
+
+function encodeBlockKind(kind: WorldMapBlockKind): number {
+  switch (kind) {
+    case "solid":
+      return 0;
+    case "air":
+      return 1;
+    case "water":
+      return 2;
+    case "seagrass":
+      return 3;
+    case "glass":
+      return 4;
+    case "foliage":
+      return 5;
+  }
+}
+
+function isTintableShortBlock(shortId: string): boolean {
+  if (WATER_BLOCKS.has(shortId) || shortId === "water_cauldron") return true;
+  if (shortId === "leaf_litter") return true;
+  if (GRASS_TINT_BLOCKS.has(shortId)) return true;
+  if (FOLIAGE_TINT_BLOCKS.has(shortId)) return true;
+  if (shortId.endsWith("_leaves") && !STATIC_LEAVES_SET.has(shortId)) return true;
+  return false;
+}
+
+function extractCompactPaletteSnapshot(
+  packFingerprint: string,
+  stack: ResolvedResourceStack,
+  palette: WorldMapPalette,
+): CompactWorldMapPaletteSnapshot {
+  const discoveredShorts = new Set<string>(KNOWN_SEED_BLOCKS);
+  for (const key of stack.mergedFiles.keys()) {
+    if (key.startsWith("assets/minecraft/blockstates/") && key.endsWith(".json")) {
+      discoveredShorts.add(key.slice("assets/minecraft/blockstates/".length, -".json".length));
+    } else if (key.startsWith("assets/minecraft/models/block/") && key.endsWith(".json")) {
+      const name = key.slice("assets/minecraft/models/block/".length, -".json".length);
+      if (!name.startsWith("cube") && !name.startsWith("template_") && !name.includes("/")) {
+        discoveredShorts.add(name);
+      }
+    } else if (key.startsWith("assets/minecraft/textures/block/") && key.endsWith(".png")) {
+      const name = key.slice("assets/minecraft/textures/block/".length, -".png".length);
+      if (!name.includes("/")) {
+        discoveredShorts.add(name);
+      }
+    }
+  }
+  for (const blockKey of Object.keys(palette.topAtlas.blockToLayer)) {
+    discoveredShorts.add(stripMcNs(blockKey));
+  }
+
+  const biomeNames = WORLD_MAP_PALETTE_BIOME_LIST;
+  const biomeCount = biomeNames.length;
+  const biomeTintsRgb = new Uint8Array(biomeCount * 12);
+  for (let bi = 0; bi < biomeCount; bi++) {
+    const t = palette.resolveBiomeTints(biomeNames[bi]!);
+    const off = bi * 12;
+    biomeTintsRgb[off] = t.grass[0];
+    biomeTintsRgb[off + 1] = t.grass[1];
+    biomeTintsRgb[off + 2] = t.grass[2];
+    biomeTintsRgb[off + 3] = t.foliage[0];
+    biomeTintsRgb[off + 4] = t.foliage[1];
+    biomeTintsRgb[off + 5] = t.foliage[2];
+    biomeTintsRgb[off + 6] = t.water[0];
+    biomeTintsRgb[off + 7] = t.water[1];
+    biomeTintsRgb[off + 8] = t.water[2];
+    biomeTintsRgb[off + 9] = t.dryFoliage[0];
+    biomeTintsRgb[off + 10] = t.dryFoliage[1];
+    biomeTintsRgb[off + 11] = t.dryFoliage[2];
+  }
+
+  const blockIds = [...discoveredShorts];
+  const blockPacked = new Uint32Array(blockIds.length * 2);
+  const tintedBlockIds: string[] = [];
+
+  for (let i = 0; i < blockIds.length; i++) {
+    const shortId = blockIds[i]!;
+    const vis = palette.resolveVisual(shortId, "plains");
+    blockPacked[i * 2] =
+      ((vis.r & 0xff) | ((vis.g & 0xff) << 8) | ((vis.b & 0xff) << 16) | ((vis.a & 0xff) << 24)) >>> 0;
+    blockPacked[i * 2 + 1] =
+      ((vis.topTexIndex & 0xffff) |
+        ((vis.emission & 0xf) << 16) |
+        ((encodeBlockKind(vis.kind) & 0x7) << 20)) >>>
+      0;
+    if (isTintableShortBlock(shortId)) {
+      tintedBlockIds.push(shortId);
+    }
+  }
+
+  const tintedRgbByBiome = new Uint8Array(tintedBlockIds.length * biomeCount * 3);
+  for (let ti = 0; ti < tintedBlockIds.length; ti++) {
+    const shortId = tintedBlockIds[ti]!;
+    for (let bi = 0; bi < biomeCount; bi++) {
+      const vis = palette.resolveVisual(shortId, biomeNames[bi]!);
+      const off = (ti * biomeCount + bi) * 3;
+      tintedRgbByBiome[off] = vis.r;
+      tintedRgbByBiome[off + 1] = vis.g;
+      tintedRgbByBiome[off + 2] = vis.b;
+    }
+  }
+
+  return {
+    packFingerprint,
+    biomeNames,
+    biomeTintsRgb,
+    blockIds,
+    blockPacked,
+    tintedBlockIds,
+    tintedRgbByBiome,
+  };
+}
+
+function buildResourceStackForPool(
+  vanillaCacheZipPath: string | undefined,
+  customPackPaths: readonly string[],
+): ResolvedResourceStack {
+  if (vanillaCacheZipPath) {
+    return createResourceStack(vanillaCacheZipPath, customPackPaths);
+  }
+  const vanillaLayer: PackAssetLayer = { label: "procedural-fallback", files: new Map() };
+  const customLayers = customPackPaths.map((p) => loadPackLayer(p));
+  const mergedFiles = new Map<string, Uint8Array>();
+  const overriddenPaths = new Set<string>();
+  for (const pack of customLayers) {
+    for (const [k, v] of pack.files.entries()) {
+      mergedFiles.set(k, v);
+      overriddenPaths.add(k);
+    }
+  }
+  return { vanilla: vanillaLayer, customPacks: customLayers, mergedFiles, overriddenPaths };
+}
+
 export class WorldTileWorkerPool {
   private readonly homeDir: string;
   private readonly maxMemoryCacheBytes: number;
@@ -173,17 +468,16 @@ export class WorldTileWorkerPool {
   private nextWorkerId = 1;
   private nextReqId = 1;
   private readonly workers = new Map<number, WorkerSlot>();
-  private readonly activeJobsByReqId = new Map<number, QueuedJob>();
-  private readonly queue: QueuedJob[] = [];
-  private readonly inFlightByKey = new Map<string, Promise<Uint8Array>>();
+  private readonly activeJobsByReqId = new Map<number, ActiveOrQueuedJob>();
+  private readonly queue: ActiveOrQueuedJob[] = [];
+  private readonly inFlightJobsByKey = new Map<string, ActiveOrQueuedJob>();
 
   // Bounded byte LRU in-memory tile cache
   private readonly memoryCache = new Map<string, Uint8Array>();
   private memoryCacheBytes = 0;
 
-  // Cached RBTA top-atlas payloads by packFingerprint
-  private readonly topAtlasCache = new Map<string, { readonly binary: Uint8Array; readonly atlasKey: string }>();
-  private readonly inFlightAtlas = new Map<string, Promise<{ readonly binary: Uint8Array; readonly atlasKey: string }>>();
+  // Main-thread shared palette snapshot + RBTA top-atlas cache by packFingerprint
+  private readonly sharedPaletteCache = new Map<string, SharedPaletteCacheEntry>();
 
   constructor(opts: WorldTilePoolOptions) {
     this.homeDir = path.resolve(opts.homeDir);
@@ -227,7 +521,7 @@ export class WorldTileWorkerPool {
       effectiveThreads: this.targetThreads,
       activeWorkers: this.workers.size,
       queuedTasks: this.queue.length,
-      inFlightCount: this.inFlightByKey.size,
+      inFlightCount: this.inFlightJobsByKey.size,
       memoryCacheBytes: this.memoryCacheBytes,
       memoryCacheEntries: this.memoryCache.size,
     };
@@ -249,7 +543,6 @@ export class WorldTileWorkerPool {
     if (!this.isShuttingDown) {
       let excess = this.workers.size - this.targetThreads;
       if (excess > 0) {
-        // First retire idle workers immediately
         for (const slot of this.workers.values()) {
           if (excess <= 0) break;
           if (!slot.busy) {
@@ -257,7 +550,6 @@ export class WorldTileWorkerPool {
             excess--;
           }
         }
-        // Mark remaining excess busy workers to retire on idle
         for (const slot of this.workers.values()) {
           if (excess <= 0) break;
           if (slot.busy && !slot.retireAfterIdle) {
@@ -266,7 +558,6 @@ export class WorldTileWorkerPool {
           }
         }
       } else {
-        // Unmark any retiring workers if capacity increased
         for (const slot of this.workers.values()) {
           slot.retireAfterIdle = false;
         }
@@ -277,25 +568,144 @@ export class WorldTileWorkerPool {
     return computed;
   }
 
-  /** Cancels queued (not yet running) tile tasks belonging to older viewport generations. */
+  /**
+   * Builds (once per `packFingerprint`) and caches the compact shared palette snapshot + RBTA top atlas
+   * on the main thread so spawned workers NEVER repeat `unzipSync` or PNG decoding.
+   */
+  ensureSharedPalette(
+    packFingerprint: string,
+    vanillaCacheZipPath: string | undefined,
+    customPackPaths: readonly string[],
+  ): { readonly entry: SharedPaletteCacheEntry; readonly cacheHit: boolean } {
+    const cached = this.sharedPaletteCache.get(packFingerprint);
+    if (cached) {
+      // LRU promote
+      this.sharedPaletteCache.delete(packFingerprint);
+      this.sharedPaletteCache.set(packFingerprint, cached);
+      return { entry: cached, cacheHit: true };
+    }
+
+    const stack = buildResourceStackForPool(vanillaCacheZipPath, customPackPaths);
+    const palette = buildWorldMapPalette(stack);
+    const snapshot = extractCompactPaletteSnapshot(packFingerprint, stack, palette);
+    const topAtlasBinary = palette.topAtlasBinary;
+    const atlasKey = crypto.createHash("sha256").update(topAtlasBinary).digest("hex").slice(0, 16);
+
+    while (this.sharedPaletteCache.size >= MAX_SHARED_PALETTE_CACHE_ENTRIES) {
+      const oldest = this.sharedPaletteCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.sharedPaletteCache.delete(oldest);
+    }
+    const entry: SharedPaletteCacheEntry = { snapshot, topAtlasBinary, atlasKey };
+    this.sharedPaletteCache.set(packFingerprint, entry);
+    return { entry, cacheHit: false };
+  }
+
+  /**
+   * Cancels BOTH queued AND currently-running worker tile jobs belonging to older viewport generations
+   * (`job.scopeKey === scopeKey && job.generation < minGeneration`) using `<10ms` SAB atomic preemption.
+   */
   cancelOlderGenerations(scopeKey: string, minGeneration: number): number {
     let cancelled = 0;
+
+    // 1. Reject & remove stale queued jobs
     for (let i = this.queue.length - 1; i >= 0; i--) {
       const job = this.queue[i]!;
       if (job.scopeKey === scopeKey && job.generation < minGeneration) {
         this.queue.splice(i, 1);
-        job.reject(new Error("TILE_REQUEST_CANCELLED_STALE_GENERATION"));
+        this.cancelJobInternal(job, new TileRequestCancelledError("TILE_REQUEST_CANCELLED_STALE_GENERATION"));
         cancelled++;
       }
     }
+
+    // 2. Atomically preempt stale running jobs on active worker slots
+    for (const slot of this.workers.values()) {
+      if (slot.activeReqId === null) continue;
+      const job = this.activeJobsByReqId.get(slot.activeReqId);
+      if (job && job.scopeKey === scopeKey && job.generation < minGeneration) {
+        Atomics.store(slot.cancelView, 0, job.reqId);
+        this.activeJobsByReqId.delete(job.reqId);
+        this.cancelJobInternal(job, new TileRequestCancelledError("TILE_REQUEST_CANCELLED_STALE_GENERATION"));
+        cancelled++;
+      }
+    }
+
     return cancelled;
   }
 
-  /** Clears in-memory LRU tile & top-atlas caches (e.g., on global resource pack refresh). */
+  /** Clears in-memory LRU tile, shared palette, and top-atlas caches (e.g. on resource pack refresh). */
   clearMemoryCaches(): void {
     this.memoryCache.clear();
     this.memoryCacheBytes = 0;
-    this.topAtlasCache.clear();
+    this.sharedPaletteCache.clear();
+    for (const slot of this.workers.values()) {
+      slot.sentPaletteFingerprints.clear();
+    }
+  }
+
+  private allocReqId(): number {
+    const id = this.nextReqId;
+    this.nextReqId = id >= 0x7ffffff0 ? 1 : id + 1;
+    return id;
+  }
+
+  private cancelJobInternal(job: ActiveOrQueuedJob, err: Error): void {
+    if (job.settled) return;
+    job.settled = true;
+    if (this.inFlightJobsByKey.get(job.cacheKey) === job) {
+      this.inFlightJobsByKey.delete(job.cacheKey);
+    }
+    const waiters = [...job.waiters];
+    job.waiters.clear();
+    for (const w of waiters) {
+      w.cleanup();
+      w.reject(err);
+    }
+  }
+
+  private detachWaiter(job: ActiveOrQueuedJob, waiter: TileWaiter, err: Error): void {
+    if (!job.waiters.delete(waiter)) return;
+    waiter.cleanup();
+    waiter.reject(err);
+
+    // Only preempt the underlying queued/running worker job when ZERO active callers remain
+    if (job.waiters.size === 0 && !job.settled) {
+      job.settled = true;
+      if (this.inFlightJobsByKey.get(job.cacheKey) === job) {
+        this.inFlightJobsByKey.delete(job.cacheKey);
+      }
+      const qIdx = this.queue.indexOf(job);
+      if (qIdx >= 0) {
+        this.queue.splice(qIdx, 1);
+      } else if (job.runningSlot && job.runningSlot.activeReqId === job.reqId) {
+        Atomics.store(job.runningSlot.cancelView, 0, job.reqId);
+        this.activeJobsByReqId.delete(job.reqId);
+      }
+    }
+  }
+
+  private buildTileCacheKey(
+    req: WorldTileRequest,
+    zoomLevel: WorldMapZoomLevel,
+    tileX: number,
+    tileZ: number,
+    regionMtimeStamp: string,
+    includeTopTex: boolean,
+  ): string {
+    const cutYKey = req.mode === "slice_y" ? String(req.cutY ?? 64) : "na";
+    return [
+      req.worldId,
+      String(req.bindingEpoch),
+      req.dimensionId,
+      req.mode,
+      cutYKey,
+      String(zoomLevel),
+      `${tileX},${tileZ}`,
+      req.packFingerprint,
+      req.deltaDigest,
+      regionMtimeStamp,
+      includeTopTex ? "tex1" : "tex0",
+    ].join("|");
   }
 
   private getDiskCachePath(worldId: string, fullCacheKey: string): string {
@@ -331,6 +741,20 @@ export class WorldTileWorkerPool {
     }
   }
 
+  private readDiskCacheBestEffort(diskPath: string): Uint8Array | undefined {
+    try {
+      if (fs.existsSync(diskPath)) {
+        const diskBytes = new Uint8Array(fs.readFileSync(diskPath));
+        if (diskBytes.byteLength >= 32) {
+          return diskBytes;
+        }
+      }
+    } catch {
+      // Non-fatal disk cache read error
+    }
+    return undefined;
+  }
+
   private writeDiskCacheBestEffort(diskPath: string, bytes: Uint8Array): void {
     try {
       fs.mkdirSync(path.dirname(diskPath), { recursive: true });
@@ -346,9 +770,104 @@ export class WorldTileWorkerPool {
     }
   }
 
-  async getTile(req: WorldTileRequest): Promise<WorldTileResult> {
+  /**
+   * Probes RAM LRU & disk cache for a cached child tile (accepting either `tex1` or `tex0` variants,
+   * since parent synthesis ignores `topTexMeta`).
+   */
+  private findCachedTileBytes(
+    req: WorldTileRequest,
+    zoomLevel: WorldMapZoomLevel,
+    tileX: number,
+    tileZ: number,
+  ): Uint8Array | undefined {
+    const childMtime = computeTileRegionMtimeStamp(
+      req.worldDir,
+      req.dimensionId,
+      req.dataVersion,
+      tileX,
+      tileZ,
+      zoomLevel,
+    );
+    const texOrder: readonly boolean[] = zoomLevel === 1 ? [true, false] : [false, true];
+    for (const includeTopTex of texOrder) {
+      const key = this.buildTileCacheKey(req, zoomLevel, tileX, tileZ, childMtime, includeTopTex);
+      const ram = this.memoryGet(key);
+      if (ram) return ram;
+      const disk = this.readDiskCacheBestEffort(this.getDiskCachePath(req.worldId, key));
+      if (disk) {
+        this.memorySet(key, disk);
+        return disk;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Attempts `<3ms` 2x2 pyramid parent synthesis for `zoom = 2 | 4 | 8 | 16` when ALL 4 child tiles
+   * at `zoom / 2` are already cached in RAM LRU or on disk (zero `.mca` worker load).
+   */
+  private trySynthesizeParentFromCachedChildren(req: WorldTileRequest): Uint8Array | null {
+    if (
+      req.zoomLevel !== 2 &&
+      req.zoomLevel !== 4 &&
+      req.zoomLevel !== 8 &&
+      req.zoomLevel !== 16
+    ) {
+      return null;
+    }
+    const childZoom = (req.zoomLevel / 2) as WorldMapZoomLevel;
+    const baseCx = req.tileX * 2;
+    const baseCz = req.tileZ * 2;
+    const coords: readonly (readonly [number, number])[] = [
+      [baseCx, baseCz],
+      [baseCx + 1, baseCz],
+      [baseCx, baseCz + 1],
+      [baseCx + 1, baseCz + 1],
+    ];
+
+    const childBins: Uint8Array[] = [];
+    for (const [cx, cz] of coords) {
+      const bin = this.findCachedTileBytes(req, childZoom, cx, cz);
+      if (!bin) return null;
+      childBins.push(bin);
+    }
+
+    try {
+      const decoded = childBins.map((b) => decodeWorldMapTileBinary(b)) as [
+        WorldMapTileData,
+        WorldMapTileData,
+        WorldMapTileData,
+        WorldMapTileData,
+      ];
+      let minY = decoded[0].minY;
+      let maxY = decoded[0].maxY;
+      for (let i = 1; i < 4; i++) {
+        if (decoded[i]!.minY < minY) minY = decoded[i]!.minY;
+        if (decoded[i]!.maxY > maxY) maxY = decoded[i]!.maxY;
+      }
+      const { binary } = downsampleFourRbt2TilesToParent({
+        children: decoded,
+        parentTileX: req.tileX,
+        parentTileZ: req.tileZ,
+        parentZoom: req.zoomLevel,
+        minY,
+        maxY,
+      });
+      return binary;
+    } catch {
+      // Corrupt child cache entry -> fall through cleanly to worker render
+      return null;
+    }
+  }
+
+  async getTile(req: WorldTileRequest, signalArg?: AbortSignal): Promise<WorldTileResult> {
     if (this.isShuttingDown) {
       throw new Error("TILE_POOL_SHUTDOWN");
+    }
+
+    const signal = signalArg ?? req.signal;
+    if (signal?.aborted) {
+      throw new TileRequestCancelledError("TILE_REQUEST_ABORTED");
     }
 
     const regionMtimeStamp = computeTileRegionMtimeStamp(
@@ -359,20 +878,14 @@ export class WorldTileWorkerPool {
       req.tileZ,
       req.zoomLevel,
     );
-    const cutYKey = req.mode === "slice_y" ? String(req.cutY ?? 64) : "na";
-    const fullCacheKey = [
-      req.worldId,
-      String(req.bindingEpoch),
-      req.dimensionId,
-      req.mode,
-      cutYKey,
-      String(req.zoomLevel),
-      `${req.tileX},${req.tileZ}`,
-      req.packFingerprint,
-      req.deltaDigest,
+    const fullCacheKey = this.buildTileCacheKey(
+      req,
+      req.zoomLevel,
+      req.tileX,
+      req.tileZ,
       regionMtimeStamp,
-      req.includeTopTex ? "tex1" : "tex0",
-    ].join("|");
+      req.includeTopTex,
+    );
 
     // 1. Bounded byte LRU RAM hit
     const ramHit = this.memoryGet(fullCacheKey);
@@ -382,138 +895,152 @@ export class WorldTileWorkerPool {
 
     // 2. On-disk binary shard hit (strictly inside <homeDir>/tile_cache/<worldId>/...)
     const diskPath = this.getDiskCachePath(req.worldId, fullCacheKey);
-    try {
-      if (fs.existsSync(diskPath)) {
-        const diskBytes = new Uint8Array(fs.readFileSync(diskPath));
-        if (diskBytes.byteLength >= 32) {
-          this.memorySet(fullCacheKey, diskBytes);
-          return { binary: diskBytes, cacheHit: true, cacheKey: fullCacheKey };
-        }
-      }
-    } catch {
-      // Fall through to worker render
+    const diskHit = this.readDiskCacheBestEffort(diskPath);
+    if (diskHit) {
+      this.memorySet(fullCacheKey, diskHit);
+      return { binary: diskHit, cacheHit: true, cacheKey: fullCacheKey };
     }
 
-    // 3. Deduplicate identical in-flight requests
-    const existingInFlight = this.inFlightByKey.get(fullCacheKey);
-    if (existingInFlight) {
-      const binary = await existingInFlight;
+    // 3. Fast <3ms 2x2 pyramid parent synthesis when all 4 children at zoom/2 exist in RAM or disk cache
+    if (req.zoomLevel >= 2) {
+      const tSynth = performance.now();
+      const synthBinary = this.trySynthesizeParentFromCachedChildren(req);
+      if (synthBinary) {
+        this.memorySet(fullCacheKey, synthBinary);
+        this.writeDiskCacheBestEffort(diskPath, synthBinary);
+        return {
+          binary: synthBinary,
+          cacheHit: false,
+          cacheKey: fullCacheKey,
+          elapsedMs: Math.round((performance.now() - tSynth) * 100) / 100,
+          synthesizedFromChildren: true,
+        };
+      }
+    }
+
+    // 4. Deduplicate onto existing in-flight job (promoting generation/priority if newer)
+    const existingJob = this.inFlightJobsByKey.get(fullCacheKey);
+    if (existingJob && !existingJob.settled) {
+      const reqGen = req.generation ?? 0;
+      const reqPrio = req.priority ?? 0;
+      if (reqGen > existingJob.generation || (reqGen === existingJob.generation && reqPrio < existingJob.priority)) {
+        existingJob.generation = Math.max(existingJob.generation, reqGen);
+        existingJob.priority = Math.min(existingJob.priority, reqPrio);
+        const qIdx = this.queue.indexOf(existingJob);
+        if (qIdx >= 0) {
+          this.queue.splice(qIdx, 1);
+          this.insertSortedIntoQueue(existingJob);
+        }
+      }
+      const binary = await this.attachWaiter(existingJob, signal);
       return { binary, cacheHit: true, cacheKey: fullCacheKey };
     }
 
-    const t0 = performance.now();
-    const jobPromise = new Promise<Uint8Array>((resolve, reject) => {
-      const reqId = this.nextReqId++;
-      const payload: TileWorkerRenderRequest = {
-        type: "render_tile",
-        reqId,
-        worldDir: path.resolve(req.worldDir),
-        dimensionId: req.dimensionId,
-        dataVersion: req.dataVersion,
-        tileX: req.tileX,
-        tileZ: req.tileZ,
-        zoomLevel: req.zoomLevel,
-        mode: req.mode,
-        cutY: req.cutY,
-        includeTopTex: req.includeTopTex,
-        packFingerprint: req.packFingerprint,
-        vanillaCacheZipPath: req.vanillaCacheZipPath,
-        customPackPaths: [...req.customPackPaths],
-        ...(req.uncommittedEntries && req.uncommittedEntries.length > 0
-          ? { uncommittedEntries: req.uncommittedEntries }
-          : {}),
-      };
-      this.enqueueJob({
-        reqId,
-        kind: "render_tile",
-        cacheKey: fullCacheKey,
-        scopeKey: req.scopeKey ?? `${req.worldId}:${req.dimensionId}`,
-        generation: req.generation ?? 0,
-        priority: req.priority ?? 0,
-        payload,
-        resolve,
-        reject,
-      });
-    });
-
-    this.inFlightByKey.set(fullCacheKey, jobPromise);
-    try {
-      const binary = await jobPromise;
-      this.memorySet(fullCacheKey, binary);
-      this.writeDiskCacheBestEffort(diskPath, binary);
-      return {
-        binary,
-        cacheHit: false,
-        cacheKey: fullCacheKey,
-        elapsedMs: Math.round((performance.now() - t0) * 100) / 100,
-      };
-    } finally {
-      this.inFlightByKey.delete(fullCacheKey);
+    // 5. Build shared palette ONCE on main thread before fanning out across worker slots
+    this.ensureSharedPalette(req.packFingerprint, req.vanillaCacheZipPath, req.customPackPaths);
+    if (signal?.aborted) {
+      throw new TileRequestCancelledError("TILE_REQUEST_ABORTED");
     }
+
+    const t0 = performance.now();
+    const reqId = this.allocReqId();
+    const payload: TileWorkerRenderRequest = {
+      type: "render_tile",
+      reqId,
+      worldDir: path.resolve(req.worldDir),
+      dimensionId: req.dimensionId,
+      dataVersion: req.dataVersion,
+      tileX: req.tileX,
+      tileZ: req.tileZ,
+      zoomLevel: req.zoomLevel,
+      mode: req.mode,
+      cutY: req.cutY,
+      includeTopTex: req.includeTopTex,
+      packFingerprint: req.packFingerprint,
+      vanillaCacheZipPath: req.vanillaCacheZipPath,
+      customPackPaths: [...req.customPackPaths],
+      ...(req.uncommittedEntries && req.uncommittedEntries.length > 0
+        ? { uncommittedEntries: req.uncommittedEntries }
+        : {}),
+    };
+
+    const job: ActiveOrQueuedJob = {
+      reqId,
+      cacheKey: fullCacheKey,
+      diskPath,
+      packFingerprint: req.packFingerprint,
+      scopeKey: req.scopeKey ?? `${req.worldId}:${req.dimensionId}`,
+      generation: req.generation ?? 0,
+      priority: req.priority ?? 0,
+      payload,
+      waiters: new Set(),
+      runningSlot: null,
+      settled: false,
+    };
+
+    this.inFlightJobsByKey.set(fullCacheKey, job);
+    const waitPromise = this.attachWaiter(job, signal);
+    this.insertSortedIntoQueue(job);
+    this.pumpQueue();
+
+    const binary = await waitPromise;
+    return {
+      binary,
+      cacheHit: false,
+      cacheKey: fullCacheKey,
+      elapsedMs: Math.round((performance.now() - t0) * 100) / 100,
+    };
+  }
+
+  /** Alias supporting explicit AbortSignal cancellation semantics. */
+  async requestTile(req: WorldTileRequest, signal?: AbortSignal): Promise<WorldTileResult> {
+    return await this.getTile(req, signal);
   }
 
   async getTopAtlas(req: WorldTopAtlasRequest): Promise<WorldTopAtlasResult> {
     if (this.isShuttingDown) {
       throw new Error("TILE_POOL_SHUTDOWN");
     }
-
-    const cached = this.topAtlasCache.get(req.packFingerprint);
-    if (cached) {
-      this.topAtlasCache.delete(req.packFingerprint);
-      this.topAtlasCache.set(req.packFingerprint, cached);
-      return { binary: cached.binary, atlasKey: cached.atlasKey, cacheHit: true };
-    }
-
-    const existing = this.inFlightAtlas.get(req.packFingerprint);
-    if (existing) {
-      const res = await existing;
-      return { binary: res.binary, atlasKey: res.atlasKey, cacheHit: true };
-    }
-
-    const promise = (async () => {
-      const binary = await new Promise<Uint8Array>((resolve, reject) => {
-        const reqId = this.nextReqId++;
-        const payload: TileWorkerTopAtlasRequest = {
-          type: "build_top_atlas",
-          reqId,
-          packFingerprint: req.packFingerprint,
-          vanillaCacheZipPath: req.vanillaCacheZipPath,
-          customPackPaths: [...req.customPackPaths],
-        };
-        this.enqueueJob({
-          reqId,
-          kind: "build_top_atlas",
-          cacheKey: `atlas|${req.packFingerprint}`,
-          scopeKey: "__atlas__",
-          generation: Number.MAX_SAFE_INTEGER,
-          priority: -1,
-          payload,
-          resolve,
-          reject,
-        });
-      });
-      const atlasKey = crypto.createHash("sha256").update(binary).digest("hex").slice(0, 16);
-      while (this.topAtlasCache.size >= MAX_TOP_ATLAS_CACHE_ENTRIES) {
-        const oldest = this.topAtlasCache.keys().next().value;
-        if (oldest === undefined) break;
-        this.topAtlasCache.delete(oldest);
-      }
-      const entry = { binary, atlasKey };
-      this.topAtlasCache.set(req.packFingerprint, entry);
-      return entry;
-    })();
-
-    this.inFlightAtlas.set(req.packFingerprint, promise);
-    try {
-      const res = await promise;
-      return { binary: res.binary, atlasKey: res.atlasKey, cacheHit: false };
-    } finally {
-      this.inFlightAtlas.delete(req.packFingerprint);
-    }
+    const { entry, cacheHit } = this.ensureSharedPalette(
+      req.packFingerprint,
+      req.vanillaCacheZipPath,
+      req.customPackPaths,
+    );
+    return {
+      binary: entry.topAtlasBinary,
+      atlasKey: entry.atlasKey,
+      cacheHit,
+    };
   }
 
-  private enqueueJob(job: QueuedJob): void {
-    // Insert keeping highest generation first, then lowest priority (closest to viewport) first
+  private attachWaiter(job: ActiveOrQueuedJob, signal?: AbortSignal): Promise<Uint8Array> {
+    if (signal?.aborted) {
+      return Promise.reject(new TileRequestCancelledError("TILE_REQUEST_ABORTED"));
+    }
+    return new Promise<Uint8Array>((resolve, reject) => {
+      let onAbort: (() => void) | null = null;
+      const waiter: TileWaiter = {
+        resolve,
+        reject,
+        cleanup: () => {
+          if (signal && onAbort) {
+            signal.removeEventListener("abort", onAbort);
+            onAbort = null;
+          }
+        },
+      };
+      if (signal) {
+        onAbort = () => {
+          this.detachWaiter(job, waiter, new TileRequestCancelledError("TILE_REQUEST_ABORTED"));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      job.waiters.add(waiter);
+    });
+  }
+
+  private insertSortedIntoQueue(job: ActiveOrQueuedJob): void {
+    // Keep highest generation first, then lowest priority (closest to viewport center) first
     let insertAt = this.queue.length;
     for (let i = 0; i < this.queue.length; i++) {
       const cur = this.queue[i]!;
@@ -526,15 +1053,21 @@ export class WorldTileWorkerPool {
       }
     }
     this.queue.splice(insertAt, 0, job);
-    this.pumpQueue();
   }
 
   private spawnWorker(): WorkerSlot {
     const id = this.nextWorkerId++;
-    const worker = new Worker(WORKER_SCRIPT_URL);
+    const cancelSab = new SharedArrayBuffer(4);
+    const cancelView = new Int32Array(cancelSab);
+    const worker = new Worker(WORKER_SCRIPT_URL, {
+      workerData: { cancelSab },
+    });
     const slot: WorkerSlot = {
       id,
       worker,
+      cancelSab,
+      cancelView,
+      sentPaletteFingerprints: new Set(),
       busy: false,
       retireAfterIdle: false,
       activeReqId: null,
@@ -543,15 +1076,44 @@ export class WorldTileWorkerPool {
     worker.on("message", (msg: TileWorkerResponse) => {
       const reqId = msg.reqId;
       const job = this.activeJobsByReqId.get(reqId);
-      this.activeJobsByReqId.delete(reqId);
-      slot.busy = false;
-      slot.activeReqId = null;
-
       if (job) {
+        this.activeJobsByReqId.delete(reqId);
+        job.runningSlot = null;
+      }
+      if (slot.activeReqId === reqId) {
+        slot.busy = false;
+        slot.activeReqId = null;
+      }
+
+      if (msg.type === "tile_cancelled") {
+        if (job && !job.settled) {
+          this.cancelJobInternal(
+            job,
+            new TileRequestCancelledError("TILE_REQUEST_CANCELLED_STALE_GENERATION"),
+          );
+        }
+      } else if (msg.type === "tile_result") {
         if (msg.ok && msg.binaryBuffer) {
-          job.resolve(new Uint8Array(msg.binaryBuffer));
-        } else {
-          job.reject(new Error(msg.error ?? "Tile worker failed without message"));
+          const bytes = new Uint8Array(msg.binaryBuffer);
+          if (job && !job.settled) {
+            job.settled = true;
+            if (this.inFlightJobsByKey.get(job.cacheKey) === job) {
+              this.inFlightJobsByKey.delete(job.cacheKey);
+            }
+            this.memorySet(job.cacheKey, bytes);
+            this.writeDiskCacheBestEffort(job.diskPath, bytes);
+            const waiters = [...job.waiters];
+            job.waiters.clear();
+            for (const w of waiters) {
+              w.cleanup();
+              w.resolve(bytes);
+            }
+          }
+        } else if (job && !job.settled) {
+          this.cancelJobInternal(
+            job,
+            new Error(msg.error ?? "Tile worker failed without message"),
+          );
         }
       }
 
@@ -569,7 +1131,8 @@ export class WorldTileWorkerPool {
         this.activeJobsByReqId.delete(slot.activeReqId);
         slot.activeReqId = null;
         if (job) {
-          job.reject(new Error(reason));
+          job.runningSlot = null;
+          this.cancelJobInternal(job, new Error(reason));
         }
       }
       if (!this.isShuttingDown) {
@@ -596,6 +1159,19 @@ export class WorldTileWorkerPool {
     void slot.worker.terminate().catch(() => {});
   }
 
+  private ensureWorkerHasPalette(slot: WorkerSlot, packFingerprint: string): void {
+    if (slot.sentPaletteFingerprints.has(packFingerprint)) return;
+    const entry = this.sharedPaletteCache.get(packFingerprint);
+    if (!entry) return;
+    const msg: TileWorkerSetPaletteMessage = {
+      type: "set_palette",
+      packFingerprint,
+      snapshot: entry.snapshot,
+    };
+    slot.worker.postMessage(msg);
+    slot.sentPaletteFingerprints.add(packFingerprint);
+  }
+
   private pumpQueue(): void {
     if (this.isShuttingDown || this.queue.length === 0) return;
 
@@ -616,10 +1192,19 @@ export class WorldTileWorkerPool {
       }
 
       const job = this.queue.shift()!;
+      if (job.settled || job.waiters.size === 0) {
+        continue;
+      }
+
       idleSlot.busy = true;
       idleSlot.activeReqId = job.reqId;
+      job.runningSlot = idleSlot;
       this.activeJobsByReqId.set(job.reqId, job);
-      idleSlot.worker.postMessage(job.payload);
+
+      // Clear cancel word BEFORE dispatching job to this slot
+      Atomics.store(idleSlot.cancelView, 0, 0);
+      this.ensureWorkerHasPalette(idleSlot, job.packFingerprint);
+      idleSlot.worker.postMessage(job.payload as TileWorkerRequest);
     }
   }
 
@@ -627,14 +1212,19 @@ export class WorldTileWorkerPool {
     if (this.isShuttingDown) return;
     this.isShuttingDown = true;
 
+    const shutdownErr = new Error("TILE_POOL_SHUTDOWN");
     while (this.queue.length > 0) {
       const job = this.queue.shift()!;
-      job.reject(new Error("TILE_POOL_SHUTDOWN"));
+      this.cancelJobInternal(job, shutdownErr);
     }
 
     for (const [reqId, job] of this.activeJobsByReqId) {
       this.activeJobsByReqId.delete(reqId);
-      job.reject(new Error("TILE_POOL_SHUTDOWN"));
+      if (job.runningSlot) {
+        Atomics.store(job.runningSlot.cancelView, 0, job.reqId);
+        job.runningSlot = null;
+      }
+      this.cancelJobInternal(job, shutdownErr);
     }
 
     const toTerminate = [...this.workers.values()];
@@ -642,8 +1232,7 @@ export class WorldTileWorkerPool {
     await Promise.allSettled(toTerminate.map((slot) => slot.worker.terminate()));
     this.memoryCache.clear();
     this.memoryCacheBytes = 0;
-    this.topAtlasCache.clear();
-    this.inFlightByKey.clear();
-    this.inFlightAtlas.clear();
+    this.sharedPaletteCache.clear();
+    this.inFlightJobsByKey.clear();
   }
 }

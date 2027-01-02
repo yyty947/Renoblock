@@ -1,14 +1,111 @@
-import { parentPort } from "node:worker_threads";
+import { parentPort, workerData } from "node:worker_threads";
 import type { DimensionId, WorldMapRenderMode, WorldMapZoomLevel } from "@renoblock/contracts";
-import { renderWorldMapTile } from "@renoblock/io";
+import { renderWorldMapTile, WorldMapTileCancelledError } from "@renoblock/io";
 import {
   buildWorldMapPalette,
   createResourceStack,
   loadPackLayer,
+  resolveWorldMapBlockEmission,
+  resolveWorldMapBlockKind,
   type PackAssetLayer,
   type ResolvedResourceStack,
+  type WorldMapBlockKind,
+  type WorldMapBlockVisual,
   type WorldMapPalette,
 } from "@renoblock/render";
+
+export const WORLD_MAP_PALETTE_BIOME_LIST: readonly string[] = [
+  "plains",
+  "sunflower_plains",
+  "meadow",
+  "cherry_grove",
+  "forest",
+  "flower_forest",
+  "birch_forest",
+  "old_growth_birch_forest",
+  "dark_forest",
+  "pale_garden",
+  "taiga",
+  "old_growth_spruce_taiga",
+  "old_growth_pine_taiga",
+  "snowy_taiga",
+  "snowy_plains",
+  "ice_spikes",
+  "grove",
+  "snowy_slopes",
+  "frozen_peaks",
+  "jagged_peaks",
+  "stony_peaks",
+  "windswept_hills",
+  "windswept_forest",
+  "windswept_gravelly_hills",
+  "swamp",
+  "mangrove_swamp",
+  "jungle",
+  "bamboo_jungle",
+  "sparse_jungle",
+  "savanna",
+  "savanna_plateau",
+  "windswept_savanna",
+  "desert",
+  "badlands",
+  "wooded_badlands",
+  "eroded_badlands",
+  "warm_ocean",
+  "lukewarm_ocean",
+  "deep_lukewarm_ocean",
+  "ocean",
+  "deep_ocean",
+  "cold_ocean",
+  "deep_cold_ocean",
+  "frozen_ocean",
+  "deep_frozen_ocean",
+  "river",
+  "frozen_river",
+  "beach",
+  "snowy_beach",
+  "stony_shore",
+  "mushroom_fields",
+  "lush_caves",
+  "dripstone_caves",
+  "deep_dark",
+  "nether_wastes",
+  "crimson_forest",
+  "warped_forest",
+  "basalt_deltas",
+  "soul_sand_valley",
+  "the_end",
+  "end_highlands",
+  "end_midlands",
+  "small_end_islands",
+  "end_barrens",
+  "the_void",
+];
+
+export interface CompactWorldMapPaletteSnapshot {
+  readonly packFingerprint: string;
+  readonly biomeNames: readonly string[];
+  /** biomeCount * 12 bytes: [grassRGB, foliageRGB, waterRGB, dryFoliageRGB] per biome. */
+  readonly biomeTintsRgb: Uint8Array;
+  /** Short block IDs (without "minecraft:" prefix). */
+  readonly blockIds: readonly string[];
+  /**
+   * 2 Uint32s per block:
+   * - word0: r | (g << 8) | (b << 16) | (a << 24) (plains / untinted visual RGBA)
+   * - word1: (topTexIndex & 0xFFFF) | ((defaultEmission & 0xF) << 16) | ((kindCode & 0x7) << 20)
+   */
+  readonly blockPacked: Uint32Array;
+  /** Subset of short block IDs whose RGB depends on biome tint. */
+  readonly tintedBlockIds: readonly string[];
+  /** tintedBlockIds.length * biomeNames.length * 3 bytes: exact precomputed RGB per (tintedBlock, biome). */
+  readonly tintedRgbByBiome: Uint8Array;
+}
+
+export interface TileWorkerSetPaletteMessage {
+  readonly type: "set_palette";
+  readonly packFingerprint: string;
+  readonly snapshot: CompactWorldMapPaletteSnapshot;
+}
 
 export interface TileWorkerRenderRequest {
   readonly type: "render_tile";
@@ -36,7 +133,10 @@ export interface TileWorkerTopAtlasRequest {
   readonly customPackPaths: readonly string[];
 }
 
-export type TileWorkerRequest = TileWorkerRenderRequest | TileWorkerTopAtlasRequest;
+export type TileWorkerRequest =
+  | TileWorkerRenderRequest
+  | TileWorkerTopAtlasRequest
+  | TileWorkerSetPaletteMessage;
 
 export interface TileWorkerRenderResponse {
   readonly type: "tile_result";
@@ -49,6 +149,11 @@ export interface TileWorkerRenderResponse {
   readonly error?: string;
 }
 
+export interface TileWorkerCancelledResponse {
+  readonly type: "tile_cancelled";
+  readonly reqId: number;
+}
+
 export interface TileWorkerTopAtlasResponse {
   readonly type: "top_atlas_result";
   readonly reqId: number;
@@ -58,19 +163,227 @@ export interface TileWorkerTopAtlasResponse {
   readonly error?: string;
 }
 
-export type TileWorkerResponse = TileWorkerRenderResponse | TileWorkerTopAtlasResponse;
+export type TileWorkerResponse =
+  | TileWorkerRenderResponse
+  | TileWorkerTopAtlasResponse
+  | TileWorkerCancelledResponse;
+
+type VisualResolverFn = (
+  blockId: string,
+  biomeId: string,
+  properties?: Readonly<Record<string, string>>,
+) => WorldMapBlockVisual;
+
+const KIND_TABLE: readonly WorldMapBlockKind[] = [
+  "solid",
+  "air",
+  "water",
+  "seagrass",
+  "glass",
+  "foliage",
+];
+
+const STATIC_LEAVES_SET = new Set([
+  "birch_leaves",
+  "spruce_leaves",
+  "cherry_leaves",
+  "azalea_leaves",
+  "flowering_azalea_leaves",
+  "pale_oak_leaves",
+]);
+
+const GRASS_TINT_BLOCKS = new Set([
+  "grass_block",
+  "short_grass",
+  "grass",
+  "tall_grass",
+  "fern",
+  "large_fern",
+  "sugar_cane",
+  "bush",
+  "potted_fern",
+]);
+
+const FOLIAGE_TINT_BLOCKS = new Set(["vine", "lily_pad"]);
+
+const WATER_BLOCKS = new Set(["water", "flowing_water", "bubble_column"]);
+
+function stripMcNs(ref: string): string {
+  return ref.startsWith("minecraft:") ? ref.slice("minecraft:".length) : ref;
+}
+
+function clampByte(n: number): number {
+  return n <= 0 ? 0 : n >= 255 ? 255 : Math.round(n);
+}
+
+function getUnknownTintChannelOffset(shortId: string): number {
+  if (WATER_BLOCKS.has(shortId) || shortId === "water_cauldron") return 6;
+  if (shortId === "leaf_litter") return 9;
+  if (GRASS_TINT_BLOCKS.has(shortId)) return 0;
+  if (FOLIAGE_TINT_BLOCKS.has(shortId)) return 3;
+  if (shortId.endsWith("_leaves") && !STATIC_LEAVES_SET.has(shortId)) return 3;
+  return -1;
+}
+
+function isPropertyDependentEmission(shortId: string): boolean {
+  return (
+    shortId === "campfire" ||
+    shortId === "soul_campfire" ||
+    shortId === "redstone_lamp" ||
+    shortId === "redstone_torch" ||
+    shortId === "redstone_wall_torch" ||
+    shortId === "furnace" ||
+    shortId === "blast_furnace" ||
+    shortId === "smoker" ||
+    shortId === "redstone_ore" ||
+    shortId === "deepslate_redstone_ore" ||
+    shortId === "copper_bulb" ||
+    shortId === "waxed_copper_bulb" ||
+    shortId === "exposed_copper_bulb" ||
+    shortId === "waxed_exposed_copper_bulb" ||
+    shortId === "weathered_copper_bulb" ||
+    shortId === "waxed_weathered_copper_bulb" ||
+    shortId === "oxidized_copper_bulb" ||
+    shortId === "waxed_oxidized_copper_bulb" ||
+    shortId === "respawn_anchor" ||
+    shortId === "cave_vines" ||
+    shortId === "cave_vines_plant" ||
+    shortId === "sea_pickle" ||
+    shortId === "glow_lichen" ||
+    shortId === "light" ||
+    shortId === "trial_spawner" ||
+    shortId === "vault" ||
+    shortId === "candle" ||
+    shortId.endsWith("_candle") ||
+    shortId === "candle_cake" ||
+    shortId.endsWith("_candle_cake")
+  );
+}
+
+function deterministicFallbackRgb(shortId: string): readonly [number, number, number] {
+  let h = 2166136261;
+  for (let i = 0; i < shortId.length; i++) {
+    h ^= shortId.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const r = 92 + ((h >>> 0) % 72);
+  const g = 92 + ((h >>> 8) % 72);
+  const b = 92 + ((h >>> 16) % 72);
+  return [r, g, b];
+}
+
+function buildVisualResolverFromSnapshot(snapshot: CompactWorldMapPaletteSnapshot): VisualResolverFn {
+  const biomeCount = snapshot.biomeNames.length;
+  const biomeIndexMap = new Map<string, number>();
+  for (let i = 0; i < biomeCount; i++) {
+    biomeIndexMap.set(snapshot.biomeNames[i]!, i);
+  }
+
+  const blockIndexMap = new Map<string, number>();
+  for (let i = 0; i < snapshot.blockIds.length; i++) {
+    blockIndexMap.set(snapshot.blockIds[i]!, i);
+  }
+
+  const tintedIndexMap = new Map<string, number>();
+  for (let i = 0; i < snapshot.tintedBlockIds.length; i++) {
+    tintedIndexMap.set(snapshot.tintedBlockIds[i]!, i);
+  }
+
+  const { blockPacked, tintedRgbByBiome, biomeTintsRgb } = snapshot;
+  const visualCache = new Map<string, WorldMapBlockVisual>();
+
+  return (
+    blockId: string,
+    biomeId: string,
+    properties?: Readonly<Record<string, string>>,
+  ): WorldMapBlockVisual => {
+    const shortBlock = stripMcNs(blockId);
+    const shortBiome = stripMcNs(biomeId || "plains");
+    const cacheKey = `${shortBlock}|${shortBiome}`;
+
+    let baseVis = visualCache.get(cacheKey);
+    if (!baseVis) {
+      const bIdx = blockIndexMap.get(shortBlock);
+      if (bIdx !== undefined) {
+        const w0 = blockPacked[bIdx * 2]!;
+        const w1 = blockPacked[bIdx * 2 + 1]!;
+        let r = w0 & 0xff;
+        let g = (w0 >>> 8) & 0xff;
+        let b = (w0 >>> 16) & 0xff;
+        const a = (w0 >>> 24) & 0xff;
+        const topTexIndex = w1 & 0xffff;
+        const emission = (w1 >>> 16) & 0xf;
+        const kind = KIND_TABLE[(w1 >>> 20) & 0x7] ?? "solid";
+
+        const tIdx = tintedIndexMap.get(shortBlock);
+        if (tIdx !== undefined && biomeCount > 0) {
+          const bi = biomeIndexMap.get(shortBiome) ?? 0;
+          const off = (tIdx * biomeCount + bi) * 3;
+          r = tintedRgbByBiome[off]!;
+          g = tintedRgbByBiome[off + 1]!;
+          b = tintedRgbByBiome[off + 2]!;
+        }
+
+        baseVis = { r, g, b, a, topTexIndex, emission, kind };
+      } else {
+        const kind = resolveWorldMapBlockKind(shortBlock);
+        const emission = resolveWorldMapBlockEmission(shortBlock);
+        if (kind === "air") {
+          baseVis = { r: 0, g: 0, b: 0, a: 0, topTexIndex: 0, emission, kind };
+        } else {
+          const fb = deterministicFallbackRgb(shortBlock);
+          let r = fb[0];
+          let g = fb[1];
+          let b = fb[2];
+          const tintOff = getUnknownTintChannelOffset(shortBlock);
+          if (tintOff >= 0 && biomeCount > 0) {
+            const bi = biomeIndexMap.get(shortBiome) ?? 0;
+            const bo = bi * 12 + tintOff;
+            r = clampByte((r * biomeTintsRgb[bo]!) / 255);
+            g = clampByte((g * biomeTintsRgb[bo + 1]!) / 255);
+            b = clampByte((b * biomeTintsRgb[bo + 2]!) / 255);
+          }
+          const a = kind === "water" ? 180 : kind === "glass" ? 128 : kind === "seagrass" ? 185 : 255;
+          baseVis = { r, g, b, a, topTexIndex: 0, emission, kind };
+        }
+      }
+      visualCache.set(cacheKey, baseVis);
+    }
+
+    if (properties && isPropertyDependentEmission(shortBlock)) {
+      const emission = resolveWorldMapBlockEmission(shortBlock, properties);
+      if (emission !== baseVis.emission) {
+        return { ...baseVis, emission };
+      }
+    }
+    return baseVis;
+  };
+}
 
 const MAX_WORKER_PALETTES = 4;
+const snapshotResolverCache = new Map<string, VisualResolverFn>();
 const paletteCache = new Map<string, WorldMapPalette>();
 
-function getOrBuildPalette(
+function installPaletteSnapshot(packFingerprint: string, snapshot: CompactWorldMapPaletteSnapshot): void {
+  const resolver = buildVisualResolverFromSnapshot(snapshot);
+  if (snapshotResolverCache.has(packFingerprint)) {
+    snapshotResolverCache.delete(packFingerprint);
+  }
+  while (snapshotResolverCache.size >= MAX_WORKER_PALETTES) {
+    const oldest = snapshotResolverCache.keys().next().value;
+    if (oldest === undefined) break;
+    snapshotResolverCache.delete(oldest);
+  }
+  snapshotResolverCache.set(packFingerprint, resolver);
+}
+
+function getOrBuildLocalPalette(
   packFingerprint: string,
   vanillaCacheZipPath: string | undefined,
   customPackPaths: readonly string[],
 ): WorldMapPalette {
   const existing = paletteCache.get(packFingerprint);
   if (existing) {
-    // LRU promote
     paletteCache.delete(packFingerprint);
     paletteCache.set(packFingerprint, existing);
     return existing;
@@ -103,19 +416,50 @@ function getOrBuildPalette(
   return palette;
 }
 
+function getVisualResolver(
+  packFingerprint: string,
+  vanillaCacheZipPath: string | undefined,
+  customPackPaths: readonly string[],
+): VisualResolverFn {
+  const shared = snapshotResolverCache.get(packFingerprint);
+  if (shared) {
+    // LRU promote
+    snapshotResolverCache.delete(packFingerprint);
+    snapshotResolverCache.set(packFingerprint, shared);
+    return shared;
+  }
+  // Graceful fallback if worker was invoked without a prior set_palette broadcast
+  return getOrBuildLocalPalette(packFingerprint, vanillaCacheZipPath, customPackPaths).resolveVisual;
+}
+
 function toOwnedArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   const copy = new ArrayBuffer(bytes.byteLength);
   new Uint8Array(copy).set(bytes);
   return copy;
 }
 
+const rawWorkerData = workerData as { readonly cancelSab?: SharedArrayBuffer } | null | undefined;
+const cancelView: Int32Array | null =
+  rawWorkerData && rawWorkerData.cancelSab instanceof SharedArrayBuffer
+    ? new Int32Array(rawWorkerData.cancelSab)
+    : null;
+
 const port = parentPort;
 if (port) {
   port.on("message", (msg: TileWorkerRequest) => {
+    if (msg.type === "set_palette") {
+      try {
+        installPaletteSnapshot(msg.packFingerprint, msg.snapshot);
+      } catch {
+        // Non-fatal: render_tile will gracefully fall back to local palette build if needed
+      }
+      return;
+    }
+
     void (async () => {
       if (msg.type === "build_top_atlas") {
         try {
-          const palette = getOrBuildPalette(
+          const palette = getOrBuildLocalPalette(
             msg.packFingerprint,
             msg.vanillaCacheZipPath,
             msg.customPackPaths,
@@ -142,8 +486,15 @@ if (port) {
       }
 
       if (msg.type === "render_tile") {
+        const jobId = msg.reqId;
+        const shouldCancel = cancelView
+          ? () => Atomics.load(cancelView, 0) === jobId
+          : undefined;
         try {
-          const palette = getOrBuildPalette(
+          if (shouldCancel?.()) {
+            throw new WorldMapTileCancelledError();
+          }
+          const visualResolver = getVisualResolver(
             msg.packFingerprint,
             msg.vanillaCacheZipPath,
             msg.customPackPaths,
@@ -162,13 +513,14 @@ if (port) {
             mode: msg.mode,
             cutY: msg.cutY,
             includeTopTex: msg.includeTopTex,
-            visualResolver: palette.resolveVisual,
+            visualResolver,
             uncommittedDeltas,
+            shouldCancel,
           });
           const buf = toOwnedArrayBuffer(rendered.binary);
           const res: TileWorkerRenderResponse = {
             type: "tile_result",
-            reqId: msg.reqId,
+            reqId: jobId,
             ok: true,
             binaryBuffer: buf,
             sampledChunkCount: rendered.sampledChunkCount,
@@ -177,9 +529,17 @@ if (port) {
           };
           port.postMessage(res, [buf]);
         } catch (err) {
+          if (err instanceof WorldMapTileCancelledError) {
+            const cancelled: TileWorkerCancelledResponse = {
+              type: "tile_cancelled",
+              reqId: jobId,
+            };
+            port.postMessage(cancelled);
+            return;
+          }
           const res: TileWorkerRenderResponse = {
             type: "tile_result",
-            reqId: msg.reqId,
+            reqId: jobId,
             ok: false,
             error: err instanceof Error ? err.message : String(err),
           };
