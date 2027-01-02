@@ -2800,6 +2800,29 @@ export function buildSceneMeshes(
               );
             }
           }
+        } else {
+          // Procedural shaded cube fallback when vanilla blockstate JSON is absent (e.g. before EULA download)
+          const faceMask =
+            (!cUp ? 1 : 0) |
+            (!cDown ? 2 : 0) |
+            (!cSouth ? 4 : 0) |
+            (!cNorth ? 8 : 0) |
+            (!cEast ? 16 : 0) |
+            (!cWest ? 32 : 0);
+          if (faceMask !== 0) {
+            target.pushBox(
+              x,
+              y,
+              z,
+              x + 1,
+              y + 1,
+              z + 1,
+              whiteUv,
+              pEntry.clayColor,
+              sampleCellLight(x, y, z),
+              faceMask,
+            );
+          }
         }
       }
     }

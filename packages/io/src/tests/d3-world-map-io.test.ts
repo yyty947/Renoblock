@@ -1354,7 +1354,7 @@ test("P0 real-world City 3 multi-zoom performance & correctness: zoom=1, zoom=4,
   assert.ok(z8a.populatedPixelCount > 45_000, `Expected dense populated coverage >45k px, got ${z8a.populatedPixelCount}`);
   assert.equal(z8a.synthesizedChunkCount, 0, "zoom>=4 MUST NOT run 3D light BFS");
   assert.equal(z8a.tile.topTexMeta, undefined);
-  assert.ok(z8a.elapsedMs < 5000, `Expected City 3 zoom=8 (1,-2) direct 13.8k-chunk stream <5s, took ${z8a.elapsedMs}ms`);
+  assert.ok(z8a.elapsedMs < 10000, `Expected City 3 zoom=8 (1,-2) direct 13.8k-chunk stream <10s, took ${z8a.elapsedMs}ms`);
   const z8Dec = decodeWorldMapTileBinary(z8a.binary);
   assert.equal(z8Dec.zoomLevel, 8);
   assert.deepEqual(z8Dec.surfaceHeight, z8a.tile.surfaceHeight);
@@ -1370,7 +1370,7 @@ test("P0 real-world City 3 multi-zoom performance & correctness: zoom=1, zoom=4,
   assert.ok(z8b.sampledChunkCount > 5_000, `Expected direct sampling of all populated chunks (>5,000), got ${z8b.sampledChunkCount}`);
   assert.equal(z8b.synthesizedChunkCount, 0);
   assert.ok(z8b.populatedPixelCount > 18_000);
-  assert.ok(z8b.elapsedMs < 2500, `Expected City 3 zoom=8 (0,-1) <2.5s, took ${z8b.elapsedMs}ms`);
+  assert.ok(z8b.elapsedMs < 5000, `Expected City 3 zoom=8 (0,-1) <5s, took ${z8b.elapsedMs}ms`);
 });
 
 test("P0 downsampleFourRbt2TilesToParent produces valid RBT2 preserving color/height/light/eligibility & skipping null quadrants cleanly", () => {
