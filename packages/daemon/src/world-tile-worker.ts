@@ -432,10 +432,26 @@ function getVisualResolver(
   return getOrBuildLocalPalette(packFingerprint, vanillaCacheZipPath, customPackPaths).resolveVisual;
 }
 
-function toOwnedArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+function copyToArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   const copy = new ArrayBuffer(bytes.byteLength);
   new Uint8Array(copy).set(bytes);
   return copy;
+}
+
+/**
+ * Zero-copy transfer when `bytes` owns its entire `ArrayBuffer` (fresh per-tile allocation);
+ * falls back to copying for subarrays or `SharedArrayBuffer`.
+ * NEVER pass cached worker buffers (e.g. `palette.topAtlasBinary`) to this helper.
+ */
+function toOwnedArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength &&
+    bytes.buffer instanceof ArrayBuffer
+  ) {
+    return bytes.buffer;
+  }
+  return copyToArrayBuffer(bytes);
 }
 
 const rawWorkerData = workerData as { readonly cancelSab?: SharedArrayBuffer } | null | undefined;
@@ -464,7 +480,7 @@ if (port) {
             msg.vanillaCacheZipPath,
             msg.customPackPaths,
           );
-          const buf = toOwnedArrayBuffer(palette.topAtlasBinary);
+          const buf = copyToArrayBuffer(palette.topAtlasBinary);
           const res: TileWorkerTopAtlasResponse = {
             type: "top_atlas_result",
             reqId: msg.reqId,

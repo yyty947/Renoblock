@@ -1300,6 +1300,8 @@ export class RenoblockDaemonServer {
           includeTopTex?: unknown;
           generation?: unknown;
           tiles?: unknown;
+          acceptGzip?: unknown;
+          retainTiles?: unknown;
         };
         const dimensionId = typeof body.dimensionId === "string" ? body.dimensionId : undefined;
         const modeRaw = body.mode === undefined ? "surface" : body.mode;
@@ -1359,6 +1361,32 @@ export class RenoblockDaemonServer {
 
         const includeUncommitted = body.includeUncommitted !== false;
         const includeTopTex = body.includeTopTex !== false;
+        const acceptGzip = body.acceptGzip === true;
+
+        const retainCoordKeys = new Set<string>();
+        for (const t of requestedTiles) {
+          retainCoordKeys.add(`${zoom}:${t.tileX},${t.tileZ}`);
+        }
+        if (body.retainTiles !== undefined && body.retainTiles !== null) {
+          if (!Array.isArray(body.retainTiles)) {
+            sendJson(res, 400, { error: "BAD_REQUEST", message: "retainTiles must be an array" });
+            return;
+          }
+          const retainSlice = body.retainTiles.slice(0, MAX_STREAM_BATCH_TILES);
+          for (let i = 0; i < retainSlice.length; i++) {
+            const item = retainSlice[i] as Record<string, unknown> | null | undefined;
+            const tileX = item && typeof item.tileX === "number" ? item.tileX : NaN;
+            const tileZ = item && typeof item.tileZ === "number" ? item.tileZ : NaN;
+            if (!Number.isInteger(tileX) || !Number.isInteger(tileZ)) {
+              sendJson(res, 400, {
+                error: "BAD_REQUEST",
+                message: `retainTiles[${i}] requires integer tileX and tileZ`,
+              });
+              return;
+            }
+            retainCoordKeys.add(`${zoom}:${tileX},${tileZ}`);
+          }
+        }
 
         // Precompute project metadata, packStack, deltaDigest & uncommittedEntries ONCE for the whole batch
         const batchCtx = this.store.prepareWorldMapTileBatch(projectId, {
@@ -1370,8 +1398,8 @@ export class RenoblockDaemonServer {
           includeTopTex,
         });
 
-        // Preempt any older generation's queued or running worker jobs immediately
-        this.store.tilePool.cancelOlderGenerations(batchCtx.scopeKey, generation);
+        // Preempt any older generation's queued or running worker jobs immediately (preserving retained same-zoom tiles)
+        this.store.tilePool.cancelOlderGenerations(batchCtx.scopeKey, generation, retainCoordKeys);
 
         // Hook res.on("close") AFTER readJsonBody(req) — NEVER req.on("close"), which fires on POST body end!
         const ac = new AbortController();
@@ -1396,7 +1424,7 @@ export class RenoblockDaemonServer {
             );
 
             const writeFrame = (
-              frameType: 1 | 2,
+              frameType: 1 | 2 | 3,
               tileX: number,
               tileZ: number,
               payload?: Uint8Array,
@@ -1430,7 +1458,12 @@ export class RenoblockDaemonServer {
                     },
                     ac.signal,
                   );
-                  writeFrame(1, t.tileX, t.tileZ, tileRes.binary);
+                  if (acceptGzip) {
+                    const wire = this.store.tilePool.compressTileForWire(tileRes.binary);
+                    writeFrame(wire.frameType, t.tileX, t.tileZ, wire.payload);
+                  } else {
+                    writeFrame(1, t.tileX, t.tileZ, tileRes.binary);
+                  }
                 } catch (err) {
                   if (err instanceof TileRequestCancelledError || ac.signal.aborted) {
                     return;

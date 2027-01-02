@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { deflateSync, gzipSync } from "node:zlib";
+import { deflateSync, gunzipSync, gzipSync } from "node:zlib";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import * as NBT from "nbtify";
@@ -30,9 +30,12 @@ import {
 import {
   buildUncommittedDeltaMapForDimension,
   computeEffectiveMapRenderThreads,
+  computeTileRegionMtimeStamp,
   extractNetWorldDeltaChangesFromIr,
   getCpuThreadCount,
+  invalidateTileRegionMtimeCache,
   RenoblockDaemonServer,
+  TileRequestCancelledError,
 } from "../index.js";
 
 function makeTempDir(prefix: string): string {
@@ -830,7 +833,12 @@ test("D3-A1 · WorldTileWorkerPool serves RBT2 tile & RBTA top-atlas over HTTP +
     assert.deepEqual(b2, b1);
 
     // Verify disk cache resides strictly inside <homeDir>/tile_cache/<worldId>/ and NEVER inside worldDir!
+    // (Disk writes are non-blocking async so allow a brief flush window under load.)
     const diskCacheRoot = path.join(tmpHome, "tile_cache", worldId);
+    const diskDeadline = Date.now() + 1000;
+    while (!fs.existsSync(diskCacheRoot) && Date.now() < diskDeadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
     assert.ok(fs.existsSync(diskCacheRoot), "On-disk tile cache must exist inside homeDir/tile_cache/<worldId>");
     assert.equal(fs.existsSync(path.join(worldDir, "tile_cache")), false, "NEVER write tile_cache into worldDir!");
 
@@ -1376,14 +1384,16 @@ function parseTileStreamFrames(raw: Uint8Array): Array<{
   return frames;
 }
 
-test("D3-A1 P0 · computeEffectiveMapRenderThreads defaults to min(floor(cpu/2), 16) and honors manual 1..cpuThreads", () => {
+test("D3-A1 P0 · computeEffectiveMapRenderThreads uses <=6->floor(cpu/2) / >6->clamp(cpu-4,4,20) and honors manual 1..cpuThreads", () => {
   const cpu = getCpuThreadCount();
   const auto = computeEffectiveMapRenderThreads(0);
   assert.equal(auto.cpuThreads, cpu);
   assert.equal(auto.configuredThreads, 0);
-  assert.equal(auto.effectiveThreads, Math.max(1, Math.min(Math.floor(cpu / 2), 16)));
-  if (cpu >= 14) {
-    assert.ok(auto.effectiveThreads > 6, `Expected >6 auto threads on ${cpu}-thread CPU, got ${auto.effectiveThreads}`);
+  const expectedAuto =
+    cpu <= 6 ? Math.max(1, Math.floor(cpu / 2)) : Math.min(20, Math.max(4, cpu - 4));
+  assert.equal(auto.effectiveThreads, expectedAuto);
+  if (cpu >= 12) {
+    assert.ok(auto.effectiveThreads >= 8, `Expected >=8 auto threads on ${cpu}-thread CPU, got ${auto.effectiveThreads}`);
   }
 
   const maxManual = computeEffectiveMapRenderThreads(cpu);
@@ -1743,5 +1753,280 @@ test("D3-A1 P0 · Real read-only `The House`: stream 9+ tiles + fast load-window
     await daemon.stop();
     assert.equal(daemon.store.tilePool.getStats().activeWorkers, 0, "Zero hanging workers after stop()");
     fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 7. Wave R2-A: acceptGzip frameType=3 wire compression, retainTiles incremental
+//    preemption protection, 1s mtime stat cache invalidation & 30%/70% Y bias
+// ---------------------------------------------------------------------------
+
+test("Wave R2-A · acceptGzip emits frameType=3 gzipped RBT2 byte-identical to raw + retainTiles protects in-flight tiles + mtime cache invalidation", async () => {
+  const tmpHome = makeTempDir("rb-r2a-stream-home-");
+  const worldDir = makeTempDir("rb-r2a-stream-world-");
+  const daemon = new RenoblockDaemonServer({
+    homeDir: tmpHome,
+    port: 0,
+    writeDaemonInfo: false,
+    disableBrowserRender: true,
+  });
+
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    await writeSyntheticLevelDat(worldDir, { levelName: "R2AWireAndRetainWorld" });
+
+    for (const [rx, rz] of [
+      [0, 0],
+      [1, 0],
+      [0, 1],
+      [1, 1],
+    ] as const) {
+      const chunks = [];
+      for (const lz of [0, 16]) {
+        for (const lx of [0, 16]) {
+          const cx = rx * 32 + lx;
+          const cz = rz * 32 + lz;
+          chunks.push({
+            lx,
+            lz,
+            rawNbt: await buildChunkNbtBytes({
+              cx,
+              cz,
+              floorBlock: (rx + rz) % 2 === 0 ? "minecraft:grass_block" : "minecraft:stone_bricks",
+            }),
+          });
+        }
+      }
+      fs.writeFileSync(path.join(worldDir, "region", `r.${rx}.${rz}.mca`), packMcaRegion(chunks));
+    }
+
+    await daemon.start();
+    const baseUrl = daemon.baseUrl;
+    const headers = { "Content-Type": "application/json", "X-Renoblock-Csrf": daemon.csrfToken };
+
+    const openRes = await fetch(`${baseUrl}/api/projects/open-world`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ worldDir }),
+    });
+    assert.equal(openRes.status, 201);
+    const opened = (await openRes.json()) as { project: { record: { projectId: ProjectId } } };
+    const projectId = opened.project.record.projectId;
+
+    // (a) acceptGzip: true emits frameType=3 gzipped RBT2 frames that gunzip byte-for-byte equal to raw RBT2!
+    const testTiles = [
+      { tileX: 0, tileZ: 0, priority: 0 },
+      { tileX: 1, tileZ: 0, priority: 1 },
+      { tileX: 0, tileZ: 1, priority: 2 },
+      { tileX: 1, tileZ: 1, priority: 3 },
+    ];
+    const rawStreamRes = await fetch(`${baseUrl}/api/projects/${projectId}/map/tiles/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        dimensionId: "minecraft:overworld",
+        mode: "surface",
+        zoom: 1,
+        includeUncommitted: true,
+        includeTopTex: true,
+        generation: 1,
+        tiles: testTiles,
+      }),
+    });
+    assert.equal(rawStreamRes.status, 200);
+    const rawFrames = parseTileStreamFrames(new Uint8Array(await rawStreamRes.arrayBuffer()));
+    assert.equal(rawFrames.length, 4);
+    const rawByCoord = new Map<string, Uint8Array>();
+    for (const f of rawFrames) {
+      assert.equal(f.frameType, 1, "Default (acceptGzip omitted) MUST emit raw frameType=1");
+      rawByCoord.set(`${f.tileX},${f.tileZ}`, new Uint8Array(f.payload));
+    }
+
+    const gzStreamRes = await fetch(`${baseUrl}/api/projects/${projectId}/map/tiles/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        dimensionId: "minecraft:overworld",
+        mode: "surface",
+        zoom: 1,
+        includeUncommitted: true,
+        includeTopTex: true,
+        generation: 2,
+        acceptGzip: true,
+        tiles: testTiles,
+      }),
+    });
+    assert.equal(gzStreamRes.status, 200);
+    const gzFrames = parseTileStreamFrames(new Uint8Array(await gzStreamRes.arrayBuffer()));
+    assert.equal(gzFrames.length, 4);
+    for (const f of gzFrames) {
+      const coord = `${f.tileX},${f.tileZ}`;
+      const expectedRaw = rawByCoord.get(coord);
+      assert.ok(expectedRaw, `Missing raw baseline for ${coord}`);
+      assert.equal(f.frameType, 3, `Expected frameType=3 gzipped RBT2 for tile ${coord}`);
+      assert.ok(
+        f.payload.byteLength < expectedRaw.byteLength * 0.85,
+        `Expected gzip payload (${f.payload.byteLength}) < 85% of raw (${expectedRaw.byteLength})`,
+      );
+      const inflated = new Uint8Array(gunzipSync(f.payload));
+      assert.deepEqual(inflated, expectedRaw, `Gunzipped frameType=3 payload MUST match raw RBT2 byte-for-byte for ${coord}`);
+      const dec = decodeWorldMapTileBinary(inflated);
+      assert.equal(dec.tileSize, 256);
+      assert.equal(dec.tileX, f.tileX);
+      assert.equal(dec.tileZ, f.tileZ);
+    }
+
+    // Second acceptGzip request hits WeakMap gzip cache and yields identical compressed payload
+    const gzCachedRes = await fetch(`${baseUrl}/api/projects/${projectId}/map/tiles/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        dimensionId: "minecraft:overworld",
+        mode: "surface",
+        zoom: 1,
+        includeUncommitted: true,
+        includeTopTex: true,
+        generation: 3,
+        acceptGzip: true,
+        tiles: [testTiles[0]!],
+      }),
+    });
+    assert.equal(gzCachedRes.status, 200);
+    const gzCachedFrames = parseTileStreamFrames(new Uint8Array(await gzCachedRes.arrayBuffer()));
+    assert.equal(gzCachedFrames.length, 1);
+    assert.equal(gzCachedFrames[0]!.frameType, 3);
+    assert.deepEqual(new Uint8Array(gunzipSync(gzCachedFrames[0]!.payload)), rawByCoord.get("0,0"));
+
+    // Invalid retainTiles validation -> HTTP 400
+    const badRetainRes = await fetch(`${baseUrl}/api/projects/${projectId}/map/tiles/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        dimensionId: "minecraft:overworld",
+        mode: "surface",
+        zoom: 1,
+        generation: 4,
+        tiles: [],
+        retainTiles: [{ tileX: 1.5, tileZ: 0 }],
+      }),
+    });
+    assert.equal(badRetainRes.status, 400);
+
+    // (b) Deterministic retainTiles preemption protection on WorldTileWorkerPool:
+    // Constrain to 1 worker so job[0] runs while jobs[1..7] queue synchronously in the same tick.
+    daemon.store.tilePool.clearMemoryCaches();
+    daemon.store.tilePool.setConfiguredThreads(1);
+
+    const batchCtx = daemon.store.prepareWorldMapTileBatch(projectId, {
+      dimensionId: "minecraft:overworld",
+      mode: "surface",
+      zoom: 1,
+      includeUncommitted: true,
+      includeTopTex: true,
+    });
+    const gen50Promises = Array.from({ length: 8 }, (_, i) =>
+      daemon.store.tilePool.getTile({
+        ...batchCtx,
+        tileX: 300 + i,
+        tileZ: 0,
+        priority: i,
+        generation: 50,
+      }),
+    );
+    const settled50Promise = Promise.allSettled(gen50Promises);
+
+    // Retain running tile (300,0) + queued tiles (302,0) and (305,0); cancel all other 5 older-gen tiles!
+    const retainSet = new Set<string>(["1:300,0", "1:302,0", "1:305,0"]);
+    const cancelledCount = daemon.store.tilePool.cancelOlderGenerations(batchCtx.scopeKey, 51, retainSet);
+    assert.equal(cancelledCount, 5, `Expected exactly 5 non-retained jobs cancelled, got ${cancelledCount}`);
+
+    const settled50 = await settled50Promise;
+    for (let i = 0; i < settled50.length; i++) {
+      const outcome = settled50[i]!;
+      const retained = i === 0 || i === 2 || i === 5;
+      if (retained) {
+        assert.equal(
+          outcome.status,
+          "fulfilled",
+          `Retained tile (300+${i},0) MUST survive cancelOlderGenerations`,
+        );
+        const dec = decodeWorldMapTileBinary(outcome.value.binary);
+        assert.equal(dec.tileX, 300 + i);
+      } else {
+        assert.equal(
+          outcome.status,
+          "rejected",
+          `Non-retained tile (300+${i},0) MUST be cancelled`,
+        );
+        assert.ok(outcome.reason instanceof TileRequestCancelledError);
+        assert.equal(outcome.reason.code, "TILE_REQUEST_CANCELLED_STALE_GENERATION");
+      }
+    }
+
+    // Also verify HTTP POST /map/tiles/stream retainTiles protects retained in-flight tiles while cancelling non-retained ones!
+    // Enqueue 6 gen=60 jobs directly (1 running + 5 queued), then immediately fire HTTP gen=61 with retainTiles!
+    const gen60Promises = Array.from({ length: 6 }, (_, i) =>
+      daemon.store.tilePool.getTile({
+        ...batchCtx,
+        tileX: 350 + i,
+        tileZ: 0,
+        priority: i,
+        generation: 60,
+      }),
+    );
+    // Attach allSettled BEFORE awaiting fetch so immediate rejections from cancelOlderGenerations are handled synchronously
+    const settled60Promise = Promise.allSettled(gen60Promises);
+    const httpRetainRes = await fetch(`${baseUrl}/api/projects/${projectId}/map/tiles/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        dimensionId: "minecraft:overworld",
+        mode: "surface",
+        zoom: 1,
+        generation: 61,
+        acceptGzip: true,
+        retainTiles: [
+          { tileX: 350, tileZ: 0 },
+          { tileX: 353, tileZ: 0 },
+        ],
+        tiles: [{ tileX: 0, tileZ: 0, priority: 0 }],
+      }),
+    });
+    assert.equal(httpRetainRes.status, 200);
+    const httpRetainFrames = parseTileStreamFrames(new Uint8Array(await httpRetainRes.arrayBuffer()));
+    assert.equal(httpRetainFrames.length, 1);
+    assert.equal(httpRetainFrames[0]!.frameType, 3);
+
+    const settled60 = await settled60Promise;
+    assert.equal(settled60[0]!.status, "fulfilled", "HTTP retainTiles MUST protect running tile (350,0)");
+    assert.equal(settled60[3]!.status, "fulfilled", "HTTP retainTiles MUST protect queued tile (353,0)");
+    // Non-retained queued tiles at the back of the queue MUST be cancelled by gen=61!
+    const cancelledNonRetained = [1, 2, 4, 5].filter((idx) => settled60[idx]!.status === "rejected");
+    assert.ok(
+      cancelledNonRetained.length >= 2,
+      `Expected non-retained older-gen tiles to be cancelled by gen=61, got ${cancelledNonRetained.length} rejected`,
+    );
+
+    // (c) Verify 1s region mtime stat cache invalidation detects immediate .mca write after invalidateTileRegionMtimeCache()
+    invalidateTileRegionMtimeCache();
+    const stampBefore = computeTileRegionMtimeStamp(worldDir, "minecraft:overworld", 4671, 20, 0, 1);
+    assert.equal(stampBefore, "empty");
+    const newRegionPath = path.join(worldDir, "region", "r.10.0.mca");
+    fs.writeFileSync(
+      newRegionPath,
+      packMcaRegion([{ lx: 0, lz: 0, rawNbt: await buildChunkNbtBytes({ cx: 320, cz: 0 }) }]),
+    );
+    // Within 1s TTL, cache still serves cached "empty" stamp
+    const stampCached = computeTileRegionMtimeStamp(worldDir, "minecraft:overworld", 4671, 20, 0, 1);
+    assert.equal(stampCached, "empty", "Within 1,000ms TTL, stat cache should avoid redundant statSync");
+    // After invalidation, disk change is immediately visible!
+    invalidateTileRegionMtimeCache();
+    const stampAfter = computeTileRegionMtimeStamp(worldDir, "minecraft:overworld", 4671, 20, 0, 1);
+    assert.notEqual(stampAfter, "empty", "invalidateTileRegionMtimeCache() must immediately reflect new .mca file");
+  } finally {
+    await daemon.stop();
+    assert.equal(daemon.store.tilePool.getStats().activeWorkers, 0, "Zero hanging workers after stop()");
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(worldDir, { recursive: true, force: true });
   }
 });

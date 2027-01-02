@@ -274,6 +274,7 @@ import {
 } from "./world-delta.js";
 import {
   computeEffectiveMapRenderThreads,
+  invalidateTileRegionMtimeCache,
   WorldTileWorkerPool,
 } from "./world-tile-pool.js";
 
@@ -8641,6 +8642,7 @@ export class ProjectStore {
       await this.writePersistedState(nextState, state.record.revision);
 
       // Invalidate ALL in-memory caches and re-warm against the rebased base schematic!
+      invalidateTileRegionMtimeCache();
       this.cacheByProject.delete(opts.projectId);
       this.lightweightWindowCacheByProject.delete(opts.projectId);
       for (const key of [...this.binarySceneCache.keys()]) {
@@ -15465,6 +15467,7 @@ export class ProjectStore {
             : {}),
           ...(opts._debugHooks ? { _debugHooks: opts._debugHooks } : {}),
         });
+        invalidateTileRegionMtimeCache();
         this.externalLockBusyByKey.delete(worldKey);
       } catch (err) {
         if (err instanceof WorldLockBusyError || (err instanceof Error && err.message.includes("WORLD_IN_USE_BY_MINECRAFT"))) {
@@ -15543,6 +15546,7 @@ export class ProjectStore {
           txId: opts.txId.trim(),
           ...(opts._debugHooks ? { _debugHooks: opts._debugHooks } : {}),
         });
+        invalidateTileRegionMtimeCache();
         this.externalLockBusyByKey.delete(worldKey);
       } catch (err) {
         if (err instanceof WorldLockBusyError || (err instanceof Error && err.message.includes("WORLD_IN_USE_BY_MINECRAFT"))) {
@@ -15648,6 +15652,7 @@ export class ProjectStore {
           ...(opts._debugFaultInjection ? { _debugFaultInjection: opts._debugFaultInjection } : {}),
           ...(opts._debugHooks ? { _debugHooks: opts._debugHooks } : {}),
         });
+        invalidateTileRegionMtimeCache();
         this.externalLockBusyByKey.delete(worldKey);
       } catch (err) {
         if (err instanceof WorldLockBusyError || (err instanceof Error && err.message.includes("WORLD_IN_USE_BY_MINECRAFT"))) {
@@ -15896,6 +15901,7 @@ export class ProjectStore {
 
     return await this.mutex.runExclusive("__open_world__", async () => {
       return await withProjectFileLock(projectsRoot, async () => {
+        invalidateTileRegionMtimeCache();
         const existing = this.findExistingWholeWorldProject(realWorldDir);
         if (existing && existing.record.source.mode === "whole_world_ref") {
           const targetDim = opts.defaultDimensionId
@@ -16078,6 +16084,7 @@ export class ProjectStore {
     const state = this.readPersistedState(projectId);
     const ref = this.resolveProjectWholeWorldRef(state);
     const dim = dimensionId ? normalizeDimensionId(String(dimensionId)) : ref.defaultDimensionId;
+    invalidateTileRegionMtimeCache();
     const overview = await scanWorldMapOverview(ref.realWorldDir, {
       worldId: ref.worldId,
       dimensionId: dim,
@@ -16643,7 +16650,11 @@ export class ProjectStore {
       if (sx * sy * sz > DEFAULT_MAX_VOXELS) {
         const maxSy = Math.max(16, Math.floor(DEFAULT_MAX_VOXELS / Math.max(1, sx * sz)));
         const midY = Math.trunc(opts.center?.y ?? Math.floor((rawBounds.min.y + rawBounds.max.y) / 2));
-        const clampedMinY = Math.max(dimMinY, midY - Math.floor(maxSy / 2));
+        // Bias 30% below midY and 70% above midY so clicking a 2D terrain surface captures ground + superstructure above it
+        const clampedMinY = Math.max(
+          dimMinY,
+          Math.min(dimMaxY - maxSy + 1, midY - Math.floor(maxSy * 0.30)),
+        );
         const clampedMaxY = Math.min(dimMaxY, clampedMinY + maxSy - 1);
         rawBounds = {
           min: { x: rawBounds.min.x, y: clampedMinY, z: rawBounds.min.z },
@@ -16651,6 +16662,8 @@ export class ProjectStore {
         };
         sy = rawBounds.max.y - rawBounds.min.y + 1;
       }
+
+      invalidateTileRegionMtimeCache();
 
       // Single-pass world extraction + <2ms in-memory vertical air trim (no 2nd .mca read!)
       const extracted = await extractWorldWindowToIr(ref.realWorldDir, rawBounds, {
