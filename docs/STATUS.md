@@ -1,15 +1,15 @@
 # Renoblock 实时项目看板（唯一活状态 · 严控 <= 80 行）
 
-- **当前阶段**　**Wave R2-A（24 核零分配 `fflate` + 跳读懒 NBT 5× 提速 + 2D 着色器 Mipmap 修复 + HiDPI 物理像素 LOD + 无拼贴统一双层渲染 + 增量平移 `retainTiles` + 256 MiB 缓存与 `gzip-1` 线压缩 18.8× + 3D 点击高度锚点与无贴图纯色兜底）已全绿合入并推送 `origin/main`**；正在推进 **Wave R2-B（单 `.mca` 并行区域金字塔 + `.rbpy` 秒开缓存）→ Wave R2-C / P1（类 MC 动态流式 3D 区块引擎）**。
+- **当前阶段**　**Wave R2-A + Wave R2-B（24 核零分配 `fflate` + 跳读懒 NBT + 无拼贴 2D + 单 `.mca` 20 核 LPT 区域金字塔与 1.43 MiB `.rbpy` 持久化热开 + `zoom=16` 全图彩图）已全部全绿合入并推送 `origin/main`**；正在推进 **Wave R2-C / P1（Minecraft 式动态流式 3D 区块引擎，`RBM3` 单区块满高 384 格 + 常驻共享 3D 图集 + `VoxelEngine` 螺旋流式加载/卸载与 4..16 视距）**。
 - **唯一权威路线**　[IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)（三支柱战略 + 里程碑 C/D/E，`D-34` 拆分为 D3-A1 整档与 2D 总览 → P1 类 MC 动态流式 3D 区块引擎 → D3-A2 多文件与 POI/BE 真机解锁 → D3-B 整城多窗口）。WebUI 全面优化排入里程碑 E。
 - **项目约定**　GPL-3.0-only，已验证波次及时同步至 `origin`。
-- **最后更新**　2027-01-02 23:10
+- **最后更新**　2027-01-02 23:38
 
 ## 并行目录占用锁（动手前先登记，完工必释放）
 
 | 会话 / Worker | 独占目录或文件 | 任务简述 | 状态 |
 |---|---|---|---|
-| _（Wave R2-A 锁已全部释放；待登记 Wave R2-B）_ | — | Wave R2-A 已验证并推送至 `origin/main` | 空闲 |
+| _（Wave R2-B 锁已全部释放；待登记 Wave R2-C）_ | — | Wave R2-B 已验证并推送至 `origin/main` | 空闲 |
 
 ## 最近 5 项已完成里程碑
 
