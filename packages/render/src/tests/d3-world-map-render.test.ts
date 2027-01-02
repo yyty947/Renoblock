@@ -20,6 +20,7 @@ import {
   WORLD_MAP_HEADER_FRAGMENT_SHADER,
   WORLD_MAP_HEADER_VERTEX_SHADER,
   WORLD_MAP_TILE_FRAGMENT_SHADER,
+  WORLD_MAP_TILE_UNIFORMS,
   WORLD_MAP_TILE_VERTEX_SHADER,
   WORLD_MAP_TOP_ATLAS_HEADER_BYTES,
   WORLD_MAP_TOP_ATLAS_VERSION,
@@ -450,9 +451,50 @@ test("D3-A1 shaders & browser entry: GLSL 300 es invariants, shared Day/Night sn
     "contactAo",
     "elig == 2u",
     "elig == 3u",
+    "dFdx(texelPos)",
+    "dFdy(texelPos)",
+    "texture(uColorTex, vTexCoord)",
+    "texelFetch(uColorTex, p, 0)",
+    "texelsPerFrag > 1.02",
+    "mipSample.rgb / mipSample.a",
   ]) {
     assert.ok(WORLD_MAP_TILE_FRAGMENT_SHADER.includes(token), `WORLD_MAP_TILE_FRAGMENT_SHADER missing ${token}`);
   }
+
+  // Verify uniform control flow invariant: derivatives & hardware Mipmap texture() occur strictly BEFORE discard
+  const discardIdx = WORLD_MAP_TILE_FRAGMENT_SHADER.indexOf("discard;");
+  const dFdxIdx = WORLD_MAP_TILE_FRAGMENT_SHADER.indexOf("dFdx(texelPos)");
+  const dFdyIdx = WORLD_MAP_TILE_FRAGMENT_SHADER.indexOf("dFdy(texelPos)");
+  const mipTexIdx = WORLD_MAP_TILE_FRAGMENT_SHADER.indexOf("texture(uColorTex, vTexCoord)");
+  const exactFetchIdx = WORLD_MAP_TILE_FRAGMENT_SHADER.indexOf("texelFetch(uColorTex, p, 0)");
+  const unpremulIdx = WORLD_MAP_TILE_FRAGMENT_SHADER.indexOf("mipSample.rgb / mipSample.a");
+  assert.ok(discardIdx > 0, "Expected discard in WORLD_MAP_TILE_FRAGMENT_SHADER");
+  assert.ok(dFdxIdx >= 0 && dFdxIdx < discardIdx, "dFdx must run in uniform control flow before discard");
+  assert.ok(dFdyIdx >= 0 && dFdyIdx < discardIdx, "dFdy must run in uniform control flow before discard");
+  assert.ok(mipTexIdx >= 0 && mipTexIdx < discardIdx, "texture(uColorTex, vTexCoord) must run in uniform control flow before discard");
+  assert.ok(exactFetchIdx >= 0 && exactFetchIdx < discardIdx, "texelFetch(uColorTex, p, 0) must run before discard");
+  assert.ok(unpremulIdx > discardIdx, "Void-edge un-premultiplication should run after discard on surviving fragments");
+
+  // Verify WORLD_MAP_TILE_UNIFORMS remains 100% intact (zero breaking uniform changes)
+  assert.deepEqual(WORLD_MAP_TILE_UNIFORMS, {
+    rectNdc: "uRectNdc",
+    colorTex: "uColorTex",
+    heightTex: "uHeightTex",
+    lightTex: "uLightTex",
+    topTexMeta: "uTopTexMeta",
+    topTexArray: "uTopTexArray",
+    eligTex: "uEligTex",
+    tileSize: "uTileSize",
+    zoomLevel: "uZoomLevel",
+    pxPerBlock: "uPxPerBlock",
+    hasTopAtlas: "uHasTopAtlas",
+    nightMix: "uNightMix",
+    nightTemp: "uNightTemp",
+    dayLightMix: "uDayLightMix",
+    dimensionHasSkyLight: "uDimensionHasSkyLight",
+    showEligibility: "uShowEligibility",
+    overlayMode: "uOverlayMode",
+  });
 
   // Browser entry re-exports 2D shaders & RBTA binary codec with ZERO Node.js imports
   assert.equal(browserEntry.SHARED_DAY_NIGHT_LIGHTING_GLSL, SHARED_DAY_NIGHT_LIGHTING_GLSL);
@@ -657,6 +699,93 @@ test("D3-A1 WebGL2 real compilation & draw smoke: VOXEL, WORLD_MAP_HEADER, and W
         const hdrPx = new Uint8Array(32 * 32 * 4);
         gl.readPixels(0, 0, 32, 32, gl.RGBA, gl.UNSIGNED_BYTE, hdrPx);
 
+        // Live WebGL2 Mipmap verification on a 16x16 tile with gl.generateMipmap + LINEAR_MIPMAP_LINEAR:
+        //  - x=0..7: 1x1 checkerboard (240 vs 20) -> minification averages smoothly (~130), magnification stays sharp (240 / 20)
+        //  - x=8..9 & x=12..15: void (0,0,0,0, surfaceY=-32768)
+        //  - x=10..11: solid bright gold (220,200,80,255) -> half-void 4x4 mip block un-premultiplies cleanly with zero black fringe!
+        gl.useProgram(prog);
+        const M = 16;
+        const mipColor = new Uint8Array(M * M * 4);
+        const mipHeight = new Int16Array(M * M * 2);
+        const mipLight = new Uint8Array(M * M * 2);
+        const mipTopMeta = new Uint16Array(M * M);
+        for (let y = 0; y < M; y++) {
+          for (let x = 0; x < M; x++) {
+            const idx = y * M + x;
+            mipLight[idx * 2] = 0;
+            mipLight[idx * 2 + 1] = 255;
+            mipTopMeta[idx] = 0;
+            if (x < 8) {
+              const v = ((x + y) & 1) === 0 ? 240 : 20;
+              mipColor[idx * 4] = v;
+              mipColor[idx * 4 + 1] = v;
+              mipColor[idx * 4 + 2] = v;
+              mipColor[idx * 4 + 3] = 255;
+              mipHeight[idx * 2] = 64;
+              mipHeight[idx * 2 + 1] = 64;
+            } else if (x === 10 || x === 11) {
+              mipColor[idx * 4] = 220;
+              mipColor[idx * 4 + 1] = 200;
+              mipColor[idx * 4 + 2] = 80;
+              mipColor[idx * 4 + 3] = 255;
+              mipHeight[idx * 2] = 64;
+              mipHeight[idx * 2 + 1] = 64;
+            } else {
+              mipColor[idx * 4] = 0;
+              mipColor[idx * 4 + 1] = 0;
+              mipColor[idx * 4 + 2] = 0;
+              mipColor[idx * 4 + 3] = 0;
+              mipHeight[idx * 2] = -32768;
+              mipHeight[idx * 2 + 1] = -32768;
+            }
+          }
+        }
+
+        bindTex(0, gl.TEXTURE_2D);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, M, M, 0, gl.RGBA, gl.UNSIGNED_BYTE, mipColor);
+        gl.generateMipmap(gl.TEXTURE_2D);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR); // deliberate LINEAR to prove magnification still uses texelFetch!
+
+        bindTex(1, gl.TEXTURE_2D);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16I, M, M, 0, gl.RG_INTEGER, gl.SHORT, mipHeight);
+
+        bindTex(2, gl.TEXTURE_2D);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, M, M, 0, gl.RG, gl.UNSIGNED_BYTE, mipLight);
+
+        bindTex(3, gl.TEXTURE_2D);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16UI, M, M, 0, gl.RED_INTEGER, gl.UNSIGNED_SHORT, mipTopMeta);
+
+        gl.uniform4f(gl.getUniformLocation(prog, "uRectNdc"), -1, 1, 2, -2);
+        gl.uniform1f(gl.getUniformLocation(prog, "uTileSize"), M);
+        gl.uniform1f(gl.getUniformLocation(prog, "uPxPerBlock"), 1.0);
+        gl.uniform1f(gl.getUniformLocation(prog, "uHasTopAtlas"), 0.0);
+        gl.uniform1f(gl.getUniformLocation(prog, "uNightMix"), 0.0);
+        gl.uniform1f(gl.getUniformLocation(prog, "uDayLightMix"), 0.0);
+        gl.uniform1f(gl.getUniformLocation(prog, "uShowEligibility"), 0.0);
+        gl.uniform1i(gl.getUniformLocation(prog, "uOverlayMode"), 1); // shade-off: pure baseColor passthrough
+
+        // 1) Minification draw: 16x16 tile into 4x4 viewport (texelsPerFrag = 4.0 > 1.02)
+        gl.viewport(0, 0, 4, 4);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        const minPx = new Uint8Array(4 * 4 * 4);
+        gl.readPixels(0, 0, 4, 4, gl.RGBA, gl.UNSIGNED_BYTE, minPx);
+
+        // 2) Magnification draw: 16x16 tile into 32x32 viewport (texelsPerFrag = 0.5 <= 1.02)
+        gl.viewport(0, 0, 32, 32);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        const magPx = new Uint8Array(32 * 32 * 4);
+        gl.readPixels(0, 0, 32, 32, gl.RGBA, gl.UNSIGNED_BYTE, magPx);
+
         const glErr: number = gl.getError();
         // Sample land pixel near (0,0) -> x=4,y=28; biome-tinted grass at (1,0) -> x=12,y=28; deep water at (3,3) -> x=28,y=4
         const landOff = (28 * 32 + 4) * 4;
@@ -664,6 +793,13 @@ test("D3-A1 WebGL2 real compilation & draw smoke: VOXEL, WORLD_MAP_HEADER, and W
         const waterOff = (4 * 32 + 28) * 4;
         const hdrPopOff = (28 * 32 + 16) * 4;
         const hdrEmptyOff = (4 * 32 + 16) * 4;
+        // Minification samples in 4x4 viewport: col 0 = checkerboard, col 2 = half-void gold edge, col 3 = pure void
+        const minCheckerOff = (2 * 4 + 0) * 4;
+        const minVoidEdgeOff = (2 * 4 + 2) * 4;
+        const minVoidOff = (2 * 4 + 3) * 4;
+        // Magnification samples in 32x32 viewport at top row (y=31 -> texel y=0): x=1 -> texel(0,0)=240, x=2 -> texel(1,0)=20
+        const magBrightOff = (31 * 32 + 1) * 4;
+        const magDarkOff = (31 * 32 + 2) * 4;
         return {
           ok: glErr === gl.NO_ERROR,
           glErr,
@@ -673,6 +809,11 @@ test("D3-A1 WebGL2 real compilation & draw smoke: VOXEL, WORLD_MAP_HEADER, and W
           dayWater: [dayPx[waterOff] ?? 0, dayPx[waterOff + 1] ?? 0, dayPx[waterOff + 2] ?? 0] as [number, number, number],
           hdrPopAlpha: hdrPx[hdrPopOff + 3] ?? 0,
           hdrEmptyAlpha: hdrPx[hdrEmptyOff + 3] ?? 0,
+          minChecker: [minPx[minCheckerOff] ?? 0, minPx[minCheckerOff + 1] ?? 0, minPx[minCheckerOff + 2] ?? 0] as [number, number, number],
+          minVoidEdge: [minPx[minVoidEdgeOff] ?? 0, minPx[minVoidEdgeOff + 1] ?? 0, minPx[minVoidEdgeOff + 2] ?? 0] as [number, number, number],
+          minVoidAlpha: minPx[minVoidOff + 3] ?? 0,
+          magBright: [magPx[magBrightOff] ?? 0, magPx[magBrightOff + 1] ?? 0, magPx[magBrightOff + 2] ?? 0] as [number, number, number],
+          magDark: [magPx[magDarkOff] ?? 0, magPx[magDarkOff + 1] ?? 0, magPx[magDarkOff + 2] ?? 0] as [number, number, number],
         };
       },
       {
@@ -699,6 +840,21 @@ test("D3-A1 WebGL2 real compilation & draw smoke: VOXEL, WORLD_MAP_HEADER, and W
     // Header shader draws populated north half and discards empty south half cleanly
     assert.ok(r.hdrPopAlpha > 200, `Expected populated header chunk alpha > 200, got ${r.hdrPopAlpha}`);
     assert.equal(r.hdrEmptyAlpha, 0, `Expected ungenerated header chunk discarded (alpha=0), got ${r.hdrEmptyAlpha}`);
+    // Minification: 1x1 checkerboard (240/20) averages smoothly via hardware Mipmap (~130) instead of raw 20 or 240 moire
+    assert.ok(
+      r.minChecker[0] >= 105 && r.minChecker[0] <= 155,
+      `Expected mipmapped checkerboard average ~130 during minification, got ${JSON.stringify(r.minChecker)}`,
+    );
+    // Minification at void boundary: un-premultiplying mipSample.rgb / mipSample.a restores full gold (220,200,80) with zero black fringe
+    assert.ok(
+      r.minVoidEdge[0] >= 200 && r.minVoidEdge[1] >= 180 && r.minVoidEdge[2] >= 65 && r.minVoidEdge[2] <= 95,
+      `Expected un-premultiplied void-edge gold ~(220,200,80) with no dark fringe, got ${JSON.stringify(r.minVoidEdge)}`,
+    );
+    // Void cells remain pixel-exact discarded
+    assert.equal(r.minVoidAlpha, 0, `Expected pure void cell discarded during minification, got alpha=${r.minVoidAlpha}`);
+    // Magnification (texelsPerFrag <= 1.02): texelFetch keeps razor-sharp block edges (240 vs 20) even with MAG_FILTER=LINEAR
+    assert.deepEqual(r.magBright, [240, 240, 240], `Expected razor-sharp magnified bright texel, got ${JSON.stringify(r.magBright)}`);
+    assert.deepEqual(r.magDark, [20, 20, 20], `Expected razor-sharp magnified dark texel, got ${JSON.stringify(r.magDark)}`);
   } finally {
     await browser.close();
   }

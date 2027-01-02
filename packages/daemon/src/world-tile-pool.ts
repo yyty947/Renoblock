@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
+import { gzipSync } from "fflate";
 import {
   decodeWorldMapTileBinary,
   WORLD_MAP_TILE_SIZE,
@@ -33,8 +34,46 @@ import {
   type TileWorkerSetPaletteMessage,
 } from "./world-tile-worker.js";
 
-const DEFAULT_MEMORY_CACHE_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB bounded byte LRU
+const DEFAULT_MEMORY_CACHE_MAX_BYTES = 256 * 1024 * 1024; // 256 MiB bounded byte LRU
 const MAX_SHARED_PALETTE_CACHE_ENTRIES = 8;
+const TILE_REGION_MTIME_CACHE_TTL_MS = 1000;
+const TILE_REGION_MTIME_CACHE_MAX_ENTRIES = 4096;
+
+interface TileRegionStatCacheEntry {
+  readonly expiresAtMs: number;
+  readonly stamp: string | null;
+}
+
+const tileRegionMtimeCache = new Map<string, TileRegionStatCacheEntry>();
+const tileWireGzipCache = new WeakMap<Uint8Array, Uint8Array | null>();
+
+/** Clears the 1,000ms per-file `.mca` stat cache so post-writeback / reload reads see disk changes immediately. */
+export function invalidateTileRegionMtimeCache(): void {
+  tileRegionMtimeCache.clear();
+}
+
+/**
+ * Compresses an RBT2 tile binary for HTTP wire transport using fast gzip-1 (`fflate.gzipSync`),
+ * cached in a `WeakMap` keyed by the cached raw `Uint8Array` (auto-GCs on LRU eviction).
+ * Returns `frameType: 3` only when gzip saves >15% (`gz.byteLength < raw.byteLength * 0.85`);
+ * otherwise falls back to `frameType: 1` with the raw buffer.
+ */
+export function compressTileForWire(raw: Uint8Array): {
+  readonly frameType: 1 | 3;
+  readonly payload: Uint8Array;
+} {
+  if (tileWireGzipCache.has(raw)) {
+    const cached = tileWireGzipCache.get(raw);
+    return cached ? { frameType: 3, payload: cached } : { frameType: 1, payload: raw };
+  }
+  const gz = gzipSync(raw, { level: 1, mtime: 0 });
+  if (gz.byteLength < raw.byteLength * 0.85) {
+    tileWireGzipCache.set(raw, gz);
+    return { frameType: 3, payload: gz };
+  }
+  tileWireGzipCache.set(raw, null);
+  return { frameType: 1, payload: raw };
+}
 
 const WORKER_SCRIPT_URL = new URL("./world-tile-worker.js", import.meta.url);
 
@@ -64,7 +103,10 @@ export function computeEffectiveMapRenderThreads(configured?: number): {
     typeof configured === "number" && Number.isFinite(configured)
       ? Math.max(0, Math.trunc(configured))
       : 0;
-  const autoDefault = Math.max(1, Math.min(Math.floor(cpuThreads / 2), 16));
+  const autoDefault =
+    cpuThreads <= 6
+      ? Math.max(1, Math.floor(cpuThreads / 2))
+      : Math.min(20, Math.max(4, cpuThreads - 4));
   const effectiveThreads = cfg > 0 ? Math.max(1, Math.min(cfg, cpuThreads)) : autoDefault;
   return { cpuThreads, configuredThreads: cfg, effectiveThreads };
 }
@@ -148,6 +190,7 @@ interface WorkerSlot {
 interface ActiveOrQueuedJob {
   readonly reqId: number;
   readonly cacheKey: string;
+  readonly tileCoordKey: string;
   readonly diskPath: string;
   readonly packFingerprint: string;
   readonly scopeKey: string;
@@ -163,9 +206,43 @@ function floorDiv(n: number, d: number): number {
   return Math.floor(n / d);
 }
 
+function statTileRegionCached(
+  filePath: string,
+  rx: number,
+  rz: number,
+  nowMs: number,
+): string | null {
+  const cached = tileRegionMtimeCache.get(filePath);
+  if (cached && nowMs < cached.expiresAtMs) {
+    return cached.stamp;
+  }
+  let stamp: string | null = null;
+  try {
+    const st = fs.statSync(filePath);
+    stamp = `${rx},${rz}:${Math.trunc(st.mtimeMs)}:${st.size}`;
+  } catch {
+    // Region absent
+    stamp = null;
+  }
+  if (tileRegionMtimeCache.has(filePath)) {
+    tileRegionMtimeCache.delete(filePath);
+  } else if (tileRegionMtimeCache.size >= TILE_REGION_MTIME_CACHE_MAX_ENTRIES) {
+    const oldestKey = tileRegionMtimeCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      tileRegionMtimeCache.delete(oldestKey);
+    }
+  }
+  tileRegionMtimeCache.set(filePath, {
+    expiresAtMs: nowMs + TILE_REGION_MTIME_CACHE_TTL_MS,
+    stamp,
+  });
+  return stamp;
+}
+
 /**
  * Computes a fast read-only region file mtime+size stamp covering all `.mca` files overlapping
  * the requested tile `(tileX, tileZ, zoomLevel)` so any disk change automatically invalidates cache.
+ * Uses a 1,000ms per-file `statSync` cache (capped at 4096 entries) to avoid redundant syscalls across batch tiles.
  */
 export function computeTileRegionMtimeStamp(
   worldDir: string,
@@ -187,15 +264,14 @@ export function computeTileRegionMtimeStamp(
   const minRz = floorDiv(minBlockZ, 512);
   const maxRz = floorDiv(maxBlockZ, 512);
 
+  const nowMs = performance.now();
   const parts: string[] = [];
   for (let rz = minRz; rz <= maxRz; rz++) {
     for (let rx = minRx; rx <= maxRx; rx++) {
       const p = path.join(regionDir, `r.${rx}.${rz}.mca`);
-      try {
-        const st = fs.statSync(p);
-        parts.push(`${rx},${rz}:${Math.trunc(st.mtimeMs)}:${st.size}`);
-      } catch {
-        // Region absent
+      const stamp = statTileRegionCached(p, rx, rz, nowMs);
+      if (stamp !== null) {
+        parts.push(stamp);
       }
     }
   }
@@ -479,6 +555,9 @@ export class WorldTileWorkerPool {
   // Main-thread shared palette snapshot + RBTA top-atlas cache by packFingerprint
   private readonly sharedPaletteCache = new Map<string, SharedPaletteCacheEntry>();
 
+  // Tracked non-blocking disk cache writes so shutdown() drains cleanly without blocking streaming
+  private readonly pendingDiskWrites = new Set<Promise<void>>();
+
   constructor(opts: WorldTilePoolOptions) {
     this.homeDir = path.resolve(opts.homeDir);
     this.maxMemoryCacheBytes = Math.max(
@@ -604,25 +683,46 @@ export class WorldTileWorkerPool {
   /**
    * Cancels BOTH queued AND currently-running worker tile jobs belonging to older viewport generations
    * (`job.scopeKey === scopeKey && job.generation < minGeneration`) using `<10ms` SAB atomic preemption.
+   * When `retainTileCoordKeys` contains `job.tileCoordKey`, preserves the job and promotes its generation
+   * to `Math.max(job.generation, minGeneration)` instead of cancelling it.
    */
-  cancelOlderGenerations(scopeKey: string, minGeneration: number): number {
+  cancelOlderGenerations(
+    scopeKey: string,
+    minGeneration: number,
+    retainTileCoordKeys?: ReadonlySet<string>,
+  ): number {
     let cancelled = 0;
+    let promotedQueued = false;
 
-    // 1. Reject & remove stale queued jobs
+    // 1. Reject & remove stale queued jobs (promoting retained same-zoom tiles instead of cancelling)
     for (let i = this.queue.length - 1; i >= 0; i--) {
       const job = this.queue[i]!;
       if (job.scopeKey === scopeKey && job.generation < minGeneration) {
+        if (retainTileCoordKeys?.has(job.tileCoordKey)) {
+          job.generation = Math.max(job.generation, minGeneration);
+          promotedQueued = true;
+          continue;
+        }
         this.queue.splice(i, 1);
         this.cancelJobInternal(job, new TileRequestCancelledError("TILE_REQUEST_CANCELLED_STALE_GENERATION"));
         cancelled++;
       }
     }
+    if (promotedQueued && this.queue.length > 1) {
+      this.queue.sort((a, b) =>
+        a.generation !== b.generation ? b.generation - a.generation : a.priority - b.priority,
+      );
+    }
 
-    // 2. Atomically preempt stale running jobs on active worker slots
+    // 2. Atomically preempt stale running jobs on active worker slots (promoting retained tiles)
     for (const slot of this.workers.values()) {
       if (slot.activeReqId === null) continue;
       const job = this.activeJobsByReqId.get(slot.activeReqId);
       if (job && job.scopeKey === scopeKey && job.generation < minGeneration) {
+        if (retainTileCoordKeys?.has(job.tileCoordKey)) {
+          job.generation = Math.max(job.generation, minGeneration);
+          continue;
+        }
         Atomics.store(slot.cancelView, 0, job.reqId);
         this.activeJobsByReqId.delete(job.reqId);
         this.cancelJobInternal(job, new TileRequestCancelledError("TILE_REQUEST_CANCELLED_STALE_GENERATION"));
@@ -633,11 +733,20 @@ export class WorldTileWorkerPool {
     return cancelled;
   }
 
-  /** Clears in-memory LRU tile, shared palette, and top-atlas caches (e.g. on resource pack refresh). */
+  /** Fast gzip-1 wire compression cached by raw tile buffer identity (`WeakMap`, auto-GC on LRU eviction). */
+  compressTileForWire(raw: Uint8Array): {
+    readonly frameType: 1 | 3;
+    readonly payload: Uint8Array;
+  } {
+    return compressTileForWire(raw);
+  }
+
+  /** Clears in-memory LRU tile, shared palette, top-atlas, and 1s region mtime caches. */
   clearMemoryCaches(): void {
     this.memoryCache.clear();
     this.memoryCacheBytes = 0;
     this.sharedPaletteCache.clear();
+    invalidateTileRegionMtimeCache();
     for (const slot of this.workers.values()) {
       slot.sentPaletteFingerprints.clear();
     }
@@ -756,18 +865,25 @@ export class WorldTileWorkerPool {
   }
 
   private writeDiskCacheBestEffort(diskPath: string, bytes: Uint8Array): void {
-    try {
-      fs.mkdirSync(path.dirname(diskPath), { recursive: true });
-      const tmp = `${diskPath}.tmp_${process.pid}_${crypto.randomBytes(3).toString("hex")}`;
-      fs.writeFileSync(tmp, bytes);
+    if (this.isShuttingDown) return;
+    const tmp = `${diskPath}.tmp_${process.pid}_${crypto.randomBytes(3).toString("hex")}`;
+    const task = (async () => {
       try {
-        fs.renameSync(tmp, diskPath);
+        await fs.promises.mkdir(path.dirname(diskPath), { recursive: true });
+        await fs.promises.writeFile(tmp, bytes);
+        try {
+          await fs.promises.rename(tmp, diskPath);
+        } catch {
+          await fs.promises.rm(tmp, { force: true }).catch(() => {});
+        }
       } catch {
-        fs.rmSync(tmp, { force: true });
+        await fs.promises.rm(tmp, { force: true }).catch(() => {});
       }
-    } catch {
-      // Non-fatal disk cache write error
-    }
+    })();
+    this.pendingDiskWrites.add(task);
+    void task.finally(() => {
+      this.pendingDiskWrites.delete(task);
+    });
   }
 
   /**
@@ -967,6 +1083,7 @@ export class WorldTileWorkerPool {
     const job: ActiveOrQueuedJob = {
       reqId,
       cacheKey: fullCacheKey,
+      tileCoordKey: `${req.zoomLevel}:${req.tileX},${req.tileZ}`,
       diskPath,
       packFingerprint: req.packFingerprint,
       scopeKey: req.scopeKey ?? `${req.worldId}:${req.dimensionId}`,
@@ -1229,10 +1346,14 @@ export class WorldTileWorkerPool {
 
     const toTerminate = [...this.workers.values()];
     this.workers.clear();
-    await Promise.allSettled(toTerminate.map((slot) => slot.worker.terminate()));
+    await Promise.allSettled([
+      ...toTerminate.map((slot) => slot.worker.terminate()),
+      ...this.pendingDiskWrites,
+    ]);
     this.memoryCache.clear();
     this.memoryCacheBytes = 0;
     this.sharedPaletteCache.clear();
     this.inFlightJobsByKey.clear();
+    invalidateTileRegionMtimeCache();
   }
 }

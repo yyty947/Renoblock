@@ -263,15 +263,29 @@ int sampleSeabedY(ivec2 coord, int fallbackY, int tileMax) {
 
 void main() {
   int tileMax = max(0, int(uTileSize) - 1);
-  ivec2 p = clamp(ivec2(floor(vTexCoord * uTileSize)), ivec2(0), ivec2(tileMax));
+  vec2 texelPos = vTexCoord * uTileSize;
+  ivec2 p = clamp(ivec2(floor(texelPos)), ivec2(0), ivec2(tileMax));
+
+  // Keep screen-space derivatives and hardware Mipmap sampling in uniform control flow
+  // BEFORE discard so 2x2 GPU fragment quads never glitch along unloaded/void chunk edges.
+  float texelsPerFrag = max(length(dFdx(texelPos)), length(dFdy(texelPos)));
+  vec4 mipSample = texture(uColorTex, vTexCoord);
+  vec4 exactColor = texelFetch(uColorTex, p, 0);
 
   ivec2 hCenter = texelFetch(uHeightTex, p, 0).rg;
   int surfaceY = hCenter.r;
   int seabedY = hCenter.g;
-  vec4 baseColor = texelFetch(uColorTex, p, 0);
 
-  // 1) Empty / void cells: discard cleanly
-  if (surfaceY <= -32000 || baseColor.a < 0.01) discard;
+  // 1) Empty / void cells: discard cleanly using pixel-exact height & alpha
+  if (surfaceY <= -32000 || exactColor.a < 0.01) discard;
+
+  // Use hardware trilinear Mipmap when minifying (anti-moiré) with void-edge un-premultiplication;
+  // keep pixel-exact texelFetch at 1:1 / magnification for razor-sharp Minecraft block edges.
+  vec4 baseColor = exactColor;
+  if (texelsPerFrag > 1.02) {
+    vec3 mipRgb = (mipSample.a > 0.01) ? clamp(mipSample.rgb / mipSample.a, 0.0, 1.0) : exactColor.rgb;
+    baseColor = vec4(mipRgb, exactColor.a);
+  }
 
   int waterDepth = max(0, surfaceY - seabedY);
   vec3 albedo = baseColor.rgb;

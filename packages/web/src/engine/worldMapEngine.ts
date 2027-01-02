@@ -101,11 +101,21 @@ interface TileGpuEntry {
   readonly tileSize: number;
   readonly eligibilityGridSize: number;
   readonly eligibilityGrid: Uint8Array;
+  readonly surfaceHeight?: Int16Array;
   readonly colorTex: WebGLTexture;
   readonly heightTex: WebGLTexture;
   readonly lightTex: WebGLTexture;
   readonly topMetaTex: WebGLTexture | null;
   readonly eligTex: WebGLTexture;
+}
+
+interface ActiveTileStream {
+  readonly controller: AbortController;
+  readonly prefix: string;
+  readonly zoom: WorldMapZoomLevel;
+  readonly generation: number;
+  readonly pendingKeys: Set<string>;
+  readonly pendingCoords: Map<string, { readonly tileX: number; readonly tileZ: number }>;
 }
 
 interface FlyAnimState {
@@ -121,7 +131,16 @@ interface FlyAnimState {
 
 const MIN_PX_PER_BLOCK = 0.02;
 const MAX_PX_PER_BLOCK = 32;
-const MAX_CACHED_TILES = 256;
+const MAX_CACHED_TILES = 512;
+const ZOOM_BUCKET_SOFT_CAPS: Readonly<Record<WorldMapZoomLevel, number>> = {
+  1: 256,
+  2: 128,
+  4: 64,
+  8: 48,
+  16: 16,
+};
+const MAX_POOLED_TEXTURES_PER_KIND = 64;
+const MAX_CONCURRENT_STREAMS = 3;
 const MAX_TILES_PER_STREAM = 128;
 const STREAM_DEBOUNCE_MS = 100;
 const LOADING_COUNT_THROTTLE_MS = 100;
@@ -137,14 +156,15 @@ function clamp(v: number, lo: number, hi: number): number {
 }
 
 /**
- * Aligns 2D LOD tier thresholds 1:1 with `Querz/mcaselector`.
- * Returns `null` at `<= 0.0625 px/block` (Header-Only mode: draw Pass-1 silhouettes + cached tiles, zero decode requests).
+ * Aligns 2D LOD tier thresholds 1:1 with `Querz/mcaselector` using physical screen pixels per block
+ * (`pxPerBlock * currentDpr`) so HiDPI displays (150%/200%) stay crisp instead of stretching coarse tiles.
+ * Returns `null` at `<= 0.0625` physical px/block (Header-Only mode: Pass-1 silhouettes + cached tiles, zero decode requests).
  */
-function chooseZoomLevel(pxPerBlock: number): WorldMapZoomLevel | null {
-  if (pxPerBlock > 0.5) return 1;
-  if (pxPerBlock > 0.25) return 2;
-  if (pxPerBlock > 0.125) return 4;
-  if (pxPerBlock > 0.0625) return 8;
+function chooseZoomLevel(physicalPxPerBlock: number): WorldMapZoomLevel | null {
+  if (physicalPxPerBlock > 0.5) return 1;
+  if (physicalPxPerBlock > 0.25) return 2;
+  if (physicalPxPerBlock > 0.125) return 4;
+  if (physicalPxPerBlock > 0.0625) return 8;
   return null;
 }
 
@@ -258,13 +278,25 @@ export class WorldMapEngine {
   private readonly tileCache = new Map<string, TileGpuEntry>();
   private readonly failedTileUntil = new Map<string, number>();
 
-  // Single-connection streaming & viewport-generation debounce state
+  // Reusable 256x256 height staging buffer & pooled WebGL textures (recycled via texSubImage2D)
+  private readonly heightScratch256 = new Int16Array(WORLD_MAP_TILE_SIZE * WORLD_MAP_TILE_SIZE * 2);
+  private readonly freeColorTex256: WebGLTexture[] = [];
+  private readonly freeHeightTex256: WebGLTexture[] = [];
+  private readonly freeLightTex256: WebGLTexture[] = [];
+  private readonly freeTopMetaTex256: WebGLTexture[] = [];
+  private readonly freeEligTex16: WebGLTexture[] = [];
+
+  // Incremental multi-stream & viewport-generation debounce state (max 3 concurrent same-zoom streams)
   private viewportGeneration = 0;
-  private activeStreamAbort: AbortController | null = null;
+  private readonly activeStreams = new Set<ActiveTileStream>();
   private activeStreamPrefix = "";
   private activeStreamZoom: WorldMapZoomLevel | null = null;
-  private readonly activeStreamPendingKeys = new Set<string>();
+  private lastStreamPrefix = "";
+  private lastStreamZoom: WorldMapZoomLevel | null = null;
+  private deferredStreamPending = false;
   private streamDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private failedRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private failedRetryAtMs = Infinity;
   private pendingImmediateStream = true;
 
   // Throttled loading-count callback (avoids React re-render storm on rapid tile arrivals)
@@ -601,7 +633,7 @@ export class WorldMapEngine {
       this.clearAllTiles();
       this.pendingImmediateStream = true;
     } else if (prevPrefix !== nextPrefix) {
-      this.abortActiveStream();
+      this.abortAllStreams();
       const onlyCutYChanged =
         prev.projectId === next.projectId &&
         prev.dimensionId === next.dimensionId &&
@@ -693,10 +725,10 @@ export class WorldMapEngine {
       pxPerBlock: nextPx,
     };
     this.webglDirty = true;
-    // Immediately abort an active stream if we crossed a LOD tier or entered Header-Only mode
-    const nextZoom = chooseZoomLevel(nextPx);
-    if (this.activeStreamAbort && (nextZoom === null || nextZoom !== this.activeStreamZoom)) {
-      this.abortActiveStream();
+    // Immediately abort active streams if we crossed a LOD tier or entered Header-Only mode
+    const nextZoom = chooseZoomLevel(nextPx * this.currentDpr);
+    if (this.activeStreams.size > 0 && (nextZoom === null || nextZoom !== this.activeStreamZoom)) {
+      this.abortAllStreams();
     }
     this.scheduleDebouncedStream(STREAM_DEBOUNCE_MS);
     this.callbacks.onCameraChange?.(this.camera);
@@ -714,9 +746,9 @@ export class WorldMapEngine {
       return;
     }
     this.clearStreamDebounce();
-    const targetZoom = chooseZoomLevel(toPx);
-    if (this.activeStreamAbort && (targetZoom === null || targetZoom !== this.activeStreamZoom)) {
-      this.abortActiveStream();
+    const targetZoom = chooseZoomLevel(toPx * this.currentDpr);
+    if (this.activeStreams.size > 0 && (targetZoom === null || targetZoom !== this.activeStreamZoom)) {
+      this.abortAllStreams();
     }
     this.flyAnim = {
       startMs: performance.now(),
@@ -801,6 +833,40 @@ export class WorldMapEngine {
     return this.isChunkPopulated(cx, cz) ? WORLD_MAP_ELIG_GREEN : WORLD_MAP_ELIG_EMPTY;
   }
 
+  /**
+   * Samples exact surface block Y at world coordinates `(wx, wz)` from the finest cached tile
+   * matching the current query prefix. Returns `null` if uncached or empty/void.
+   */
+  sampleSurfaceHeightAt(wx: number, wz: number): number | null {
+    if (!Number.isFinite(wx) || !Number.isFinite(wz)) return null;
+    const prefix = this.currentQueryPrefix();
+    const bx = Math.floor(wx);
+    const bz = Math.floor(wz);
+
+    let bestTile: TileGpuEntry | null = null;
+    for (const entry of this.tileCache.values()) {
+      if (entry.queryPrefix !== prefix || !entry.surfaceHeight) continue;
+      if (bestTile && entry.zoomLevel >= bestTile.zoomLevel) continue;
+      const span = entry.tileSize * entry.zoomLevel;
+      const x0 = entry.tileX * span;
+      const z0 = entry.tileZ * span;
+      if (bx < x0 || bx >= x0 + span || bz < z0 || bz >= z0 + span) {
+        continue;
+      }
+      bestTile = entry;
+      if (entry.zoomLevel === 1) break;
+    }
+
+    if (!bestTile?.surfaceHeight) return null;
+    const span = bestTile.tileSize * bestTile.zoomLevel;
+    const x0 = bestTile.tileX * span;
+    const z0 = bestTile.tileZ * span;
+    const px = clamp(Math.floor((bx - x0) / bestTile.zoomLevel), 0, bestTile.tileSize - 1);
+    const pz = clamp(Math.floor((bz - z0) / bestTile.zoomLevel), 0, bestTile.tileSize - 1);
+    const h = bestTile.surfaceHeight[pz * bestTile.tileSize + px];
+    return h !== undefined && h > WORLD_MAP_EMPTY_HEIGHT ? h : null;
+  }
+
   resize(): void {
     if (this.disposed) return;
     const rect = this.glCanvas.getBoundingClientRect();
@@ -810,6 +876,7 @@ export class WorldMapEngine {
     const pxW = Math.max(1, Math.round(cssW * dpr));
     const pxH = Math.max(1, Math.round(cssH * dpr));
 
+    const dprChanged = Math.abs(this.currentDpr - dpr) > 1e-4;
     this.viewCssW = cssW;
     this.viewCssH = cssH;
     this.currentDpr = dpr;
@@ -823,8 +890,14 @@ export class WorldMapEngine {
       this.overlayCanvas.width = pxW;
       this.overlayCanvas.height = pxH;
     }
+    if (dprChanged) {
+      const nextZoom = chooseZoomLevel(this.camera.pxPerBlock * this.currentDpr);
+      if (this.activeStreams.size > 0 && (nextZoom === null || nextZoom !== this.activeStreamZoom)) {
+        this.abortAllStreams();
+      }
+    }
     this.webglDirty = true;
-    if (sizeChanged && !this.pendingImmediateStream) {
+    if ((sizeChanged || dprChanged) && !this.pendingImmediateStream) {
       this.scheduleDebouncedStream(STREAM_DEBOUNCE_MS);
     }
     this.renderNow(performance.now());
@@ -886,21 +959,33 @@ export class WorldMapEngine {
     const gl = this.gl;
     const size = tile.tileSize;
     const n = size * size;
+    const isStandard256 = size === WORLD_MAP_TILE_SIZE;
 
     // 1. Color RGBA8 with trilinear Mipmaps (anti-moiré downscaling + razor-sharp NEAREST zoom-in)
-    const colorTex = gl.createTexture();
-    if (!colorTex) throw new Error("Failed to allocate tile color texture");
-    gl.bindTexture(gl.TEXTURE_2D, colorTex);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, tile.colorRgba);
-    gl.generateMipmap(gl.TEXTURE_2D);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    let colorTex: WebGLTexture;
+    const recycledColor = isStandard256 ? this.freeColorTex256.pop() : undefined;
+    if (recycledColor) {
+      colorTex = recycledColor;
+      gl.bindTexture(gl.TEXTURE_2D, colorTex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, size, size, gl.RGBA, gl.UNSIGNED_BYTE, tile.colorRgba);
+      gl.generateMipmap(gl.TEXTURE_2D);
+    } else {
+      const freshColor = gl.createTexture();
+      if (!freshColor) throw new Error("Failed to allocate tile color texture");
+      colorTex = freshColor;
+      gl.bindTexture(gl.TEXTURE_2D, colorTex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, tile.colorRgba);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    }
 
-    // 2. Interleaved RG16I Height (r=surfaceY, g=seabedY)
-    const heightInterleaved = new Int16Array(n * 2);
+    // 2. Interleaved RG16I Height (r=surfaceY, g=seabedY) using reusable 256x256 staging scratch buffer
+    const heightInterleaved = isStandard256 ? this.heightScratch256 : new Int16Array(n * 2);
     if (tile.surfaceHeight && tile.seabedHeight) {
       for (let i = 0; i < n; i++) {
         heightInterleaved[i * 2] = tile.surfaceHeight[i]!;
@@ -914,15 +999,25 @@ export class WorldMapEngine {
         heightInterleaved[i * 2 + 1] = h;
       }
     }
-    const heightTex = gl.createTexture();
-    if (!heightTex) throw new Error("Failed to allocate tile height texture");
-    gl.bindTexture(gl.TEXTURE_2D, heightTex);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16I, size, size, 0, gl.RG_INTEGER, gl.SHORT, heightInterleaved);
+    let heightTex: WebGLTexture;
+    const recycledHeight = isStandard256 ? this.freeHeightTex256.pop() : undefined;
+    if (recycledHeight) {
+      heightTex = recycledHeight;
+      gl.bindTexture(gl.TEXTURE_2D, heightTex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, size, size, gl.RG_INTEGER, gl.SHORT, heightInterleaved);
+    } else {
+      const freshHeight = gl.createTexture();
+      if (!freshHeight) throw new Error("Failed to allocate tile height texture");
+      heightTex = freshHeight;
+      gl.bindTexture(gl.TEXTURE_2D, heightTex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16I, size, size, 0, gl.RG_INTEGER, gl.SHORT, heightInterleaved);
+    }
 
     // 3. Light RG8 (LINEAR filterable: r=blockLight/15, g=skyLight/15)
     let lightBytes = tile.lightRg;
@@ -933,22 +1028,52 @@ export class WorldMapEngine {
         lightBytes[i * 2 + 1] = 255;
       }
     }
-    const lightTex = gl.createTexture();
-    if (!lightTex) throw new Error("Failed to allocate tile light texture");
-    gl.bindTexture(gl.TEXTURE_2D, lightTex);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, size, size, 0, gl.RG, gl.UNSIGNED_BYTE, lightBytes);
+    let lightTex: WebGLTexture;
+    const recycledLight = isStandard256 ? this.freeLightTex256.pop() : undefined;
+    if (recycledLight) {
+      lightTex = recycledLight;
+      gl.bindTexture(gl.TEXTURE_2D, lightTex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, size, size, gl.RG, gl.UNSIGNED_BYTE, lightBytes);
+    } else {
+      const freshLight = gl.createTexture();
+      if (!freshLight) throw new Error("Failed to allocate tile light texture");
+      lightTex = freshLight;
+      gl.bindTexture(gl.TEXTURE_2D, lightTex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, size, size, 0, gl.RG, gl.UNSIGNED_BYTE, lightBytes);
+    }
 
     // 4. Optional topTexMeta R16UI
-    const topMetaTex = tile.topTexMeta ? this.createR16UITexture(size, size, tile.topTexMeta) : null;
+    let topMetaTex: WebGLTexture | null = null;
+    if (tile.topTexMeta) {
+      const recycledTopMeta = isStandard256 ? this.freeTopMetaTex256.pop() : undefined;
+      if (recycledTopMeta) {
+        topMetaTex = recycledTopMeta;
+        gl.bindTexture(gl.TEXTURE_2D, topMetaTex);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, size, size, gl.RED_INTEGER, gl.UNSIGNED_SHORT, tile.topTexMeta);
+      } else {
+        topMetaTex = this.createR16UITexture(size, size, tile.topTexMeta);
+      }
+    }
 
     // 5. Eligibility R8UI (default 16x16)
     const eligSize = Math.max(1, tile.eligibilityGridSize);
-    const eligTex = this.createR8UITexture(eligSize, eligSize, tile.eligibilityGrid);
+    let eligTex: WebGLTexture;
+    const recycledElig = eligSize === 16 ? this.freeEligTex16.pop() : undefined;
+    if (recycledElig) {
+      eligTex = recycledElig;
+      gl.bindTexture(gl.TEXTURE_2D, eligTex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, eligSize, eligSize, gl.RED_INTEGER, gl.UNSIGNED_BYTE, tile.eligibilityGrid);
+    } else {
+      eligTex = this.createR8UITexture(eligSize, eligSize, tile.eligibilityGrid);
+    }
 
     gl.bindTexture(gl.TEXTURE_2D, null);
 
@@ -961,6 +1086,7 @@ export class WorldMapEngine {
       tileSize: size,
       eligibilityGridSize: eligSize,
       eligibilityGrid: tile.eligibilityGrid,
+      ...(tile.surfaceHeight ? { surfaceHeight: tile.surfaceHeight } : {}),
       colorTex,
       heightTex,
       lightTex,
@@ -969,13 +1095,40 @@ export class WorldMapEngine {
     };
   }
 
-  private destroyTileGpu(entry: TileGpuEntry): void {
+  private releaseOrRecycleTex(tex: WebGLTexture, pool: WebGLTexture[], canRecycle: boolean): void {
+    if (canRecycle && pool.length < MAX_POOLED_TEXTURES_PER_KIND) {
+      pool.push(tex);
+    } else {
+      this.gl.deleteTexture(tex);
+    }
+  }
+
+  private destroyTileGpu(entry: TileGpuEntry, recycle = true): void {
+    const canRecycle256 = recycle && !this.disposed && entry.tileSize === WORLD_MAP_TILE_SIZE;
+    this.releaseOrRecycleTex(entry.colorTex, this.freeColorTex256, canRecycle256);
+    this.releaseOrRecycleTex(entry.heightTex, this.freeHeightTex256, canRecycle256);
+    this.releaseOrRecycleTex(entry.lightTex, this.freeLightTex256, canRecycle256);
+    if (entry.topMetaTex) {
+      this.releaseOrRecycleTex(entry.topMetaTex, this.freeTopMetaTex256, canRecycle256);
+    }
+    const canRecycleElig16 = recycle && !this.disposed && entry.eligibilityGridSize === 16;
+    this.releaseOrRecycleTex(entry.eligTex, this.freeEligTex16, canRecycleElig16);
+  }
+
+  private clearTexturePools(): void {
     const gl = this.gl;
-    gl.deleteTexture(entry.colorTex);
-    gl.deleteTexture(entry.heightTex);
-    gl.deleteTexture(entry.lightTex);
-    if (entry.topMetaTex) gl.deleteTexture(entry.topMetaTex);
-    gl.deleteTexture(entry.eligTex);
+    for (const pool of [
+      this.freeColorTex256,
+      this.freeHeightTex256,
+      this.freeLightTex256,
+      this.freeTopMetaTex256,
+      this.freeEligTex16,
+    ]) {
+      for (const tex of pool) {
+        gl.deleteTexture(tex);
+      }
+      pool.length = 0;
+    }
   }
 
   private clearStreamDebounce(): void {
@@ -995,18 +1148,66 @@ export class WorldMapEngine {
     }, delayMs);
   }
 
-  private abortActiveStream(emitIdle = true): void {
-    if (this.activeStreamAbort) {
-      this.activeStreamAbort.abort();
-      this.activeStreamAbort = null;
+  private clearFailedRetryTimer(): void {
+    if (this.failedRetryTimer !== null) {
+      clearTimeout(this.failedRetryTimer);
+      this.failedRetryTimer = null;
+    }
+    this.failedRetryAtMs = Infinity;
+  }
+
+  private scheduleFailedRetry(retryAtMs: number): void {
+    if (this.disposed || !Number.isFinite(retryAtMs)) return;
+    if (this.failedRetryTimer !== null && this.failedRetryAtMs <= retryAtMs) return;
+    this.clearFailedRetryTimer();
+    this.failedRetryAtMs = retryAtMs;
+    const now = performance.now();
+    const delayMs = Math.max(100, Math.ceil(retryAtMs - now + 60));
+    this.failedRetryTimer = setTimeout(() => {
+      this.failedRetryTimer = null;
+      this.failedRetryAtMs = Infinity;
+      if (this.disposed || this.flyAnim !== null) return;
+      this.syncStreamingTiles(this.computeVisibleBounds(), true);
+    }, delayMs);
+  }
+
+  private computeUniquePendingCount(): number {
+    if (this.activeStreams.size === 0) return 0;
+    if (this.activeStreams.size === 1) {
+      for (const s of this.activeStreams) return s.pendingKeys.size;
+    }
+    const unique = new Set<string>();
+    for (const s of this.activeStreams) {
+      for (const k of s.pendingKeys) unique.add(k);
+    }
+    return unique.size;
+  }
+
+  private abortStream(stream: ActiveTileStream): void {
+    stream.controller.abort();
+    stream.pendingKeys.clear();
+    stream.pendingCoords.clear();
+    this.activeStreams.delete(stream);
+    if (this.activeStreams.size === 0) {
+      this.activeStreamPrefix = "";
+      this.activeStreamZoom = null;
+    }
+  }
+
+  private abortAllStreams(emitIdle = true): void {
+    if (this.activeStreams.size > 0) {
+      for (const stream of this.activeStreams) {
+        stream.controller.abort();
+        stream.pendingKeys.clear();
+        stream.pendingCoords.clear();
+      }
+      this.activeStreams.clear();
     }
     this.activeStreamPrefix = "";
     this.activeStreamZoom = null;
-    if (this.activeStreamPendingKeys.size > 0) {
-      this.activeStreamPendingKeys.clear();
-      if (emitIdle) {
-        this.emitLoadingCount(0);
-      }
+    this.deferredStreamPending = false;
+    if (emitIdle) {
+      this.emitLoadingCount(0);
     }
   }
 
@@ -1054,9 +1255,12 @@ export class WorldMapEngine {
 
   private clearAllTiles(): void {
     this.clearStreamDebounce();
-    this.abortActiveStream();
+    this.clearFailedRetryTimer();
+    this.abortAllStreams();
+    this.lastStreamPrefix = "";
+    this.lastStreamZoom = null;
     for (const entry of this.tileCache.values()) {
-      this.destroyTileGpu(entry);
+      this.destroyTileGpu(entry, !this.disposed);
     }
     this.tileCache.clear();
     this.failedTileUntil.clear();
@@ -1064,12 +1268,42 @@ export class WorldMapEngine {
   }
 
   private evictOldTiles(protectedKeys: ReadonlySet<string>): void {
-    if (this.tileCache.size <= MAX_CACHED_TILES) return;
-    for (const [key, entry] of this.tileCache) {
-      if (this.tileCache.size <= MAX_CACHED_TILES) break;
-      if (protectedKeys.has(key)) continue;
-      this.tileCache.delete(key);
-      this.destroyTileGpu(entry);
+    // Fast path: cannot exceed any per-zoom cap or global cap
+    if (this.tileCache.size <= 16) return;
+
+    const counts: Record<WorldMapZoomLevel, number> = { 1: 0, 2: 0, 4: 0, 8: 0, 16: 0 };
+    let anyBucketOverCap = false;
+    for (const entry of this.tileCache.values()) {
+      const z = entry.zoomLevel;
+      const nextCount = counts[z] + 1;
+      counts[z] = nextCount;
+      if (nextCount > ZOOM_BUCKET_SOFT_CAPS[z]) {
+        anyBucketOverCap = true;
+      }
+    }
+
+    if (!anyBucketOverCap && this.tileCache.size <= MAX_CACHED_TILES) return;
+
+    // Phase 1: evict oldest unprotected tiles from any zoom bucket exceeding its soft cap
+    if (anyBucketOverCap) {
+      for (const [key, entry] of this.tileCache) {
+        const z = entry.zoomLevel;
+        if (counts[z] <= ZOOM_BUCKET_SOFT_CAPS[z]) continue;
+        if (protectedKeys.has(key)) continue;
+        this.tileCache.delete(key);
+        this.destroyTileGpu(entry);
+        counts[z]--;
+      }
+    }
+
+    // Phase 2: evict oldest unprotected tiles globally if total still exceeds MAX_CACHED_TILES
+    if (this.tileCache.size > MAX_CACHED_TILES) {
+      for (const [key, entry] of this.tileCache) {
+        if (this.tileCache.size <= MAX_CACHED_TILES) break;
+        if (protectedKeys.has(key)) continue;
+        this.tileCache.delete(key);
+        this.destroyTileGpu(entry);
+      }
     }
   }
 
@@ -1084,59 +1318,22 @@ export class WorldMapEngine {
     };
   }
 
-  /**
-   * Returns true if every populated quadrant of `(tx, tz)` at `zoom >= 2` is already satisfied by
-   * cached finer tiles (e.g. `zoom / 2` children or their descendants), preventing blurry downgrades
-   * when zooming out. Also adds those cached child keys to `protectedKeys` to shield them from LRU eviction.
-   */
-  private isTileCoveredByFinerCache(
-    prefix: string,
-    zoom: WorldMapZoomLevel,
-    tx: number,
-    tz: number,
-    protectedKeys?: Set<string>,
-  ): boolean {
-    if (zoom < 2) return false;
-    const childZoom = (zoom / 2) as WorldMapZoomLevel;
-    const matchedKeys: string[] = [];
-    for (let dz = 0; dz < 2; dz++) {
-      for (let dx = 0; dx < 2; dx++) {
-        const ctx = tx * 2 + dx;
-        const ctz = tz * 2 + dz;
-        if (!this.hasPopulatedChunkInTile(ctx, ctz, childZoom)) {
-          continue;
-        }
-        const childKey = `${prefix}|${childZoom}|${ctx}|${ctz}`;
-        if (this.tileCache.has(childKey)) {
-          matchedKeys.push(childKey);
-        } else if (childZoom >= 2 && this.isTileCoveredByFinerCache(prefix, childZoom, ctx, ctz, protectedKeys)) {
-          // Covered recursively by finer descendants
-        } else {
-          return false;
-        }
-      }
-    }
-    if (protectedKeys) {
-      for (const k of matchedKeys) protectedKeys.add(k);
-    }
-    return true;
-  }
-
   private syncStreamingTiles(
     visibleBounds: { minX: number; maxX: number; minZ: number; maxZ: number },
     allowLaunchStream: boolean,
   ): Set<string> {
-    const zoom = chooseZoomLevel(this.camera.pxPerBlock);
+    const zoom = chooseZoomLevel(this.camera.pxPerBlock * this.currentDpr);
     const protectedKeys = new Set<string>();
 
-    // Header-Only mode (<= 0.0625 px/block): zero tile decode requests, keep Pass-1 + cached tiles
+    // Header-Only mode (<= 0.0625 physical px/block): zero tile decode requests, keep Pass-1 + cached tiles
     if (zoom === null) {
-      this.abortActiveStream();
+      this.abortAllStreams();
+      this.lastStreamZoom = null;
       return protectedKeys;
     }
 
     if (this.regionTextures.size === 0) {
-      this.abortActiveStream();
+      this.abortAllStreams();
       return protectedKeys;
     }
 
@@ -1155,8 +1352,10 @@ export class WorldMapEngine {
     const now = performance.now();
     const seenCoords = new Set<string>();
     const missing: { key: string; tileX: number; tileZ: number; distSq: number }[] = [];
+    let earliestFailRetryAt = Infinity;
 
     // Intersect visible tile bounds with actual populated `.mca` regions (never silently rejects wide grids!)
+    // Always fetch every missing populated tile at `targetZoom` so the viewport converges to 100% uniform sharpness.
     for (const reg of this.regionTextures.values()) {
       if (reg.populatedCount <= 0) continue;
       if (reg.rx < visMinRx || reg.rx > visMaxRx || reg.rz < visMinRz || reg.rz > visMaxRz) continue;
@@ -1179,13 +1378,14 @@ export class WorldMapEngine {
 
           if (this.tileCache.has(key)) continue;
 
-          // Never downgrade: if all populated finer children are already cached, skip coarser tile!
-          if (zoom >= 2 && this.isTileCoveredByFinerCache(prefix, zoom, tx, tz, protectedKeys)) {
-            continue;
-          }
-
           const failUntil = this.failedTileUntil.get(key);
-          if (failUntil !== undefined && now < failUntil) continue;
+          if (failUntil !== undefined) {
+            if (now < failUntil) {
+              if (failUntil < earliestFailRetryAt) earliestFailRetryAt = failUntil;
+              continue;
+            }
+            this.failedTileUntil.delete(key);
+          }
 
           const cx = (tx + 0.5) * span;
           const cz = (tz + 0.5) * span;
@@ -1196,57 +1396,110 @@ export class WorldMapEngine {
       }
     }
 
+    if (earliestFailRetryAt < Infinity) {
+      this.scheduleFailedRetry(earliestFailRetryAt);
+    }
+
     if (!allowLaunchStream) {
       return protectedKeys;
     }
 
-    if (missing.length === 0) {
-      // Abort an active stream if none of its remaining pending tiles are visible anymore
-      if (this.activeStreamAbort && this.activeStreamPendingKeys.size > 0) {
+    const contextChanged =
+      this.lastStreamPrefix !== prefix ||
+      this.lastStreamZoom !== zoom ||
+      (this.activeStreams.size > 0 && (this.activeStreamPrefix !== prefix || this.activeStreamZoom !== zoom));
+
+    let freshMissing = missing;
+    const survivingVisibleCoords: { readonly tileX: number; readonly tileZ: number }[] = [];
+    let gen: number;
+
+    if (contextChanged) {
+      // Zoom tier switch or mode/cutY/dimension change: abort ALL streams immediately and bump generation
+      this.abortAllStreams(missing.length === 0);
+      gen = ++this.viewportGeneration;
+      this.lastStreamPrefix = prefix;
+      this.lastStreamZoom = zoom;
+      if (missing.length === 0) {
+        return protectedKeys;
+      }
+    } else {
+      // Same (prefix, zoom) pan: abort ONLY streams whose pending tiles are 100% offscreen
+      for (const stream of Array.from(this.activeStreams)) {
         let anyVisible = false;
-        for (const k of this.activeStreamPendingKeys) {
+        for (const k of stream.pendingKeys) {
           if (protectedKeys.has(k)) {
             anyVisible = true;
             break;
           }
         }
         if (!anyVisible) {
-          this.abortActiveStream();
+          this.abortStream(stream);
         }
       }
-      return protectedKeys;
+
+      // Collect in-flight keys and surviving visible pending tile coordinates to retain on daemon
+      const inFlightKeys = new Set<string>();
+      const retainSeen = new Set<string>();
+      for (const stream of this.activeStreams) {
+        for (const [k, coord] of stream.pendingCoords) {
+          inFlightKeys.add(k);
+          if (protectedKeys.has(k) && !retainSeen.has(k)) {
+            retainSeen.add(k);
+            survivingVisibleCoords.push(coord);
+          }
+        }
+      }
+
+      freshMissing = missing.filter((item) => !inFlightKeys.has(item.key));
+      if (freshMissing.length === 0) {
+        this.emitLoadingCount(this.computeUniquePendingCount());
+        return protectedKeys;
+      }
+
+      if (this.activeStreams.size >= MAX_CONCURRENT_STREAMS) {
+        this.deferredStreamPending = true;
+        this.emitLoadingCount(this.computeUniquePendingCount());
+        return protectedKeys;
+      }
+
+      if (this.viewportGeneration === 0) {
+        this.viewportGeneration = 1;
+      }
+      gen = this.viewportGeneration;
     }
 
     // Prioritize nearest tiles around camera center first, capped at MAX_TILES_PER_STREAM
-    missing.sort((a, b) => a.distSq - b.distSq);
-    const hasOverflow = missing.length > MAX_TILES_PER_STREAM;
-    const batch = hasOverflow ? missing.slice(0, MAX_TILES_PER_STREAM) : missing;
+    freshMissing.sort((a, b) => a.distSq - b.distSq);
+    const hasOverflow = freshMissing.length > MAX_TILES_PER_STREAM;
+    const batch = hasOverflow ? freshMissing.slice(0, MAX_TILES_PER_STREAM) : freshMissing;
+    const batchCoords = batch.map((item) => ({ tileX: item.tileX, tileZ: item.tileZ }));
+    const retainTiles = [...survivingVisibleCoords, ...batchCoords];
 
-    // If an active stream for the exact same prefix & zoom already covers every missing tile, let it finish
-    if (
-      this.activeStreamAbort &&
-      this.activeStreamPrefix === prefix &&
-      this.activeStreamZoom === zoom &&
-      batch.every((item) => this.activeStreamPendingKeys.has(item.key))
-    ) {
-      return protectedKeys;
-    }
-
-    // Cancel any previous viewport stream without flickering loading state to 0, bump monotonic generation, and launch ONE crisp stream
-    this.abortActiveStream(false);
-    const gen = ++this.viewportGeneration;
     const controller = new AbortController();
-    this.activeStreamAbort = controller;
-    this.activeStreamPrefix = prefix;
-    this.activeStreamZoom = zoom;
+    const pendingKeys = new Set<string>();
+    const pendingCoords = new Map<string, { readonly tileX: number; readonly tileZ: number }>();
     for (const item of batch) {
-      this.activeStreamPendingKeys.add(item.key);
+      pendingKeys.add(item.key);
+      pendingCoords.set(item.key, { tileX: item.tileX, tileZ: item.tileZ });
     }
-    this.emitLoadingCount(this.activeStreamPendingKeys.size);
 
-    const s = this.settings;
     const reqPrefix = prefix;
     const reqZoom = zoom;
+    const stream: ActiveTileStream = {
+      controller,
+      prefix: reqPrefix,
+      zoom: reqZoom,
+      generation: gen,
+      pendingKeys,
+      pendingCoords,
+    };
+
+    this.activeStreams.add(stream);
+    this.activeStreamPrefix = reqPrefix;
+    this.activeStreamZoom = reqZoom;
+    this.emitLoadingCount(this.computeUniquePendingCount());
+
+    const s = this.settings;
 
     void renoblockApi
       .streamWorldMapTiles(
@@ -1264,13 +1517,21 @@ export class WorldMapEngine {
             tileZ: item.tileZ,
             priority: Math.round(item.distSq),
           })),
+          retainTiles,
         },
         {
           onTile: (tileX, tileZ, tileData) => {
             if (this.disposed || controller.signal.aborted || gen !== this.viewportGeneration) return;
             const reqKey = `${reqPrefix}|${reqZoom}|${tileX}|${tileZ}`;
-            this.activeStreamPendingKeys.delete(reqKey);
-            this.emitLoadingCount(this.activeStreamPendingKeys.size);
+            stream.pendingKeys.delete(reqKey);
+            stream.pendingCoords.delete(reqKey);
+            for (const other of this.activeStreams) {
+              if (other !== stream) {
+                other.pendingKeys.delete(reqKey);
+                other.pendingCoords.delete(reqKey);
+              }
+            }
+            this.emitLoadingCount(this.computeUniquePendingCount());
 
             const existing = this.tileCache.get(reqKey);
             if (existing) {
@@ -1286,38 +1547,58 @@ export class WorldMapEngine {
           onTileError: (tileX, tileZ) => {
             if (this.disposed || controller.signal.aborted || gen !== this.viewportGeneration) return;
             const reqKey = `${reqPrefix}|${reqZoom}|${tileX}|${tileZ}`;
-            this.activeStreamPendingKeys.delete(reqKey);
-            this.failedTileUntil.set(reqKey, performance.now() + FAILED_TILE_RETRY_MS);
-            this.emitLoadingCount(this.activeStreamPendingKeys.size);
+            stream.pendingKeys.delete(reqKey);
+            stream.pendingCoords.delete(reqKey);
+            const retryUntil = performance.now() + FAILED_TILE_RETRY_MS;
+            this.failedTileUntil.set(reqKey, retryUntil);
+            this.scheduleFailedRetry(retryUntil);
+            this.emitLoadingCount(this.computeUniquePendingCount());
           },
         },
         controller.signal,
       )
       .then(() => {
-        if (this.activeStreamAbort !== controller) return;
-        this.activeStreamAbort = null;
-        this.activeStreamPrefix = "";
-        this.activeStreamZoom = null;
-        this.activeStreamPendingKeys.clear();
-        this.emitLoadingCount(0);
-        if (!this.disposed && !controller.signal.aborted && hasOverflow && this.flyAnim === null) {
-          this.scheduleDebouncedStream(50);
+        if (!this.activeStreams.has(stream)) return;
+        const hadUnfulfilled = stream.pendingKeys.size > 0;
+        this.activeStreams.delete(stream);
+        stream.pendingKeys.clear();
+        stream.pendingCoords.clear();
+        if (this.activeStreams.size === 0) {
+          this.activeStreamPrefix = "";
+          this.activeStreamZoom = null;
+        }
+        this.emitLoadingCount(this.computeUniquePendingCount());
+        if (!this.disposed && !controller.signal.aborted && this.flyAnim === null) {
+          if (this.deferredStreamPending) {
+            this.deferredStreamPending = false;
+            this.scheduleDebouncedStream(30);
+          } else if (hasOverflow || hadUnfulfilled) {
+            this.scheduleDebouncedStream(30);
+          }
         }
       })
       .catch(() => {
-        if (this.activeStreamAbort !== controller) return;
+        if (!this.activeStreams.has(stream)) return;
         const wasAborted = controller.signal.aborted;
-        if (!wasAborted && !this.disposed) {
+        if (!wasAborted && !this.disposed && stream.pendingKeys.size > 0) {
           const retryUntil = performance.now() + FAILED_TILE_RETRY_MS;
-          for (const k of this.activeStreamPendingKeys) {
+          for (const k of stream.pendingKeys) {
             this.failedTileUntil.set(k, retryUntil);
           }
+          this.scheduleFailedRetry(retryUntil);
         }
-        this.activeStreamAbort = null;
-        this.activeStreamPrefix = "";
-        this.activeStreamZoom = null;
-        this.activeStreamPendingKeys.clear();
-        this.emitLoadingCount(0);
+        this.activeStreams.delete(stream);
+        stream.pendingKeys.clear();
+        stream.pendingCoords.clear();
+        if (this.activeStreams.size === 0) {
+          this.activeStreamPrefix = "";
+          this.activeStreamZoom = null;
+        }
+        this.emitLoadingCount(this.computeUniquePendingCount());
+        if (!this.disposed && !wasAborted && this.deferredStreamPending && this.flyAnim === null) {
+          this.deferredStreamPending = false;
+          this.scheduleDebouncedStream(30);
+        }
       });
 
     return protectedKeys;
@@ -1410,13 +1691,11 @@ export class WorldMapEngine {
     if (this.webglDirty) {
       const visibleCachedKeys = this.renderWebGL(vis);
       this.webglDirty = false;
-      if (this.tileCache.size > MAX_CACHED_TILES) {
-        if (protectedKeys) {
-          for (const k of visibleCachedKeys) protectedKeys.add(k);
-          this.evictOldTiles(protectedKeys);
-        } else {
-          this.evictOldTiles(visibleCachedKeys);
-        }
+      if (protectedKeys) {
+        for (const k of visibleCachedKeys) protectedKeys.add(k);
+        this.evictOldTiles(protectedKeys);
+      } else {
+        this.evictOldTiles(visibleCachedKeys);
       }
     }
 
@@ -1463,11 +1742,12 @@ export class WorldMapEngine {
       }
     }
 
-    // Pass 2: Draw ALL visible cached tiles strictly coarsest-first, finest (highest-res) ON TOP
-    // so zooming out NEVER flashes back to blurry lower-res tiles over cached high-res tiles!
+    // Pass 2: Clean 2-layer tile rendering — eliminates mixed-sharpness "sticker patchwork"
     const prefix = this.currentQueryPrefix();
-    const visibleTiles: TileGpuEntry[] = [];
+    const targetZoom = chooseZoomLevel(this.camera.pxPerBlock * this.currentDpr);
     const visibleKeys = new Set<string>();
+    const primaryTiles: TileGpuEntry[] = [];
+    const fallbackTiles: TileGpuEntry[] = [];
 
     for (const entry of this.tileCache.values()) {
       if (entry.queryPrefix !== prefix) continue;
@@ -1477,86 +1757,128 @@ export class WorldMapEngine {
       if (x0 + span < vis.minX || x0 > vis.maxX || z0 + span < vis.minZ || z0 > vis.maxZ) {
         continue;
       }
-      visibleTiles.push(entry);
       visibleKeys.add(entry.key);
+      if (targetZoom !== null && entry.zoomLevel === targetZoom) {
+        primaryTiles.push(entry);
+      } else {
+        fallbackTiles.push(entry);
+      }
     }
 
-    // Strictly sort coarsest (largest zoomLevel) -> finest (smallest zoomLevel)
-    visibleTiles.sort((a, b) => b.zoomLevel - a.zoomLevel);
+    if (targetZoom === null) {
+      // Header-Only mode: draw visible cached tiles strictly coarsest -> finest
+      fallbackTiles.sort((a, b) => b.zoomLevel - a.zoomLevel);
+    } else if (fallbackTiles.length > 1) {
+      // Temporary placeholders: draw farthest/coarsest -> nearest-to-targetZoom
+      const targetLog2 = Math.log2(targetZoom);
+      fallbackTiles.sort((a, b) => {
+        const da = Math.abs(Math.log2(a.zoomLevel) - targetLog2);
+        const db = Math.abs(Math.log2(b.zoomLevel) - targetLog2);
+        if (db !== da) return db - da;
+        return b.zoomLevel - a.zoomLevel;
+      });
+    }
 
-    // Refresh LRU recency for all visible tiles (finest touched last = hottest!)
-    for (const tile of visibleTiles) {
+    // Refresh LRU recency (fallback tiles first, primary tiles last = hottest!)
+    for (const tile of fallbackTiles) {
+      this.tileCache.delete(tile.key);
+      this.tileCache.set(tile.key, tile);
+    }
+    for (const tile of primaryTiles) {
       this.tileCache.delete(tile.key);
       this.tileCache.set(tile.key, tile);
     }
 
-    if (visibleTiles.length > 0) {
-      // Pre-clear Pass-1 header silhouette under all visible decoded tiles BEFORE drawing Pass-2
-      // so empty/incomplete chunks blend into the backdrop without erasing adjacent Pass-2 tiles.
+    if (fallbackTiles.length > 0 || primaryTiles.length > 0) {
       const halfW = this.viewCssW * 0.5;
       const halfH = this.viewCssH * 0.5;
-      const dpr = this.currentDpr;
+      const scaleX = this.glCanvas.width / this.viewCssW;
+      const scaleY = this.glCanvas.height / this.viewCssH;
       const px = this.camera.pxPerBlock;
-      gl.enable(gl.SCISSOR_TEST);
-      for (const tile of visibleTiles) {
-        const span = tile.tileSize * tile.zoomLevel;
-        const x0 = tile.tileX * span;
-        const z0 = tile.tileZ * span;
-        const sx0 = Math.max(0, Math.round((halfW + (x0 - this.camera.centerX) * px) * dpr));
-        const sx1 = Math.min(this.glCanvas.width, Math.round((halfW + (x0 + span - this.camera.centerX) * px) * dpr));
-        const syTop = Math.max(0, Math.round((halfH + (z0 - this.camera.centerZ) * px) * dpr));
-        const syBot = Math.min(this.glCanvas.height, Math.round((halfH + (z0 + span - this.camera.centerZ) * px) * dpr));
-        const sw = sx1 - sx0;
-        const sh = syBot - syTop;
-        if (sw > 0 && sh > 0) {
-          gl.scissor(sx0, this.glCanvas.height - syBot, sw, sh);
-          gl.clear(gl.COLOR_BUFFER_BIT);
+
+      const scissorClearTiles = (tiles: readonly TileGpuEntry[]) => {
+        gl.enable(gl.SCISSOR_TEST);
+        for (const tile of tiles) {
+          const span = tile.tileSize * tile.zoomLevel;
+          const x0 = tile.tileX * span;
+          const z0 = tile.tileZ * span;
+          const sx0 = Math.max(0, Math.round((halfW + (x0 - this.camera.centerX) * px) * scaleX));
+          const sx1 = Math.min(this.glCanvas.width, Math.round((halfW + (x0 + span - this.camera.centerX) * px) * scaleX));
+          const syTop = Math.max(0, Math.round((halfH + (z0 - this.camera.centerZ) * px) * scaleY));
+          const syBot = Math.min(this.glCanvas.height, Math.round((halfH + (z0 + span - this.camera.centerZ) * px) * scaleY));
+          const sw = sx1 - sx0;
+          const sh = syBot - syTop;
+          if (sw > 0 && sh > 0) {
+            gl.scissor(sx0, this.glCanvas.height - syBot, sw, sh);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+          }
         }
+        gl.disable(gl.SCISSOR_TEST);
+      };
+
+      let tileProgramBound = false;
+      const ensureTileProgramBound = () => {
+        if (tileProgramBound) return;
+        tileProgramBound = true;
+        gl.useProgram(this.tileProg);
+        gl.uniform1i(this.tileLoc.colorTex, 0);
+        gl.uniform1i(this.tileLoc.heightTex, 1);
+        gl.uniform1i(this.tileLoc.lightTex, 2);
+        gl.uniform1i(this.tileLoc.topTexMeta, 3);
+        gl.uniform1i(this.tileLoc.topTexArray, 4);
+        gl.uniform1i(this.tileLoc.eligTex, 5);
+
+        gl.uniform1f(this.tileLoc.pxPerBlock, this.camera.pxPerBlock);
+        gl.uniform1f(this.tileLoc.hasTopAtlas, this.hasTopAtlas ? 1.0 : 0.0);
+        gl.uniform1f(this.tileLoc.nightMix, this.animNightMix);
+        gl.uniform1f(this.tileLoc.nightTemp, this.settings.nightTemp);
+        gl.uniform1f(this.tileLoc.dayLightMix, this.settings.smoothDayLight ? 0.16 : 0.0);
+        const hasSky = this.settings.dimensionId === "minecraft:overworld" ? 1.0 : 0.0;
+        gl.uniform1f(this.tileLoc.dimensionHasSkyLight, hasSky);
+        gl.uniform1f(this.tileLoc.showEligibility, this.settings.showEligibility ? 1.0 : 0.0);
+        gl.uniform1i(this.tileLoc.overlayMode, 0);
+
+        gl.activeTexture(gl.TEXTURE4);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.hasTopAtlas && this.topAtlasTex ? this.topAtlasTex : this.dummyTopAtlasTex);
+      };
+
+      const drawTiles = (tiles: readonly TileGpuEntry[]) => {
+        ensureTileProgramBound();
+        for (const tile of tiles) {
+          const span = tile.tileSize * tile.zoomLevel;
+          const x0 = tile.tileX * span;
+          const z0 = tile.tileZ * span;
+          const ndc = this.worldRectToNdc(x0, z0, span, span);
+          gl.uniform4f(this.tileLoc.rectNdc, ndc[0], ndc[1], ndc[2], ndc[3]);
+          gl.uniform1f(this.tileLoc.tileSize, tile.tileSize);
+          gl.uniform1f(this.tileLoc.zoomLevel, tile.zoomLevel);
+
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, tile.colorTex);
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, tile.heightTex);
+          gl.activeTexture(gl.TEXTURE2);
+          gl.bindTexture(gl.TEXTURE_2D, tile.lightTex);
+          gl.activeTexture(gl.TEXTURE3);
+          gl.bindTexture(gl.TEXTURE_2D, tile.topMetaTex ?? this.dummyTopMetaTex);
+          gl.activeTexture(gl.TEXTURE5);
+          gl.bindTexture(gl.TEXTURE_2D, tile.eligTex);
+
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        }
+      };
+
+      // Layer 1: Draw fallback placeholders first (clearing Pass-1 silhouettes underneath)
+      if (fallbackTiles.length > 0) {
+        scissorClearTiles(fallbackTiles);
+        drawTiles(fallbackTiles);
       }
-      gl.disable(gl.SCISSOR_TEST);
 
-      gl.useProgram(this.tileProg);
-      gl.uniform1i(this.tileLoc.colorTex, 0);
-      gl.uniform1i(this.tileLoc.heightTex, 1);
-      gl.uniform1i(this.tileLoc.lightTex, 2);
-      gl.uniform1i(this.tileLoc.topTexMeta, 3);
-      gl.uniform1i(this.tileLoc.topTexArray, 4);
-      gl.uniform1i(this.tileLoc.eligTex, 5);
-
-      gl.uniform1f(this.tileLoc.pxPerBlock, this.camera.pxPerBlock);
-      gl.uniform1f(this.tileLoc.hasTopAtlas, this.hasTopAtlas ? 1.0 : 0.0);
-      gl.uniform1f(this.tileLoc.nightMix, this.animNightMix);
-      gl.uniform1f(this.tileLoc.nightTemp, this.settings.nightTemp);
-      gl.uniform1f(this.tileLoc.dayLightMix, this.settings.smoothDayLight ? 0.16 : 0.0);
-      const hasSky = this.settings.dimensionId === "minecraft:overworld" ? 1.0 : 0.0;
-      gl.uniform1f(this.tileLoc.dimensionHasSkyLight, hasSky);
-      gl.uniform1f(this.tileLoc.showEligibility, this.settings.showEligibility ? 1.0 : 0.0);
-      gl.uniform1i(this.tileLoc.overlayMode, 0);
-
-      gl.activeTexture(gl.TEXTURE4);
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.hasTopAtlas && this.topAtlasTex ? this.topAtlasTex : this.dummyTopAtlasTex);
-
-      for (const tile of visibleTiles) {
-        const span = tile.tileSize * tile.zoomLevel;
-        const x0 = tile.tileX * span;
-        const z0 = tile.tileZ * span;
-        const ndc = this.worldRectToNdc(x0, z0, span, span);
-        gl.uniform4f(this.tileLoc.rectNdc, ndc[0], ndc[1], ndc[2], ndc[3]);
-        gl.uniform1f(this.tileLoc.tileSize, tile.tileSize);
-        gl.uniform1f(this.tileLoc.zoomLevel, tile.zoomLevel);
-
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, tile.colorTex);
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, tile.heightTex);
-        gl.activeTexture(gl.TEXTURE2);
-        gl.bindTexture(gl.TEXTURE_2D, tile.lightTex);
-        gl.activeTexture(gl.TEXTURE3);
-        gl.bindTexture(gl.TEXTURE_2D, tile.topMetaTex ?? this.dummyTopMetaTex);
-        gl.activeTexture(gl.TEXTURE5);
-        gl.bindTexture(gl.TEXTURE_2D, tile.eligTex);
-
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      // Layer 2: Scissor-clear bg under ALL primary targetZoom tiles (erasing Pass-1 AND any
+      // leftover coarse/finer fallback stickers underneath), then draw primary tiles cleanly on top
+      if (primaryTiles.length > 0) {
+        scissorClearTiles(primaryTiles);
+        drawTiles(primaryTiles);
       }
     }
 
@@ -1982,6 +2304,7 @@ export class WorldMapEngine {
       this.rafId = null;
     }
     this.clearStreamDebounce();
+    this.clearFailedRetryTimer();
     if (this.loadingEmitTimer !== null) {
       clearTimeout(this.loadingEmitTimer);
       this.loadingEmitTimer = null;
@@ -1993,6 +2316,7 @@ export class WorldMapEngine {
     this.topAtlasAbort?.abort();
     this.topAtlasAbort = null;
     this.clearAllTiles();
+    this.clearTexturePools();
     for (const entry of this.regionTextures.values()) {
       this.gl.deleteTexture(entry.presenceTex);
     }
