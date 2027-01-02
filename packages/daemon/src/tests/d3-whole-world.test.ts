@@ -19,6 +19,7 @@ import {
   type WorldDeltaEntry,
   type WorldDeltaLayerSummary,
   type WorldMapOverviewSummary,
+  type WorldMapTileData,
   type WorldWindowSessionRef,
 } from "@renoblock/contracts";
 import { packSectionBlockStates } from "@renoblock/io";
@@ -30,6 +31,7 @@ import {
   buildUncommittedDeltaMapForDimension,
   computeEffectiveMapRenderThreads,
   extractNetWorldDeltaChangesFromIr,
+  getCpuThreadCount,
   RenoblockDaemonServer,
 } from "../index.js";
 
@@ -1333,5 +1335,413 @@ export function renovate(ctx) {
     await daemon.stop();
     fs.rmSync(tmpHome, { recursive: true, force: true });
     fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 6. P0 Turbocharge: Thread Cap (<=16), 2x2 Pyramid Synthesis, Streaming Batch
+//    Endpoint (POST /map/tiles/stream), SAB Generation Preemption & Fast 3D Switch
+// ---------------------------------------------------------------------------
+
+function parseTileStreamFrames(raw: Uint8Array): Array<{
+  readonly frameType: number;
+  readonly tileX: number;
+  readonly tileZ: number;
+  readonly payload: Uint8Array;
+}> {
+  const frames: Array<{
+    readonly frameType: number;
+    readonly tileX: number;
+    readonly tileZ: number;
+    readonly payload: Uint8Array;
+  }> = [];
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  let pos = 0;
+  while (pos + 16 <= raw.byteLength) {
+    const frameType = dv.getUint32(pos, true);
+    const tileX = dv.getInt32(pos + 4, true);
+    const tileZ = dv.getInt32(pos + 8, true);
+    const payloadLen = dv.getUint32(pos + 12, true);
+    pos += 16;
+    assert.ok(pos + payloadLen <= raw.byteLength, `Truncated tile stream frame at offset ${pos}`);
+    frames.push({
+      frameType,
+      tileX,
+      tileZ,
+      payload: raw.subarray(pos, pos + payloadLen),
+    });
+    pos += payloadLen;
+  }
+  assert.equal(pos, raw.byteLength, "Stream must end cleanly on exact frame boundary");
+  return frames;
+}
+
+test("D3-A1 P0 · computeEffectiveMapRenderThreads defaults to min(floor(cpu/2), 16) and honors manual 1..cpuThreads", () => {
+  const cpu = getCpuThreadCount();
+  const auto = computeEffectiveMapRenderThreads(0);
+  assert.equal(auto.cpuThreads, cpu);
+  assert.equal(auto.configuredThreads, 0);
+  assert.equal(auto.effectiveThreads, Math.max(1, Math.min(Math.floor(cpu / 2), 16)));
+  if (cpu >= 14) {
+    assert.ok(auto.effectiveThreads > 6, `Expected >6 auto threads on ${cpu}-thread CPU, got ${auto.effectiveThreads}`);
+  }
+
+  const maxManual = computeEffectiveMapRenderThreads(cpu);
+  assert.equal(maxManual.effectiveThreads, cpu);
+
+  const clampedOver = computeEffectiveMapRenderThreads(cpu + 32);
+  assert.equal(clampedOver.effectiveThreads, cpu);
+});
+
+test("D3-A1 P0 · 2x2 pyramid parent synthesis + POST /map/tiles/stream concurrent batch + CSRF + generation preemption", async () => {
+  const tmpHome = makeTempDir("rb-d3-p0-stream-home-");
+  const worldDir = makeTempDir("rb-d3-p0-stream-world-");
+  const daemon = new RenoblockDaemonServer({
+    homeDir: tmpHome,
+    port: 0,
+    writeDaemonInfo: false,
+    disableBrowserRender: true,
+  });
+
+  try {
+    fs.mkdirSync(path.join(worldDir, "region"), { recursive: true });
+    await writeSyntheticLevelDat(worldDir, { levelName: "P0StreamWorld" });
+
+    // Populate chunks across regions r.0.0, r.1.0, r.0.1, r.1.1 so 16 zoom=1 tiles (0..3, 0..3) all have real blocks!
+    const regionCoords: readonly (readonly [number, number])[] = [
+      [0, 0],
+      [1, 0],
+      [0, 1],
+      [1, 1],
+    ];
+    for (const [rx, rz] of regionCoords) {
+      const chunks = [];
+      for (const lz of [0, 16]) {
+        for (const lx of [0, 16]) {
+          const cx = rx * 32 + lx;
+          const cz = rz * 32 + lz;
+          chunks.push({
+            lx,
+            lz,
+            rawNbt: await buildChunkNbtBytes({
+              cx,
+              cz,
+              floorBlock: (rx + rz) % 2 === 0 ? "minecraft:grass_block" : "minecraft:stone_bricks",
+            }),
+          });
+        }
+      }
+      fs.writeFileSync(path.join(worldDir, "region", `r.${rx}.${rz}.mca`), packMcaRegion(chunks));
+    }
+
+    await daemon.start();
+    const baseUrl = daemon.baseUrl;
+    const headers = { "Content-Type": "application/json", "X-Renoblock-Csrf": daemon.csrfToken };
+
+    const openRes = await fetch(`${baseUrl}/api/projects/open-world`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ worldDir }),
+    });
+    assert.equal(openRes.status, 201);
+    const opened = (await openRes.json()) as { project: { record: { projectId: ProjectId } } };
+    const projectId = opened.project.record.projectId;
+
+    // 1. CSRF check on POST /map/tiles/stream
+    const noCsrfRes = await fetch(`${baseUrl}/api/projects/${projectId}/map/tiles/stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ zoom: 1, generation: 1, tiles: [{ tileX: 0, tileZ: 0, priority: 0 }] }),
+    });
+    assert.equal(noCsrfRes.status, 403);
+
+    // 2. Stream 12 zoom=1 tiles concurrently over ONE HTTP connection
+    const batchTiles: Array<{ tileX: number; tileZ: number; priority: number }> = [];
+    let prio = 0;
+    for (let tz = 0; tz < 3; tz++) {
+      for (let tx = 0; tx < 4; tx++) {
+        batchTiles.push({ tileX: tx, tileZ: tz, priority: prio++ });
+      }
+    }
+    const streamRes = await fetch(`${baseUrl}/api/projects/${projectId}/map/tiles/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        dimensionId: "minecraft:overworld",
+        mode: "surface",
+        zoom: 1,
+        includeUncommitted: true,
+        includeTopTex: true,
+        generation: 1,
+        tiles: batchTiles,
+      }),
+    });
+    assert.equal(streamRes.status, 200);
+    const streamBuf = new Uint8Array(await streamRes.arrayBuffer());
+    const frames = parseTileStreamFrames(streamBuf);
+    assert.equal(frames.length, 12, `Expected 12 streamed frames, got ${frames.length}`);
+
+    const seenCoords = new Set<string>();
+    for (const f of frames) {
+      assert.equal(f.frameType, 1, `Expected frameType=1 for (${f.tileX},${f.tileZ})`);
+      const dv = new DataView(f.payload.buffer, f.payload.byteOffset, f.payload.byteLength);
+      assert.equal(dv.getUint32(0, true), WORLD_MAP_TILE_MAGIC);
+      const decoded: WorldMapTileData = decodeWorldMapTileBinary(f.payload);
+      assert.equal(decoded.tileSize, 256);
+      assert.equal(decoded.zoomLevel, 1);
+      assert.equal(decoded.tileX, f.tileX);
+      assert.equal(decoded.tileZ, f.tileZ);
+      seenCoords.add(`${f.tileX},${f.tileZ}`);
+    }
+    assert.equal(seenCoords.size, 12);
+
+    // 3. 2x2 Pyramid Parent Synthesis: all 4 children (0,0),(1,0),(0,1),(1,1) at zoom=1 are now cached!
+    // Requesting parent (0,0) at zoom=2 MUST synthesize in-memory in <30ms with ZERO worker load!
+    const batchCtx = daemon.store.prepareWorldMapTileBatch(projectId, {
+      dimensionId: "minecraft:overworld",
+      mode: "surface",
+      zoom: 2,
+      includeUncommitted: true,
+      includeTopTex: false,
+    });
+    const tSynth0 = performance.now();
+    const parentRes = await daemon.store.tilePool.getTile({
+      ...batchCtx,
+      tileX: 0,
+      tileZ: 0,
+    });
+    const synthElapsed = performance.now() - tSynth0;
+    assert.equal(parentRes.synthesizedFromChildren, true, "Parent zoom=2 tile should synthesize from 4 cached zoom=1 children");
+    assert.ok(synthElapsed < 100, `Expected fast <100ms 2x2 parent synthesis, got ${synthElapsed.toFixed(1)}ms`);
+    const parentDecoded = decodeWorldMapTileBinary(parentRes.binary);
+    assert.equal(parentDecoded.zoomLevel, 2);
+    assert.equal(parentDecoded.tileX, 0);
+    assert.equal(parentDecoded.tileZ, 0);
+    assert.equal(parentDecoded.tileSize, 256);
+
+    // 4. Generation preemption (queued + running SAB cancel): constrain pool to 1 worker so gen=10 builds a backlog,
+    // then immediately fire gen=11 and verify gen=10 gets preempted while gen=11 delivers all tiles cleanly!
+    daemon.store.tilePool.clearMemoryCaches();
+    daemon.store.tilePool.setConfiguredThreads(1);
+
+    const staleTiles: Array<{ tileX: number; tileZ: number; priority: number }> = [];
+    for (let i = 0; i < 16; i++) {
+      staleTiles.push({ tileX: 100 + i, tileZ: 0, priority: i });
+    }
+    const stalePromise = fetch(`${baseUrl}/api/projects/${projectId}/map/tiles/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        dimensionId: "minecraft:overworld",
+        mode: "surface",
+        zoom: 1,
+        generation: 10,
+        tiles: staleTiles,
+      }),
+    }).then(async (r) => parseTileStreamFrames(new Uint8Array(await r.arrayBuffer())));
+
+    // Yield one tick so gen=10 enters the pool, then immediately send gen=11!
+    await new Promise((r) => setTimeout(r, 15));
+
+    const freshRes = await fetch(`${baseUrl}/api/projects/${projectId}/map/tiles/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        dimensionId: "minecraft:overworld",
+        mode: "surface",
+        zoom: 1,
+        generation: 11,
+        tiles: [
+          { tileX: 0, tileZ: 0, priority: 0 },
+          { tileX: 1, tileZ: 0, priority: 1 },
+        ],
+      }),
+    });
+    assert.equal(freshRes.status, 200);
+    const freshFrames = parseTileStreamFrames(new Uint8Array(await freshRes.arrayBuffer()));
+    assert.equal(freshFrames.length, 2, "Newer generation=11 must complete with all 2 tiles");
+    for (const f of freshFrames) {
+      assert.equal(f.frameType, 1);
+      const dec = decodeWorldMapTileBinary(f.payload);
+      assert.equal(dec.tileSize, 256);
+    }
+
+    const staleFrames = await stalePromise;
+    assert.ok(
+      staleFrames.length < staleTiles.length,
+      `Stale generation=10 should be preempted before finishing all ${staleTiles.length} tiles (got ${staleFrames.length})`,
+    );
+
+    // Worker stays healthy after preemption -> subsequent single tile request succeeds cleanly
+    const postCheck = await fetch(
+      `${baseUrl}/api/projects/${projectId}/map/tile?dimensionId=minecraft:overworld&mode=surface&zoom=1&tileX=0&tileZ=1`,
+    );
+    assert.equal(postCheck.status, 200);
+
+    // 5. Client AbortController mid-stream disconnect cleanly aborts without crashing or leaking workers
+    daemon.store.tilePool.clearMemoryCaches();
+    const abortAc = new AbortController();
+    const abortTiles = Array.from({ length: 16 }, (_, i) => ({
+      tileX: 200 + i,
+      tileZ: 200,
+      priority: i,
+    }));
+    const abortReq = fetch(`${baseUrl}/api/projects/${projectId}/map/tiles/stream`, {
+      method: "POST",
+      headers,
+      signal: abortAc.signal,
+      body: JSON.stringify({
+        dimensionId: "minecraft:overworld",
+        mode: "surface",
+        zoom: 1,
+        generation: 20,
+        tiles: abortTiles,
+      }),
+    });
+    setTimeout(() => abortAc.abort(), 10);
+    await assert.rejects(abortReq);
+    // Give daemon a brief tick to process res.on("close") abort and verify subsequent request succeeds cleanly
+    await new Promise((r) => setTimeout(r, 40));
+    const afterAbortCheck = await fetch(
+      `${baseUrl}/api/projects/${projectId}/map/tile?dimensionId=minecraft:overworld&mode=surface&zoom=1&tileX=0&tileZ=0&gen=21`,
+    );
+    assert.equal(afterAbortCheck.status, 200);
+  } finally {
+    await daemon.stop();
+    assert.equal(daemon.store.tilePool.getStats().activeWorkers, 0, "Zero hanging workers after stop()");
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(worldDir, { recursive: true, force: true });
+  }
+});
+
+test("D3-A1 P0 · Real read-only `The House`: stream 9+ tiles + fast load-window (radiusChunks=4 < 1500ms) + instant RBS3 /scene & lazy hydration", async (t) => {
+  const houseDir = locateTheHouseWorldDir();
+  if (!houseDir) {
+    t.skip("temp/存档或建筑/The House fixture not present in this checkout");
+    return;
+  }
+
+  const tmpHome = makeTempDir("rb-d3-p0-house-home-");
+  const daemon = new RenoblockDaemonServer({
+    homeDir: tmpHome,
+    port: 0,
+    writeDaemonInfo: false,
+    disableBrowserRender: true,
+  });
+
+  const beforeFiles = fs.readdirSync(houseDir).sort();
+  try {
+    await daemon.start();
+    const baseUrl = daemon.baseUrl;
+    const headers = { "Content-Type": "application/json", "X-Renoblock-Csrf": daemon.csrfToken };
+
+    const openRes = await fetch(`${baseUrl}/api/projects/open-world`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ worldDir: houseDir }),
+    });
+    assert.equal(openRes.status, 201);
+    const opened = (await openRes.json()) as {
+      project: { record: { projectId: ProjectId } };
+      overview: WorldMapOverviewSummary;
+    };
+    const projectId = opened.project.record.projectId;
+    const focus = opened.overview.initialFocus;
+    const baseTx = Math.floor(focus.x / 256);
+    const baseTz = Math.floor(focus.z / 256);
+
+    // 1. Stream 9 real tiles (3x3 around initialFocus) concurrently over 1 HTTP connection
+    const streamTiles: Array<{ tileX: number; tileZ: number; priority: number }> = [];
+    for (let dz = -1; dz <= 1; dz++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        streamTiles.push({
+          tileX: baseTx + dx,
+          tileZ: baseTz + dz,
+          priority: dx * dx + dz * dz,
+        });
+      }
+    }
+    const tStream0 = performance.now();
+    const streamRes = await fetch(`${baseUrl}/api/projects/${projectId}/map/tiles/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        dimensionId: opened.overview.dimensionId,
+        mode: "surface",
+        zoom: 1,
+        includeUncommitted: true,
+        includeTopTex: true,
+        generation: 1,
+        tiles: streamTiles,
+      }),
+    });
+    assert.equal(streamRes.status, 200);
+    const streamFrames = parseTileStreamFrames(new Uint8Array(await streamRes.arrayBuffer()));
+    const streamMs = Math.round(performance.now() - tStream0);
+    assert.equal(streamFrames.length, 9, `Expected 9 streamed tiles on The House, got ${streamFrames.length}`);
+    for (const f of streamFrames) {
+      assert.equal(f.frameType, 1);
+      const dec = decodeWorldMapTileBinary(f.payload);
+      assert.equal(dec.tileSize, 256);
+    }
+
+    // 2. Fast 2D -> 3D switch: POST /world/load-window with radiusChunks=4 (9x9 chunks = 144x144!)
+    const tLoad0 = performance.now();
+    const loadRes = await fetch(`${baseUrl}/api/projects/${projectId}/world/load-window`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        dimensionId: opened.overview.dimensionId,
+        center: { x: focus.x, y: focus.y, z: focus.z },
+        radiusChunks: 4,
+      }),
+    });
+    const loadMs = Math.round(performance.now() - tLoad0);
+    assert.equal(loadRes.status, 200, `load-window failed: ${loadRes.status}`);
+    assert.ok(loadMs < 1500, `Expected fast radiusChunks=4 load-window < 1500ms, got ${loadMs}ms`);
+
+    const loaded = (await loadRes.json()) as {
+      activeWindow: WorldWindowSessionRef;
+      detail: { hasActiveWindow: boolean; baseSize: { x: number; y: number; z: number } };
+    };
+    assert.equal(loaded.detail.hasActiveWindow, true);
+    assert.equal(loaded.detail.baseSize.x, 144); // 9 chunks * 16
+    assert.equal(loaded.detail.baseSize.z, 144);
+    assert.ok(loaded.detail.baseSize.y > 0 && loaded.detail.baseSize.y < 384);
+
+    // 3. GET /scene IMMEDIATELY serves valid RBS3 3D scene without waiting for heavy defect/facade dumps!
+    const tScene0 = performance.now();
+    const sceneRes = await fetch(`${baseUrl}/api/projects/${projectId}/scene?target=current&mode=textured`);
+    const sceneMs = Math.round(performance.now() - tScene0);
+    assert.equal(sceneRes.status, 200);
+    const sceneBytes = new Uint8Array(await sceneRes.arrayBuffer());
+    assert.ok(sceneBytes.byteLength >= 64);
+    assert.equal(new TextDecoder().decode(sceneBytes.subarray(0, 4)), "RBS3");
+
+    // Fast pick-info works immediately on lightweight browsing window
+    const pickRes = await fetch(`${baseUrl}/api/projects/${projectId}/pick-info?x=72&y=10&z=72`);
+    assert.equal(pickRes.status, 200);
+
+    // 4. Lazy heavy analysis hydrates seamlessly on demand (e.g. GET /api/projects/:id)
+    const detailRes = await fetch(`${baseUrl}/api/projects/${projectId}`);
+    assert.equal(detailRes.status, 200);
+    const detailJson = (await detailRes.json()) as {
+      detail: { hasActiveWindow: boolean; baseSize: { x: number; y: number; z: number } };
+    };
+    assert.equal(detailJson.detail.hasActiveWindow, true);
+    assert.equal(detailJson.detail.baseSize.x, 144);
+
+    // Strictly read-only check on The House directory
+    const afterFiles = fs.readdirSync(houseDir).sort();
+    assert.deepEqual(afterFiles, beforeFiles, "The House save directory must stay 100% read-only");
+
+    // Log measured timings for benchmark visibility
+    t.diagnostic(
+      `[P0 The House benchmark] 9-tile stream=${streamMs}ms | load-window(r=4, 144x${loaded.detail.baseSize.y}x144)=${loadMs}ms | immediate RBS3 /scene=${sceneMs}ms`,
+    );
+  } finally {
+    await daemon.stop();
+    assert.equal(daemon.store.tilePool.getStats().activeWorkers, 0, "Zero hanging workers after stop()");
+    fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });

@@ -43,6 +43,7 @@ import {
   type HandEditProtectMode,
 } from "./project-store.js";
 import { buildCopyPasteAiPrompt, getHostSetupPlan, SUPPORTED_HOSTS } from "./setup.js";
+import { TileRequestCancelledError } from "./world-tile-pool.js";
 
 export const DAEMON_VERSION = "0.1.0-alpha.1";
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB JSON cap
@@ -1245,27 +1246,209 @@ export class RenoblockDaemonServer {
           ? Number(genRaw)
           : undefined;
 
-        const tileRes = await this.store.getWorldMapTile(projectId, {
+        const ac = new AbortController();
+        const onResClose = () => {
+          if (!res.writableEnded) ac.abort();
+        };
+        res.on("close", onResClose);
+
+        try {
+          const tileRes = await this.store.getWorldMapTile(projectId, {
+            dimensionId,
+            mode,
+            cutY,
+            zoom: zoomRaw as WorldMapZoomLevel,
+            tileX,
+            tileZ,
+            includeUncommitted,
+            includeTopTex,
+            priority,
+            generation,
+            signal: ac.signal,
+          });
+          if (ac.signal.aborted || res.writableEnded || res.destroyed) return;
+          res.writeHead(200, {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": String(tileRes.binary.byteLength),
+            "Cache-Control": "no-store",
+            "X-Renoblock-Cache-Hit": tileRes.cacheHit ? "1" : "0",
+          });
+          res.end(
+            Buffer.from(tileRes.binary.buffer, tileRes.binary.byteOffset, tileRes.binary.byteLength),
+          );
+        } catch (err) {
+          if (err instanceof TileRequestCancelledError) {
+            if (!res.writableEnded && !res.destroyed && !ac.signal.aborted) {
+              sendJson(res, 409, { error: err.code, message: err.message });
+            }
+            return;
+          }
+          throw err;
+        } finally {
+          res.off("close", onResClose);
+        }
+        return;
+      }
+
+      if (sub === "map/tiles/stream" && method === "POST") {
+        const body = (await readJsonBody(req)) as {
+          dimensionId?: unknown;
+          mode?: unknown;
+          cutY?: unknown;
+          zoom?: unknown;
+          includeUncommitted?: unknown;
+          includeTopTex?: unknown;
+          generation?: unknown;
+          tiles?: unknown;
+        };
+        const dimensionId = typeof body.dimensionId === "string" ? body.dimensionId : undefined;
+        const modeRaw = body.mode === undefined ? "surface" : body.mode;
+        if (modeRaw !== "surface" && modeRaw !== "cave" && modeRaw !== "slice_y") {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: `Invalid map mode "${String(modeRaw)}"` });
+          return;
+        }
+        const mode = modeRaw as WorldMapRenderMode;
+        let cutY: number | undefined;
+        if (body.cutY !== undefined && body.cutY !== null) {
+          if (typeof body.cutY !== "number" || !Number.isInteger(body.cutY)) {
+            sendJson(res, 400, { error: "BAD_REQUEST", message: `Invalid cutY "${String(body.cutY)}"` });
+            return;
+          }
+          cutY = body.cutY;
+        }
+        const zoomRaw = body.zoom;
+        if (zoomRaw !== 1 && zoomRaw !== 2 && zoomRaw !== 4 && zoomRaw !== 8 && zoomRaw !== 16) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "zoom must be one of 1, 2, 4, 8, 16" });
+          return;
+        }
+        const zoom = zoomRaw as WorldMapZoomLevel;
+        const generation =
+          body.generation === undefined
+            ? 0
+            : typeof body.generation === "number" && Number.isInteger(body.generation)
+              ? body.generation
+              : NaN;
+        if (!Number.isInteger(generation)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "generation must be an integer" });
+          return;
+        }
+        if (!Array.isArray(body.tiles)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "tiles[] array is required" });
+          return;
+        }
+        const MAX_STREAM_BATCH_TILES = 256;
+        const requestedTiles: Array<{ readonly tileX: number; readonly tileZ: number; readonly priority: number }> = [];
+        const rawSlice = body.tiles.slice(0, MAX_STREAM_BATCH_TILES);
+        for (let i = 0; i < rawSlice.length; i++) {
+          const item = rawSlice[i] as Record<string, unknown> | null | undefined;
+          const tileX = item && typeof item.tileX === "number" ? item.tileX : NaN;
+          const tileZ = item && typeof item.tileZ === "number" ? item.tileZ : NaN;
+          if (!Number.isInteger(tileX) || !Number.isInteger(tileZ)) {
+            sendJson(res, 400, {
+              error: "BAD_REQUEST",
+              message: `tiles[${i}] requires integer tileX and tileZ`,
+            });
+            return;
+          }
+          const priority =
+            item && typeof item.priority === "number" && Number.isFinite(item.priority)
+              ? item.priority
+              : i;
+          requestedTiles.push({ tileX, tileZ, priority });
+        }
+
+        const includeUncommitted = body.includeUncommitted !== false;
+        const includeTopTex = body.includeTopTex !== false;
+
+        // Precompute project metadata, packStack, deltaDigest & uncommittedEntries ONCE for the whole batch
+        const batchCtx = this.store.prepareWorldMapTileBatch(projectId, {
           dimensionId,
           mode,
           cutY,
-          zoom: zoomRaw as WorldMapZoomLevel,
-          tileX,
-          tileZ,
+          zoom,
           includeUncommitted,
           includeTopTex,
-          priority,
-          generation,
         });
-        res.writeHead(200, {
-          "Content-Type": "application/octet-stream",
-          "Content-Length": String(tileRes.binary.byteLength),
-          "Cache-Control": "no-store",
-          "X-Renoblock-Cache-Hit": tileRes.cacheHit ? "1" : "0",
-        });
-        res.end(
-          Buffer.from(tileRes.binary.buffer, tileRes.binary.byteOffset, tileRes.binary.byteLength),
-        );
+
+        // Preempt any older generation's queued or running worker jobs immediately
+        this.store.tilePool.cancelOlderGenerations(batchCtx.scopeKey, generation);
+
+        // Hook res.on("close") AFTER readJsonBody(req) — NEVER req.on("close"), which fires on POST body end!
+        const ac = new AbortController();
+        const onResClose = () => {
+          if (!res.writableEnded) ac.abort();
+        };
+        res.on("close", onResClose);
+
+        try {
+          res.writeHead(200, {
+            "Content-Type": "application/octet-stream",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+          });
+
+          if (requestedTiles.length > 0 && !ac.signal.aborted && !res.destroyed) {
+            // Ensure shared palette is ready once before fanning out across all workers
+            this.store.tilePool.ensureSharedPalette(
+              batchCtx.packFingerprint,
+              batchCtx.vanillaCacheZipPath,
+              batchCtx.customPackPaths,
+            );
+
+            const writeFrame = (
+              frameType: 1 | 2,
+              tileX: number,
+              tileZ: number,
+              payload?: Uint8Array,
+            ): void => {
+              if (ac.signal.aborted || res.writableEnded || res.destroyed) return;
+              const payloadLen = payload ? payload.byteLength : 0;
+              const frame = Buffer.allocUnsafe(16 + payloadLen);
+              frame.writeUInt32LE(frameType, 0);
+              frame.writeInt32LE(tileX, 4);
+              frame.writeInt32LE(tileZ, 8);
+              frame.writeUInt32LE(payloadLen, 12);
+              if (payload && payloadLen > 0) {
+                frame.set(payload, 16);
+              }
+              res.write(frame);
+            };
+
+            // Fan out ALL requested tiles concurrently into tilePool; stream each frame as soon as it finishes!
+            await Promise.allSettled(
+              requestedTiles.map(async (t) => {
+                if (ac.signal.aborted || res.writableEnded || res.destroyed) return;
+                try {
+                  const tileRes = await this.store.tilePool.getTile(
+                    {
+                      ...batchCtx,
+                      tileX: t.tileX,
+                      tileZ: t.tileZ,
+                      priority: t.priority,
+                      generation,
+                      signal: ac.signal,
+                    },
+                    ac.signal,
+                  );
+                  writeFrame(1, t.tileX, t.tileZ, tileRes.binary);
+                } catch (err) {
+                  if (err instanceof TileRequestCancelledError || ac.signal.aborted) {
+                    return;
+                  }
+                  writeFrame(2, t.tileX, t.tileZ);
+                }
+              }),
+            );
+          }
+
+          if (!res.writableEnded && !res.destroyed) {
+            await new Promise<void>((resolve) => {
+              res.end(() => resolve());
+            });
+          }
+        } finally {
+          res.off("close", onResClose);
+        }
         return;
       }
 

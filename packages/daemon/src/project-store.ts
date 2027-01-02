@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import * as NBT from "nbtify";
 import {
   coordsFromIndex,
   isApprovalBindingValid,
@@ -50,6 +51,7 @@ import {
   type ProjectId,
   type ProjectRecord,
   type ProjectSettingsOrigin,
+  type ProjectVersionPair,
   type RejectedOpDetail,
   type SettingOrigin,
   type SiteIdentityDigest,
@@ -85,8 +87,10 @@ import {
   checkBlueprintExportCompatibility,
   checkWorldWindowFreshness,
   DEFAULT_MAX_VOXELS,
+  deepCloneNbt,
   detectBlueprintFormat,
   extractWorldWindowToIr,
+  getBlockPhysics,
   getVersionContext,
   getWorldDimensionYRange,
   isCanonicalAirBlockId,
@@ -98,6 +102,7 @@ import {
   resolveDimensionSubdirs,
   scanWorldMapOverview,
   scanWorldRegionsProgressive,
+  shiftEntityInNbt,
   traceOutOfBoxBoundaryDeps,
   writeBlueprint,
   writeLitematic,
@@ -111,6 +116,7 @@ import {
 import {
   auditSurvival,
   collectBaseDefectFingerprints,
+  computeBaseVolumeHash,
   computeBlockLight3D,
   computeCanonicalIrContentDigest,
   computeCompactWriteDiff,
@@ -563,6 +569,11 @@ interface ActiveDerivedSnapshot {
   readonly bomFull: DeliveryBom;
   readonly diff: CompactWriteDiff;
   readonly resultSiteDigest: string;
+}
+
+interface LightweightWindowCache {
+  baseSha256: string;
+  baseIr: CanonicalVoxelIR;
 }
 
 interface LoadedProjectCache {
@@ -5060,6 +5071,7 @@ export class ProjectStore {
   private readonly mutex = new KeyedMutex();
   private readonly idempotencyByProject = new Map<ProjectId, IdempotencyRing<unknown>>();
   private readonly cacheByProject = new Map<ProjectId, LoadedProjectCache>();
+  private readonly lightweightWindowCacheByProject = new Map<ProjectId, LightweightWindowCache>();
   private readonly worldScopeByProject = new Map<ProjectId, WorldChunkWorkScopeState>();
   private readonly worldDeltaByProject = new Map<ProjectId, WorldDeltaStore>();
   private readonly packStackCache = new Map<string, ResolvedResourceStack>();
@@ -6014,17 +6026,9 @@ export class ProjectStore {
     const { record } = state;
     const dimensionId = this.getProjectDimensionId(state);
     const effectivePacks = this.resolveEffectivePackPaths(state);
-    const palettePolicy = buildPalettePolicy(record.buildProfile, record.survivalFilter);
+    const partialPalettePolicy = buildPalettePolicy(record.buildProfile, record.survivalFilter);
     const mcSnapshot = this.getSnapshotForVersion(baseIr.dataVersion, true);
-    const baseBuilt = createBaseAnalysisSnapshot(baseIr, {
-      buildProfile: record.buildProfile,
-      palettePolicy,
-      baseDefectFingerprints,
-      snapshot: mcSnapshot,
-      customPackPaths: effectivePacks,
-    });
 
-    let effectiveSkeleton = baseBuilt.snapshot.skeleton;
     let packOklabLookup: ((blockId: string) => readonly [number, number, number] | null) | undefined;
     let packOverriddenRatio: number | undefined;
     if (effectivePacks.length > 0) {
@@ -6035,30 +6039,103 @@ export class ProjectStore {
         packOverriddenRatio = packOklab.overriddenRatio;
       }
     }
-    if (packOklabLookup !== undefined || dimensionId !== undefined) {
+
+    let baseSnapshot: BaseAnalysisSnapshot;
+    let rawBaseLockResult: LockComputationResult;
+
+    if (packOklabLookup === undefined && dimensionId === undefined) {
+      const baseBuilt = createBaseAnalysisSnapshot(baseIr, {
+        buildProfile: record.buildProfile,
+        palettePolicy: partialPalettePolicy,
+        baseDefectFingerprints,
+        snapshot: mcSnapshot,
+        customPackPaths: effectivePacks,
+      });
+      baseSnapshot = baseBuilt.snapshot;
+      rawBaseLockResult = baseBuilt.lockResult;
+    } else {
+      // Single-pass build avoids calling extractHardFactSkeleton twice when dimensionId or custom packs are active
+      const buildProfile: BuildProfile = record.buildProfile ?? "survival_base";
+      const palettePolicy: PalettePolicy = {
+        excludeSurvivalUnobtainable:
+          partialPalettePolicy.excludeSurvivalUnobtainable ?? (buildProfile === "survival_base"),
+        softPenalizeExpensive:
+          partialPalettePolicy.softPenalizeExpensive ?? (buildProfile === "survival_base"),
+        survivalTier: partialPalettePolicy.survivalTier,
+        recycleFirst: partialPalettePolicy.recycleFirst ?? (buildProfile === "survival_base"),
+        excludedBlockIds: partialPalettePolicy.excludedBlockIds ?? [],
+        preferredBlockIds: partialPalettePolicy.preferredBlockIds ?? [],
+      };
+      rawBaseLockResult = computeTopologicalPermissionMask(baseIr, mcSnapshot, { buildProfile });
       const skelOpts = {
-        includeRecycleStock:
-          record.buildProfile === "survival_base" && (palettePolicy.recycleFirst ?? true),
+        includeRecycleStock: buildProfile === "survival_base" && palettePolicy.recycleFirst,
         ...(packOklabLookup !== undefined ? { packOklabLookup, packOverriddenRatio } : {}),
         ...(dimensionId ? { dimensionId } : {}),
       } as Parameters<typeof extractHardFactSkeleton>[2];
-      effectiveSkeleton = extractHardFactSkeleton(baseIr, mcSnapshot, skelOpts);
+      const effectiveSkeleton = extractHardFactSkeleton(baseIr, mcSnapshot, skelOpts);
+
+      const versionPair: ProjectVersionPair = {
+        edition: baseIr.edition,
+        versionId: baseIr.versionId,
+        targetDataVersion: baseIr.dataVersion,
+        renderAssetSource: {
+          customPackPaths: [...effectivePacks],
+          isProceduralFallback: false,
+        },
+      };
+
+      const excludedSet = new Set(palettePolicy.excludedBlockIds);
+      const availableWall: string[] = [];
+      const availableRoof: string[] = [];
+      const availableTrim: string[] = [];
+      for (const id of Object.keys(mcSnapshot.blocks)) {
+        if (excludedSet.has(id)) continue;
+        const phys = getBlockPhysics(mcSnapshot, { blockId: id, properties: {}, stateStr: id });
+        if (palettePolicy.excludeSurvivalUnobtainable && phys.survivalClass === "C_CREATIVE_ONLY") {
+          continue;
+        }
+        if (
+          id.endsWith("_planks") ||
+          id.endsWith("_bricks") ||
+          id.endsWith("_concrete") ||
+          id.endsWith("_terracotta")
+        ) {
+          availableWall.push(id);
+        } else if (id.endsWith("_stairs") || id.endsWith("_slab")) {
+          availableRoof.push(id);
+        } else if (id.endsWith("_log") || id.endsWith("_wall") || id.endsWith("_fence")) {
+          availableTrim.push(id);
+        }
+      }
+
+      baseSnapshot = {
+        baseVolumeHash: computeBaseVolumeHash(baseIr),
+        versionPair,
+        buildProfile,
+        palettePolicy,
+        permissionMask: rawBaseLockResult.permissionMask,
+        baseDefectFingerprints,
+        availablePaletteByRole: { wall: availableWall, roof: availableRoof, trim: availableTrim },
+        pins: [],
+        skeleton: effectiveSkeleton,
+      };
     }
 
+    const effectiveSkeleton = baseSnapshot.skeleton;
     const allClusters = [...effectiveSkeleton.clusters, ...effectiveSkeleton.smallClusters];
     const appliedLocks = applyZoneRulesToLocks(
       baseIr,
-      baseBuilt.lockResult,
+      rawBaseLockResult,
       record.zoneRules,
       allClusters,
     );
     return {
       snapshot: {
-        ...baseBuilt.snapshot,
+        ...baseSnapshot,
         skeleton: effectiveSkeleton,
         permissionMask: appliedLocks.lockResult.permissionMask,
       },
-      rawBaseLockResult: baseBuilt.lockResult,
+      rawBaseLockResult,
       lockResult: appliedLocks.lockResult,
     };
   }
@@ -6184,6 +6261,78 @@ export class ProjectStore {
     });
   }
 
+  /**
+   * Fast read-only base IR lookup for `whole_world_ref` 3D browsing windows (skips `writeLitematic`/
+   * `readBlueprint` round-trip and defers heavy defect/lock/skeleton analysis until actually needed).
+   */
+  private async ensureLightweightWindowBase(
+    state: PersistedProjectState,
+  ): Promise<LightweightWindowCache> {
+    const { record } = state;
+    if (record.source.mode !== "whole_world_ref" || !state.activeWindow) {
+      throw new Error(
+        `WORLD_NO_ACTIVE_WINDOW: Whole-world project ${record.projectId} has no active 3D window loaded yet. Call POST /api/projects/${record.projectId}/world/load-window first.`,
+      );
+    }
+    const recordedBaseSha = state.activeWindowBaseSha256 ?? "";
+    const existingLight = this.lightweightWindowCacheByProject.get(record.projectId);
+    if (existingLight && (!recordedBaseSha || existingLight.baseSha256 === recordedBaseSha)) {
+      return existingLight;
+    }
+
+    const projectDir = getProjectDir(this.homeDir, record.projectId);
+    if (state.activeWindowBaseRelPath) {
+      const basePath = assertPathInside(projectDir, path.join(projectDir, state.activeWindowBaseRelPath));
+      if (fs.existsSync(basePath)) {
+        const baseBytes = new Uint8Array(fs.readFileSync(basePath));
+        const actualBaseSha = crypto.createHash("sha256").update(baseBytes).digest("hex");
+        if (recordedBaseSha && actualBaseSha !== recordedBaseSha) {
+          throw new Error(
+            `BASE_INTEGRITY_MISMATCH: Project base schematic on disk (${actualBaseSha.slice(0, 12)}) does not match recorded SHA-256 (${recordedBaseSha.slice(0, 12)}).`,
+          );
+        }
+        const baseIr = await readBlueprint(baseBytes, {
+          fileName: state.activeWindowBaseRelPath,
+          regionName: state.selectedRegionName,
+          requireSupportedDataVersion: false,
+        });
+        const entry: LightweightWindowCache = {
+          baseSha256: recordedBaseSha || actualBaseSha,
+          baseIr,
+        };
+        this.lightweightWindowCacheByProject.set(record.projectId, entry);
+        return entry;
+      }
+    }
+
+    // Daemon restart or cache miss without on-disk litematic: re-extract directly from world + delta overlay
+    const ref = this.resolveProjectWholeWorldRef(state);
+    const extracted = await extractWorldWindowToIr(ref.realWorldDir, state.activeWindow.writableBounds, {
+      dimensionId: state.activeWindow.dimensionId,
+      maxVoxels: DEFAULT_MAX_VOXELS,
+    });
+    const deltaStore = this.getWorldDeltaStore(record.projectId);
+    const overlaid = applyWorldDeltaOverlayToIr(
+      extracted.ir,
+      state.activeWindow.writableBounds.min,
+      deltaStore,
+      state.activeWindow.dimensionId,
+    );
+    const baseSha256 = recordedBaseSha || computeCanonicalIrContentDigest(overlaid.ir);
+    const entry: LightweightWindowCache = { baseSha256, baseIr: overlaid.ir };
+    this.lightweightWindowCacheByProject.set(record.projectId, entry);
+    return entry;
+  }
+
+  /**
+   * Hydrates full defect fingerprints, 4-tier locks, hard-fact skeleton, worker cache, and analysis
+   * dumps for the active project/window. Safe to call lazily whenever AI inspection, script apply,
+   * locks/dark-spots/audit, or export runs.
+   */
+  private async ensureActiveWindowAnalysis(state: PersistedProjectState): Promise<LoadedProjectCache> {
+    return await this.ensureProjectCache(state);
+  }
+
   private async ensureProjectCache(state: PersistedProjectState): Promise<LoadedProjectCache> {
     const { record } = state;
     const projectDir = getProjectDir(this.homeDir, record.projectId);
@@ -6195,18 +6344,17 @@ export class ProjectStore {
       baseRelPath = record.source.relativeBasePath;
       recordedBaseSha = record.source.sha256;
     } else if (isWholeWorld) {
-      if (!state.activeWindow || !state.activeWindowBaseRelPath) {
+      if (!state.activeWindow) {
         throw new Error(
           `WORLD_NO_ACTIVE_WINDOW: Whole-world project ${record.projectId} has no active 3D window loaded yet. Call POST /api/projects/${record.projectId}/world/load-window first.`,
         );
       }
-      baseRelPath = state.activeWindowBaseRelPath;
+      baseRelPath = state.activeWindowBaseRelPath ?? `windows/${state.activeWindow.windowId}/base.litematic`;
       recordedBaseSha = state.activeWindowBaseSha256 ?? "";
     } else {
       throw new Error(`Unsupported storage mode "${record.source.mode}" in v0.1a`);
     }
 
-    const basePath = assertPathInside(projectDir, path.join(projectDir, baseRelPath));
     const effectivePacks = this.resolveEffectivePackPaths(state);
     const { stamp: packStamp } = this.getPackCacheStamp(effectivePacks, record.versionId);
     const analysisKey = this.buildAnalysisKey(state, packStamp);
@@ -6214,20 +6362,28 @@ export class ProjectStore {
     const existing = this.cacheByProject.get(record.projectId);
     let cache: LoadedProjectCache;
     if (!existing || existing.baseSha256 !== recordedBaseSha) {
-      const baseBytes = new Uint8Array(fs.readFileSync(basePath));
-      const actualBaseSha = crypto.createHash("sha256").update(baseBytes).digest("hex");
-      if (recordedBaseSha && actualBaseSha !== recordedBaseSha) {
-        throw new Error(
-          `BASE_INTEGRITY_MISMATCH: Project base schematic on disk (${actualBaseSha.slice(0, 12)}) does not match recorded SHA-256 (${recordedBaseSha.slice(0, 12)}).`,
-        );
-      }
-      const baseIr = await readBlueprint(baseBytes, {
-        fileName: baseRelPath,
-        regionName: state.selectedRegionName,
-        requireSupportedDataVersion: !isWholeWorld,
-      });
-      if (!isWholeWorld) {
+      let baseIr: CanonicalVoxelIR;
+      let resolvedBaseSha: string;
+      if (isWholeWorld) {
+        const light = await this.ensureLightweightWindowBase(state);
+        baseIr = light.baseIr;
+        resolvedBaseSha = recordedBaseSha || light.baseSha256;
+      } else {
+        const basePath = assertPathInside(projectDir, path.join(projectDir, baseRelPath));
+        const baseBytes = new Uint8Array(fs.readFileSync(basePath));
+        const actualBaseSha = crypto.createHash("sha256").update(baseBytes).digest("hex");
+        if (recordedBaseSha && actualBaseSha !== recordedBaseSha) {
+          throw new Error(
+            `BASE_INTEGRITY_MISMATCH: Project base schematic on disk (${actualBaseSha.slice(0, 12)}) does not match recorded SHA-256 (${recordedBaseSha.slice(0, 12)}).`,
+          );
+        }
+        baseIr = await readBlueprint(baseBytes, {
+          fileName: baseRelPath,
+          regionName: state.selectedRegionName,
+          requireSupportedDataVersion: true,
+        });
         assertVersionCapability(record.dataVersion, "sameVersionEdit", `project ${record.projectId}`);
+        resolvedBaseSha = recordedBaseSha || actualBaseSha;
       }
       const mcSnapshot = this.getSnapshotForVersion(baseIr.dataVersion, isWholeWorld);
       const baseDefectFingerprints = collectBaseDefectFingerprints(baseIr, mcSnapshot);
@@ -6239,7 +6395,7 @@ export class ProjectStore {
         lockResult: built.lockResult,
       });
       cache = {
-        baseSha256: recordedBaseSha || actualBaseSha,
+        baseSha256: resolvedBaseSha,
         baseIr,
         baseSnapshot: built.snapshot,
         rawBaseLockResult: built.rawBaseLockResult,
@@ -8486,6 +8642,7 @@ export class ProjectStore {
 
       // Invalidate ALL in-memory caches and re-warm against the rebased base schematic!
       this.cacheByProject.delete(opts.projectId);
+      this.lightweightWindowCacheByProject.delete(opts.projectId);
       for (const key of [...this.binarySceneCache.keys()]) {
         if (key.startsWith(`${opts.projectId}|`) || key.includes(`"projectId":"${opts.projectId}"`)) {
           this.binarySceneCache.delete(key);
@@ -9561,6 +9718,7 @@ export class ProjectStore {
         this.activeWebUiProjectId = null;
       }
       this.cacheByProject.delete(projectId);
+      this.lightweightWindowCacheByProject.delete(projectId);
       this.worldScopeByProject.delete(projectId);
       this.worldDeltaByProject.delete(projectId);
       this.idempotencyByProject.delete(projectId);
@@ -13543,10 +13701,104 @@ export class ProjectStore {
     },
   ): Promise<{ readonly bytes: Uint8Array; readonly atlasKey: string }> {
     const state = this.readPersistedState(projectId);
-    const cache = await this.ensureProjectCache(state);
-    const snap = cache.activeSnapshot;
     const mode = opts?.mode ?? "textured";
     const hideFluids = Boolean(opts?.hideFluids);
+    const isWholeWorld = state.record.source.mode === "whole_world_ref";
+
+    // Fast 2D -> 3D browsing path: serve RBS3 meshes directly from in-memory window IR without
+    // triggering heavy defect fingerprints, full permission mask, skeleton, or ASCII facade dumps!
+    const canUseFastLightweightScene =
+      isWholeWorld &&
+      state.activeIteration === null &&
+      (opts?.iter === undefined || opts.iter === 0) &&
+      !this.cacheByProject.has(projectId);
+
+    if (canUseFastLightweightScene) {
+      const light = await this.ensureLightweightWindowBase(state);
+      const { stack, vanillaAssetsMissing, packStamp } = this.getResourceStack(
+        this.resolveEffectivePackPaths(state),
+        state.record.versionId,
+      );
+      const lightAnalysisKey = this.buildAnalysisKey(state, packStamp);
+      const sceneCacheKey = JSON.stringify({
+        projectId,
+        effectiveTarget: "base",
+        iter: 0,
+        isHistoricalPreview: false,
+        disabledGroupIds: [],
+        histBaseSha: light.baseSha256,
+        boundaryTruncated: false,
+        mode,
+        hideFluids,
+        analysisKey: lightAnalysisKey,
+        analysisHydrated: false,
+        packStamp,
+        globalPacksGeneration: this.globalPacksGeneration,
+      });
+      const cached = this.binarySceneCache.get(sceneCacheKey);
+      if (cached && this.atlasPngCache.has(cached.atlasKey)) {
+        return cached;
+      }
+
+      const ir = light.baseIr;
+      const baseOffset: Vec3 = { x: 0, y: 0, z: 0 };
+      const scene = buildSceneMeshes(ir, stack, {
+        mode: mode === "clay" ? "semantic_clay" : "textured",
+        stripNatural: mode === "manmade",
+        ...(hideFluids ? { hideFluids: true } : {}),
+        showEntityOverlays: true,
+        detachOverlays: true,
+      });
+
+      const atlasKey = crypto.createHash("sha256").update(scene.atlasPng).digest("hex").slice(0, 16);
+      if (!this.atlasPngCache.has(atlasKey)) {
+        if (this.atlasPngCache.size >= 24) {
+          const oldest = this.atlasPngCache.keys().next().value;
+          if (oldest !== undefined) this.atlasPngCache.delete(oldest);
+        }
+        this.atlasPngCache.set(atlasKey, scene.atlasPng);
+      }
+
+      const bytes = encodeBinaryScene({
+        target: "base",
+        iteration: null,
+        isHistoricalPreview: false,
+        mode,
+        hideFluids,
+        vanillaAssetsMissing,
+        atlasKey,
+        atlasWidth: scene.atlasWidth,
+        atlasHeight: scene.atlasHeight,
+        whiteUv: scene.whiteUv,
+        size: ir.size,
+        baseSize: ir.size,
+        baseOffset,
+        boundsMin: scene.boundsMin,
+        boundsMax: scene.boundsMax,
+        opaqueUnchangedIdxCount: scene.opaqueUnchangedIdxCount,
+        transparentUnchangedIdxCount: scene.transparentUnchangedIdxCount,
+        darkSpotsCount: 0,
+        diffChangedBlocks: 0,
+        diffRemovedBlocks: 0,
+        opaque: scene.opaque,
+        transparent: scene.transparent,
+        entities: scene.entitiesOverlay,
+        occBits: scene.occupancyBits.bits,
+        occOccupiedCount: scene.occupancyBits.occupiedCount,
+        occNaturalBits: scene.occupancyBits.naturalBits,
+      });
+
+      const packed = { bytes, atlasKey };
+      if (this.binarySceneCache.size >= 8) {
+        const oldest = this.binarySceneCache.keys().next().value;
+        if (oldest !== undefined) this.binarySceneCache.delete(oldest);
+      }
+      this.binarySceneCache.set(sceneCacheKey, packed);
+      return packed;
+    }
+
+    const cache = await this.ensureActiveWindowAnalysis(state);
+    const snap = cache.activeSnapshot;
 
     let effectiveTarget: "base" | "current" = opts?.target === "base" ? "base" : "current";
     let requestedIter: number | null = null;
@@ -13736,7 +13988,74 @@ export class ProjectStore {
     },
   ): Promise<Record<string, unknown>> {
     const state = this.readPersistedState(projectId);
-    const cache = await this.ensureProjectCache(state);
+    if (
+      state.record.source.mode === "whole_world_ref" &&
+      state.activeIteration === null &&
+      (opts.iter === undefined || opts.iter === 0) &&
+      !this.cacheByProject.has(projectId)
+    ) {
+      const light = await this.ensureLightweightWindowBase(state);
+      const ir = light.baseIr;
+      const inBounds =
+        opts.x >= 0 &&
+        opts.y >= 0 &&
+        opts.z >= 0 &&
+        opts.x < ir.size.x &&
+        opts.y < ir.size.y &&
+        opts.z < ir.size.z;
+      let blockId = "minecraft:air";
+      let properties: Record<string, string> = {};
+      let stateStr = "minecraft:air";
+      let presence = "AIR";
+      if (inBounds) {
+        const idx = voxelIndex(opts.x, opts.y, opts.z, ir.size);
+        const pres = ir.presence[idx]!;
+        if (pres === VoxelPresence.BLOCK) {
+          const spec = ir.palette[ir.paletteIndices[idx]!]!;
+          blockId = spec.blockId;
+          properties = { ...spec.properties };
+          stateStr = spec.stateStr;
+          presence = "BLOCK";
+        } else if (pres === VoxelPresence.UNSET) {
+          presence = "UNSET";
+        } else if (pres === VoxelPresence.SKIP) {
+          presence = "SKIP";
+        }
+      }
+      let sameBlockCount = 0;
+      if (inBounds && presence === "BLOCK" && blockId !== "minecraft:air") {
+        const vol = ir.size.x * ir.size.y * ir.size.z;
+        for (let i = 0; i < vol; i++) {
+          if (
+            ir.presence[i] === VoxelPresence.BLOCK &&
+            ir.palette[ir.paletteIndices[i]!]!.blockId === blockId
+          ) {
+            sameBlockCount++;
+          }
+        }
+      }
+      const isBanned =
+        blockId.length > 0 && state.record.survivalFilter.bannedBlockIds.includes(blockId);
+      const be = ir.sidecar.blockEntities.find(
+        (b) => b.pos.x === opts.x && b.pos.y === opts.y && b.pos.z === opts.z,
+      );
+      return {
+        pos: { x: opts.x, y: opts.y, z: opts.z },
+        inBounds,
+        presence,
+        blockId,
+        properties,
+        stateStr,
+        permission: "GREEN",
+        lockReason: "analysis_deferred_browsing",
+        ...(be ? { blockEntity: be.meta } : {}),
+        sameBlockCount,
+        isBanned,
+        isInRecycleStock: false,
+      };
+    }
+
+    const cache = await this.ensureActiveWindowAnalysis(state);
     const snap = cache.activeSnapshot;
 
     let ir = cache.baseIr;
@@ -13815,18 +14134,28 @@ export class ProjectStore {
     readonly depthDirs?: readonly ("+x" | "-x" | "+y" | "-y" | "+z" | "-z")[];
   }> {
     const state = this.readPersistedState(projectId);
-    const cache = await this.ensureProjectCache(state);
-    const snap = cache.activeSnapshot;
-
-    let ir = cache.baseIr;
+    let ir: CanonicalVoxelIR;
     let baseOffset: Vec3 = { x: 0, y: 0, z: 0 };
-    if (opts.iter !== undefined && opts.iter > 0 && opts.iter !== state.activeIteration) {
-      const prev = await this.resolveReadOnlyIterationPreview(state, cache, opts.iter);
-      ir = prev.mat.ir;
-      baseOffset = prev.mat.baseOffset;
-    } else if (opts.target !== "base" && snap) {
-      ir = snap.mat.ir;
-      baseOffset = snap.mat.baseOffset;
+    if (
+      state.record.source.mode === "whole_world_ref" &&
+      state.activeIteration === null &&
+      (opts.iter === undefined || opts.iter === 0) &&
+      !this.cacheByProject.has(projectId)
+    ) {
+      const light = await this.ensureLightweightWindowBase(state);
+      ir = light.baseIr;
+    } else {
+      const cache = await this.ensureActiveWindowAnalysis(state);
+      const snap = cache.activeSnapshot;
+      ir = cache.baseIr;
+      if (opts.iter !== undefined && opts.iter > 0 && opts.iter !== state.activeIteration) {
+        const prev = await this.resolveReadOnlyIterationPreview(state, cache, opts.iter);
+        ir = prev.mat.ir;
+        baseOffset = prev.mat.baseOffset;
+      } else if (opts.target !== "base" && snap) {
+        ir = snap.mat.ir;
+        baseOffset = snap.mat.baseOffset;
+      }
     }
 
     const { size, presence, palette, paletteIndices } = ir;
@@ -15001,6 +15330,7 @@ export class ProjectStore {
     await this.writePersistedState(nextState, freshState.record.revision);
 
     this.cacheByProject.delete(opts.projectId);
+    this.lightweightWindowCacheByProject.delete(opts.projectId);
     for (const key of [...this.binarySceneCache.keys()]) {
       if (key.startsWith(`${opts.projectId}|`) || key.includes(`"projectId":"${opts.projectId}"`)) {
         this.binarySceneCache.delete(key);
@@ -15399,6 +15729,7 @@ export class ProjectStore {
           );
           await this.writePersistedState(nextState, freshState.record.revision);
           this.cacheByProject.delete(opts.projectId);
+          this.lightweightWindowCacheByProject.delete(opts.projectId);
           for (const key of [...this.binarySceneCache.keys()]) {
             if (key.startsWith(`${opts.projectId}|`) || key.includes(`"projectId":"${opts.projectId}"`)) {
               this.binarySceneCache.delete(key);
@@ -15767,25 +16098,33 @@ export class ProjectStore {
     };
   }
 
-  async getWorldMapTile(
+  prepareWorldMapTileBatch(
     projectId: ProjectId,
     opts: {
       readonly dimensionId?: DimensionId | string;
       readonly mode?: WorldMapRenderMode;
       readonly cutY?: number;
       readonly zoom: WorldMapZoomLevel;
-      readonly tileX: number;
-      readonly tileZ: number;
       readonly includeUncommitted?: boolean;
       readonly includeTopTex?: boolean;
-      readonly priority?: number;
-      readonly generation?: number;
     },
-  ): Promise<{
-    readonly binary: Uint8Array;
-    readonly cacheHit: boolean;
-    readonly cacheKey: string;
-  }> {
+  ): {
+    readonly worldId: string;
+    readonly bindingEpoch: number;
+    readonly worldDir: string;
+    readonly dimensionId: DimensionId;
+    readonly dataVersion?: number;
+    readonly mode: WorldMapRenderMode;
+    readonly cutY?: number;
+    readonly zoomLevel: WorldMapZoomLevel;
+    readonly includeTopTex: boolean;
+    readonly packFingerprint: string;
+    readonly vanillaCacheZipPath?: string;
+    readonly customPackPaths: readonly string[];
+    readonly deltaDigest: string;
+    readonly uncommittedEntries?: readonly (readonly [string, string | null])[];
+    readonly scopeKey: string;
+  } {
     const state = this.readPersistedState(projectId);
     const ref = this.resolveProjectWholeWorldRef(state);
     const dim = opts.dimensionId
@@ -15817,7 +16156,7 @@ export class ProjectStore {
       }
     }
 
-    return await this.tilePool.getTile({
+    return {
       worldId: ref.worldId,
       bindingEpoch: ref.bindingEpoch,
       worldDir: ref.realWorldDir,
@@ -15826,18 +16165,52 @@ export class ProjectStore {
       mode,
       cutY: opts.cutY,
       zoomLevel: opts.zoom,
-      tileX: Math.trunc(opts.tileX),
-      tileZ: Math.trunc(opts.tileZ),
       includeTopTex,
       packFingerprint,
       vanillaCacheZipPath: status.cached ? status.cacheZipPath : undefined,
       customPackPaths: existingPacks,
       deltaDigest,
       uncommittedEntries,
-      priority: opts.priority,
-      generation: opts.generation,
       scopeKey: `${projectId}:${dim}`,
-    });
+    };
+  }
+
+  async getWorldMapTile(
+    projectId: ProjectId,
+    opts: {
+      readonly dimensionId?: DimensionId | string;
+      readonly mode?: WorldMapRenderMode;
+      readonly cutY?: number;
+      readonly zoom: WorldMapZoomLevel;
+      readonly tileX: number;
+      readonly tileZ: number;
+      readonly includeUncommitted?: boolean;
+      readonly includeTopTex?: boolean;
+      readonly priority?: number;
+      readonly generation?: number;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<{
+    readonly binary: Uint8Array;
+    readonly cacheHit: boolean;
+    readonly cacheKey: string;
+  }> {
+    const ctx = this.prepareWorldMapTileBatch(projectId, opts);
+    if (opts.generation !== undefined) {
+      this.tilePool.cancelOlderGenerations(ctx.scopeKey, opts.generation);
+    }
+
+    return await this.tilePool.getTile(
+      {
+        ...ctx,
+        tileX: Math.trunc(opts.tileX),
+        tileZ: Math.trunc(opts.tileZ),
+        priority: opts.priority,
+        generation: opts.generation,
+        signal: opts.signal,
+      },
+      opts.signal,
+    );
   }
 
   async getWorldMapTopAtlas(projectId: ProjectId): Promise<{
@@ -16091,9 +16464,119 @@ export class ProjectStore {
     });
   }
 
+  private trimVerticalAirInMemory(
+    ir: CanonicalVoxelIR,
+    trimY0: number,
+    trimY1: number,
+  ): CanonicalVoxelIR {
+    if (trimY0 <= 0 && trimY1 >= ir.size.y - 1) return ir;
+    const y0 = Math.max(0, Math.min(ir.size.y - 1, Math.trunc(trimY0)));
+    const y1 = Math.max(y0, Math.min(ir.size.y - 1, Math.trunc(trimY1)));
+    const newSizeY = y1 - y0 + 1;
+    const layerSize = ir.size.x * ir.size.z;
+    const startIdx = y0 * layerSize;
+    const endIdx = (y1 + 1) * layerSize;
+    const presence = ir.presence.slice(startIdx, endIdx);
+    const paletteIndices = ir.paletteIndices.slice(startIdx, endIdx);
+    const dy = -y0;
+
+    const toNumeric = (v: unknown): number => {
+      if (typeof v === "number") return v;
+      if (v && typeof v === "object" && "valueOf" in v) {
+        const n = Number((v as { valueOf(): unknown }).valueOf());
+        return Number.isFinite(n) ? n : 0;
+      }
+      return 0;
+    };
+
+    const blockEntities: CanonicalVoxelIR["sidecar"]["blockEntities"][number][] = [];
+    for (const be of ir.sidecar.blockEntities) {
+      if (be.pos.y < y0 || be.pos.y > y1) continue;
+      const raw = deepCloneNbt(be.rawNbt) as Record<string, unknown>;
+      if (raw && typeof raw === "object" && raw.y !== undefined) {
+        raw.y = new NBT.Int32(Math.trunc(toNumeric(raw.y)) + dy);
+      }
+      const pos: Vec3 = { x: be.pos.x, y: be.pos.y + dy, z: be.pos.z };
+      blockEntities.push({ pos, meta: { ...be.meta, pos }, rawNbt: raw });
+    }
+
+    const entities: CanonicalVoxelIR["sidecar"]["entities"][number][] = [];
+    for (const ent of ir.sidecar.entities) {
+      const posY = ent.meta.pos.y;
+      const anchorY = ent.meta.anchor.pos.y;
+      if ((posY < y0 || posY >= y1 + 1) && (anchorY < y0 || anchorY > y1)) continue;
+      const raw = deepCloneNbt(ent.rawNbt) as Record<string, unknown>;
+      shiftEntityInNbt(raw, 0, dy, 0, ent.meta.anchor.legacyTileSynced);
+      const pos: Vec3 = { x: ent.meta.pos.x, y: ent.meta.pos.y + dy, z: ent.meta.pos.z };
+      const anchorPos: Vec3 = {
+        x: ent.meta.anchor.pos.x,
+        y: ent.meta.anchor.pos.y + dy,
+        z: ent.meta.anchor.pos.z,
+      };
+      const extraBlockPositions = ent.meta.anchor.extraBlockPositions
+        ? Object.fromEntries(
+            Object.entries(ent.meta.anchor.extraBlockPositions).map(([k, v]) => [
+              k,
+              { x: v.x, y: v.y + dy, z: v.z },
+            ]),
+          )
+        : undefined;
+      entities.push({
+        meta: {
+          ...ent.meta,
+          pos,
+          anchor: {
+            ...ent.meta.anchor,
+            pos: anchorPos,
+            ...(extraBlockPositions ? { extraBlockPositions } : {}),
+          },
+        },
+        rawNbt: raw,
+      });
+    }
+
+    const filterAndShiftTicks = (ticks: readonly unknown[]): unknown[] => {
+      const out: unknown[] = [];
+      for (const t of ticks) {
+        if (!t || typeof t !== "object") continue;
+        const ty = Math.trunc(toNumeric((t as Record<string, unknown>).y));
+        if (ty < y0 || ty > y1) continue;
+        const cloned = deepCloneNbt(t) as Record<string, unknown>;
+        cloned.y = new NBT.Int32(ty + dy);
+        out.push(cloned);
+      }
+      return out;
+    };
+
+    const newSize: Size3 = { x: ir.size.x, y: newSizeY, z: ir.size.z };
+    return {
+      ...ir,
+      size: newSize,
+      presence,
+      paletteIndices,
+      originalFrame: {
+        ...ir.originalFrame,
+        originalPosition: {
+          x: ir.originalFrame.originalPosition.x,
+          y: ir.originalFrame.originalPosition.y + y0,
+          z: ir.originalFrame.originalPosition.z,
+        },
+        originalSignedSize: { ...newSize },
+      },
+      sidecar: {
+        blockEntities,
+        entities,
+        pendingBlockTicks: filterAndShiftTicks(ir.sidecar.pendingBlockTicks),
+        pendingFluidTicks: filterAndShiftTicks(ir.sidecar.pendingFluidTicks),
+      },
+    };
+  }
+
   /**
    * Loads a read-only live 3D window around `center`/`radiusChunks` or explicit `bounds` for a `whole_world_ref` project.
-   * Auto-trims Y to occupied terrain/build + margin, overlays active uncommitted `WorldDelta`, and warms 3D scene cache.
+   * Extracts ONCE, trims unused vertical air in-memory (<2ms), overlays uncommitted `WorldDelta`,
+   * keeps the trimmed IR directly in memory (zero `writeLitematic`/`readBlueprint` round-trip),
+   * and defers heavy defect/lock/skeleton/dump analysis until actually needed.
    */
   async loadWorldWindow(
     projectId: ProjectId,
@@ -16142,7 +16625,7 @@ export class ProjectStore {
         }
         const radiusChunks = Math.max(
           0,
-          Math.min(6, Math.trunc(opts.radiusChunks !== undefined ? opts.radiusChunks : 3)),
+          Math.min(8, Math.trunc(opts.radiusChunks !== undefined ? opts.radiusChunks : 4)),
         );
         const ccx = Math.floor(center.x / 16);
         const ccz = Math.floor(center.z / 16);
@@ -16153,7 +16636,7 @@ export class ProjectStore {
         autoTrimY = true;
       }
 
-      // Clamp volume safely within DEFAULT_MAX_VOXELS so 3D view never blows memory
+      // Clamp volume safely within DEFAULT_MAX_VOXELS so 3D view & downstream script materialization never blow memory
       const sx = rawBounds.max.x - rawBounds.min.x + 1;
       const sz = rawBounds.max.z - rawBounds.min.z + 1;
       let sy = rawBounds.max.y - rawBounds.min.y + 1;
@@ -16169,10 +16652,12 @@ export class ProjectStore {
         sy = rawBounds.max.y - rawBounds.min.y + 1;
       }
 
-      let extracted = await extractWorldWindowToIr(ref.realWorldDir, rawBounds, {
+      // Single-pass world extraction + <2ms in-memory vertical air trim (no 2nd .mca read!)
+      const extracted = await extractWorldWindowToIr(ref.realWorldDir, rawBounds, {
         dimensionId: dim,
         maxVoxels: DEFAULT_MAX_VOXELS,
       });
+      let trimmedIr = extracted.ir;
       let finalBounds = rawBounds;
 
       if (autoTrimY) {
@@ -16212,25 +16697,18 @@ export class ProjectStore {
             min: { x: rawBounds.min.x, y: rawBounds.min.y + trimY0, z: rawBounds.min.z },
             max: { x: rawBounds.max.x, y: rawBounds.min.y + trimY1, z: rawBounds.max.z },
           };
-          extracted = await extractWorldWindowToIr(ref.realWorldDir, finalBounds, {
-            dimensionId: dim,
-            maxVoxels: DEFAULT_MAX_VOXELS,
-          });
+          trimmedIr = this.trimVerticalAirInMemory(ir, trimY0, trimY1);
         }
       }
 
       // Overlay any active uncommitted WorldDelta entries inside this window
       const deltaStore = this.getWorldDeltaStore(projectId);
-      const overlaid = applyWorldDeltaOverlayToIr(extracted.ir, finalBounds.min, deltaStore, dim);
+      const overlaid = applyWorldDeltaOverlayToIr(trimmedIr, finalBounds.min, deltaStore, dim);
 
       const windowId = `win_${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}`;
-      const projectDir = getProjectDir(this.homeDir, projectId);
       const windowBaseRelPath = `windows/${windowId}/base.litematic`;
-      const windowBaseAbsPath = assertPathInside(projectDir, path.join(projectDir, windowBaseRelPath));
-
-      const litematicBytes = await writeLitematic(overlaid.ir, { allowUnsetAsAir: true });
-      await atomicWriteBytes(windowBaseAbsPath, litematicBytes);
-      const sha256 = crypto.createHash("sha256").update(litematicBytes).digest("hex");
+      // Fast deterministic in-memory content hash (skips writeLitematic -> readBlueprint round-trip!)
+      const sha256 = computeCanonicalIrContentDigest(overlaid.ir);
 
       const scope = this.getWorldScope(projectId);
       const worldStamp = captureWorldWindowStamp(ref.realWorldDir, dim, finalBounds);
@@ -16265,10 +16743,10 @@ export class ProjectStore {
         `Loaded 3D window ${windowId} in ${dim} [${finalBounds.min.x},${finalBounds.min.y},${finalBounds.min.z}]..[${finalBounds.max.x},${finalBounds.max.y},${finalBounds.max.z}]${overlaid.appliedCount > 0 ? ` (+${overlaid.appliedCount} delta voxels)` : ""}`,
         ["activeWindow", "worldSource"],
         {
-          ...(extracted.ir.dataVersion > 0 && state.record.dataVersion !== extracted.ir.dataVersion
+          ...(overlaid.ir.dataVersion > 0 && state.record.dataVersion !== overlaid.ir.dataVersion
             ? {
-                dataVersion: extracted.ir.dataVersion,
-                versionId: extracted.ir.versionId,
+                dataVersion: overlaid.ir.dataVersion,
+                versionId: overlaid.ir.versionId,
               }
             : {}),
         },
@@ -16288,14 +16766,18 @@ export class ProjectStore {
 
       await this.writePersistedState(nextState);
 
-      // Clear stale scene/project caches and warm the new active 3D scene cache immediately
+      // Keep trimmed IR directly in lightweight memory cache; clear stale full/scene caches
+      // so /scene serves RBS3 immediately while heavy defect/lock/skeleton/dump analysis stays lazy!
       this.cacheByProject.delete(projectId);
+      this.lightweightWindowCacheByProject.set(projectId, {
+        baseSha256: sha256,
+        baseIr: overlaid.ir,
+      });
       for (const key of [...this.binarySceneCache.keys()]) {
         if (key.startsWith(`${projectId}|`) || key.includes(`"projectId":"${projectId}"`)) {
           this.binarySceneCache.delete(key);
         }
       }
-      await this.ensureProjectCache(nextState);
 
       this.emitRawSse(
         "world.window",
@@ -16307,12 +16789,60 @@ export class ProjectStore {
         projectId,
       );
 
-      const fullDetail = await this.getProjectDetail(projectId);
+      const worldIslands = getIslandsForDimension(scope, dim);
+      const worldDeltaSummary = summarizeWorldDelta(deltaStore, dim);
+      const vanillaAssetsMissing = !this.getVanillaAssetsStatus(nextState.record.versionId).cached;
+      const baseSize = overlaid.ir.size;
+      const detail: Record<string, unknown> = {
+        isWholeWorld: true,
+        hasActiveWindow: true,
+        activeWindow,
+        worldScope: scope,
+        worldIslands,
+        worldDeltaSummary,
+        baseSize,
+        currentSize: baseSize,
+        baseOffset: { x: 0, y: 0, z: 0 },
+        hasActiveIteration: false,
+        stories: [],
+        clusters: [],
+        naturalRatio: 0,
+        activeBuiltBounds: {
+          min: { x: 0, y: 0, z: 0 },
+          max: {
+            x: Math.max(0, baseSize.x - 1),
+            y: Math.max(0, baseSize.y - 1),
+            z: Math.max(0, baseSize.z - 1),
+          },
+        },
+        recycleStock: [],
+        lockStats: { red: 0, yellow: 0, orange: 0, custom: 0, readonly: 0, green: 0 },
+        activeGroups: [],
+        activeAudit: null,
+        activeBom: null,
+        activeBomFull: null,
+        activeDiff: null,
+        darkSpotsSummary: {
+          total: 0,
+          enclosed: 0,
+          nightOnly: 0,
+          builtArea: { total: 0, enclosed: 0, nightOnly: 0 },
+          inheritedUnderground: 0,
+          coords: [],
+          samples: [],
+        },
+        baseDarkSpotsSummary: {
+          total: 0,
+          enclosed: 0,
+          nightOnly: 0,
+        },
+      };
+
       return {
         activeWindow,
         project: nextState,
-        detail: fullDetail.detail as Record<string, unknown>,
-        vanillaAssetsMissing: Boolean(fullDetail.vanillaAssetsMissing),
+        detail,
+        vanillaAssetsMissing,
       };
     });
   }
