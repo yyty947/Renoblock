@@ -32,6 +32,7 @@ import {
   CubeRegular,
   DeleteRegular,
   EditRegular,
+  MapRegular,
   MoreHorizontalRegular,
   PanelBottomRegular,
   PanelRightRegular,
@@ -237,6 +238,29 @@ export function TopBar({ wb }: TopBarProps) {
       </Tooltip>
 
       <div className="rb-row" style={{ flexShrink: 0 }}>
+        {wb.isWholeWorld && (
+          <div className="rb-view-switcher" role="group" aria-label="切换 2D 存档总览与 3D 视口">
+            <button
+              type="button"
+              className={`rb-view-switch-btn rb-focusable ${wb.worldViewMode === "map2d" ? "active" : ""}`}
+              aria-pressed={wb.worldViewMode === "map2d"}
+              onClick={() => void wb.switchWorldViewMode("map2d")}
+            >
+              <MapRegular fontSize={14} />
+              <span>2D 总览</span>
+            </button>
+            <button
+              type="button"
+              className={`rb-view-switch-btn rb-focusable ${wb.worldViewMode === "view3d" ? "active" : ""}`}
+              aria-pressed={wb.worldViewMode === "view3d"}
+              onClick={() => void wb.switchWorldViewMode("view3d")}
+            >
+              <CubeRegular fontSize={14} />
+              <span>3D 视口</span>
+            </button>
+          </div>
+        )}
+
         {wb.busyMessage && (
           <div className="rb-row" style={{ paddingRight: 4 }}>
             <Spinner size="tiny" />
@@ -583,7 +607,7 @@ export function TopBar({ wb }: TopBarProps) {
           />
         </Tooltip>
 
-        {activeProject && (
+        {activeProject && !wb.isMap2DActive && (
           <>
             <Tooltip content={`${t("topbar.dockToggle")}（快捷键 B）`} relationship="label">
               <Button

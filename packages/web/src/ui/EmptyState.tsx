@@ -77,7 +77,7 @@ export function EmptyState({ wb }: EmptyStateProps) {
             icon={<FolderOpenRegular />}
             onClick={() => wb.openNewProjectModal("world")}
           >
-            {t("empty.importWorld")}
+            导入本地存档
           </Button>
           <Button
             appearance="outline"

@@ -35,6 +35,7 @@ import { Modals } from "./Modals.js";
 import { RightInspector } from "./RightInspector.js";
 import { TopBar } from "./TopBar.js";
 import { ViewportCanvas, type ViewportImperativeApi } from "./ViewportCanvas.js";
+import { WorldMapCanvas } from "./WorldMapCanvas.js";
 
 export function App() {
   const wb = useWorkbench();
@@ -154,7 +155,7 @@ export function App() {
     saveThemeConfig(next);
   };
 
-  const showHistStrip = wb.previewIter !== null && wb.previewIter > 0;
+  const showHistStrip = !wb.isMap2DActive && wb.previewIter !== null && wb.previewIter > 0;
   const showAiBusyStrip = Boolean(wb.activeAiBusy?.active);
   const showSseOffline = !wb.bootLoading && !wb.sseConnected;
   const aiBusyToolLabel =
@@ -167,9 +168,11 @@ export function App() {
           : "更新工程状态";
 
   const hasWorkspace = !wb.bootLoading && Boolean(wb.activeProjectId);
+  const showDockSlot = !wb.isMap2DActive && wb.dockOpen && wb.detail !== null;
+  const showInspectorSlot = !wb.isMap2DActive && wb.inspectorOpen && wb.detail !== null;
   const toastBottomPx = !hasWorkspace
     ? 24
-    : (wb.dockOpen && wb.detail !== null ? panelSizes.dockHeight : 0) + 58;
+    : (showDockSlot ? panelSizes.dockHeight : 0) + 58;
 
   const shellStyle = {
     "--rb-inspector-w": `${panelSizes.inspectorWidth}px`,
@@ -261,17 +264,26 @@ export function App() {
                 </div>
               </div>
 
-              <ViewportCanvas
-                key={themeConfig.antialias ? "gl-aa" : "gl-noaa"}
-                wb={wb}
-                themeConfig={themeConfig}
-                effectiveColorMode={effectiveColorMode}
-                reducedMotion={reducedMotion}
-                viewportApiRef={viewportApiRef}
-              />
+              {wb.isMap2DActive ? (
+                <WorldMapCanvas
+                  wb={wb}
+                  themeConfig={themeConfig}
+                  effectiveColorMode={effectiveColorMode}
+                  reducedMotion={reducedMotion}
+                />
+              ) : (
+                <ViewportCanvas
+                  key={themeConfig.antialias ? "gl-aa" : "gl-noaa"}
+                  wb={wb}
+                  themeConfig={themeConfig}
+                  effectiveColorMode={effectiveColorMode}
+                  reducedMotion={reducedMotion}
+                  viewportApiRef={viewportApiRef}
+                />
+              )}
               <div
-                className={`rb-dock-slot ${wb.dockOpen && wb.detail !== null ? "open" : ""}`}
-                aria-hidden={!(wb.dockOpen && wb.detail !== null)}
+                className={`rb-dock-slot ${showDockSlot ? "open" : ""}`}
+                aria-hidden={!showDockSlot}
               >
                 <div
                   className={`rb-splitter-h ${resizingAxis === "dock" ? "active" : ""}`}
@@ -292,8 +304,8 @@ export function App() {
 
             {/* Smooth width-animated & user-resizable Right Inspector (keyed by activeProjectId so drafts never leak!) */}
             <div
-              className={`rb-inspector-slot ${wb.inspectorOpen && wb.detail !== null ? "open" : ""}`}
-              aria-hidden={!(wb.inspectorOpen && wb.detail !== null)}
+              className={`rb-inspector-slot ${showInspectorSlot ? "open" : ""}`}
+              aria-hidden={!showInspectorSlot}
             >
               <div
                 className={`rb-splitter-v ${resizingAxis === "inspector" ? "active" : ""}`}

@@ -32,7 +32,7 @@ import {
   FolderOpenRegular,
   SearchRegular,
 } from "@fluentui/react-icons";
-import type { Bounds3, BuildProfile, DimensionId } from "@renoblock/contracts";
+import type { BuildProfile } from "@renoblock/contracts";
 import {
   isSupportedBlueprintFileName,
   renoblockApi,
@@ -74,18 +74,11 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
   const [importError, setImportError] = useState<string | null>(null);
   const blueprintFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Thin local-world import state (D1 single-region window testing)
+  // 0-coord whole-world import state (D3-A1)
   const [worldDir, setWorldDir] = useState("");
-  const [worldDimension, setWorldDimension] = useState<DimensionId>("minecraft:overworld");
   const [worldScanning, setWorldScanning] = useState(false);
   const [worldScan, setWorldScan] = useState<WorldScanResponse | null>(null);
-  const [worldMinX, setWorldMinX] = useState("-16");
-  const [worldMinY, setWorldMinY] = useState("60");
-  const [worldMinZ, setWorldMinZ] = useState("-16");
-  const [worldMaxX, setWorldMaxX] = useState("15");
-  const [worldMaxY, setWorldMaxY] = useState("96");
-  const [worldMaxZ, setWorldMaxZ] = useState("15");
-  const [worldImporting, setWorldImporting] = useState(false);
+  const [worldOpening, setWorldOpening] = useState(false);
 
   useEffect(() => {
     if (!wb.newProjectModalOpen) {
@@ -94,22 +87,8 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
     }
   }, [wb.newProjectModalOpen]);
 
-  const dimYRange = (dim: DimensionId): readonly [number, number] =>
-    dim === "minecraft:overworld" ? [-64, 319] : [0, 255];
-
-  const applyCenterQuickBounds = (cx: number, cy: number, cz: number, dim: DimensionId, halfXZ = 16) => {
-    const [yLow, yHigh] = dimYRange(dim);
-    setWorldMinX(String(Math.floor(cx - halfXZ)));
-    setWorldMaxX(String(Math.floor(cx + halfXZ - 1)));
-    setWorldMinY(String(Math.max(yLow, Math.floor(cy - 8))));
-    setWorldMaxY(String(Math.min(yHigh, Math.floor(cy + 24))));
-    setWorldMinZ(String(Math.floor(cz - halfXZ)));
-    setWorldMaxZ(String(Math.floor(cz + halfXZ - 1)));
-  };
-
-  const runWorldScan = async (dirInput?: string, dimOverride?: DimensionId) => {
+  const runWorldScan = async (dirInput?: string) => {
     const cleanDir = (dirInput ?? worldDir).trim().replace(/^["']|["']$/g, "");
-    const targetDim = dimOverride ?? worldDimension;
     if (!cleanDir) {
       setImportError("请先选择或粘贴本地存档根目录（包含 level.dat 与 region 文件夹）。");
       return;
@@ -119,20 +98,10 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
     try {
       const scanned = await renoblockApi.scanWorld({
         worldDir: cleanDir,
-        dimensionId: targetDim,
+        dimensionId: "minecraft:overworld",
         sampleRegions: 0,
       });
       setWorldScan(scanned);
-      if (scanned.playerPos && (!scanned.playerDimension || scanned.playerDimension === scanned.dimensionId)) {
-        applyCenterQuickBounds(scanned.playerPos.x, scanned.playerPos.y, scanned.playerPos.z, scanned.dimensionId);
-      } else if (scanned.spawnPos && scanned.dimensionId === "minecraft:overworld") {
-        applyCenterQuickBounds(scanned.spawnPos.x, scanned.spawnPos.y, scanned.spawnPos.z, scanned.dimensionId);
-      } else if (scanned.regionSummaries[0]) {
-        const b = scanned.regionSummaries[0].worldBoundsXZ;
-        const midX = Math.floor((b.minX + b.maxX) / 2);
-        const midZ = Math.floor((b.minZ + b.maxZ) / 2);
-        applyCenterQuickBounds(midX, 68, midZ, scanned.dimensionId);
-      }
     } catch (err) {
       setWorldScan(null);
       wb.showBlockingError("扫描本地存档失败", err);
@@ -147,59 +116,23 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
       if (picked.cancelled || !picked.path) return;
       setWorldDir(picked.path);
       setImportError(null);
-      await runWorldScan(picked.path, worldDimension);
+      await runWorldScan(picked.path);
     } catch (err) {
       wb.showBlockingError("打开文件夹选择框失败", err);
     }
   };
 
-  const parsedWorldBounds = ((): { bounds: Bounds3; sx: number; sy: number; sz: number; volume: number } | null => {
-    const minX = Number(worldMinX.trim());
-    const minY = Number(worldMinY.trim());
-    const minZ = Number(worldMinZ.trim());
-    const maxX = Number(worldMaxX.trim());
-    const maxY = Number(worldMaxY.trim());
-    const maxZ = Number(worldMaxZ.trim());
-    if (
-      !Number.isInteger(minX) ||
-      !Number.isInteger(minY) ||
-      !Number.isInteger(minZ) ||
-      !Number.isInteger(maxX) ||
-      !Number.isInteger(maxY) ||
-      !Number.isInteger(maxZ)
-    ) {
-      return null;
-    }
-    if (minX > maxX || minY > maxY || minZ > maxZ) return null;
-    const sx = maxX - minX + 1;
-    const sy = maxY - minY + 1;
-    const sz = maxZ - minZ + 1;
-    return {
-      bounds: { min: { x: minX, y: minY, z: minZ }, max: { x: maxX, y: maxY, z: maxZ } },
-      sx,
-      sy,
-      sz,
-      volume: sx * sy * sz,
-    };
-  })();
-
-  const handleImportWorld = async () => {
+  const handleOpenWholeWorld = async () => {
     const cleanDir = worldDir.trim().replace(/^["']|["']$/g, "");
     if (!cleanDir) {
       setImportError("请先选择或粘贴本地存档目录。");
       return;
     }
-    if (!parsedWorldBounds) {
-      setImportError("请输入合法的整数坐标范围，且最小坐标不得大于最大坐标。");
-      return;
-    }
     setImportError(null);
-    setWorldImporting(true);
+    setWorldOpening(true);
     try {
-      const ok = await wb.createProjectFromWorld({
+      const ok = await wb.openWholeWorld({
         worldDir: cleanDir,
-        dimensionId: worldDimension,
-        bounds: parsedWorldBounds.bounds,
         displayName: newName.trim() || undefined,
         buildProfile: newProfile,
       });
@@ -208,7 +141,7 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
         setNewName("");
       }
     } finally {
-      setWorldImporting(false);
+      setWorldOpening(false);
     }
   };
 
@@ -520,7 +453,16 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
         <DialogSurface className="rb-dialog-surface" style={{ maxWidth: 468 }}>
           <DialogBody>
             <DialogTitle>外观与 3D 画质设置</DialogTitle>
-            <DialogContent style={{ display: "flex", flexDirection: "column", gap: 12, paddingTop: 6 }}>
+            <DialogContent
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 12,
+                paddingTop: 6,
+                maxHeight: "calc(100vh - 180px)",
+                overflowY: "auto",
+              }}
+            >
               <Field label="明暗模式">
                 <RadioGroup
                   layout="horizontal"
@@ -633,6 +575,53 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                 />
               </div>
 
+              {(() => {
+                const cpuThreads = Math.max(1, wb.globalSettings.cpuThreads ?? (typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 8 : 8));
+                const configuredThreads = wb.globalSettings.mapRenderThreads ?? 0;
+                const effectiveThreads =
+                  wb.globalSettings.effectiveMapRenderThreads ??
+                  (configuredThreads > 0
+                    ? Math.min(configuredThreads, cpuThreads)
+                    : Math.max(1, Math.min(6, Math.floor(cpuThreads / 2))));
+                const baseChoices = [1, 2, 4, 6, 8, 12, 16].filter((n) => n <= cpuThreads);
+                if (cpuThreads > 1 && !baseChoices.includes(cpuThreads) && cpuThreads <= 32) {
+                  baseChoices.push(cpuThreads);
+                }
+                if (configuredThreads > 0 && !baseChoices.includes(configuredThreads)) {
+                  baseChoices.push(configuredThreads);
+                  baseChoices.sort((a, b) => a - b);
+                }
+                const autoLabel = `自动（CPU 线程数一半 · 当前 ${effectiveThreads} 线程）`;
+                const currentLabel = configuredThreads === 0 ? autoLabel : `${configuredThreads} 线程`;
+                return (
+                  <Field
+                    label="2D 地图后台渲染线程数"
+                    hint={`当前实际生效 ${effectiveThreads} / ${cpuThreads} 线程（仅影响 2D 存档总览瓦片后台解码速度）`}
+                  >
+                    <Dropdown
+                      style={{ width: "100%" }}
+                      value={currentLabel}
+                      selectedOptions={[String(configuredThreads)]}
+                      onOptionSelect={(_, d) => {
+                        const val = Number(d.optionValue);
+                        if (Number.isInteger(val) && val >= 0) {
+                          void wb.updateGlobalSettings({ mapRenderThreads: val });
+                        }
+                      }}
+                    >
+                      <Option key="0" value="0">
+                        {autoLabel}
+                      </Option>
+                      {baseChoices.map((n) => (
+                        <Option key={String(n)} value={String(n)} text={`${n} 线程`}>
+                          {`${n} 线程`}
+                        </Option>
+                      ))}
+                    </Dropdown>
+                  </Field>
+                );
+              })()}
+
               <Divider />
               <div className="rb-row-between">
                 <div>
@@ -683,14 +672,14 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                 }}
               >
                 <Tab value="blueprint">蓝图文件 (.litematic / .schem / .nbt)</Tab>
-                <Tab value="world">本地存档 (Java 1.21.11)</Tab>
+                <Tab value="world">本地存档</Tab>
               </TabList>
 
               <Field label="显示名称（可选）">
                 <Input
                   value={newName}
                   onChange={(_, d) => setNewName(d.value)}
-                  placeholder={wb.newProjectModalTab === "world" ? "留空自动取存档与区域名称" : "留空自动取蓝图文件名"}
+                  placeholder={wb.newProjectModalTab === "world" ? "留空自动取存档名称" : "留空自动取蓝图文件名"}
                 />
               </Field>
               <Field label="建筑模式">
@@ -783,8 +772,8 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                 </>
               ) : (
                 <>
-                  <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
-                    仅支持同版 Java 1.21.11（DataVersion 4671）存档单区域提取与直写。打开前请先退出该存档并自行保留一份完整备份（Renoblock 不会替你复制整份存档）。
+                  <Caption1 style={{ color: "var(--colorNeutralForeground2)", lineHeight: 1.45 }}>
+                    无需手填坐标：直接打开整份本地存档进入 2D 总览地图，自由拖框划定施工围栏并双击任意区域进入 3D 视口。打开前请先退出该存档并自行在外部保留完整备份（Renoblock 浏览期间保持只读，不会替你复制整份存档）。
                   </Caption1>
 
                   <Field label="本地存档目录（含 level.dat 与 region）">
@@ -824,29 +813,13 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                     </div>
                   </Field>
 
-                  <Field label="目标维度">
-                    <RadioGroup
-                      layout="horizontal"
-                      value={worldDimension}
-                      onChange={(_, d) => {
-                        const nextDim = d.value as DimensionId;
-                        setWorldDimension(nextDim);
-                        if (worldDir.trim()) void runWorldScan(worldDir, nextDim);
-                      }}
-                    >
-                      <Radio value="minecraft:overworld" label="主世界" />
-                      <Radio value="minecraft:the_nether" label="下界" />
-                      <Radio value="minecraft:the_end" label="末地" />
-                    </RadioGroup>
-                  </Field>
-
                   {worldScan && (
                     <div
                       className="rb-section-card"
-                      style={{ display: "flex", flexDirection: "column", gap: 6, padding: "8px 10px" }}
+                      style={{ display: "flex", flexDirection: "column", gap: 6, padding: "9px 11px" }}
                     >
                       <div className="rb-row-between" style={{ gap: 8 }}>
-                        <strong style={{ fontSize: 12.5 }}>
+                        <strong style={{ fontSize: 13 }}>
                           {worldScan.levelName || "未命名存档"}
                         </strong>
                         <Caption1 className="rb-mono" style={{ color: "var(--colorNeutralForeground2)" }}>
@@ -855,146 +828,27 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                         </Caption1>
                       </div>
                       <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
-                        有效区域 {worldScan.validRegionCount} 个 · 已生成区块 {worldScan.populatedChunkSlots} 个（耗时 {Math.round(worldScan.elapsedMs)} ms）
+                        主世界有效区域 {worldScan.validRegionCount} 个 · 已生成区块{" "}
+                        {worldScan.populatedChunkSlots.toLocaleString()} 个（扫描耗时 {Math.round(worldScan.elapsedMs)} ms）
                       </Caption1>
-                      {worldScan.dataVersion !== undefined && worldScan.dataVersion !== 4671 && (
-                        <Caption1 style={{ color: "var(--colorPaletteRedForeground1)" }}>
-                          检测到该存档 DataVersion 为 {worldScan.dataVersion}，当前本地存档提取与直写仅支持 Java 1.21.11（4671）。
+                      {(worldScan.playerPos || worldScan.spawnPos) && (
+                        <Caption1 style={{ color: "var(--colorNeutralForeground3)" }}>
+                          已自动识别定位点：
+                          {worldScan.playerPos
+                            ? `玩家位置 (${worldScan.playerPos.x}, ${worldScan.playerPos.y}, ${worldScan.playerPos.z})`
+                            : worldScan.spawnPos
+                              ? `出生点 (${worldScan.spawnPos.x}, ${worldScan.spawnPos.y}, ${worldScan.spawnPos.z})`
+                              : ""}
+                          ，打开后将自动对准此处
                         </Caption1>
                       )}
-                      <div className="rb-row" style={{ flexWrap: "wrap", gap: 6, marginTop: 2 }}>
-                        {worldScan.playerPos && (
-                          <Button
-                            size="small"
-                            appearance="outline"
-                            style={{ fontSize: 12, minHeight: 26, height: "auto", padding: "3px 9px" }}
-                            onClick={() => {
-                              const targetDim = worldScan.playerDimension ?? worldDimension;
-                              if (targetDim !== worldDimension) setWorldDimension(targetDim);
-                              applyCenterQuickBounds(
-                                worldScan.playerPos!.x,
-                                worldScan.playerPos!.y,
-                                worldScan.playerPos!.z,
-                                targetDim,
-                              );
-                            }}
-                          >
-                            填玩家下线点 ±16 格 ({worldScan.playerPos.x}, {worldScan.playerPos.y}, {worldScan.playerPos.z})
-                          </Button>
-                        )}
-                        {worldScan.spawnPos && worldDimension === "minecraft:overworld" && (
-                          <Button
-                            size="small"
-                            appearance="outline"
-                            style={{ fontSize: 12, minHeight: 26, height: "auto", padding: "3px 9px" }}
-                            onClick={() =>
-                              applyCenterQuickBounds(
-                                worldScan.spawnPos!.x,
-                                worldScan.spawnPos!.y,
-                                worldScan.spawnPos!.z,
-                                "minecraft:overworld",
-                              )
-                            }
-                          >
-                            填出生点 ±16 格 ({worldScan.spawnPos.x}, {worldScan.spawnPos.y}, {worldScan.spawnPos.z})
-                          </Button>
-                        )}
-                        {worldScan.regionSummaries[0] && (
-                          <Button
-                            size="small"
-                            appearance="outline"
-                            style={{ fontSize: 12, minHeight: 26, height: "auto", padding: "3px 9px" }}
-                            onClick={() => {
-                              const b = worldScan.regionSummaries[0]!.worldBoundsXZ;
-                              applyCenterQuickBounds(
-                                Math.floor((b.minX + b.maxX) / 2),
-                                68,
-                                Math.floor((b.minZ + b.maxZ) / 2),
-                                worldDimension,
-                              );
-                            }}
-                          >
-                            填首片已加载区块 (32×32)
-                          </Button>
-                        )}
-                      </div>
+                      {worldScan.dataVersion !== undefined && worldScan.dataVersion !== 4671 && (
+                        <Caption1 style={{ color: "var(--colorNeutralForeground2)" }}>
+                          提示：当前存档为 DataVersion {worldScan.dataVersion}，可先在 2D 总览中只读浏览与查看区块状态（同版 3D 改造与直写当前已验证 Java 1.21.11）。
+                        </Caption1>
+                      )}
                     </div>
                   )}
-
-                  <Field
-                    label={
-                      parsedWorldBounds
-                        ? `提取坐标范围（${parsedWorldBounds.sx}×${parsedWorldBounds.sy}×${parsedWorldBounds.sz} · ${parsedWorldBounds.volume.toLocaleString()} 格）`
-                        : "提取坐标范围（请输入整数，且最小坐标 ≤ 最大坐标）"
-                    }
-                  >
-                    <div
-                      style={{
-                        display: "grid",
-                        gridTemplateColumns: "34px repeat(3, minmax(0, 1fr))",
-                        gap: 6,
-                        alignItems: "center",
-                        width: "100%",
-                      }}
-                    >
-                      <Caption1 style={{ color: "var(--colorNeutralForeground2)", whiteSpace: "nowrap" }}>最小</Caption1>
-                      <Input
-                        size="small"
-                        style={{ minWidth: 0, width: "100%" }}
-                        input={{ style: { minWidth: 0, width: "100%" } }}
-                        aria-label="最小 X"
-                        value={worldMinX}
-                        onChange={(_, d) => setWorldMinX(d.value)}
-                        contentBefore="X"
-                      />
-                      <Input
-                        size="small"
-                        style={{ minWidth: 0, width: "100%" }}
-                        input={{ style: { minWidth: 0, width: "100%" } }}
-                        aria-label="最小 Y"
-                        value={worldMinY}
-                        onChange={(_, d) => setWorldMinY(d.value)}
-                        contentBefore="Y"
-                      />
-                      <Input
-                        size="small"
-                        style={{ minWidth: 0, width: "100%" }}
-                        input={{ style: { minWidth: 0, width: "100%" } }}
-                        aria-label="最小 Z"
-                        value={worldMinZ}
-                        onChange={(_, d) => setWorldMinZ(d.value)}
-                        contentBefore="Z"
-                      />
-                      <Caption1 style={{ color: "var(--colorNeutralForeground2)", whiteSpace: "nowrap" }}>最大</Caption1>
-                      <Input
-                        size="small"
-                        style={{ minWidth: 0, width: "100%" }}
-                        input={{ style: { minWidth: 0, width: "100%" } }}
-                        aria-label="最大 X"
-                        value={worldMaxX}
-                        onChange={(_, d) => setWorldMaxX(d.value)}
-                        contentBefore="X"
-                      />
-                      <Input
-                        size="small"
-                        style={{ minWidth: 0, width: "100%" }}
-                        input={{ style: { minWidth: 0, width: "100%" } }}
-                        aria-label="最大 Y"
-                        value={worldMaxY}
-                        onChange={(_, d) => setWorldMaxY(d.value)}
-                        contentBefore="Y"
-                      />
-                      <Input
-                        size="small"
-                        style={{ minWidth: 0, width: "100%" }}
-                        input={{ style: { minWidth: 0, width: "100%" } }}
-                        aria-label="最大 Z"
-                        value={worldMaxZ}
-                        onChange={(_, d) => setWorldMaxZ(d.value)}
-                        contentBefore="Z"
-                      />
-                    </div>
-                  </Field>
                 </>
               )}
 
@@ -1012,11 +866,11 @@ export function Modals({ wb, themeConfig, onUpdateThemeConfig }: ModalsProps) {
                 <Button
                   appearance="primary"
                   style={{ whiteSpace: "nowrap" }}
-                  disabled={worldImporting || !worldDir.trim() || !parsedWorldBounds}
-                  icon={worldImporting ? <Spinner size="tiny" /> : <FolderOpenRegular />}
-                  onClick={() => void handleImportWorld()}
+                  disabled={worldOpening || !worldDir.trim()}
+                  icon={worldOpening ? <Spinner size="tiny" /> : <FolderOpenRegular />}
+                  onClick={() => void handleOpenWholeWorld()}
                 >
-                  {worldImporting ? "正在读取存档区域…" : "导入存档区域"}
+                  {worldOpening ? "正在打开存档总览…" : "打开存档总览"}
                 </Button>
               )}
             </DialogActions>

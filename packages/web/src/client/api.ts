@@ -1,10 +1,14 @@
 import {
+  decodeWorldMapTileBinary,
   MC_1_21_11_VERSION_CONTEXT,
   MC_26_2_VERSION_CONTEXT,
   type BlueprintFormat,
   type Bounds3,
   type BuildProfile,
   type CheckFinding,
+  type ChunkCoord,
+  type ChunkScopeIsland,
+  type ChunkScopeMode,
   type DeliveryBom,
   type DimensionId,
   type ExportDeliveryReceipt,
@@ -23,14 +27,31 @@ import {
   type Vec3,
   type VersionContext,
   type WorldAvailabilityState,
+  type WorldChunkWorkScopeState,
+  type WorldDeltaLayerSummary,
+  type WorldMapOverviewSummary,
+  type WorldMapRenderMode,
+  type WorldMapTileData,
+  type WorldMapZoomLevel,
   type WorldWindowFreshnessCheck,
+  type WorldWindowSessionRef,
   type WorldWriteBackJournal,
   type WorldWriteBackPreview,
   type WorldWriteBackReceipt,
   type ZoneAnnotation,
   type ZoneIntentRule,
 } from "@renoblock/contracts";
-import { decodeBinaryScene, type DecodedBinaryScene } from "@renoblock/render/browser";
+import {
+  decodeBinaryScene,
+  decodeWorldMapTopAtlasBinary,
+  type DecodedBinaryScene,
+  type WorldMapTopAtlasData,
+} from "@renoblock/render/browser";
+
+export interface GlobalSettingsResponse extends GlobalWorkbenchSettings {
+  readonly effectiveMapRenderThreads?: number;
+  readonly cpuThreads?: number;
+}
 
 export interface VanillaAssetsStatus {
   readonly cached: boolean;
@@ -167,6 +188,12 @@ export interface ProjectDetailData {
     readonly enclosed: number;
     readonly nightOnly: number;
   };
+  readonly isWholeWorld?: boolean;
+  readonly hasActiveWindow?: boolean;
+  readonly activeWindow?: WorldWindowSessionRef | null;
+  readonly worldScope?: WorldChunkWorkScopeState;
+  readonly worldIslands?: readonly ChunkScopeIsland[];
+  readonly worldDeltaSummary?: WorldDeltaLayerSummary | null;
 }
 
 export interface AiBusyInfo {
@@ -196,7 +223,7 @@ export interface ProjectDetailResponse {
   readonly approvalBindingStatus?: ApprovalBindingStatus;
   readonly vanillaAssetsMissing: boolean;
   readonly globalPacks?: readonly GlobalResourcePackEntry[];
-  readonly globalSettings?: GlobalWorkbenchSettings;
+  readonly globalSettings?: GlobalSettingsResponse;
   readonly aiBusy?: AiBusyInfo;
   readonly aiSyncStatus?: AiSyncStatus;
   readonly detail: ProjectDetailData;
@@ -209,9 +236,81 @@ export interface BootstrapResponse {
   readonly vanillaAssets: VanillaAssetsStatus;
   readonly activeClients: readonly ActiveClientInfo[];
   readonly globalPacks?: readonly GlobalResourcePackEntry[];
-  readonly globalSettings?: GlobalWorkbenchSettings;
+  readonly globalSettings?: GlobalSettingsResponse;
   readonly aiBusyByProject?: Readonly<Record<string, AiBusyInfo>>;
   readonly projects: readonly ProjectListItem[];
+}
+
+export interface OpenWholeWorldResponse {
+  readonly created: boolean;
+  readonly reusedExisting: boolean;
+  readonly project: PersistedProjectState;
+  readonly overview: WorldMapOverviewSummary;
+  readonly scope: WorldChunkWorkScopeState;
+  readonly vanillaAssetsMissing: boolean;
+}
+
+export interface WorldMapOverviewResponse {
+  readonly overview: WorldMapOverviewSummary;
+  readonly scope: WorldChunkWorkScopeState;
+  readonly islands: readonly ChunkScopeIsland[];
+  readonly activeWindow: WorldWindowSessionRef | null;
+  readonly deltaSummary: WorldDeltaLayerSummary | null;
+  readonly effectiveMapRenderThreads: number;
+  readonly cpuThreads: number;
+}
+
+export type WorldScopeActionRequest =
+  | {
+      readonly action: "add_chunks";
+      readonly dimensionId: DimensionId;
+      readonly chunks: readonly ChunkCoord[];
+      readonly expectedRevision?: number;
+    }
+  | {
+      readonly action: "erase_chunks";
+      readonly dimensionId: DimensionId;
+      readonly chunks: readonly ChunkCoord[];
+      readonly uncommittedPolicy?: "keep_draft" | "revert_draft";
+      readonly expectedRevision?: number;
+    }
+  | {
+      readonly action: "set_mode";
+      readonly mode: ChunkScopeMode;
+      readonly expectedRevision?: number;
+    }
+  | {
+      readonly action: "label_anchor";
+      readonly dimensionId: DimensionId;
+      readonly anchor: ChunkCoord;
+      readonly label: string;
+      readonly expectedRevision?: number;
+    }
+  | {
+      readonly action: "decide_proposal";
+      readonly dimensionId: DimensionId;
+      readonly proposalId: string;
+      readonly decision: "approved" | "rejected";
+      readonly expectedRevision?: number;
+    }
+  | {
+      readonly action: "revoke_ai_chunk";
+      readonly dimensionId: DimensionId;
+      readonly chunks: readonly ChunkCoord[];
+      readonly expectedRevision?: number;
+    };
+
+export interface WorldScopeMutationResponse {
+  readonly scope: WorldChunkWorkScopeState;
+  readonly islands: readonly ChunkScopeIsland[];
+  readonly project: PersistedProjectState;
+}
+
+export interface LoadWorldWindowResponse {
+  readonly activeWindow: WorldWindowSessionRef;
+  readonly project: PersistedProjectState;
+  readonly detail: ProjectDetailResponse["detail"];
+  readonly vanillaAssetsMissing: boolean;
 }
 
 export interface ToggleGroupsResponse {
@@ -482,6 +581,24 @@ export class ExportFormatLossyBlockedError extends Error {
   }
 }
 
+export class ScopeEraseUncommittedError extends Error {
+  readonly affectedChunks: readonly ChunkCoord[];
+  readonly affectedVoxelCount: number;
+  readonly affectedGroupIds: readonly string[];
+  constructor(
+    message: string,
+    affectedChunks: readonly ChunkCoord[],
+    affectedVoxelCount: number,
+    affectedGroupIds: readonly string[],
+  ) {
+    super(message);
+    this.name = "ScopeEraseUncommittedError";
+    this.affectedChunks = affectedChunks;
+    this.affectedVoxelCount = affectedVoxelCount;
+    this.affectedGroupIds = affectedGroupIds;
+  }
+}
+
 export class RevisionConflictError extends Error {
   readonly currentRevision: number;
   readonly expectedRevision: number;
@@ -519,6 +636,9 @@ export class RenoblockApiClient {
         targetFormat?: BlueprintFormat;
         formatLossWarnings?: readonly ExportFormatLossWarning[];
         warnings?: readonly ExportFormatLossWarning[];
+        affectedChunks?: readonly ChunkCoord[];
+        affectedVoxelCount?: number;
+        affectedGroupIds?: readonly string[];
       };
       const rawMsg = errBody.message ?? errBody.error ?? `HTTP ${res.status}`;
       if (
@@ -532,6 +652,17 @@ export class RenoblockApiClient {
             : [];
         const fmt = errBody.format ?? errBody.targetFormat ?? warnings[0]?.targetFormat;
         throw new ExportFormatLossyBlockedError(rawMsg, fmt, warnings);
+      }
+      if (
+        errBody.error === "SCOPE_ERASE_HAS_UNCOMMITTED" ||
+        rawMsg.includes("SCOPE_ERASE_HAS_UNCOMMITTED")
+      ) {
+        throw new ScopeEraseUncommittedError(
+          errBody.message ?? "被擦除的区块包含尚未写回的翻新改动，请选择如何处理。",
+          Array.isArray(errBody.affectedChunks) ? errBody.affectedChunks : [],
+          typeof errBody.affectedVoxelCount === "number" ? errBody.affectedVoxelCount : 0,
+          Array.isArray(errBody.affectedGroupIds) ? errBody.affectedGroupIds : [],
+        );
       }
       if (res.status === 409) {
         throw new RevisionConflictError(
@@ -665,14 +796,14 @@ export class RenoblockApiClient {
     });
   }
 
-  async fetchGlobalSettings(): Promise<GlobalWorkbenchSettings> {
-    return await this.requestJson<GlobalWorkbenchSettings>("/api/settings/global");
+  async fetchGlobalSettings(): Promise<GlobalSettingsResponse> {
+    return await this.requestJson<GlobalSettingsResponse>("/api/settings/global");
   }
 
   async updateGlobalSettings(
-    patch: { readonly allowAiBlueprintTextRead: boolean },
-  ): Promise<GlobalWorkbenchSettings> {
-    return await this.requestJson<GlobalWorkbenchSettings>("/api/settings/global", {
+    patch: { readonly allowAiBlueprintTextRead?: boolean; readonly mapRenderThreads?: number },
+  ): Promise<GlobalSettingsResponse> {
+    return await this.requestJson<GlobalSettingsResponse>("/api/settings/global", {
       method: "PUT",
       headers: this.mutHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(patch),
@@ -795,6 +926,103 @@ export class RenoblockApiClient {
       method: "POST",
       headers: this.mutHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ ...opts, skipRender: opts.skipRender ?? true }),
+    });
+  }
+
+  async openWholeWorld(opts: {
+    worldDir: string;
+    displayName?: string;
+    buildProfile?: BuildProfile;
+    defaultDimensionId?: DimensionId;
+  }): Promise<OpenWholeWorldResponse> {
+    return await this.requestJson<OpenWholeWorldResponse>("/api/projects/open-world", {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(opts),
+    });
+  }
+
+  async getWorldMapOverview(
+    projectId: ProjectId,
+    dimensionId?: DimensionId,
+    signal?: AbortSignal,
+  ): Promise<WorldMapOverviewResponse> {
+    const qs = dimensionId ? `?dimensionId=${encodeURIComponent(dimensionId)}` : "";
+    return await this.requestJson<WorldMapOverviewResponse>(
+      `/api/projects/${projectId}/map/overview${qs}`,
+      signal ? { signal } : undefined,
+    );
+  }
+
+  async fetchWorldMapTile(
+    projectId: ProjectId,
+    opts: {
+      readonly dimensionId: DimensionId;
+      readonly mode: WorldMapRenderMode;
+      readonly cutY: number;
+      readonly zoom: WorldMapZoomLevel;
+      readonly tileX: number;
+      readonly tileZ: number;
+      readonly includeUncommitted: boolean;
+      readonly includeTopTex: boolean;
+    },
+    signal?: AbortSignal,
+  ): Promise<WorldMapTileData> {
+    const qs = new URLSearchParams({
+      dimensionId: opts.dimensionId,
+      mode: opts.mode,
+      cutY: String(Math.trunc(opts.cutY)),
+      zoom: String(opts.zoom),
+      tileX: String(Math.trunc(opts.tileX)),
+      tileZ: String(Math.trunc(opts.tileZ)),
+      includeUncommitted: opts.includeUncommitted ? "1" : "0",
+      includeTopTex: opts.includeTopTex ? "1" : "0",
+    });
+    const res = await fetch(`/api/projects/${projectId}/map/tile?${qs.toString()}`, signal ? { signal } : undefined);
+    if (!res.ok) {
+      const txt = await res.text().catch(() => `HTTP ${res.status}`);
+      throw new Error(`加载 2D 地图瓦片失败：${txt}`);
+    }
+    const buf = await res.arrayBuffer();
+    return decodeWorldMapTileBinary(buf);
+  }
+
+  async fetchWorldMapTopAtlas(
+    projectId: ProjectId,
+    signal?: AbortSignal,
+  ): Promise<WorldMapTopAtlasData | null> {
+    const res = await fetch(`/api/projects/${projectId}/map/top-atlas`, signal ? { signal } : undefined);
+    if (res.status === 404 || res.status === 204) return null;
+    if (!res.ok) return null;
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength < 16) return null;
+    return decodeWorldMapTopAtlasBinary(buf);
+  }
+
+  async mutateWorldScope(
+    projectId: ProjectId,
+    req: WorldScopeActionRequest,
+  ): Promise<WorldScopeMutationResponse> {
+    return await this.requestJson<WorldScopeMutationResponse>(`/api/projects/${projectId}/world/scope`, {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(req),
+    });
+  }
+
+  async loadWorldWindow(
+    projectId: ProjectId,
+    opts: {
+      readonly dimensionId: DimensionId;
+      readonly center?: Vec3;
+      readonly radiusChunks?: number;
+      readonly bounds?: Bounds3;
+    },
+  ): Promise<LoadWorldWindowResponse> {
+    return await this.requestJson<LoadWorldWindowResponse>(`/api/projects/${projectId}/world/load-window`, {
+      method: "POST",
+      headers: this.mutHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(opts),
     });
   }
 
@@ -1127,6 +1355,8 @@ export class RenoblockApiClient {
       "assets.status",
       "client.seen",
       "world.availability",
+      "world.scope",
+      "world.window",
     ];
     es.onopen = () => onStatus?.(true);
     es.onerror = () => onStatus?.(false);

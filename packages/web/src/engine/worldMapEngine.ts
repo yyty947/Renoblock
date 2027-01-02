@@ -1,0 +1,1568 @@
+import {
+  parseChunkKey,
+  WORLD_MAP_ELIG_EMPTY,
+  WORLD_MAP_ELIG_GREEN,
+  WORLD_MAP_EMPTY_HEIGHT,
+  WORLD_MAP_TILE_SIZE,
+  type ChunkCoord,
+  type ChunkScopeIsland,
+  type DimensionChunkWorkScope,
+  type DimensionId,
+  type ProjectId,
+  type WorldMapHeaderRegionEntry,
+  type WorldMapOverviewSummary,
+  type WorldMapRenderMode,
+  type WorldMapTileData,
+  type WorldMapZoomLevel,
+  type WorldWindowSessionRef,
+} from "@renoblock/contracts";
+import {
+  WORLD_MAP_HEADER_FRAGMENT_SHADER,
+  WORLD_MAP_HEADER_UNIFORMS,
+  WORLD_MAP_HEADER_VERTEX_SHADER,
+  WORLD_MAP_TILE_FRAGMENT_SHADER,
+  WORLD_MAP_TILE_UNIFORMS,
+  WORLD_MAP_TILE_VERTEX_SHADER,
+  type WorldMapTopAtlasData,
+} from "@renoblock/render/browser";
+import { renoblockApi } from "../client/api.js";
+import { easeOutCubic, lerp, lerpRgb } from "./math.js";
+
+export type WorldMapToolMode = "browse" | "add" | "erase";
+
+export interface WorldMapCameraState {
+  readonly centerX: number;
+  readonly centerZ: number;
+  readonly pxPerBlock: number;
+}
+
+export interface WorldMapDragSelection {
+  readonly mode: "add" | "erase";
+  readonly minCx: number;
+  readonly maxCx: number;
+  readonly minCz: number;
+  readonly maxCz: number;
+}
+
+export interface WorldMapEngineSettings {
+  readonly projectId: ProjectId;
+  readonly dimensionId: DimensionId;
+  readonly mode: WorldMapRenderMode;
+  readonly cutY: number;
+  readonly includeUncommitted: boolean;
+  readonly showEligibility: boolean;
+  readonly colorMode: "light" | "dark";
+  readonly reducedMotion: boolean;
+  readonly dprScale: number;
+  readonly nightMixTarget: number;
+  readonly nightTemp: number;
+  readonly smoothDayLight: boolean;
+  readonly toolMode: WorldMapToolMode;
+  readonly tileRevisionTick: number;
+  readonly packRevisionTick: number;
+}
+
+export interface WorldMapOverlayState {
+  readonly overview: WorldMapOverviewSummary | null;
+  readonly dimScope: DimensionChunkWorkScope | null;
+  readonly islands: readonly ChunkScopeIsland[];
+  readonly activeWindow: WorldWindowSessionRef | null;
+  readonly dragSelection: WorldMapDragSelection | null;
+  readonly hoverChunk: ChunkCoord | null;
+}
+
+export interface WorldMapEngineCallbacks {
+  readonly onCameraChange?: (cam: WorldMapCameraState) => void;
+  readonly onLoadingCountChange?: (inFlight: number) => void;
+}
+
+interface RegionGpuEntry {
+  readonly rx: number;
+  readonly rz: number;
+  readonly populatedCount: number;
+  readonly bitmap128: Uint8Array;
+  readonly presenceTex: WebGLTexture;
+}
+
+interface TileGpuEntry {
+  readonly key: string;
+  readonly queryPrefix: string;
+  readonly zoomLevel: WorldMapZoomLevel;
+  readonly tileX: number;
+  readonly tileZ: number;
+  readonly tileSize: number;
+  readonly eligibilityGridSize: number;
+  readonly eligibilityGrid: Uint8Array;
+  readonly colorTex: WebGLTexture;
+  readonly heightTex: WebGLTexture;
+  readonly lightTex: WebGLTexture;
+  readonly topMetaTex: WebGLTexture | null;
+  readonly eligTex: WebGLTexture;
+}
+
+interface InFlightTile {
+  readonly key: string;
+  readonly controller: AbortController;
+}
+
+interface FlyAnimState {
+  readonly startMs: number;
+  readonly durationMs: number;
+  readonly fromX: number;
+  readonly fromZ: number;
+  readonly fromPx: number;
+  readonly toX: number;
+  readonly toZ: number;
+  readonly toPx: number;
+}
+
+const MIN_PX_PER_BLOCK = 0.04;
+const MAX_PX_PER_BLOCK = 32;
+const MAX_CACHED_TILES = 52;
+const MAX_CONCURRENT_TILE_FETCHES = 6;
+const FAILED_TILE_RETRY_MS = 5000;
+
+const LIGHT_DAY_BG: readonly [number, number, number] = [0.855, 0.89, 0.925];
+const DARK_DAY_BG: readonly [number, number, number] = [0.106, 0.118, 0.137];
+const NIGHT_BG: readonly [number, number, number] = [0.051, 0.075, 0.122];
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function chooseZoomLevel(pxPerBlock: number): WorldMapZoomLevel {
+  if (pxPerBlock >= 1.0) return 1;
+  if (pxPerBlock >= 0.5) return 2;
+  if (pxPerBlock >= 0.25) return 4;
+  if (pxPerBlock >= 0.125) return 8;
+  return 16;
+}
+
+function decodeBase64To128(b64: string): Uint8Array {
+  const out = new Uint8Array(128);
+  if (!b64) return out;
+  try {
+    const raw = atob(b64);
+    const len = Math.min(128, raw.length);
+    for (let i = 0; i < len; i++) {
+      out[i] = raw.charCodeAt(i) & 0xff;
+    }
+  } catch {
+    // Ignore malformed base64
+  }
+  return out;
+}
+
+function isBitmapBitSet(bitmap128: Uint8Array, lx: number, lz: number): boolean {
+  if (lx < 0 || lx > 31 || lz < 0 || lz > 31) return false;
+  const slotIdx = lx + lz * 32;
+  const byteIdx = slotIdx >>> 3;
+  return ((bitmap128[byteIdx] ?? 0) & (1 << (slotIdx & 7))) !== 0;
+}
+
+function compileShader(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader {
+  const sh = gl.createShader(type);
+  if (!sh) throw new Error("Failed to allocate WebGL2 shader");
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(sh) ?? "unknown shader compile error";
+    gl.deleteShader(sh);
+    throw new Error(`WebGL2 2D shader compile error: ${log}`);
+  }
+  return sh;
+}
+
+function createProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string): WebGLProgram {
+  const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
+  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
+  const prog = gl.createProgram();
+  if (!prog) {
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    throw new Error("Failed to allocate WebGL2 program");
+  }
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    const log = gl.getProgramInfoLog(prog) ?? "unknown link error";
+    gl.deleteProgram(prog);
+    throw new Error(`WebGL2 2D program link error: ${log}`);
+  }
+  return prog;
+}
+
+export class WorldMapEngine {
+  private readonly glCanvas: HTMLCanvasElement;
+  private readonly overlayCanvas: HTMLCanvasElement;
+  private readonly gl: WebGL2RenderingContext;
+  private readonly ctx2d: CanvasRenderingContext2D;
+  private readonly callbacks: WorldMapEngineCallbacks;
+
+  private readonly headerProg: WebGLProgram;
+  private readonly tileProg: WebGLProgram;
+  private readonly quadVao: WebGLVertexArrayObject;
+  private readonly quadVbo: WebGLBuffer;
+
+  private readonly hdrLoc: {
+    rectNdc: WebGLUniformLocation | null;
+    presenceTex: WebGLUniformLocation | null;
+    nightMix: WebGLUniformLocation | null;
+    showGrid: WebGLUniformLocation | null;
+    pxPerChunk: WebGLUniformLocation | null;
+  };
+
+  private readonly tileLoc: {
+    rectNdc: WebGLUniformLocation | null;
+    colorTex: WebGLUniformLocation | null;
+    heightTex: WebGLUniformLocation | null;
+    lightTex: WebGLUniformLocation | null;
+    topTexMeta: WebGLUniformLocation | null;
+    topTexArray: WebGLUniformLocation | null;
+    eligTex: WebGLUniformLocation | null;
+    tileSize: WebGLUniformLocation | null;
+    zoomLevel: WebGLUniformLocation | null;
+    pxPerBlock: WebGLUniformLocation | null;
+    hasTopAtlas: WebGLUniformLocation | null;
+    nightMix: WebGLUniformLocation | null;
+    nightTemp: WebGLUniformLocation | null;
+    dayLightMix: WebGLUniformLocation | null;
+    dimensionHasSkyLight: WebGLUniformLocation | null;
+    showEligibility: WebGLUniformLocation | null;
+    overlayMode: WebGLUniformLocation | null;
+  };
+
+  private readonly dummyTopMetaTex: WebGLTexture;
+  private readonly dummyTopAtlasTex: WebGLTexture;
+  private topAtlasTex: WebGLTexture | null = null;
+  private hasTopAtlas = false;
+  private topAtlasFetchKey = "";
+  private topAtlasAbort: AbortController | null = null;
+
+  private readonly regionTextures = new Map<string, RegionGpuEntry>();
+  private regionOverviewKey = "";
+
+  private readonly tileCache = new Map<string, TileGpuEntry>();
+  private readonly inFlightTiles = new Map<string, InFlightTile>();
+  private readonly failedTileUntil = new Map<string, number>();
+
+  private settings: WorldMapEngineSettings;
+  private overlay: WorldMapOverlayState;
+  private camera: WorldMapCameraState;
+
+  private viewCssW = 1;
+  private viewCssH = 1;
+  private currentDpr = 1;
+
+  private animNightMix: number;
+  private lastFrameMs = 0;
+  private flyAnim: FlyAnimState | null = null;
+  private rafId: number | null = null;
+  private disposed = false;
+
+  // Cached chunk sets rebuilt only when dimScope changes
+  private lastScopeRef: DimensionChunkWorkScope | null = null;
+  private playerChunkSet = new Set<string>();
+  private playerChunkCoords: ChunkCoord[] = [];
+  private aiChunkSet = new Set<string>();
+  private aiChunkCoords: ChunkCoord[] = [];
+
+  constructor(
+    glCanvas: HTMLCanvasElement,
+    overlayCanvas: HTMLCanvasElement,
+    initialSettings: WorldMapEngineSettings,
+    initialCamera: WorldMapCameraState,
+    initialOverlay: WorldMapOverlayState,
+    callbacks: WorldMapEngineCallbacks = {},
+  ) {
+    this.glCanvas = glCanvas;
+    this.overlayCanvas = overlayCanvas;
+    this.settings = initialSettings;
+    this.camera = {
+      centerX: initialCamera.centerX,
+      centerZ: initialCamera.centerZ,
+      pxPerBlock: clamp(initialCamera.pxPerBlock, MIN_PX_PER_BLOCK, MAX_PX_PER_BLOCK),
+    };
+    this.overlay = initialOverlay;
+    this.callbacks = callbacks;
+    this.animNightMix = initialSettings.nightMixTarget;
+
+    const gl = glCanvas.getContext("webgl2", {
+      antialias: false,
+      alpha: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: false,
+      powerPreference: "high-performance",
+    });
+    if (!gl) {
+      throw new Error("浏览器未启用 WebGL2，无法渲染 2D 存档总览地图");
+    }
+    const ctx2d = overlayCanvas.getContext("2d");
+    if (!ctx2d) {
+      throw new Error("无法创建 2D 叠层画布上下文");
+    }
+    this.gl = gl;
+    this.ctx2d = ctx2d;
+
+    this.headerProg = createProgram(gl, WORLD_MAP_HEADER_VERTEX_SHADER, WORLD_MAP_HEADER_FRAGMENT_SHADER);
+    this.tileProg = createProgram(gl, WORLD_MAP_TILE_VERTEX_SHADER, WORLD_MAP_TILE_FRAGMENT_SHADER);
+
+    this.hdrLoc = {
+      rectNdc: gl.getUniformLocation(this.headerProg, WORLD_MAP_HEADER_UNIFORMS.rectNdc),
+      presenceTex: gl.getUniformLocation(this.headerProg, WORLD_MAP_HEADER_UNIFORMS.presenceTex),
+      nightMix: gl.getUniformLocation(this.headerProg, WORLD_MAP_HEADER_UNIFORMS.nightMix),
+      showGrid: gl.getUniformLocation(this.headerProg, WORLD_MAP_HEADER_UNIFORMS.showGrid),
+      pxPerChunk: gl.getUniformLocation(this.headerProg, WORLD_MAP_HEADER_UNIFORMS.pxPerChunk),
+    };
+
+    this.tileLoc = {
+      rectNdc: gl.getUniformLocation(this.tileProg, WORLD_MAP_TILE_UNIFORMS.rectNdc),
+      colorTex: gl.getUniformLocation(this.tileProg, WORLD_MAP_TILE_UNIFORMS.colorTex),
+      heightTex: gl.getUniformLocation(this.tileProg, WORLD_MAP_TILE_UNIFORMS.heightTex),
+      lightTex: gl.getUniformLocation(this.tileProg, WORLD_MAP_TILE_UNIFORMS.lightTex),
+      topTexMeta: gl.getUniformLocation(this.tileProg, WORLD_MAP_TILE_UNIFORMS.topTexMeta),
+      topTexArray: gl.getUniformLocation(this.tileProg, WORLD_MAP_TILE_UNIFORMS.topTexArray),
+      eligTex: gl.getUniformLocation(this.tileProg, WORLD_MAP_TILE_UNIFORMS.eligTex),
+      tileSize: gl.getUniformLocation(this.tileProg, WORLD_MAP_TILE_UNIFORMS.tileSize),
+      zoomLevel: gl.getUniformLocation(this.tileProg, WORLD_MAP_TILE_UNIFORMS.zoomLevel),
+      pxPerBlock: gl.getUniformLocation(this.tileProg, WORLD_MAP_TILE_UNIFORMS.pxPerBlock),
+      hasTopAtlas: gl.getUniformLocation(this.tileProg, WORLD_MAP_TILE_UNIFORMS.hasTopAtlas),
+      nightMix: gl.getUniformLocation(this.tileProg, WORLD_MAP_TILE_UNIFORMS.nightMix),
+      nightTemp: gl.getUniformLocation(this.tileProg, WORLD_MAP_TILE_UNIFORMS.nightTemp),
+      dayLightMix: gl.getUniformLocation(this.tileProg, WORLD_MAP_TILE_UNIFORMS.dayLightMix),
+      dimensionHasSkyLight: gl.getUniformLocation(this.tileProg, WORLD_MAP_TILE_UNIFORMS.dimensionHasSkyLight),
+      showEligibility: gl.getUniformLocation(this.tileProg, WORLD_MAP_TILE_UNIFORMS.showEligibility),
+      overlayMode: gl.getUniformLocation(this.tileProg, WORLD_MAP_TILE_UNIFORMS.overlayMode),
+    };
+
+    // Unit quad [0..1] x [0..1]
+    const vao = gl.createVertexArray();
+    const vbo = gl.createBuffer();
+    if (!vao || !vbo) throw new Error("Failed to create 2D map quad buffers");
+    this.quadVao = vao;
+    this.quadVbo = vbo;
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+
+    // Dummy fallback textures so shader bindings are always complete
+    this.dummyTopMetaTex = this.createR16UITexture(1, 1, new Uint16Array([0]));
+    this.dummyTopAtlasTex = this.createDummy2DArrayTexture();
+
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.CULL_FACE);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    this.syncScopeCache(initialOverlay.dimScope);
+    this.syncRegions(initialOverlay.overview);
+    this.ensureTopAtlasLoaded();
+    this.resize();
+    this.requestRender();
+  }
+
+  private createR16UITexture(w: number, h: number, data: Uint16Array): WebGLTexture {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    if (!tex) throw new Error("Failed to allocate R16UI texture");
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16UI, w, h, 0, gl.RED_INTEGER, gl.UNSIGNED_SHORT, data);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    return tex;
+  }
+
+  private createR8UITexture(w: number, h: number, data: Uint8Array): WebGLTexture {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    if (!tex) throw new Error("Failed to allocate R8UI texture");
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8UI, w, h, 0, gl.RED_INTEGER, gl.UNSIGNED_BYTE, data);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    return tex;
+  }
+
+  private createDummy2DArrayTexture(): WebGLTexture {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    if (!tex) throw new Error("Failed to allocate dummy TEXTURE_2D_ARRAY");
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage3D(
+      gl.TEXTURE_2D_ARRAY,
+      0,
+      gl.RGBA8,
+      1,
+      1,
+      1,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      new Uint8Array([0, 0, 0, 0]),
+    );
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+    return tex;
+  }
+
+  private uploadTopAtlas(atlas: WorldMapTopAtlasData | null): void {
+    const gl = this.gl;
+    if (this.topAtlasTex) {
+      gl.deleteTexture(this.topAtlasTex);
+      this.topAtlasTex = null;
+    }
+    this.hasTopAtlas = false;
+    if (!atlas || atlas.tileRes <= 0 || atlas.layerCount <= 1) {
+      this.requestRender();
+      return;
+    }
+    const maxLayers = Number(gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS)) || 256;
+    const clampedLayers = Math.min(atlas.layerCount, maxLayers);
+    if (clampedLayers <= 1) {
+      this.requestRender();
+      return;
+    }
+    const byteLen = clampedLayers * atlas.tileRes * atlas.tileRes * 4;
+    const bytes =
+      atlas.rgbaBytes.byteLength >= byteLen
+        ? atlas.rgbaBytes.subarray(0, byteLen)
+        : atlas.rgbaBytes;
+    const actualLayers = Math.floor(bytes.byteLength / (atlas.tileRes * atlas.tileRes * 4));
+    if (actualLayers <= 1) {
+      this.requestRender();
+      return;
+    }
+    const tex = gl.createTexture();
+    if (!tex) return;
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage3D(
+      gl.TEXTURE_2D_ARRAY,
+      0,
+      gl.RGBA8,
+      atlas.tileRes,
+      atlas.tileRes,
+      actualLayers,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      bytes.subarray(0, actualLayers * atlas.tileRes * atlas.tileRes * 4),
+    );
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+    this.topAtlasTex = tex;
+    this.hasTopAtlas = true;
+    this.requestRender();
+  }
+
+  private ensureTopAtlasLoaded(): void {
+    const key = `${this.settings.projectId}|${this.settings.packRevisionTick}`;
+    if (key === this.topAtlasFetchKey) return;
+    this.topAtlasFetchKey = key;
+    this.topAtlasAbort?.abort();
+    const ctrl = new AbortController();
+    this.topAtlasAbort = ctrl;
+    void renoblockApi
+      .fetchWorldMapTopAtlas(this.settings.projectId, ctrl.signal)
+      .then((atlas) => {
+        if (this.disposed || ctrl.signal.aborted || key !== this.topAtlasFetchKey) return;
+        this.uploadTopAtlas(atlas);
+      })
+      .catch(() => {
+        // Gracefully stay on flat shading if top-atlas is unavailable
+      });
+  }
+
+  private syncRegions(overview: WorldMapOverviewSummary | null): void {
+    const key = overview
+      ? `${overview.worldId}|${overview.dimensionId}|${overview.totalRegions}|${overview.totalPopulatedChunks}|${overview.regions.length}`
+      : "";
+    if (key === this.regionOverviewKey) return;
+    this.regionOverviewKey = key;
+
+    for (const entry of this.regionTextures.values()) {
+      this.gl.deleteTexture(entry.presenceTex);
+    }
+    this.regionTextures.clear();
+    if (!overview) return;
+
+    const expanded = new Uint8Array(1024);
+    for (const reg of overview.regions) {
+      if (reg.populatedCount <= 0) continue;
+      const bitmap128 = decodeBase64To128(reg.slotBitmapBase64);
+      for (let lz = 0; lz < 32; lz++) {
+        const rowOff = lz * 32;
+        for (let lx = 0; lx < 32; lx++) {
+          expanded[rowOff + lx] = isBitmapBitSet(bitmap128, lx, lz) ? 1 : 0;
+        }
+      }
+      const presenceTex = this.createR8UITexture(32, 32, expanded);
+      this.regionTextures.set(`${reg.rx},${reg.rz}`, {
+        rx: reg.rx,
+        rz: reg.rz,
+        populatedCount: reg.populatedCount,
+        bitmap128,
+        presenceTex,
+      });
+    }
+  }
+
+  private syncScopeCache(scope: DimensionChunkWorkScope | null): void {
+    if (scope === this.lastScopeRef) return;
+    this.lastScopeRef = scope;
+    this.playerChunkSet = new Set<string>();
+    this.playerChunkCoords = [];
+    this.aiChunkSet = new Set<string>();
+    this.aiChunkCoords = [];
+    if (!scope) return;
+    for (const k of scope.playerChunks) {
+      const c = parseChunkKey(k);
+      if (c) {
+        this.playerChunkSet.add(k);
+        this.playerChunkCoords.push(c);
+      }
+    }
+    for (const k of scope.aiAddedChunks) {
+      const c = parseChunkKey(k);
+      if (c) {
+        this.aiChunkSet.add(k);
+        this.aiChunkCoords.push(c);
+      }
+    }
+  }
+
+  updateSettings(next: WorldMapEngineSettings): void {
+    const prev = this.settings;
+    this.settings = next;
+    if (next.reducedMotion) {
+      this.animNightMix = next.nightMixTarget;
+    }
+    if (prev.projectId !== next.projectId || prev.tileRevisionTick !== next.tileRevisionTick) {
+      this.clearAllTiles();
+    }
+    if (prev.projectId !== next.projectId || prev.packRevisionTick !== next.packRevisionTick) {
+      this.ensureTopAtlasLoaded();
+    }
+    if (prev.dprScale !== next.dprScale) {
+      this.resize();
+    }
+    this.requestRender();
+  }
+
+  updateOverlay(next: WorldMapOverlayState): void {
+    this.overlay = next;
+    this.syncScopeCache(next.dimScope);
+    this.syncRegions(next.overview);
+    this.requestRender();
+  }
+
+  setCamera(next: WorldMapCameraState, emit = true): void {
+    this.flyAnim = null;
+    this.camera = {
+      centerX: Number.isFinite(next.centerX) ? next.centerX : 0,
+      centerZ: Number.isFinite(next.centerZ) ? next.centerZ : 0,
+      pxPerBlock: clamp(Number.isFinite(next.pxPerBlock) ? next.pxPerBlock : 1.0, MIN_PX_PER_BLOCK, MAX_PX_PER_BLOCK),
+    };
+    if (emit) this.callbacks.onCameraChange?.(this.camera);
+    this.requestRender();
+  }
+
+  getCamera(): WorldMapCameraState {
+    return this.camera;
+  }
+
+  panByScreenPixels(dxCss: number, dyCss: number): void {
+    if (dxCss === 0 && dyCss === 0) return;
+    this.flyAnim = null;
+    this.camera = {
+      centerX: this.camera.centerX - dxCss / this.camera.pxPerBlock,
+      centerZ: this.camera.centerZ - dyCss / this.camera.pxPerBlock,
+      pxPerBlock: this.camera.pxPerBlock,
+    };
+    this.callbacks.onCameraChange?.(this.camera);
+    this.requestRender();
+  }
+
+  zoomAtScreenPoint(factor: number, sxCss: number, syCss: number): void {
+    this.flyAnim = null;
+    const oldPx = this.camera.pxPerBlock;
+    const nextPx = clamp(oldPx * factor, MIN_PX_PER_BLOCK, MAX_PX_PER_BLOCK);
+    if (Math.abs(nextPx - oldPx) < 1e-6) return;
+    const worldX = this.camera.centerX + (sxCss - this.viewCssW * 0.5) / oldPx;
+    const worldZ = this.camera.centerZ + (syCss - this.viewCssH * 0.5) / oldPx;
+    this.camera = {
+      centerX: worldX - (sxCss - this.viewCssW * 0.5) / nextPx,
+      centerZ: worldZ - (syCss - this.viewCssH * 0.5) / nextPx,
+      pxPerBlock: nextPx,
+    };
+    this.callbacks.onCameraChange?.(this.camera);
+    this.requestRender();
+  }
+
+  flyTo(worldX: number, worldZ: number, targetPxPerBlock?: number): void {
+    const toPx = clamp(
+      targetPxPerBlock !== undefined ? targetPxPerBlock : this.camera.pxPerBlock,
+      MIN_PX_PER_BLOCK,
+      MAX_PX_PER_BLOCK,
+    );
+    if (this.settings.reducedMotion) {
+      this.setCamera({ centerX: worldX, centerZ: worldZ, pxPerBlock: toPx }, true);
+      return;
+    }
+    this.flyAnim = {
+      startMs: performance.now(),
+      durationMs: 360,
+      fromX: this.camera.centerX,
+      fromZ: this.camera.centerZ,
+      fromPx: this.camera.pxPerBlock,
+      toX: worldX,
+      toZ: worldZ,
+      toPx,
+    };
+    this.requestRender();
+  }
+
+  fitRegions(regions: readonly WorldMapHeaderRegionEntry[], fallbackFocus?: { readonly x: number; readonly z: number }): void {
+    const populated = regions.filter((r) => r.populatedCount > 0);
+    if (populated.length === 0) {
+      this.flyTo(fallbackFocus?.x ?? 0, fallbackFocus?.z ?? 0, 1.0);
+      return;
+    }
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (const r of populated) {
+      minX = Math.min(minX, r.rx * 512);
+      maxX = Math.max(maxX, (r.rx + 1) * 512);
+      minZ = Math.min(minZ, r.rz * 512);
+      maxZ = Math.max(maxZ, (r.rz + 1) * 512);
+    }
+    const spanX = Math.max(256, maxX - minX);
+    const spanZ = Math.max(256, maxZ - minZ);
+    const padW = Math.max(240, this.viewCssW * 0.72);
+    const padH = Math.max(200, this.viewCssH * 0.72);
+    const fitPx = clamp(Math.min(padW / spanX, padH / spanZ), MIN_PX_PER_BLOCK, 2.5);
+    this.flyTo((minX + maxX) * 0.5, (minZ + maxZ) * 0.5, fitPx);
+  }
+
+  screenToWorld(sxCss: number, syCss: number): { readonly x: number; readonly z: number } {
+    return {
+      x: this.camera.centerX + (sxCss - this.viewCssW * 0.5) / this.camera.pxPerBlock,
+      z: this.camera.centerZ + (syCss - this.viewCssH * 0.5) / this.camera.pxPerBlock,
+    };
+  }
+
+  screenToChunk(sxCss: number, syCss: number): ChunkCoord {
+    const w = this.screenToWorld(sxCss, syCss);
+    return {
+      cx: Math.floor(Math.floor(w.x) / 16),
+      cz: Math.floor(Math.floor(w.z) / 16),
+    };
+  }
+
+  isChunkPopulated(cx: number, cz: number): boolean {
+    const rx = Math.floor(cx / 32);
+    const rz = Math.floor(cz / 32);
+    const reg = this.regionTextures.get(`${rx},${rz}`);
+    if (!reg) return false;
+    const lx = ((cx % 32) + 32) % 32;
+    const lz = ((cz % 32) + 32) % 32;
+    return isBitmapBitSet(reg.bitmap128, lx, lz);
+  }
+
+  getChunkEligibility(cx: number, cz: number): number {
+    const prefix = this.currentQueryPrefix();
+    const wx = cx * 16 + 8;
+    const wz = cz * 16 + 8;
+    for (const zoom of [1, 2, 4] as const) {
+      const span = WORLD_MAP_TILE_SIZE * zoom;
+      const tx = Math.floor(wx / span);
+      const tz = Math.floor(wz / span);
+      const key = `${prefix}|${zoom}|${tx}|${tz}`;
+      const tile = this.tileCache.get(key);
+      if (!tile) continue;
+      const u = (wx - tx * span) / span;
+      const v = (wz - tz * span) / span;
+      const gx = clamp(Math.floor(u * tile.eligibilityGridSize), 0, tile.eligibilityGridSize - 1);
+      const gz = clamp(Math.floor(v * tile.eligibilityGridSize), 0, tile.eligibilityGridSize - 1);
+      return tile.eligibilityGrid[gz * tile.eligibilityGridSize + gx] ?? WORLD_MAP_ELIG_EMPTY;
+    }
+    return this.isChunkPopulated(cx, cz) ? WORLD_MAP_ELIG_GREEN : WORLD_MAP_ELIG_EMPTY;
+  }
+
+  resize(): void {
+    if (this.disposed) return;
+    const rect = this.glCanvas.getBoundingClientRect();
+    const cssW = Math.max(1, Math.round(rect.width));
+    const cssH = Math.max(1, Math.round(rect.height));
+    const dpr = Math.min(window.devicePixelRatio || 1, this.settings.dprScale);
+    const pxW = Math.max(1, Math.round(cssW * dpr));
+    const pxH = Math.max(1, Math.round(cssH * dpr));
+
+    this.viewCssW = cssW;
+    this.viewCssH = cssH;
+    this.currentDpr = dpr;
+
+    if (this.glCanvas.width !== pxW || this.glCanvas.height !== pxH) {
+      this.glCanvas.width = pxW;
+      this.glCanvas.height = pxH;
+    }
+    if (this.overlayCanvas.width !== pxW || this.overlayCanvas.height !== pxH) {
+      this.overlayCanvas.width = pxW;
+      this.overlayCanvas.height = pxH;
+    }
+    this.renderNow(performance.now());
+  }
+
+  requestRender(): void {
+    if (this.disposed || this.rafId !== null) return;
+    this.rafId = requestAnimationFrame((now) => {
+      this.rafId = null;
+      this.renderNow(now);
+    });
+  }
+
+  private currentQueryPrefix(): string {
+    const s = this.settings;
+    const cutKey = s.mode === "slice_y" ? Math.trunc(s.cutY) : 0;
+    return `${s.projectId}|${s.dimensionId}|${s.mode}|${cutKey}|${s.includeUncommitted ? 1 : 0}|${s.tileRevisionTick}`;
+  }
+
+  private hasPopulatedChunkInTile(tileX: number, tileZ: number, zoomLevel: WorldMapZoomLevel): boolean {
+    if (this.regionTextures.size === 0) return false;
+    const span = WORLD_MAP_TILE_SIZE * zoomLevel;
+    const minBlockX = tileX * span;
+    const minBlockZ = tileZ * span;
+    const maxBlockX = minBlockX + span - 1;
+    const maxBlockZ = minBlockZ + span - 1;
+
+    const minRx = Math.floor(minBlockX / 512);
+    const maxRx = Math.floor(maxBlockX / 512);
+    const minRz = Math.floor(minBlockZ / 512);
+    const maxRz = Math.floor(maxBlockZ / 512);
+
+    const minCx = Math.floor(minBlockX / 16);
+    const maxCx = Math.floor(maxBlockX / 16);
+    const minCz = Math.floor(minBlockZ / 16);
+    const maxCz = Math.floor(maxBlockZ / 16);
+
+    for (let rz = minRz; rz <= maxRz; rz++) {
+      for (let rx = minRx; rx <= maxRx; rx++) {
+        const reg = this.regionTextures.get(`${rx},${rz}`);
+        if (!reg || reg.populatedCount <= 0) continue;
+        if (zoomLevel >= 2) return true; // Tile >= 512x512 covers whole region(s)
+        // zoomLevel === 1 covers 16x16 chunks inside a 32x32 region: test exact quadrant bits!
+        const lx0 = Math.max(0, minCx - rx * 32);
+        const lx1 = Math.min(31, maxCx - rx * 32);
+        const lz0 = Math.max(0, minCz - rz * 32);
+        const lz1 = Math.min(31, maxCz - rz * 32);
+        for (let lz = lz0; lz <= lz1; lz++) {
+          for (let lx = lx0; lx <= lx1; lx++) {
+            if (isBitmapBitSet(reg.bitmap128, lx, lz)) return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  private uploadTileToGpu(key: string, queryPrefix: string, tile: WorldMapTileData): TileGpuEntry {
+    const gl = this.gl;
+    const size = tile.tileSize;
+    const n = size * size;
+
+    // 1. Color RGBA8
+    const colorTex = gl.createTexture();
+    if (!colorTex) throw new Error("Failed to allocate tile color texture");
+    gl.bindTexture(gl.TEXTURE_2D, colorTex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, tile.colorRgba);
+
+    // 2. Interleaved RG16I Height (r=surfaceY, g=seabedY)
+    const heightInterleaved = new Int16Array(n * 2);
+    if (tile.surfaceHeight && tile.seabedHeight) {
+      for (let i = 0; i < n; i++) {
+        heightInterleaved[i * 2] = tile.surfaceHeight[i]!;
+        heightInterleaved[i * 2 + 1] = tile.seabedHeight[i]!;
+      }
+    } else {
+      for (let i = 0; i < n; i++) {
+        const alpha = tile.colorRgba[i * 4 + 3] ?? 0;
+        const h = alpha > 0 ? 64 : WORLD_MAP_EMPTY_HEIGHT;
+        heightInterleaved[i * 2] = h;
+        heightInterleaved[i * 2 + 1] = h;
+      }
+    }
+    const heightTex = gl.createTexture();
+    if (!heightTex) throw new Error("Failed to allocate tile height texture");
+    gl.bindTexture(gl.TEXTURE_2D, heightTex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16I, size, size, 0, gl.RG_INTEGER, gl.SHORT, heightInterleaved);
+
+    // 3. Light RG8 (LINEAR filterable: r=blockLight/15, g=skyLight/15)
+    let lightBytes = tile.lightRg;
+    if (!lightBytes) {
+      lightBytes = new Uint8Array(n * 2);
+      for (let i = 0; i < n; i++) {
+        lightBytes[i * 2] = 0;
+        lightBytes[i * 2 + 1] = 255;
+      }
+    }
+    const lightTex = gl.createTexture();
+    if (!lightTex) throw new Error("Failed to allocate tile light texture");
+    gl.bindTexture(gl.TEXTURE_2D, lightTex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, size, size, 0, gl.RG, gl.UNSIGNED_BYTE, lightBytes);
+
+    // 4. Optional topTexMeta R16UI
+    const topMetaTex = tile.topTexMeta ? this.createR16UITexture(size, size, tile.topTexMeta) : null;
+
+    // 5. Eligibility R8UI (default 16x16)
+    const eligSize = Math.max(1, tile.eligibilityGridSize);
+    const eligTex = this.createR8UITexture(eligSize, eligSize, tile.eligibilityGrid);
+
+    gl.bindTexture(gl.TEXTURE_2D, null);
+
+    return {
+      key,
+      queryPrefix,
+      zoomLevel: tile.zoomLevel,
+      tileX: tile.tileX,
+      tileZ: tile.tileZ,
+      tileSize: size,
+      eligibilityGridSize: eligSize,
+      eligibilityGrid: tile.eligibilityGrid,
+      colorTex,
+      heightTex,
+      lightTex,
+      topMetaTex,
+      eligTex,
+    };
+  }
+
+  private destroyTileGpu(entry: TileGpuEntry): void {
+    const gl = this.gl;
+    gl.deleteTexture(entry.colorTex);
+    gl.deleteTexture(entry.heightTex);
+    gl.deleteTexture(entry.lightTex);
+    if (entry.topMetaTex) gl.deleteTexture(entry.topMetaTex);
+    gl.deleteTexture(entry.eligTex);
+  }
+
+  private clearAllTiles(): void {
+    for (const inflight of this.inFlightTiles.values()) {
+      inflight.controller.abort();
+    }
+    this.inFlightTiles.clear();
+    this.callbacks.onLoadingCountChange?.(0);
+    for (const entry of this.tileCache.values()) {
+      this.destroyTileGpu(entry);
+    }
+    this.tileCache.clear();
+    this.failedTileUntil.clear();
+  }
+
+  private evictOldTiles(protectedKeys: ReadonlySet<string>): void {
+    if (this.tileCache.size <= MAX_CACHED_TILES) return;
+    for (const [key, entry] of this.tileCache) {
+      if (this.tileCache.size <= MAX_CACHED_TILES) break;
+      if (protectedKeys.has(key)) continue;
+      this.tileCache.delete(key);
+      this.destroyTileGpu(entry);
+    }
+  }
+
+  private syncStreamingTiles(visibleBounds: { minX: number; maxX: number; minZ: number; maxZ: number }): Set<string> {
+    const zoom = chooseZoomLevel(this.camera.pxPerBlock);
+    const span = WORLD_MAP_TILE_SIZE * zoom;
+    const minTx = Math.floor(visibleBounds.minX / span);
+    const maxTx = Math.floor(visibleBounds.maxX / span);
+    const minTz = Math.floor(visibleBounds.minZ / span);
+    const maxTz = Math.floor(visibleBounds.maxZ / span);
+
+    const prefix = this.currentQueryPrefix();
+    const desiredKeys = new Set<string>();
+    const missing: { key: string; tileX: number; tileZ: number; distSq: number }[] = [];
+    const now = performance.now();
+
+    // Guard against absurd tile counts if viewport/bounds are degenerate
+    if ((maxTx - minTx + 1) * (maxTz - minTz + 1) <= 160) {
+      for (let tz = minTz; tz <= maxTz; tz++) {
+        for (let tx = minTx; tx <= maxTx; tx++) {
+          if (!this.hasPopulatedChunkInTile(tx, tz, zoom)) continue;
+          const key = `${prefix}|${zoom}|${tx}|${tz}`;
+          desiredKeys.add(key);
+          if (this.tileCache.has(key) || this.inFlightTiles.has(key)) continue;
+          const failUntil = this.failedTileUntil.get(key);
+          if (failUntil !== undefined && now < failUntil) continue;
+          const cx = (tx + 0.5) * span;
+          const cz = (tz + 0.5) * span;
+          const dx = cx - this.camera.centerX;
+          const dz = cz - this.camera.centerZ;
+          missing.push({ key, tileX: tx, tileZ: tz, distSq: dx * dx + dz * dz });
+        }
+      }
+    }
+
+    // Abort stale / offscreen in-flight tile fetches immediately
+    let changedInFlight = false;
+    for (const [key, inflight] of this.inFlightTiles) {
+      if (!desiredKeys.has(key)) {
+        inflight.controller.abort();
+        this.inFlightTiles.delete(key);
+        changedInFlight = true;
+      }
+    }
+
+    // Prioritize center tiles first
+    missing.sort((a, b) => a.distSq - b.distSq);
+
+    const s = this.settings;
+    for (const item of missing) {
+      if (this.inFlightTiles.size >= MAX_CONCURRENT_TILE_FETCHES) break;
+      const controller = new AbortController();
+      this.inFlightTiles.set(item.key, { key: item.key, controller });
+      changedInFlight = true;
+      const reqPrefix = prefix;
+      const reqKey = item.key;
+
+      void renoblockApi
+        .fetchWorldMapTile(
+          s.projectId,
+          {
+            dimensionId: s.dimensionId,
+            mode: s.mode,
+            cutY: Math.trunc(s.cutY),
+            zoom,
+            tileX: item.tileX,
+            tileZ: item.tileZ,
+            includeUncommitted: s.includeUncommitted,
+            includeTopTex: zoom === 1,
+          },
+          controller.signal,
+        )
+        .then((tileData) => {
+          const stillActive = this.inFlightTiles.get(reqKey)?.controller === controller;
+          if (stillActive) {
+            this.inFlightTiles.delete(reqKey);
+            this.callbacks.onLoadingCountChange?.(this.inFlightTiles.size);
+          }
+          if (this.disposed || controller.signal.aborted) return;
+          const existing = this.tileCache.get(reqKey);
+          if (existing) {
+            this.destroyTileGpu(existing);
+            this.tileCache.delete(reqKey);
+          }
+          const gpuEntry = this.uploadTileToGpu(reqKey, reqPrefix, tileData);
+          this.tileCache.set(reqKey, gpuEntry);
+          this.failedTileUntil.delete(reqKey);
+          this.requestRender();
+        })
+        .catch(() => {
+          const stillActive = this.inFlightTiles.get(reqKey)?.controller === controller;
+          if (stillActive) {
+            this.inFlightTiles.delete(reqKey);
+            this.callbacks.onLoadingCountChange?.(this.inFlightTiles.size);
+          }
+          if (this.disposed || controller.signal.aborted) return;
+          this.failedTileUntil.set(reqKey, performance.now() + FAILED_TILE_RETRY_MS);
+          this.requestRender();
+        });
+    }
+
+    if (changedInFlight) {
+      this.callbacks.onLoadingCountChange?.(this.inFlightTiles.size);
+    }
+
+    return desiredKeys;
+  }
+
+  private worldRectToNdc(
+    worldMinX: number,
+    worldMinZ: number,
+    worldSpanX: number,
+    worldSpanZ: number,
+  ): readonly [number, number, number, number] {
+    const px = this.camera.pxPerBlock;
+    const sx0 = this.viewCssW * 0.5 + (worldMinX - this.camera.centerX) * px;
+    const sy0 = this.viewCssH * 0.5 + (worldMinZ - this.camera.centerZ) * px;
+    const ndcX = (sx0 / this.viewCssW) * 2.0 - 1.0;
+    const ndcY = 1.0 - (sy0 / this.viewCssH) * 2.0;
+    const ndcSpanX = ((worldSpanX * px) / this.viewCssW) * 2.0;
+    const ndcSpanY = -((worldSpanZ * px) / this.viewCssH) * 2.0;
+    return [ndcX, ndcY, ndcSpanX, ndcSpanY];
+  }
+
+  private renderNow(nowMs: number): void {
+    if (this.disposed) return;
+    const dtMs = this.lastFrameMs > 0 ? Math.min(80, nowMs - this.lastFrameMs) : 16;
+    this.lastFrameMs = nowMs;
+
+    let needsMoreFrames = false;
+
+    // 1. Smooth fly-to animation (360ms easeOutCubic)
+    if (this.flyAnim) {
+      const tNorm = clamp((nowMs - this.flyAnim.startMs) / this.flyAnim.durationMs, 0, 1);
+      const e = easeOutCubic(tNorm);
+      this.camera = {
+        centerX: lerp(this.flyAnim.fromX, this.flyAnim.toX, e),
+        centerZ: lerp(this.flyAnim.fromZ, this.flyAnim.toZ, e),
+        pxPerBlock: Math.exp(lerp(Math.log(this.flyAnim.fromPx), Math.log(this.flyAnim.toPx), e)),
+      };
+      this.callbacks.onCameraChange?.(this.camera);
+      if (tNorm >= 1) {
+        this.flyAnim = null;
+      } else {
+        needsMoreFrames = true;
+      }
+    }
+
+    // 2. Smooth Day/Night lighting blend (200ms linear, synced 1:1 with 3D viewport)
+    const nightDelta = this.settings.nightMixTarget - this.animNightMix;
+    if (Math.abs(nightDelta) > 0.001) {
+      if (this.settings.reducedMotion) {
+        this.animNightMix = this.settings.nightMixTarget;
+      } else {
+        const step = (dtMs / 200) * Math.sign(nightDelta);
+        if (Math.abs(step) >= Math.abs(nightDelta)) {
+          this.animNightMix = this.settings.nightMixTarget;
+        } else {
+          this.animNightMix += step;
+          needsMoreFrames = true;
+        }
+      }
+    }
+
+    // Visible world bounds
+    const halfWBlocks = (this.viewCssW * 0.5) / this.camera.pxPerBlock;
+    const halfHBlocks = (this.viewCssH * 0.5) / this.camera.pxPerBlock;
+    const vis = {
+      minX: this.camera.centerX - halfWBlocks,
+      maxX: this.camera.centerX + halfWBlocks,
+      minZ: this.camera.centerZ - halfHBlocks,
+      maxZ: this.camera.centerZ + halfHBlocks,
+    };
+
+    const desiredTileKeys = this.syncStreamingTiles(vis);
+
+    this.renderWebGL(vis, desiredTileKeys);
+    const overlayAnimated = this.renderOverlay2D(vis, nowMs);
+    this.evictOldTiles(desiredTileKeys);
+
+    if (needsMoreFrames || overlayAnimated) {
+      this.requestRender();
+    }
+  }
+
+  private renderWebGL(
+    vis: { minX: number; maxX: number; minZ: number; maxZ: number },
+    desiredTileKeys: ReadonlySet<string>,
+  ): void {
+    const gl = this.gl;
+    gl.viewport(0, 0, this.glCanvas.width, this.glCanvas.height);
+
+    const dayBg = this.settings.colorMode === "dark" ? DARK_DAY_BG : LIGHT_DAY_BG;
+    const bg = lerpRgb(dayBg, NIGHT_BG, this.animNightMix);
+    gl.clearColor(bg[0], bg[1], bg[2], 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    gl.bindVertexArray(this.quadVao);
+
+    // Pass 1: Instant 4KB region header presence bitmaps underneath everything
+    if (this.regionTextures.size > 0) {
+      gl.useProgram(this.headerProg);
+      gl.uniform1f(this.hdrLoc.nightMix, this.animNightMix);
+      gl.uniform1f(this.hdrLoc.showGrid, 0.85);
+      gl.uniform1f(this.hdrLoc.pxPerChunk, this.camera.pxPerBlock * 16);
+      gl.uniform1i(this.hdrLoc.presenceTex, 0);
+      gl.activeTexture(gl.TEXTURE0);
+
+      const minRx = Math.floor(vis.minX / 512);
+      const maxRx = Math.floor(vis.maxX / 512);
+      const minRz = Math.floor(vis.minZ / 512);
+      const maxRz = Math.floor(vis.maxZ / 512);
+
+      for (const reg of this.regionTextures.values()) {
+        if (reg.rx < minRx || reg.rx > maxRx || reg.rz < minRz || reg.rz > maxRz) continue;
+        const ndc = this.worldRectToNdc(reg.rx * 512, reg.rz * 512, 512, 512);
+        gl.uniform4f(this.hdrLoc.rectNdc, ndc[0], ndc[1], ndc[2], ndc[3]);
+        gl.bindTexture(gl.TEXTURE_2D, reg.presenceTex);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+    }
+
+    // Pass 2: Streaming RBT2 tiles (coarser fallback tiles first, then exact target-zoom tiles on top!)
+    const targetZoom = chooseZoomLevel(this.camera.pxPerBlock);
+    const prefix = this.currentQueryPrefix();
+    const fallbackTiles: TileGpuEntry[] = [];
+    const targetTiles: TileGpuEntry[] = [];
+
+    for (const entry of this.tileCache.values()) {
+      if (entry.queryPrefix !== prefix) continue;
+      const span = entry.tileSize * entry.zoomLevel;
+      const x0 = entry.tileX * span;
+      const z0 = entry.tileZ * span;
+      if (x0 + span < vis.minX || x0 > vis.maxX || z0 + span < vis.minZ || z0 > vis.maxZ) {
+        continue;
+      }
+      if (entry.zoomLevel === targetZoom && desiredTileKeys.has(entry.key)) {
+        targetTiles.push(entry);
+      } else {
+        fallbackTiles.push(entry);
+      }
+    }
+
+    // Draw coarser zoom levels first so finer detail naturally paints over them
+    fallbackTiles.sort((a, b) => b.zoomLevel - a.zoomLevel);
+
+    // Touch target tiles in LRU map so they stay hot
+    for (const tile of targetTiles) {
+      this.tileCache.delete(tile.key);
+      this.tileCache.set(tile.key, tile);
+    }
+
+    const drawList = fallbackTiles.length > 0 ? [...fallbackTiles, ...targetTiles] : targetTiles;
+    if (drawList.length > 0) {
+      gl.useProgram(this.tileProg);
+      gl.uniform1i(this.tileLoc.colorTex, 0);
+      gl.uniform1i(this.tileLoc.heightTex, 1);
+      gl.uniform1i(this.tileLoc.lightTex, 2);
+      gl.uniform1i(this.tileLoc.topTexMeta, 3);
+      gl.uniform1i(this.tileLoc.topTexArray, 4);
+      gl.uniform1i(this.tileLoc.eligTex, 5);
+
+      gl.uniform1f(this.tileLoc.pxPerBlock, this.camera.pxPerBlock);
+      gl.uniform1f(this.tileLoc.hasTopAtlas, this.hasTopAtlas ? 1.0 : 0.0);
+      gl.uniform1f(this.tileLoc.nightMix, this.animNightMix);
+      gl.uniform1f(this.tileLoc.nightTemp, this.settings.nightTemp);
+      gl.uniform1f(this.tileLoc.dayLightMix, this.settings.smoothDayLight ? 0.16 : 0.0);
+      const hasSky = this.settings.dimensionId === "minecraft:overworld" ? 1.0 : 0.0;
+      gl.uniform1f(this.tileLoc.dimensionHasSkyLight, hasSky);
+      gl.uniform1f(this.tileLoc.showEligibility, this.settings.showEligibility ? 1.0 : 0.0);
+      gl.uniform1i(this.tileLoc.overlayMode, 0);
+
+      gl.activeTexture(gl.TEXTURE4);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.hasTopAtlas && this.topAtlasTex ? this.topAtlasTex : this.dummyTopAtlasTex);
+
+      for (const tile of drawList) {
+        const span = tile.tileSize * tile.zoomLevel;
+        const ndc = this.worldRectToNdc(tile.tileX * span, tile.tileZ * span, span, span);
+        gl.uniform4f(this.tileLoc.rectNdc, ndc[0], ndc[1], ndc[2], ndc[3]);
+        gl.uniform1f(this.tileLoc.tileSize, tile.tileSize);
+        gl.uniform1f(this.tileLoc.zoomLevel, tile.zoomLevel);
+
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, tile.colorTex);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, tile.heightTex);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, tile.lightTex);
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, tile.topMetaTex ?? this.dummyTopMetaTex);
+        gl.activeTexture(gl.TEXTURE5);
+        gl.bindTexture(gl.TEXTURE_2D, tile.eligTex);
+
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+    }
+
+    gl.bindVertexArray(null);
+  }
+
+  private renderOverlay2D(vis: { minX: number; maxX: number; minZ: number; maxZ: number }, nowMs: number): boolean {
+    const ctx = this.ctx2d;
+    const dpr = this.currentDpr;
+    const w = this.viewCssW;
+    const h = this.viewCssH;
+    const px = this.camera.pxPerBlock;
+    const halfW = w * 0.5;
+    const halfH = h * 0.5;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const toSx = (wx: number) => halfW + (wx - this.camera.centerX) * px;
+    const toSy = (wz: number) => halfH + (wz - this.camera.centerZ) * px;
+    const isDarkVisual = this.settings.colorMode === "dark" || this.animNightMix > 0.45;
+    const placedLabels: { x: number; y: number; w: number; h: number }[] = [];
+
+    // 1. Crisp chunk grid when zoomed in + subtle region boundaries
+    const pxPerChunk = px * 16;
+    if (pxPerChunk >= 18) {
+      const startCx = Math.floor(vis.minX / 16);
+      const endCx = Math.ceil(vis.maxX / 16);
+      const startCz = Math.floor(vis.minZ / 16);
+      const endCz = Math.ceil(vis.maxZ / 16);
+      const gridAlpha = clamp((pxPerChunk - 18) / 48, 0.06, 0.18);
+      ctx.strokeStyle = isDarkVisual
+        ? `rgba(220, 232, 248, ${gridAlpha.toFixed(3)})`
+        : `rgba(15, 28, 46, ${gridAlpha.toFixed(3)})`;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let cx = startCx; cx <= endCx; cx++) {
+        const sx = Math.round(toSx(cx * 16)) + 0.5;
+        ctx.moveTo(sx, 0);
+        ctx.lineTo(sx, h);
+      }
+      for (let cz = startCz; cz <= endCz; cz++) {
+        const sy = Math.round(toSy(cz * 16)) + 0.5;
+        ctx.moveTo(0, sy);
+        ctx.lineTo(w, sy);
+      }
+      ctx.stroke();
+    }
+
+    // 2. Player-authorized ChunkWorkScope (translucent brand-blue fill + crisp perimeter)
+    if (this.playerChunkCoords.length > 0) {
+      this.drawChunkSet(ctx, this.playerChunkCoords, this.playerChunkSet, vis, toSx, toSy, pxPerChunk, {
+        fill: isDarkVisual ? "rgba(56, 152, 255, 0.24)" : "rgba(37, 99, 235, 0.20)",
+        stroke: isDarkVisual ? "#60A5FA" : "#2563EB",
+        lineWidth: 2,
+        dash: [],
+      });
+    }
+
+    // 3. AI auto-added chunks (distinct dashed cyan/amber outline)
+    if (this.aiChunkCoords.length > 0) {
+      this.drawChunkSet(ctx, this.aiChunkCoords, this.aiChunkSet, vis, toSx, toSy, pxPerChunk, {
+        fill: "rgba(245, 158, 11, 0.18)",
+        stroke: "#F59E0B",
+        lineWidth: 2,
+        dash: [6, 4],
+      });
+    }
+
+    // 4. Pending AI expansion proposals (pulsing amber highlight)
+    let hasPendingAnimation = false;
+    const pendingProposals =
+      this.overlay.dimScope?.aiLedger.pendingProposals.filter((p) => p.status === "pending") ?? [];
+    if (pendingProposals.length > 0) {
+      const pulse = this.settings.reducedMotion ? 0.55 : 0.5 + 0.5 * Math.sin(nowMs * 0.0055);
+      if (!this.settings.reducedMotion) hasPendingAnimation = true;
+      const fillAlpha = 0.14 + pulse * 0.18;
+      for (const prop of pendingProposals) {
+        const propSet = new Set<string>();
+        const propCoords: ChunkCoord[] = [];
+        for (const c of prop.chunks) {
+          propSet.add(`${c.cx},${c.cz}`);
+          propCoords.push(c);
+        }
+        this.drawChunkSet(ctx, propCoords, propSet, vis, toSx, toSy, pxPerChunk, {
+          fill: `rgba(245, 158, 11, ${fillAlpha.toFixed(3)})`,
+          stroke: "#F59E0B",
+          lineWidth: 2.25,
+          dash: [5, 3],
+        });
+        if (propCoords.length > 0) {
+          let sumX = 0;
+          let maxZ = -Infinity;
+          for (const c of propCoords) {
+            sumX += c.cx * 16 + 8;
+            if ((c.cz + 1) * 16 > maxZ) maxZ = (c.cz + 1) * 16;
+          }
+          const sx = toSx(sumX / propCoords.length);
+          const sy = toSy(maxZ) + 12;
+          if (sx > -80 && sx < w + 80 && sy > -30 && sy < h + 30) {
+            this.drawPillLabel(ctx, sx, sy, `AI 申请扩框 +${propCoords.length}`, "#92400E", "#FEF3C7", "#F59E0B", placedLabels);
+          }
+        }
+      }
+    }
+
+    // 5. Island labels
+    if (this.overlay.islands.length > 0 && pxPerChunk >= 4) {
+      for (let i = 0; i < this.overlay.islands.length; i++) {
+        const isl = this.overlay.islands[i]!;
+        if (isl.dimensionId !== this.settings.dimensionId) continue;
+        const cxMid = (isl.boundsBlockXZ.minX + isl.boundsBlockXZ.maxX + 1) * 0.5;
+        const topZ = isl.boundsBlockXZ.minZ;
+        const sx = toSx(cxMid);
+        const sy = toSy(topZ) - 10;
+        if (sx < -120 || sx > w + 120 || sy < -30 || sy > h + 30) continue;
+        const text = isl.label ? `${isl.label} (${isl.chunkCount})` : `围栏 #${i + 1} · ${isl.chunkCount} 区块`;
+        this.drawPillLabel(
+          ctx,
+          sx,
+          sy,
+          text,
+          isDarkVisual ? "#EFF6FF" : "#1E3A8A",
+          isDarkVisual ? "rgba(30, 58, 138, 0.86)" : "rgba(255, 255, 255, 0.92)",
+          isDarkVisual ? "#60A5FA" : "#3B82F6",
+          placedLabels,
+        );
+      }
+    }
+
+    // 6. Active loaded 3D window outline (white/emerald frame)
+    const activeWin = this.overlay.activeWindow;
+    if (activeWin && activeWin.dimensionId === this.settings.dimensionId) {
+      const b = activeWin.writableBounds;
+      const x0 = toSx(b.min.x);
+      const y0 = toSy(b.min.z);
+      const bw = (b.max.x - b.min.x + 1) * px;
+      const bh = (b.max.z - b.min.z + 1) * px;
+      if (x0 + bw >= -4 && x0 <= w + 4 && y0 + bh >= -4 && y0 <= h + 4) {
+        ctx.save();
+        ctx.fillStyle = "rgba(16, 185, 129, 0.10)";
+        ctx.fillRect(x0, y0, bw, bh);
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.88)";
+        ctx.strokeRect(x0, y0, bw, bh);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = "#10B981";
+        ctx.strokeRect(x0, y0, bw, bh);
+        ctx.restore();
+        if (bw >= 26) {
+          this.drawPillLabel(ctx, x0 + bw * 0.5, y0 + bh + 12, "3D 视口范围", "#065F46", "rgba(236, 253, 245, 0.94)", "#10B981", placedLabels);
+        }
+      }
+    }
+
+    // 7. Initial focus anchor pin
+    const focus = this.overlay.overview?.initialFocus;
+    if (focus) {
+      const fx = toSx(focus.x + 0.5);
+      const fy = toSy(focus.z + 0.5);
+      if (fx >= -20 && fx <= w + 20 && fy >= -20 && fy <= h + 20) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(fx, fy, 6, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(255, 255, 255, 0.92)";
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = "#0F6C74";
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(fx, fy, 2.2, 0, Math.PI * 2);
+        ctx.fillStyle = "#0F6C74";
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // 8. Hover chunk guide (when in add/erase mode and not actively dragging)
+    if (this.overlay.hoverChunk && !this.overlay.dragSelection && this.settings.toolMode !== "browse") {
+      const hc = this.overlay.hoverChunk;
+      const sx = toSx(hc.cx * 16);
+      const sy = toSy(hc.cz * 16);
+      const isErase = this.settings.toolMode === "erase";
+      ctx.save();
+      ctx.fillStyle = isErase ? "rgba(220, 38, 38, 0.14)" : "rgba(37, 99, 235, 0.14)";
+      ctx.fillRect(sx, sy, pxPerChunk, pxPerChunk);
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = isErase ? "rgba(220, 38, 38, 0.85)" : "rgba(37, 99, 235, 0.85)";
+      ctx.strokeRect(sx + 0.5, sy + 0.5, Math.max(1, pxPerChunk - 1), Math.max(1, pxPerChunk - 1));
+      ctx.restore();
+    }
+
+    // 9. Active drag-selection rectangle snapped to 16x16 chunk boundaries (blue for add, red for erase)
+    const drag = this.overlay.dragSelection;
+    if (drag) {
+      const x0 = toSx(drag.minCx * 16);
+      const y0 = toSy(drag.minCz * 16);
+      const cols = drag.maxCx - drag.minCx + 1;
+      const rows = drag.maxCz - drag.minCz + 1;
+      const bw = cols * pxPerChunk;
+      const bh = rows * pxPerChunk;
+      const isErase = drag.mode === "erase";
+      ctx.save();
+      ctx.fillStyle = isErase ? "rgba(220, 38, 38, 0.24)" : "rgba(37, 99, 235, 0.24)";
+      ctx.fillRect(x0, y0, bw, bh);
+      ctx.lineWidth = 2.25;
+      ctx.strokeStyle = isErase ? "#DC2626" : "#2563EB";
+      ctx.strokeRect(x0, y0, bw, bh);
+      ctx.restore();
+
+      const total = cols * rows;
+      const tagText = `${isErase ? "擦除" : "加选"} ${total} 区块 (${cols}×${rows})`;
+      this.drawPillLabel(
+        ctx,
+        x0 + bw * 0.5,
+        Math.max(24, y0 - 14),
+        tagText,
+        "#FFFFFF",
+        isErase ? "#DC2626" : "#2563EB",
+        isErase ? "#991B1B" : "#1D4ED8",
+      );
+    }
+
+    return hasPendingAnimation;
+  }
+
+  private drawChunkSet(
+    ctx: CanvasRenderingContext2D,
+    coords: readonly ChunkCoord[],
+    chunkSet: ReadonlySet<string>,
+    vis: { minX: number; maxX: number; minZ: number; maxZ: number },
+    toSx: (wx: number) => number,
+    toSy: (wz: number) => number,
+    pxPerChunk: number,
+    style: {
+      readonly fill: string;
+      readonly stroke: string;
+      readonly lineWidth: number;
+      readonly dash: readonly number[];
+    },
+  ): void {
+    const minCx = Math.floor(vis.minX / 16) - 1;
+    const maxCx = Math.ceil(vis.maxX / 16) + 1;
+    const minCz = Math.floor(vis.minZ / 16) - 1;
+    const maxCz = Math.ceil(vis.maxZ / 16) + 1;
+
+    ctx.save();
+    ctx.fillStyle = style.fill;
+    for (const c of coords) {
+      if (c.cx < minCx || c.cx > maxCx || c.cz < minCz || c.cz > maxCz) continue;
+      const sx = toSx(c.cx * 16);
+      const sy = toSy(c.cz * 16);
+      ctx.fillRect(sx, sy, Math.max(1.5, pxPerChunk), Math.max(1.5, pxPerChunk));
+    }
+
+    // Perimeter edges only so adjacent chunks merge cleanly into unified islands
+    ctx.strokeStyle = style.stroke;
+    ctx.lineWidth = style.lineWidth;
+    ctx.setLineDash([...style.dash]);
+    ctx.beginPath();
+    for (const c of coords) {
+      if (c.cx < minCx || c.cx > maxCx || c.cz < minCz || c.cz > maxCz) continue;
+      const x0 = toSx(c.cx * 16);
+      const y0 = toSy(c.cz * 16);
+      const x1 = x0 + pxPerChunk;
+      const y1 = y0 + pxPerChunk;
+      if (!chunkSet.has(`${c.cx},${c.cz - 1}`)) {
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y0);
+      }
+      if (!chunkSet.has(`${c.cx},${c.cz + 1}`)) {
+        ctx.moveTo(x0, y1);
+        ctx.lineTo(x1, y1);
+      }
+      if (!chunkSet.has(`${c.cx - 1},${c.cz}`)) {
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x0, y1);
+      }
+      if (!chunkSet.has(`${c.cx + 1},${c.cz}`)) {
+        ctx.moveTo(x1, y0);
+        ctx.lineTo(x1, y1);
+      }
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private drawPillLabel(
+    ctx: CanvasRenderingContext2D,
+    centerX: number,
+    centerY: number,
+    text: string,
+    fg: string,
+    bg: string,
+    border: string,
+    placedLabels?: { x: number; y: number; w: number; h: number }[],
+  ): void {
+    ctx.save();
+    ctx.font = '600 11.5px "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    const metrics = ctx.measureText(text);
+    const padX = 7;
+    const pillW = Math.ceil(metrics.width + padX * 2);
+    const pillH = 20;
+    const rx = Math.round(centerX - pillW * 0.5);
+    let ry = Math.round(centerY - pillH * 0.5);
+    if (placedLabels) {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const hit = placedLabels.some(
+          (p) => rx < p.x + p.w + 4 && rx + pillW + 4 > p.x && ry < p.y + p.h + 3 && ry + pillH + 3 > p.y,
+        );
+        if (!hit) break;
+        ry += pillH + 4;
+      }
+      placedLabels.push({ x: rx, y: ry, w: pillW, h: pillH });
+    }
+    const r = 4;
+
+    ctx.beginPath();
+    ctx.moveTo(rx + r, ry);
+    ctx.lineTo(rx + pillW - r, ry);
+    ctx.quadraticCurveTo(rx + pillW, ry, rx + pillW, ry + r);
+    ctx.lineTo(rx + pillW, ry + pillH - r);
+    ctx.quadraticCurveTo(rx + pillW, ry + pillH, rx + pillW - r, ry + pillH);
+    ctx.lineTo(rx + r, ry + pillH);
+    ctx.quadraticCurveTo(rx, ry + pillH, rx, ry + pillH - r);
+    ctx.lineTo(rx, ry + r);
+    ctx.quadraticCurveTo(rx, ry, rx + r, ry);
+    ctx.closePath();
+
+    ctx.fillStyle = bg;
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = border;
+    ctx.stroke();
+
+    ctx.fillStyle = fg;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, rx + pillW * 0.5, ry + pillH * 0.5 + 0.5);
+    ctx.restore();
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    this.topAtlasAbort?.abort();
+    this.topAtlasAbort = null;
+    this.clearAllTiles();
+    for (const entry of this.regionTextures.values()) {
+      this.gl.deleteTexture(entry.presenceTex);
+    }
+    this.regionTextures.clear();
+    if (this.topAtlasTex) {
+      this.gl.deleteTexture(this.topAtlasTex);
+      this.topAtlasTex = null;
+    }
+    this.gl.deleteTexture(this.dummyTopMetaTex);
+    this.gl.deleteTexture(this.dummyTopAtlasTex);
+    this.gl.deleteBuffer(this.quadVbo);
+    this.gl.deleteVertexArray(this.quadVao);
+    this.gl.deleteProgram(this.headerProg);
+    this.gl.deleteProgram(this.tileProg);
+  }
+}
